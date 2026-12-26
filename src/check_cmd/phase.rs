@@ -6,13 +6,12 @@
 //! run context's `in_phase`, and a failure is attributed to its phase here.
 //! The sweep list it runs comes from `activation::decide_active_sweeps`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::build;
 use crate::config::{
-    Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep,
-    LintsConfig, ManifestConfig, QuarantineEntry, RustdocConfig, ScriptCheck, Stage, TestConfig,
-    TextlintRule,
+    Certifies, CheckEntry, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep, LintsConfig,
+    ManifestConfig, QuarantineEntry, RustdocConfig, ScriptCheck, Stage, TestConfig, TextlintRule,
 };
 use crate::diagnostic::OwnerIndex;
 use crate::error::DevError;
@@ -29,9 +28,10 @@ use super::check_plan::{CheckPlan, Narrator, PhaseSchedule, PhaseSkip, PlanInput
 use super::fixture_lint::run_fixture_lint_phase;
 use super::lanes::{LaneIdx, Lanes};
 use super::phase_type::{Phase, PhaseFailure};
+use super::prepare::UniverseSelectors;
 use super::report::{RunScope, conventions_close, conventions_open};
 use super::reporter::Reporter;
-use super::selection::{CheckSelections, ForwardedArgs, GatedPhases, ReachLedger, RunSweeps};
+use super::selection::{ForwardedArgs, GatedPhases, ReachLedger};
 use super::verdict::RunReport;
 use super::watchdog::{CheckRun, WATCHDOG_EXIT_CODE, active_check_run, phase_elapsed};
 use super::{
@@ -82,29 +82,25 @@ pub(crate) fn cmd_check(
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();
     let tree = LazyTree::new(project_root);
-    let plan = plan_check(
-        console,
-        &PlanInputs {
-            project_root,
-            check_entries,
-            lint_sweeps,
-            quarantine,
-            test_cfg,
-            gated,
-            script_checks,
-            rustdoc_configured: rustdoc_cfg.is_some(),
-            features,
-            no_default_features,
-            packages,
-            profile_name,
-            gate,
-            force_rust,
-            extra_args,
-        },
-        &tree,
-        &Narrator::live(),
-    );
-    let plan = match plan {
+    let inputs = PlanInputs {
+        project_root,
+        check_entries,
+        lint_sweeps,
+        quarantine,
+        test_cfg,
+        gated,
+        script_checks,
+        rustdoc_configured: rustdoc_cfg.is_some(),
+        features,
+        no_default_features,
+        packages,
+        profile_name,
+        gate,
+        force_rust,
+        extra_args,
+    };
+    let plan = plan_check(console, &inputs, &tree, &Narrator::live());
+    let mut plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
             recording.finish(
@@ -120,37 +116,15 @@ pub(crate) fn cmd_check(
             return Err(error);
         }
     };
-    // Borrowed, so the build boundary can apply the plan's doc refusal.
-    let CheckPlan {
-        profile_label,
-        certifies,
-        claim,
-        skip_phases,
-        schedule,
-        owed_scripts,
-        sweeps,
-        doctests,
-        serial_builds,
-        diagnostic_serial_builds,
-        selections,
-        ..
-    } = &plan;
-    let (certifies, claim, skip_phases) = (*certifies, *claim, *skip_phases);
-    let (doctests, serial_builds, diagnostic_serial_builds) =
-        (*doctests, *serial_builds, *diagnostic_serial_builds);
-    let script_checks = owed_scripts.as_slice();
+    let (certifies, skip_phases) = (plan.run.certifies, plan.run.skip_phases);
 
     let mut collected_timings: Vec<TestTiming> = Vec::new();
     // What the run reports beyond its verdict: how it stopped, and - under a
     // complete claim - the policy and execution-accounting blocks.
     let mut run_report = RunReport::default();
-    // Which sweeps each phase group actually started work on, for the
-    // trailer's `sweeps` list: a sweep runs in clippy/rustdoc, in the
-    // test phase, or both, and the trailer lists the union. Two flags rather
-    // than one because clippy runs first - folding it into the test flag
-    // would mark lanes an earlier test-phase fail-fast never reached. Policy coverage never reads this - it reads the
-    // plan. Over every lane, so a lint lane clippy reached is listed too.
-    let mut ledger = ReachLedger::new(sweeps.linted());
+    // Which sweeps any phase actually started work on, for the trailer's
+    // `sweeps` list. Policy coverage never reads this - it reads the plan.
+    let mut ledger = ReachLedger::default();
 
     // Run every phase behind one closure so a failure from *any* of them
     // (not just the test phase) still funnels through the summary line below,
@@ -158,10 +132,20 @@ pub(crate) fn cmd_check(
     let background = BackgroundScripts::start(
         console,
         project_root,
-        script_checks,
-        schedule.skips(Phase::ScriptCheck),
+        &plan.owed_scripts,
+        plan.schedule.skips(Phase::ScriptCheck),
     );
-    let run_phases = || -> Result<(), CheckFailure> {
+    let build_args = BuildPhaseArgs {
+        project,
+        project_root,
+        state_root,
+        inputs: &inputs,
+        lints,
+        rustdoc_cfg,
+        commands,
+        background: &background,
+    };
+    let mut run_phases = || -> Result<(), CheckFailure> {
         run_convention_phases(
             console,
             &ConventionPhaseArgs {
@@ -172,45 +156,31 @@ pub(crate) fn cmd_check(
                 textlint_rules,
                 manifest_cfg,
                 benches,
-                script_checks,
+                script_checks: &plan.owed_scripts,
                 dependency_rules,
                 check_entries,
                 lint_sweeps,
                 fix_gremlins,
                 commands,
             },
-            schedule,
+            &plan.schedule,
             run,
         )?;
 
-        // Keep these refusals at the build-phase boundary, after conventions.
-        // The audit judges the planning snapshot. A pre-clippy script can
-        // change workspace defaults, so ask again here through the usual
-        // metadata cache and its input invalidation.
-        plan.doc_refusal(|_| {
-            Ok(build::project_info(console, project_root)?.bare_selection_is_whole_workspace)
-        })?;
+        // The conventions have run the only writers this far that brokkr
+        // starts itself. Nothing has been built, so the run takes the lanes
+        // the workspace asks for now.
+        let edited = (fix_gremlins && !plan.schedule.skips(Phase::Gremlins))
+            || runs_scripts_at(&plan, Stage::PreClippy);
+        if edited && !plan.schedule.prose_only {
+            plan.replan(console, &inputs, &tree)?;
+        }
+        // Raised here, after the conventions and before anything is built.
+        plan.tests.doc_refusal()?;
         run_build_phases(
             console,
-            &BuildPhaseArgs {
-                project,
-                project_root,
-                script_checks,
-                state_root,
-                sweeps,
-                selections,
-                lints,
-                serial_builds,
-                diagnostic_serial_builds,
-                quarantine,
-                rustdoc_cfg,
-                claim,
-                doctests,
-                commands,
-                extra_args,
-                background: &background,
-            },
-            schedule,
+            &build_args,
+            &mut plan,
             run,
             &mut ledger,
             timings.then_some(&mut collected_timings),
@@ -231,20 +201,20 @@ pub(crate) fn cmd_check(
     );
 
     let outcome = outcome.and_then(|()| {
-        if schedule.prose_only {
+        if plan.schedule.prose_only {
             tree.get(console)?.verify_prose(console)?;
         }
         Ok(())
     });
 
     if timings {
-        emit_timings(console, &collected_timings, sweeps.tested().len() > 1);
+        emit_timings(console, &collected_timings, plan.tests.sweeps.len() > 1);
     }
     // Free space under brokkr's own state, a warning that never fails the
     // run: statvfs per store root, no walk.
     crate::health::warn_pressure(console, state_root);
 
-    let ran_labels = ledger.reached_labels(sweeps.linted());
+    let ran_labels = ledger.reached_labels(plan.tests.sweeps.iter().chain(plan.linted.lint()));
 
     // The summary/trailer scope label: the CLI `-p` set, comma-joined so the
     // `--json` `package` field stays a string.
@@ -256,7 +226,7 @@ pub(crate) fn cmd_check(
     let shutdown = crate::shutdown::should_unwind();
     let stop = run_stop(&outcome, deadline, shutdown);
     let elapsed = started.elapsed();
-    let runtime_scope = if schedule.prose_only {
+    let runtime_scope = if plan.schedule.prose_only {
         runtime_budget::Scope::Prose
     } else if certifies == Some(Certifies::Partial) || !skip_phases.is_empty() {
         runtime_budget::Scope::Partial
@@ -273,7 +243,7 @@ pub(crate) fn cmd_check(
     let budget_failed = recording.finish(
         console,
         runtime_budget::Outcome {
-            profile: profile_label.as_deref(),
+            profile: plan.run.profile_label.as_deref(),
             scope: runtime_scope,
             passed: outcome.is_ok() && stop.is_none(),
             elapsed,
@@ -291,11 +261,11 @@ pub(crate) fn cmd_check(
             outcome: &outcome,
             stop,
             certifies,
-            profile_label,
+            profile_label: &plan.run.profile_label,
             sweep_labels: &ran_labels,
             lints,
             skip_phases,
-            prose_only: schedule.prose_only,
+            prose_only: plan.schedule.prose_only,
             package: package_label.as_deref(),
             failing_phase,
             report: run_report,
@@ -304,6 +274,11 @@ pub(crate) fn cmd_check(
             elapsed,
         },
     )
+}
+
+/// Whether the run has a script check at `stage` that it does run.
+fn runs_scripts_at(plan: &CheckPlan<'_>, stage: Stage) -> bool {
+    !plan.schedule.skips(Phase::ScriptCheck) && plan.owed_scripts.iter().any(|c| c.stage == stage)
 }
 
 /// Background findings take precedence over ordinary foreground errors.
@@ -565,6 +540,10 @@ fn run_convention_phases_inner(
         convention(run, console, Phase::Gremlins, || {
             run_gremlins(console, a.tree, a.gremlins_cfg, a.fix_gremlins)
         })?;
+        if a.fix_gremlins {
+            // A repair can touch any manifest in the scan.
+            crate::cargo::metadata::forget();
+        }
     }
     if !schedule.skips(Phase::Header) {
         convention(run, console, Phase::Header, || {
@@ -610,51 +589,27 @@ fn run_convention_phases_inner(
     Ok(())
 }
 
+/// What the build phases need beside the plan, which they take apart: the test
+/// lanes in it can be planned again between two of them.
 struct BuildPhaseArgs<'a> {
     project: Option<Project>,
     project_root: &'a Path,
-    /// The full entry list; the build phases run the `pre-test` and
-    /// `post-test` slices of it around the test phase.
-    script_checks: &'a [ScriptCheck],
     /// Config-dir root where brokkr's own `.brokkr` state lives. Equals
     /// `project_root` except under the one-level-up foreign-checkout layout,
     /// where cargo runs in `project_root` (the code tree) but hung-test
     /// snapshots must stay out of the foreign repo.
     state_root: &'a Path,
-    /// Every lane of the run: the tested ones ([`Self::tested`]) for the
-    /// test machinery, all of them for clippy and rustdoc.
-    sweeps: &'a RunSweeps,
-    /// Which lanes each phase may attempt, with which packages - aligned with
-    /// the lanes each phase covers - and whether the member-check and
-    /// fixture-lint phases run.
-    selections: &'a CheckSelections,
+    /// What the run was planned from, to plan the test lanes again.
+    inputs: &'a PlanInputs<'a>,
     /// `[lints]`: `allow`, suppressed via `-A` on every sweep, and the sited
     /// `allow_exact` list, filtered at JSON ingestion.
     lints: &'a LintsConfig,
-    /// One cargo chain for the prepare builds (`[test] serial_builds`, or a
-    /// cargo build dir a tested lane sees), resolved once for the run.
-    serial_builds: bool,
-    /// The same answer for clippy and rustdoc, over every lane they run.
-    diagnostic_serial_builds: bool,
-    quarantine: &'a [QuarantineEntry],
     /// `[rustdoc]`; `None` leaves the rustdoc phase inert.
     rustdoc_cfg: Option<&'a RustdocConfig>,
-    claim: Claim,
-    /// Serial lanes run doctests inline (never under a complete claim).
-    doctests: bool,
-    /// The complete claim owes doctests (no `doctests` quarantine) and some
-    /// member has a doctested target, so a workspace-shaped carrier must run.
+    /// Print each cargo command (`--commands`).
     commands: bool,
-    extra_args: &'a [String],
     /// Joined before the prepare phase lists anything.
     background: &'a BackgroundScripts,
-}
-
-impl BuildPhaseArgs<'_> {
-    /// The lanes the test machinery sees: never a lint lane.
-    fn tested(&self) -> &[PlannedSweep] {
-        self.sweeps.tested()
-    }
 }
 
 /// The prepared profile and where its record lives on disk.
@@ -674,26 +629,45 @@ pub(super) struct Prepared {
 /// phase before the tests and the coverage audit after them. Threads the
 /// reach ledger (which sweeps each phase group started work on) and the run
 /// report the summary carries even on a failing run.
-#[allow(clippy::too_many_arguments)]
-fn run_build_phases(
+fn run_build_phases<'a>(
     console: &ConsoleSession,
-    a: &BuildPhaseArgs<'_>,
-    schedule: &PhaseSchedule,
+    a: &BuildPhaseArgs<'a>,
+    plan: &mut CheckPlan<'a>,
     run: &CheckRun,
     ledger: &mut ReachLedger,
     collected_timings: Option<&mut Vec<TestTiming>>,
     run_report: &mut RunReport,
 ) -> Result<(), CheckFailure> {
-    run_diagnostic_phases(console, a, schedule, run, ledger)?;
+    run_diagnostic_phases(console, a, plan, run, ledger)?;
 
-    if !schedule.skips(Phase::ScriptCheck) {
+    if !plan.schedule.skips(Phase::ScriptCheck) {
         in_phase(run, console, Phase::ScriptCheck, || {
-            run_script_checks(console, a.project_root, a.script_checks, Stage::PreTest)
+            run_script_checks(console, a.project_root, &plan.owed_scripts, Stage::PreTest)
                 .map_err(Into::into)
         })?;
     }
+    // The diagnostics judged the tree as it stood. The tests run the lanes the
+    // tree they build asks for.
+    if runs_scripts_at(plan, Stage::PreTest) && !plan.schedule.skips(Phase::Prepare) {
+        plan.replan_tests(console, a.inputs)?;
+        plan.tests.doc_refusal()?;
+    }
+    run_test_phases(console, a, plan, run, ledger, collected_timings, run_report)
+}
 
-    let certifying = a.claim.requires_attribution();
+/// The build phases from preparation on, over a plan that no longer changes.
+fn run_test_phases(
+    console: &ConsoleSession,
+    a: &BuildPhaseArgs<'_>,
+    plan: &CheckPlan<'_>,
+    run: &CheckRun,
+    ledger: &mut ReachLedger,
+    collected_timings: Option<&mut Vec<TestTiming>>,
+    run_report: &mut RunReport,
+) -> Result<(), CheckFailure> {
+    let schedule = &plan.schedule;
+    let tests = &plan.tests;
+    let certifying = plan.run.claim.requires_attribution();
     let mut test_failure = None;
     let mut prepared = None;
     // A package selection refusal takes the test phase's name and runs
@@ -703,19 +677,19 @@ fn run_build_phases(
         Some(PhaseSkip::TestRefused)
     ) {
         in_phase(run, console, Phase::Test, || {
-            a.selections.test.check_refusal().map_err(Into::into)
+            tests.selection.check_refusal().map_err(Into::into)
         })?;
     }
     if !schedule.skips(Phase::Prepare) {
         let preparation = in_phase(run, console, Phase::Prepare, || {
-            run_prepare_phase(console, a, run, certifying).map_err(Into::into)
+            run_prepare_phase(console, a, plan, run, certifying).map_err(Into::into)
         });
         let mut p = match preparation {
             Ok(p) => p,
             Err(error) => {
                 // Metadata and the background join can fail before listing.
                 // Keep the operational error for the final phase resolver.
-                let p = unavailable_preparation(a.tested(), certifying);
+                let p = unavailable_preparation(&tests.sweeps, certifying);
                 runtime_budget::inventory(&p.prep.plan, false);
                 test_failure = Some(error);
                 p
@@ -738,11 +712,11 @@ fn run_build_phases(
                         project: a.project.clone(),
                         project_root: a.project_root,
                         state_root: a.state_root,
-                        sweeps: a.tested(),
-                        selection: &a.selections.test,
-                        doctests: a.doctests,
+                        sweeps: &tests.sweeps,
+                        selection: &tests.selection,
+                        doctests: tests.doctests,
                         commands: a.commands,
-                        extra_args: a.extra_args,
+                        extra_args: a.inputs.extra_args,
                         lints: a.lints,
                         certifying,
                     },
@@ -775,15 +749,7 @@ fn run_build_phases(
         }
         prepared = Some(p);
     }
-    finish_build_phases(
-        console,
-        a,
-        schedule,
-        run,
-        prepared,
-        run_report,
-        test_failure,
-    )
+    finish_build_phases(console, a, plan, run, prepared, run_report, test_failure)
 }
 
 /// No lane has been listed yet. Keep the absence of an inventory distinct
@@ -825,6 +791,54 @@ fn record_audit(
     })
 }
 
+/// What a lane's preparation takes from the workspace as it stands.
+struct LaneWorkspace {
+    target_dir: PathBuf,
+    owners: OwnerIndex,
+}
+
+impl LaneWorkspace {
+    fn read(console: &ConsoleSession, project_root: &Path) -> Result<Self, DevError> {
+        let info = build::project_info(console, project_root)?;
+        let owners = OwnerIndex::from_metadata_at(
+            &info.workspace_root,
+            project_root,
+            &info.workspace_members,
+            &info.member_manifests,
+        );
+        Ok(Self {
+            target_dir: info.target_dir,
+            owners,
+        })
+    }
+}
+
+/// The lane inputs the warm-up and the authoritative builds share.
+struct SharedLaneInputs<'a> {
+    build: &'a BuildPhaseArgs<'a>,
+    allow_flags: &'a [String],
+    certifying: bool,
+    doctests: bool,
+    universe_selectors: &'a UniverseSelectors,
+}
+
+impl<'a> SharedLaneInputs<'a> {
+    fn over(&self, workspace: &'a LaneWorkspace) -> LaneInputs<'a> {
+        LaneInputs {
+            project: self.build.project.clone(),
+            project_root: self.build.project_root,
+            state_root: self.build.state_root,
+            target_dir: &workspace.target_dir,
+            allow_flags: self.allow_flags,
+            owners: &workspace.owners,
+            commands: self.build.commands,
+            certifying: self.certifying,
+            doctests: self.doctests,
+            universe_selectors: self.universe_selectors,
+        }
+    }
+}
+
 /// The `prepare` phase: plan the whole invocation, persist the plan, open the
 /// journal. A lane that cannot be prepared is reported here, in full, and
 /// the plan comes back incomplete rather than not at all.
@@ -837,29 +851,19 @@ fn record_audit(
 fn run_prepare_phase(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
+    plan: &CheckPlan<'_>,
     run: &CheckRun,
     certifying: bool,
 ) -> Result<Prepared, DevError> {
-    let info = build::project_info(console, a.project_root)?;
-    let owners = OwnerIndex::from_metadata_at(
-        &info.workspace_root,
-        a.project_root,
-        &info.workspace_members,
-        &info.member_manifests,
-    );
-    let target_dir = info.target_dir;
+    let tests = &plan.tests;
+    let extra_args = a.inputs.extra_args;
     let allow_flags = crate::config::lints::test_phase_allow_flags(a.lints);
-    let universe_selectors = universe_selectors(a.tested());
-    let inputs = LaneInputs {
-        project: a.project.clone(),
-        project_root: a.project_root,
-        state_root: a.state_root,
-        target_dir: &target_dir,
+    let universe_selectors = universe_selectors(&tests.sweeps);
+    let shared = SharedLaneInputs {
+        build: a,
         allow_flags: &allow_flags,
-        owners: &owners,
-        commands: a.commands,
         certifying,
-        doctests: a.doctests,
+        doctests: tests.doctests,
         universe_selectors: &universe_selectors,
     };
     // Two steps: every lane warmed (target-dir chains, concurrent, nothing
@@ -871,23 +875,30 @@ fn run_prepare_phase(
     // different roots, or share an intermediate directory across sweeps.
     // Keep that warm-up in one chain. In particular the workspace metadata
     // query cannot represent forwarded `--config` or `--manifest-path`.
-    let serial_builds =
-        a.serial_builds || ForwardedArgs::parse(a.extra_args).changes_build_directories();
+    let serial_builds = tests.serial_builds.serial()
+        || ForwardedArgs::parse(extra_args).changes_build_directories();
+    let warmed_over = LaneWorkspace::read(console, a.project_root)?;
     let builds = build_profile(
         console,
-        &inputs,
-        a.tested(),
-        &a.selections.test,
-        a.extra_args,
+        &shared.over(&warmed_over),
+        &tests.sweeps,
+        &tests.selection,
+        extra_args,
         serial_builds,
     );
     a.background.join(console)?;
-    let mut preparer = CargoPreparer::new(inputs, a.extra_args, builds);
+    if certifying {
+        plan.hold(console, a.inputs)?;
+    }
+    // Read again: the join and the hold drop the cached workspace, and the
+    // authoritative builds must not run on a warm-up's view of it.
+    let workspace = LaneWorkspace::read(console, a.project_root)?;
+    let mut preparer = CargoPreparer::new(shared.over(&workspace), extra_args, builds);
     let prep = prepare_profile(
         console,
-        a.tested(),
-        &a.selections.test,
-        a.doctests,
+        &tests.sweeps,
+        &tests.selection,
+        tests.doctests,
         certifying,
         &mut preparer,
     );
@@ -965,24 +976,31 @@ fn run_prepare_phase(
 fn run_diagnostic_phases(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
-    schedule: &PhaseSchedule,
+    plan: &CheckPlan<'_>,
     run: &CheckRun,
     ledger: &mut ReachLedger,
 ) -> Result<(), CheckFailure> {
+    let schedule = &plan.schedule;
+    let lanes = plan.linted.all();
+    let mut reach = |i: usize| {
+        if let Some(sweep) = lanes.get(i) {
+            ledger.reach(sweep);
+        }
+    };
     if !schedule.skips(Phase::Clippy) {
         in_phase(run, console, Phase::Clippy, || {
             run_clippy_phase(
                 console,
                 a.project_root,
-                a.sweeps.linted(),
-                &a.selections.clippy,
+                lanes,
+                &plan.selections.clippy,
                 a.lints,
                 Reporter::Check {
                     commands: a.commands,
                 },
-                &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
+                &mut reach,
                 false,
-                a.diagnostic_serial_builds,
+                plan.diagnostic_serial_builds,
             )
         })?;
     }
@@ -993,14 +1011,14 @@ fn run_diagnostic_phases(
                 console,
                 a.project_root,
                 a.rustdoc_cfg,
-                a.sweeps.linted(),
-                &a.selections.rustdoc,
+                lanes,
+                &plan.selections.rustdoc,
                 a.lints,
                 Reporter::Check {
                     commands: a.commands,
                 },
-                &mut |i| ledger.reach_diagnostics(LaneIdx::new(i)),
-                a.diagnostic_serial_builds,
+                &mut reach,
+                plan.diagnostic_serial_builds,
             )
         })?;
     }
@@ -1013,12 +1031,13 @@ fn run_diagnostic_phases(
 fn finish_build_phases(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
-    schedule: &PhaseSchedule,
+    plan: &CheckPlan<'_>,
     run: &CheckRun,
     prepared: Option<Prepared>,
     run_report: &mut RunReport,
     test_failure: Option<CheckFailure>,
 ) -> Result<(), CheckFailure> {
+    let schedule = &plan.schedule;
     // The audit runs only under a complete claim - it is what the claim buys -
     // and it runs on every outcome of the test phase, a watchdog kill
     // included: it is pure reconciliation of the plan and the journal, so it
@@ -1030,8 +1049,8 @@ fn finish_build_phases(
                 run,
                 console,
                 &prepared,
-                a.tested(),
-                a.quarantine,
+                &plan.tests.sweeps,
+                a.inputs.quarantine,
                 test_failure.is_none(),
                 run_report,
             )?;
@@ -1069,8 +1088,8 @@ fn finish_build_phases(
     // Named, not silent - a narrowed run must never look like a full one.
     if !schedule.skips(Phase::ScriptCheck) {
         if schedule.skips(Phase::Test) {
-            let held = a
-                .script_checks
+            let held = plan
+                .owed_scripts
                 .iter()
                 .filter(|c| c.stage == Stage::PostTest)
                 .count();
@@ -1082,7 +1101,7 @@ fn finish_build_phases(
             }
         } else {
             in_phase(run, console, Phase::ScriptCheck, || {
-                run_script_checks(console, a.project_root, a.script_checks, Stage::PostTest)
+                run_script_checks(console, a.project_root, &plan.owed_scripts, Stage::PostTest)
                     .map_err(Into::into)
             })?;
         }
@@ -1096,7 +1115,7 @@ fn finish_build_phases(
             run_member_check_phase(
                 console,
                 a.project_root,
-                &a.selections.members,
+                &plan.selections.members,
                 &crate::config::lints::test_phase_allow_flags(a.lints),
                 a.commands,
             )
@@ -1106,7 +1125,8 @@ fn finish_build_phases(
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.
         in_phase(run, console, Phase::FixtureLint, || {
-            run_fixture_lint_phase(console, a.project_root, &a.selections.fixtures, a.commands)
+            let fixtures = &plan.selections.fixtures;
+            run_fixture_lint_phase(console, a.project_root, fixtures, a.commands)
         })?;
     }
 
@@ -1453,7 +1473,7 @@ mod select_named_tests {
 mod ran_labels_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{LaneIdx, ReachLedger};
+    use super::ReachLedger;
     use crate::profile::{PlannedSweep, SweepDecl};
 
     fn sweep(label: &str) -> PlannedSweep {
@@ -1464,15 +1484,10 @@ mod ran_labels_tests {
     }
 
     fn ledger(sweeps: &[PlannedSweep], diagnostics: &[bool], test: &[bool]) -> ReachLedger {
-        let mut l = ReachLedger::new(sweeps);
-        for (i, d) in diagnostics.iter().enumerate() {
-            if *d {
-                l.reach_diagnostics(LaneIdx::new(i));
-            }
-        }
-        for (i, t) in test.iter().enumerate() {
-            if *t {
-                l.reach_test(LaneIdx::new(i));
+        let mut l = ReachLedger::default();
+        for reached in [diagnostics, test] {
+            for (sweep, _) in sweeps.iter().zip(reached).filter(|(_, r)| **r) {
+                l.reach(sweep);
             }
         }
         l

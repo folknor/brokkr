@@ -2,10 +2,11 @@
 //! admission, dedupe, reach accounting, identities and repro rendering.
 //!
 //! Build requests cross into `build_purpose` only after selection is
-//! settled. `RunSweeps` holds a check run's lanes, the tested sweeps then
-//! the `[[lint_sweep]]` lanes; `CheckSelections` selects clippy and rustdoc
-//! over all of them and the test phase over the tested prefix.
-//! `derive_doctest_carriers` derives a complete claim's carriers.
+//! settled. `LintedLanes` holds the lanes clippy and rustdoc cover, the tested
+//! sweeps then the `[[lint_sweep]]` lanes, and `CheckSelections` selects over
+//! them. The test phase's selection is built over the tested sweeps alone.
+//! `derive_doctest_carriers` derives a complete claim's carriers, and
+//! `tested_lanes` is what two plans of the test lanes are compared by.
 //! `reference/check-internals.md` ("Invocation selection") states the rules.
 
 use crate::output::ConsoleSession;
@@ -1683,7 +1684,7 @@ impl LaneEntry {
     }
 }
 
-const PHASE_SKIPPED: &str = "the phase does not run";
+pub(super) const PHASE_SKIPPED: &str = "the phase does not run";
 const DOCTEST_CARRIER: &str = "doctest carrier, no build shape of its own";
 const DERIVED_CARRIER: &str = "derived doctest carrier, linted with the lane it was derived from";
 
@@ -2274,24 +2275,67 @@ pub(crate) fn fixture_lint_selection(
         .collect()
 }
 
-/// Every lane one `brokkr check` run plans: the tested sweeps (configured,
-/// then any doctest carriers a complete claim derived), then the
-/// `[[lint_sweep]]` lanes. Clippy and rustdoc see every lane; the test
-/// machinery - preparation, the test phase, the coverage audit, the doc-only
-/// rules - sees only the tested prefix. The lint lanes sit at the end, so a
-/// [`LaneIdx`] means the same sweep in every phase that has it.
+/// What one tested lane executes, as far as planning decides it: the identity
+/// two test plans are compared by. Everything else about a lane comes from the
+/// config, which one run reads once. The build leaves out who asked for it and
+/// why a feature was dropped, so a change in an explanation is not a change of
+/// lanes. The concrete members, targets and doctest obligations behind an
+/// equal request are preparation's to read, never compared here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TestedLane {
+    label: String,
+    /// A configured `doc_only` lane owes every resolution a rustdoc stream. A
+    /// derived carrier owes only some, so equal builds are not equal lanes.
+    origin: crate::profile::SweepOrigin,
+    doc_only: bool,
+    /// `None` for a lane the selection does not attempt.
+    build: Option<EffectiveBuild>,
+}
+
+impl TestedLane {
+    pub(crate) fn label(&self) -> &str {
+        &self.label
+    }
+}
+
+/// The identities of the tested lanes, in lane order. The order is part of the
+/// answer, because the warm-up builds are kept by lane index.
+pub(crate) fn tested_lanes(sweeps: &[PlannedSweep], test: &PhaseSelection) -> Vec<TestedLane> {
+    sweeps
+        .iter()
+        .enumerate()
+        .map(|(i, sweep)| TestedLane {
+            label: sweep.label.clone(),
+            origin: sweep.origin.clone(),
+            doc_only: sweep.lane_exec().is_doc_only(),
+            build: test
+                .attempt(LaneIdx::new(i))
+                .map(|a| a.effective_build(sweep, sweep.profile(), SupportIdentity::Include)),
+        })
+        .collect()
+}
+
+/// Every lane clippy and rustdoc cover in one `brokkr check` run: the tested
+/// sweeps (configured, then any doctest carriers a complete claim derived),
+/// then the `[[lint_sweep]]` lanes. The test machinery - preparation, the test
+/// phase, the coverage audit, the doc-only rules - takes the test plan's own
+/// sweeps and never sees a lint lane. The lint lanes sit at the end, so a
+/// [`LaneIdx`] means the same sweep in every phase of one plan.
+///
+/// The test lanes can be planned again after the diagnostics are done. These
+/// stay what the diagnostics ran, so the tested prefix has no accessor.
 ///
 /// A lint lane equal to a tested build folds onto it in clippy and rustdoc
 /// (never the reverse: dedupe folds onto an earlier lane), and label
 /// reservation may rename a derived doctest carrier. The tested lanes'
 /// compile inputs, test obligations and preparation scheduling are untouched.
 #[derive(Debug, Clone)]
-pub(crate) struct RunSweeps {
+pub(crate) struct LintedLanes {
     lanes: Vec<PlannedSweep>,
     tested: usize,
 }
 
-impl RunSweeps {
+impl LintedLanes {
     /// Refuses a lint label equal to a tested one: the two would read as one
     /// sweep in the `--json` trailer. Load validation and carrier label
     /// reservation leave only the legacy `all-features` sweep to reach this.
@@ -2317,54 +2361,38 @@ impl RunSweeps {
         })
     }
 
-    /// A run with no lint lanes: every lane is tested.
-    #[cfg(test)]
-    pub(crate) fn tested_only(tested: Vec<PlannedSweep>) -> Self {
-        let count = tested.len();
-        Self {
-            lanes: tested,
-            tested: count,
-        }
-    }
-
-    /// The sweeps the test machinery runs: the lanes before the lint lanes.
-    pub(crate) fn tested(&self) -> &[PlannedSweep] {
-        &self.lanes[..self.tested]
-    }
-
     /// The lint lanes alone.
     pub(crate) fn lint(&self) -> &[PlannedSweep] {
         &self.lanes[self.tested..]
     }
 
     /// Every lane, tested first: what clippy and rustdoc select over.
-    pub(crate) fn linted(&self) -> &[PlannedSweep] {
+    pub(crate) fn all(&self) -> &[PlannedSweep] {
         &self.lanes
     }
 }
 
-/// Every selection one `brokkr check` run makes.
+/// Every selection one `brokkr check` run makes beside the test phase's, which
+/// belongs to the test plan.
 #[derive(Debug, Clone)]
 pub(crate) struct CheckSelections {
     pub(crate) clippy: PhaseSelection,
     pub(crate) rustdoc: PhaseSelection,
-    pub(crate) test: PhaseSelection,
     pub(crate) members: MemberSelection,
     pub(crate) fixtures: Vec<crate::config::FixtureLint>,
 }
 
 impl CheckSelections {
     /// `skip` is the run's phase-skip predicate (profile `skip_phases` and
-    /// the prose-only shortcut); a skipped phase constructs nothing. Clippy
-    /// and rustdoc select over every lane, the test phase over the tested
-    /// ones ([`RunSweeps`]).
+    /// the prose-only shortcut); a skipped phase constructs nothing. `lanes`
+    /// is [`LintedLanes::all`].
     #[allow(
         clippy::too_many_arguments,
         reason = "Lane selection receives separate profile, scope and feature policy inputs."
     )]
     pub(crate) fn build(
         console: &ConsoleSession,
-        sweeps: &RunSweeps,
+        lanes: &[PlannedSweep],
         cli: &[String],
         skip: &dyn Fn(crate::check_cmd::Phase) -> bool,
         rustdoc_configured: bool,
@@ -2372,15 +2400,9 @@ impl CheckSelections {
         certifies: Option<Certifies>,
         oracle: &FeatureOracle<'_>,
     ) -> Result<Self, DevError> {
-        let phase = |p: SelectionPhase, off: Option<&'static str>| {
-            let lanes = match p {
-                SelectionPhase::Test => sweeps.tested(),
-                SelectionPhase::Clippy | SelectionPhase::Rustdoc => sweeps.linted(),
-            };
-            match off {
-                Some(reason) => Ok(PhaseSelection::disabled(p, lanes, reason)),
-                None => PhaseSelection::for_check(console, p, lanes, cli, oracle),
-            }
+        let phase = |p: SelectionPhase, off: Option<&'static str>| match off {
+            Some(reason) => Ok(PhaseSelection::disabled(p, lanes, reason)),
+            None => PhaseSelection::for_check(console, p, lanes, cli, oracle),
         };
         let rustdoc_off = if skip(SelectionPhase::Rustdoc.phase()) {
             Some(PHASE_SKIPPED)
@@ -2395,10 +2417,6 @@ impl CheckSelections {
                 skip(SelectionPhase::Clippy.phase()).then_some(PHASE_SKIPPED),
             )?,
             rustdoc: phase(SelectionPhase::Rustdoc, rustdoc_off)?,
-            test: phase(
-                SelectionPhase::Test,
-                skip(SelectionPhase::Test.phase()).then_some(PHASE_SKIPPED),
-            )?,
             members: MemberSelection::build(
                 gated.member_check,
                 cli,
@@ -2422,47 +2440,33 @@ pub(crate) struct GatedPhases<'a> {
 }
 
 /// Which sweeps a run actually worked on, for the `--json` trailer's
-/// `sweeps` list: one flag per sweep for the diagnostics group (clippy and
-/// rustdoc share it) and one for the test phase, each set when the phase
-/// starts working on that sweep - before cargo returns, so a lane that
-/// failed still counts as reached. The trailer lists their union: a sweep
-/// may be reached by one group, the other, or both.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `sweeps` list. Clippy, rustdoc and the test phase each record a sweep as
+/// they start working on it - before cargo returns, so a lane that failed
+/// still counts as reached. A sweep may be reached by any of them.
+///
+/// Kept by label, which is unique in a run ([`LintedLanes::new`]), because the
+/// test lanes can be planned again after the diagnostics ran and a carrier
+/// that appears moves the lanes after it. Only a derived carrier can come or
+/// go, and the diagnostics never reach one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ReachLedger {
-    lanes: Lanes<ReachState>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ReachState {
-    diagnostics: bool,
-    test: bool,
+    labels: std::collections::BTreeSet<String>,
 }
 
 impl ReachLedger {
-    pub(crate) fn new(sweeps: &[PlannedSweep]) -> Self {
-        Self {
-            lanes: Lanes::from_sweeps(sweeps, |_, _| ReachState::default()),
-        }
+    pub(crate) fn reach(&mut self, sweep: &PlannedSweep) {
+        self.labels.insert(sweep.label.clone());
     }
 
-    pub(crate) fn reach_diagnostics(&mut self, sweep: LaneIdx) {
-        if let Some(state) = self.lanes.get_mut(sweep) {
-            state.diagnostics = true;
-        }
-    }
-
-    pub(crate) fn reach_test(&mut self, sweep: LaneIdx) {
-        if let Some(state) = self.lanes.get_mut(sweep) {
-            state.test = true;
-        }
-    }
-
-    /// The labels of the sweeps either group reached, in sweep order.
-    pub(crate) fn reached_labels<'a>(&self, sweeps: &'a [PlannedSweep]) -> Vec<&'a str> {
-        self.lanes
-            .iter_with(sweeps)
-            .filter(|(_, _, reached)| reached.diagnostics || reached.test)
-            .map(|(_, sweep, _)| sweep.label.as_str())
+    /// The labels of the reached sweeps, in the order given.
+    pub(crate) fn reached_labels<'a>(
+        &self,
+        sweeps: impl IntoIterator<Item = &'a PlannedSweep>,
+    ) -> Vec<&'a str> {
+        sweeps
+            .into_iter()
+            .map(|sweep| sweep.label.as_str())
+            .filter(|label| self.labels.contains(*label))
             .collect()
     }
 }
@@ -3124,7 +3128,7 @@ mod tests {
         let oracle = FeatureOracle::unavailable();
         let all = CheckSelections::build(
             console,
-            &RunSweeps::tested_only(vec![invalid.clone()]),
+            std::slice::from_ref(&invalid),
             &[],
             &skip,
             false,
@@ -3133,12 +3137,12 @@ mod tests {
             &oracle,
         )
         .unwrap();
-        assert!(!all.clippy.is_enabled() && !all.test.is_enabled() && !all.rustdoc.is_enabled());
+        assert!(!all.clippy.is_enabled() && !all.rustdoc.is_enabled());
         // The same sweep in an enabled phase is the construction error.
         assert!(
             CheckSelections::build(
                 console,
-                &RunSweeps::tested_only(vec![invalid]),
+                &[invalid],
                 &[],
                 &|_| false,
                 false,
@@ -3153,19 +3157,18 @@ mod tests {
     /// Lint lanes reach clippy and rustdoc only, after the tested lanes, and
     /// one compiling a tested lane's build folds onto it there.
     #[test]
-    fn lint_lanes_are_selected_by_the_diagnostic_phases_alone() {
+    fn lint_lanes_follow_the_tested_ones_in_the_diagnostic_phases() {
         let console = &crate::output::ConsoleSession::new();
-        let lanes = RunSweeps::new(
+        let lanes = LintedLanes::new(
             vec![sweep("default")],
             vec![sweep("same-shape"), listed("arm", &["a"])],
         )
         .unwrap();
-        assert_eq!(lanes.tested().len(), 1);
         assert_eq!(lanes.lint().len(), 2);
         let oracle = FeatureOracle::unavailable();
         let all = CheckSelections::build(
             console,
-            &lanes,
+            lanes.all(),
             &[],
             &|_| false,
             true,
@@ -3174,7 +3177,6 @@ mod tests {
             &oracle,
         )
         .unwrap();
-        assert_eq!(all.test.entries().len(), 1);
         for phase in [&all.clippy, &all.rustdoc] {
             assert_eq!(phase.entries().len(), 3);
             assert!(phase.attempt(LaneIdx::new(0)).is_some());
@@ -3184,13 +3186,12 @@ mod tests {
             assert!(phase.attempt(LaneIdx::new(2)).is_some());
         }
         // Each selection is read against the lanes it was built over.
-        assert!(
-            feature_drop_lines(&[(lanes.linted(), &all.clippy), (lanes.tested(), &all.test),])
-                .is_empty()
-        );
+        let tested = [sweep("default")];
+        let test = for_check(console, SelectionPhase::Test, &tested, &[]).unwrap();
+        assert!(feature_drop_lines(&[(lanes.all(), &all.clippy), (&tested, &test)]).is_empty());
         // A lint label equal to a tested one would be one name for two sweeps.
         let err =
-            RunSweeps::new(vec![sweep("all-features")], vec![sweep("all-features")]).unwrap_err();
+            LintedLanes::new(vec![sweep("all-features")], vec![sweep("all-features")]).unwrap_err();
         assert!(err.to_string().contains("'all-features'"), "{err}");
     }
 
@@ -3814,16 +3815,69 @@ mod tests {
     }
 
     #[test]
-    fn the_ledger_lists_the_union_of_both_groups_in_sweep_order() {
-        let sweeps = vec![sweep("a"), sweep("b"), sweep("c")];
-        let mut ledger = ReachLedger::new(&sweeps);
-        assert!(ledger.reached_labels(&sweeps).is_empty());
-        ledger.reach_diagnostics(LaneIdx::new(0));
-        ledger.reach_test(LaneIdx::new(1));
-        assert_eq!(ledger.reached_labels(&sweeps), vec!["a", "b"]);
-        ledger.reach_test(LaneIdx::new(0));
-        ledger.reach_diagnostics(LaneIdx::new(2));
-        assert_eq!(ledger.reached_labels(&sweeps), vec!["a", "b", "c"]);
+    fn the_ledger_lists_reached_sweeps_in_the_order_of_the_final_lanes() {
+        let [a, b, c] = [sweep("a"), sweep("b"), sweep("c")];
+        let mut ledger = ReachLedger::default();
+        assert!(ledger.reached_labels([&a, &b, &c]).is_empty());
+        ledger.reach(&c);
+        ledger.reach(&a);
+        ledger.reach(&a);
+        assert_eq!(ledger.reached_labels([&a, &b, &c]), vec!["a", "c"]);
+        // A carrier planned after `c` was linted moves `c`, not its record.
+        let carrier = a.doctest_carrier("a (doctests)".into());
+        assert_eq!(
+            ledger.reached_labels([&a, &b, &carrier, &c]),
+            vec!["a", "c"]
+        );
+    }
+
+    #[test]
+    fn tested_lanes_compare_what_runs_and_not_why() {
+        use fixture::member;
+        let console = &crate::output::ConsoleSession::new();
+        let lane = with_sweep(featured("ffi", &["a", "b"], &["x"]), |sweep| {
+            sweep.build_packages = s(&["helper"]);
+        });
+        let lanes = |members: &[serde_json::Value]| {
+            let oracle = FeatureOracle::fixed(fixture::workspace(members));
+            let sweeps = [lane.clone()];
+            let test =
+                PhaseSelection::for_check(console, SelectionPhase::Test, &sweeps, &[], &oracle)
+                    .unwrap();
+            (tested_lanes(&sweeps, &test), test)
+        };
+        let (planned, first) = lanes(&[
+            member("a", &["x"], &[]),
+            member("b", &["y"], &[]),
+            member("helper", &[], &[]),
+        ]);
+        // `b` starts routing `x` too. The helper's build still drops it, and
+        // only the reason names one member more.
+        let (same, second) = lanes(&[
+            member("a", &["x"], &[]),
+            member("b", &["x", "y"], &[]),
+            member("helper", &[], &[]),
+        ]);
+        assert_ne!(first, second);
+        assert_eq!(planned, same);
+        // The helper routing `x` changes what it is built with.
+        let (moved, _) = lanes(&[
+            member("a", &["x"], &[]),
+            member("b", &["y"], &[]),
+            member("helper", &["x"], &[]),
+        ]);
+        assert_ne!(planned, moved);
+        // A derived carrier is not the configured doc-only lane it equals.
+        let derived = listed("a", &["a"]).doctest_carrier("a docs".into());
+        let configured = with_sweep(derived.clone(), |sweep| {
+            sweep.origin = crate::profile::SweepOrigin::Configured;
+        });
+        let key = |sweep: PlannedSweep| {
+            let sweeps = [sweep];
+            let test = for_check(console, SelectionPhase::Test, &sweeps, &[]).unwrap();
+            tested_lanes(&sweeps, &test)
+        };
+        assert_ne!(key(derived), key(configured));
     }
 }
 

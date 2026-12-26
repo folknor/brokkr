@@ -78,8 +78,6 @@ pub(crate) use crate::build_purpose::features::FeatureOracle;
 pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
 use concurrency::BackgroundScripts;
-#[cfg(test)]
-use selection::RunSweeps;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, GatedPhases, LaneEntry,
     PhaseSelection, Resolution, ResolutionRun, TestPackageSource, plan_sweep,

@@ -1115,7 +1115,8 @@ Otherwise the run derives the carrier itself and adds it as a lane,
 extra for it, since its source lane's own clippy run covers the build.
 Equal builds share one carrier, so a parallel lane and its nextest twin owe
 one pass. A package-mode lane's carrier runs only the packages that reach a
-doctested library.
+doctested library. A script check that turns doctests on or off changes what
+the run owes (see `brokkr man check invocation-selection`).
 
 Serial lanes run no doctests inline under a complete claim. So every doctest
 runs once per tested build, and never under a lane's `skip` or `only`. A

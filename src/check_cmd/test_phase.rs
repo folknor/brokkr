@@ -212,7 +212,7 @@ pub(super) fn run_test_phase(
         sweeps_run += 1;
         // Record before the run: the sweep is reached, pass or fail. A sweep
         // the loop never reaches (an earlier one failed fast) stays unreached.
-        ledger.reach_test(lane_idx);
+        ledger.reach(sweep);
 
         let tap = LaneTap::for_check(i, &sweep.label);
         tap.record(JournalRecord::LaneStarted { lane: i });

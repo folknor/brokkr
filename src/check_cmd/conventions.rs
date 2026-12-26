@@ -559,8 +559,11 @@ pub(super) fn run_script_checks(
                 Phase::ScriptCheck,
                 &check.name,
             );
-            run_script_entry(console, check, project_root)?
+            run_script_entry(console, check, project_root)
         };
+        // Whatever its result, the command may have written a manifest.
+        crate::cargo::metadata::forget();
+        let outcome = outcome?;
         // Printed as each entry finishes, so a later entry's spawn error or
         // the phase watchdog cannot swallow a disclosure already earned.
         print_script_notes(console, check, &outcome);

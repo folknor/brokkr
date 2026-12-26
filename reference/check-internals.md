@@ -158,9 +158,10 @@ incomplete result so partial findings cannot certify the phase.
 
 ## Invocation selection
 
-brokkr decides once, before any phase runs, which lanes each phase of `check`
-(and `brokkr test`) may attempt, and with which packages
-(`src/check_cmd/selection.rs`). Every consumer reads that answer and nothing
+brokkr decides in one place which lanes each phase of `check` (and `brokkr
+test`) may attempt, and with which packages (`src/check_cmd/selection.rs`).
+A run plans before any phase starts, and plans again only at the points
+"Planning again" names. Every consumer reads the current plan and nothing
 re-derives it. The consumers are:
 
 - clippy and rustdoc
@@ -189,25 +190,85 @@ adds the probe defaults to the snapshot. `EffectiveEnv` reads the same
 snapshot for Cargo planning.
 
 Planning checks the doc-only rules that depend on selected lanes and command
-arguments. The run reports a refusal after conventions, at the build-phase
-boundary. The audit reports the same refusal as a finding. It also checks
-workspace carrier coverage against the planning metadata. The run reads
-workspace defaults again after pre-clippy scripts, since those scripts can
-edit the workspace manifest.
+arguments, and whether a workspace-shaped carrier covers the workspace. Both
+are judged against the metadata snapshot the lanes were planned from. The run
+reports a refusal after conventions, before anything is built, and judges
+every later plan by the same rules. The audit reports the refusal as a
+finding.
 
 Selection decides invocations only. It never predicts binaries, tests,
 inventory or outcomes; the prepared inventory and the runtime record (journal,
 accounting) keep their own models.
 
+### Planning again
+
+A script check runs an arbitrary command in the live tree, and it can edit
+the manifests the lanes were planned from. So a plan has three parts, and each
+one binds when the phases that use it start:
+
+- **The invocation**: the profile, the claim, the owed scripts and the phase
+  schedule. They come from the config and the command line, which brokkr reads
+  once, and stand for the whole run.
+- **The diagnostic lanes** (`LintedLanes` and the clippy and rustdoc
+  selections). They bind when clippy starts.
+- **The test lanes** (`TestPlan`). They bind when preparation starts.
+
+A run plans again after the scripts that can move a part:
+
+- After pre-clippy scripts or a gremlin repair, brokkr plans everything again
+  and always takes the new plan. Equal lanes are no reason to keep the old
+  one, because the workspace carrier rule judges the snapshot a plan was made
+  from. A markdown-only run skips this. Its shortcut stands on the inventory
+  the run started with, which it verifies at the end.
+- After pre-test scripts, brokkr plans the test lanes alone. The diagnostics
+  are done, so nothing here can refuse over a lint lane or report a lane
+  clippy never ran. A difference is no refusal: nothing has been built for the
+  tests, so a carrier the workspace has come to owe runs like any other.
+
+A complete claim is then held to the workspace once more
+(`CheckPlan::hold`), after the warm-up builds and the background join and
+before anything is listed. This time brokkr plans the test lanes past the
+metadata cache, whether or not a script ran, and refuses if they differ. That
+covers the writers no stage stands for: a background script, a build script,
+another process. It refuses instead of adopting because the warm-up built the
+planned lanes. A run without a complete claim isn't held, as in "Rebuild
+path".
+
+Two test plans are compared by what they execute (`tested_lanes`): each lane's
+label, origin, doc-only execution and effective build with support builds, in
+lane order. Who asked for a request and why a feature was dropped are left
+out, so a changed explanation is printed and never refused. The workspace
+facts behind an equal request are left out too: the members a bare selection
+reaches, the targets a selector finds, the resolutions that owe doctests.
+Preparation reads those itself after the hold.
+
+The hold observes the workspace again. It isn't a snapshot of it. The
+authoritative builds, the listings, the tests and the post-test scripts all
+come later and can write the tree. Neither does a claim promise that every
+phase judged one tree. Clippy and rustdoc judge the tree as it stands when
+they run, so an edit by a pre-test script, to a source file or to a manifest,
+is one they never saw.
+
+`cargo::metadata::load` keys its cache on the root and ancestor manifests, not
+on member manifests or discovered targets. A plan made again over a cached
+answer would repeat the old one. `metadata::forget` empties the cache after
+each foreground script, after the background join, after a gremlin repair and
+at the hold. Values taken from an earlier answer don't refresh themselves, so
+preparation reads the target directory and the diagnostic owners again for its
+authoritative builds. The compiler's identity has a cache of its own and
+stands for the run.
+
 ### Lanes and their index
 
 Each phase has one entry per lane it covers, in lane order. A `check` run's
-lanes are a `RunSweeps`: the tested sweeps (configured, then derived doctest
-carriers), then the owed `[[lint_sweep]]` lanes. Clippy and rustdoc select
-over all of them; the test phase selects over the tested prefix only. So a
-`LaneIdx` names the same sweep in every phase that has it.
+lanes are the tested sweeps (configured, then derived doctest carriers), then
+the owed `[[lint_sweep]]` lanes. Clippy and rustdoc select over all of them
+(`LintedLanes`); the test phase selects over the tested ones only. So a
+`LaneIdx` names the same sweep in every phase of one plan. Planning the test
+lanes again can add or remove a carrier and shift the lanes after it, so
+nothing keeps a `LaneIdx` from the diagnostics into the test phase.
 
-The test machinery gets the tested slice and can't see a lint lane. That
+The test machinery gets the tested sweeps and can't see a lint lane. That
 machinery is `prepare`, the lanes, the coverage audit, the doc-only rules and
 carrier derivation. Lint lanes are planned from the test-free `[[check]]`
 entry of their shape after their cadence is decided. An entry the run doesn't
@@ -320,9 +381,9 @@ accounting record uses the stable encoding of the declared shape.
 ### Derived doctest carriers
 
 A complete claim without a `doctests` quarantine appends lanes before anything
-is selected (`derive_doctest_carriers` in `selection.rs`, called from
-`cmd_check`). Every phase, the reach ledger, the plan and the journal see them
-as lanes like any other.
+is selected (`derive_doctest_carriers` in `selection.rs`, called wherever the
+test lanes are planned). Every phase, the reach ledger, the plan and the
+journal see them as lanes like any other.
 
 Each non-doc, non-curated lane whose resolutions reach a doctested member
 is keyed on its test-phase effective build with support builds included.
@@ -388,11 +449,12 @@ doctest carrier.
 
 ### Reached sweeps
 
-The trailer's `sweeps` list is the union of two per-sweep flags: one for the
-diagnostic phases (clippy and rustdoc share it) and one for the test phase.
-brokkr sets each flag when the phase starts work on that sweep, before cargo
-returns. A sweep whose run failed still counts, and a lane an earlier
-fail-fast never reached doesn't.
+The trailer's `sweeps` list names every sweep that clippy, rustdoc or the test
+phase started work on, in the order of the final test lanes and then the lint
+lanes. brokkr records a sweep when a phase starts on it, before cargo returns.
+A sweep whose run failed still counts, and a lane an earlier fail-fast never
+reached doesn't. The record is kept by label, which is unique in a run, so
+planning the test lanes again doesn't disturb what the diagnostics reached.
 
 ### Member-check and fixture-lint selection
 
@@ -3293,6 +3355,8 @@ passes are:
    supplies the support-build argument and the runtime lookup directory. The
    `background` script checks are joined at the end of this step. The final
    verdict reuses the original join failure when it checks the result again.
+   A complete claim is then held to the workspace as it stands (see "Planning
+   again").
 2. **Inventory.** Lane by lane in configured order, with nothing else running.
    See "The lane snapshot" for what this step reads and checks. Each lane ends
    this pass with one inventory disposition: `prepared` (including any

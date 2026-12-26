@@ -220,6 +220,15 @@ impl<K: Eq + Hash, V> ProbeCache<K, V> {
         *value = Some(Arc::clone(&result));
         Ok(result)
     }
+
+    /// Drop every slot. A probe still running keeps its detached slot, so
+    /// its answer never enters the emptied map.
+    fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -247,9 +256,10 @@ static CACHE: OnceLock<ProbeCache<MetadataKey, CargoMetadata>> = OnceLock::new()
 
 /// Reuse the successful snapshot for callers observing a stable tree and
 /// toolchain. The key uses directory and file identities and the text of
-/// the selected Cargo config files and their includes. Use [`load_fresh`]
-/// after changing member or path manifests, auto-discovered targets or
-/// rustup's selected toolchain.
+/// the selected Cargo config files and their includes. It does not cover
+/// member or path manifests, auto-discovered targets or rustup's selected
+/// toolchain. Call [`forget`] after running something that may have changed
+/// them, or [`load_fresh`] for one uncached answer.
 pub(crate) fn load(
     console: &ConsoleSession,
     root: &Path,
@@ -271,6 +281,16 @@ pub(crate) fn load(
             load_uncached(console, root, &probe_query, env, phase)
         })
     })
+}
+
+/// Drop every cached snapshot, so each query reads the tree again the next
+/// time a caller asks. For the points where a run has let something else write
+/// the tree, such as a script check. Snapshots already handed out stay as they
+/// are, so a caller holding one has to ask again too.
+pub(crate) fn forget() {
+    if let Some(cache) = CACHE.get() {
+        cache.clear();
+    }
 }
 
 /// Run the query now, neither reading nor filling the cache, for a caller
@@ -1413,6 +1433,23 @@ mod tests {
         let first = cache.get_or_probe("a", || Ok(1)).unwrap();
         let second = cache.get_or_probe("a", || Ok(2)).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn a_cleared_cache_probes_again_and_ignores_a_probe_already_running() {
+        let cache = ProbeCache::new();
+        // The tree is written and the cache cleared while a probe runs: its
+        // caller gets the old answer, and nobody after it does.
+        let running = cache
+            .get_or_probe("a", || {
+                cache.clear();
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(*running, 1);
+        assert_eq!(*cache.get_or_probe("a", || Ok(2)).unwrap(), 2);
+        cache.clear();
+        assert_eq!(*cache.get_or_probe("a", || Ok(3)).unwrap(), 3);
     }
 
     #[test]

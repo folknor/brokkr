@@ -234,7 +234,7 @@ doctests inline, so none runs twice or under a lane's `skip` or `only`. A
 `[[quarantine]] category = "doctests"` entry suppresses the derived carriers,
 and the run names what it suppressed. The rules (which lanes owe doctests,
 how a library's `doctest = false` is honoured, the workspace-shaped carrier a
-claim needs) are under Doctests in `parallel` in `brokkr man sweeps`.
+claim needs) are in `brokkr man sweeps doctests`.
 
 With `[test] doctests = false`, a run outside a complete profile skips
 doctests unless a `doc_only` entry or a forwarded `--doc` selects them, and

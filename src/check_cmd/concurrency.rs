@@ -401,6 +401,9 @@ fn join_background(
             Err(_) => unrun.push(format!("{}: its runner panicked", check.name)),
         }
     }
+    // Once, after the last of them: clearing as each one ends would only
+    // interleave with the foreground's own queries.
+    crate::cargo::metadata::forget();
     if interrupted {
         Err(DevError::Interrupted)
     } else {

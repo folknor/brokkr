@@ -2232,7 +2232,6 @@ warning: `b` (manifest) generated 1 warning
     fn two_member_info() -> crate::build::ProjectInfo {
         crate::build::ProjectInfo {
             target_dir: std::path::PathBuf::from("target"),
-            bare_selection_is_whole_workspace: true,
             workspace_members: [
                 ("id-core".to_owned(), "core".to_owned()),
                 ("id-daemon".to_owned(), "daemon".to_owned()),

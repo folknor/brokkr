@@ -804,6 +804,10 @@ Entries at the same stage run in declaration order. Every entry at a stage
 runs even when an earlier one failed, so a run surfaces all broken gates at
 once.
 
+A script that edits a manifest can change which lanes the run owes. Put it at
+`pre-clippy`, so that brokkr plans the lanes after the edit and clippy sees
+it. `brokkr man check invocation-selection` says what happens at each stage.
+
 `background` entries are the exception to ordering. Each runs on its own,
 concurrently with the other background entries, the convention phases,
 clippy, rustdoc and the prepare phase's builds. brokkr joins them after those

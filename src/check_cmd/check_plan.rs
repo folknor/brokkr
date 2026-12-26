@@ -7,12 +7,22 @@
 //! `cmd_check_audit` renders it, including the doctest rules it can judge
 //! against the planning snapshot.
 //!
+//! The plan has three parts with three lifetimes. The [`Invocation`] and the
+//! phase schedule come from the config and the command line and stand for the
+//! run. The lanes come from the workspace too, which the project's own scripts
+//! may edit, so they bind when the phases that run them start: a run plans
+//! everything again after the pre-clippy scripts ([`CheckPlan::replan`]), and
+//! the [`TestPlan`] alone after the pre-test ones
+//! ([`CheckPlan::replan_tests`]), when the diagnostics are history. A complete
+//! claim then holds the test plan to the tree once more before anything is
+//! listed ([`CheckPlan::hold`]).
+//!
 //! Planning builds nothing, but it is not pure: it may read `cargo metadata`
 //! (parallel promotion, feature projection, a complete claim's doc facts), git
 //! (the markdown-only shortcut) and the cargo config chain (serial builds). Its
-//! announcements go through a [`Narrator`] at the point they are decided, so a
-//! run that refuses mid-plan has printed exactly what it printed before the
-//! planner existed, and the audit collects the same lines instead.
+//! announcements go through a [`Narrator`] in the order they are decided, so a
+//! run that refuses mid-plan has said what was settled before the refusal, and
+//! the audit collects the same lines instead.
 //!
 //! The audit's own findings live here too: `[[check]]` entries no lane
 //! references, gate-only entries no complete profile admits, package
@@ -24,7 +34,7 @@
 //! lanes, skipped phases and feature drops, all said through the
 //! [`Narrator`]. So do the claim's refusals (`reject_*_complete`) and the
 //! doc-only rule checks, whose verdict `cmd_check` raises after the
-//! convention phases and re-reads at the build boundary.
+//! convention phases ([`TestPlan::doc_refusal`]).
 
 brokkr_policy::declare! {
     pub(crate) CHECK_PLAN_POLICIES in "src/check_cmd/check_plan.rs" {
@@ -36,20 +46,23 @@ brokkr_policy::declare! {
 }
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use super::concurrency::resolve_serial_builds;
+use super::concurrency::{SerialBuilds, resolve_serial_builds};
 use super::conventions;
 use super::conventions::LazyTree;
 use super::phase_type::Phase;
 use super::selection::{
     AdmissionNote, CheckSelections, ExclusionCause, ForwardedArgs, GatedPhases, LaneEntry,
-    MemberSelection, PhaseSelection, RunSweeps, derive_doctest_carriers, feature_drop_lines,
-    join_notes, resolve_invocation_sweeps,
+    LintedLanes, MemberSelection, PHASE_SKIPPED, PhaseSelection, SelectionPhase, TestedLane,
+    derive_doctest_carriers, feature_drop_lines, join_notes, resolve_invocation_sweeps,
+    tested_lanes,
 };
 use super::{
     Benches, DocFacts, FeatureOracle, LaneIdx, announce_target_hosts, decide_active_sweeps,
     effective_profile_name, lane_runs_doctests, sweep_doc_facts, workspace_doc_metadata,
 };
+use crate::cargo::metadata::CargoMetadata;
 use crate::config::{
     Cadence, Certifies, CheckEntry, Claim, DependencyRule, GremlinsConfig, HeaderConfig, LintSweep,
     LintsConfig, ManifestConfig, QuarantineEntry, ScriptCheck, Stage, TestConfig, TextlintRule,
@@ -59,46 +72,77 @@ use crate::output::{self, ConsoleSession};
 use crate::profile::{self, LaneExec, PlannedSweep, Threads};
 use crate::{rustflags, scope};
 
+/// One line planning says, and the channel a run says it on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Announcement {
+    /// A console line (`output::run_msg`).
+    Console(String),
+    /// A run-log line (`output::detail`).
+    Log(String),
+}
+
+impl Announcement {
+    fn print(&self, console: &ConsoleSession) {
+        match self {
+            Self::Console(line) => console.run_msg(line),
+            Self::Log(line) => console.detail(line),
+        }
+    }
+
+    /// The line without its channel: the audit shows run-log-only lines on
+    /// the console too, since explaining the run is its whole job.
+    fn text(&self) -> &str {
+        match self {
+            Self::Console(line) | Self::Log(line) => line,
+        }
+    }
+}
+
 /// Where planning's announcements go: straight to the console and run log
-/// (a check run), or into a list the audit prints as part of its plan.
+/// (a check run's first plan), or nowhere yet (the audit, and a plan made
+/// again). Either way each line is kept, so two plans can be compared by what
+/// they say.
 pub(crate) struct Narrator {
-    collected: Option<std::cell::RefCell<Vec<String>>>,
+    live: bool,
+    said: std::cell::RefCell<Vec<Announcement>>,
 }
 
 impl Narrator {
     /// Print each line as it is decided, on its own channel.
     pub(crate) fn live() -> Self {
-        Self { collected: None }
+        Self {
+            live: true,
+            said: std::cell::RefCell::default(),
+        }
     }
 
-    /// Keep every line, whatever its channel: the audit shows run-log-only
-    /// lines on the console too, since explaining the run is its whole job.
+    /// Print nothing.
     fn collecting() -> Self {
         Self {
-            collected: Some(std::cell::RefCell::new(Vec::new())),
+            live: false,
+            said: std::cell::RefCell::default(),
         }
     }
 
-    /// A console line (`output::run_msg` on a live run).
-    pub(crate) fn run_msg(&self, console: &ConsoleSession, line: &str) {
-        match &self.collected {
-            Some(lines) => lines.borrow_mut().push(line.to_owned()),
-            None => console.run_msg(line),
+    fn say(&self, console: &ConsoleSession, line: Announcement) {
+        if self.live {
+            line.print(console);
         }
+        self.said.borrow_mut().push(line);
     }
 
-    /// A run-log line (`output::detail` on a live run).
-    pub(crate) fn detail(&self, console: &ConsoleSession, line: &str) {
-        match &self.collected {
-            Some(lines) => lines.borrow_mut().push(line.to_owned()),
-            None => console.detail(line),
-        }
+    /// A console line.
+    fn run_msg(&self, console: &ConsoleSession, line: &str) {
+        self.say(console, Announcement::Console(line.to_owned()));
     }
 
-    fn into_lines(self) -> Vec<String> {
-        self.collected
-            .map(std::cell::RefCell::into_inner)
-            .unwrap_or_default()
+    /// A run-log line.
+    fn detail(&self, console: &ConsoleSession, line: &str) {
+        self.say(console, Announcement::Log(line.to_owned()));
+    }
+
+    fn said(&self) -> Vec<Announcement> {
+        self.said.borrow().clone()
     }
 }
 
@@ -122,8 +166,13 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) extra_args: &'a [String],
 }
 
-/// What one check run will do, decided before any phase starts.
-pub(crate) struct CheckPlan<'a> {
+/// What the command line and the config settle about one run: read once, and
+/// the same however often the lanes are planned.
+pub(super) struct Invocation<'a> {
+    /// The profile the run names, by `--gate` or `--profile`.
+    profile_name: Option<String>,
+    /// Ad-hoc CLI features, which replace sweep selection.
+    adhoc: bool,
     /// The profile that drove sweep selection; `None` for an ad-hoc,
     /// profile-less or legacy run.
     pub(super) profile_label: Option<String>,
@@ -131,47 +180,274 @@ pub(crate) struct CheckPlan<'a> {
     pub(super) claim: Claim,
     /// The profile's `skip_phases`.
     pub(super) skip_phases: &'a [String],
-    pub(super) schedule: PhaseSchedule,
-    /// The `[[script_check]]` entries the claim owes.
-    pub(super) owed_scripts: Vec<ScriptCheck>,
-    pub(super) sweeps: RunSweeps,
-    /// The doc-only lane rules' refusal, raised at the build boundary by
-    /// [`CheckPlan::doc_refusal`].
-    doc_only_refusal: Option<String>,
-    /// The ambient planning snapshot, present exactly when workspace
-    /// doctests are owed. The audit reads Cargo's bare selection from it; the
-    /// run asks the live tree.
-    workspace_doctests: Option<std::sync::Arc<crate::cargo::metadata::CargoMetadata>>,
-    /// Serial lanes run doctests inline.
-    pub(super) doctests: bool,
-    pub(super) serial_builds: bool,
-    pub(super) diagnostic_serial_builds: bool,
-    pub(super) selections: CheckSelections,
 }
 
-// The fields `phase` runs from stay `pub(super)`: `plan_check` is the one
-// constructor, `cmd_check` reads the plan whole, and accessors would add a hop
-// with no rule behind it. Only the doc refusal is an operation, because the
-// run and the audit apply it from two sources.
-impl CheckPlan<'_> {
-    /// The doc refusals raised at the build-phase boundary, after the
-    /// convention phases: a doc-only lane rule first, then, when workspace
-    /// doctests are owed, the workspace-shaped carrier rule. `whole` answers
-    /// whether Cargo's bare selection is the whole workspace. The audit
-    /// answers from the planning snapshot, the run from the live tree,
-    /// because a script stage can change workspace defaults in between.
-    pub(super) fn doc_refusal(
-        &self,
-        whole: impl FnOnce(&crate::cargo::metadata::CargoMetadata) -> Result<bool, DevError>,
-    ) -> Result<(), DevError> {
+impl<'a> Invocation<'a> {
+    /// Resolve the profile and its claim, and refuse what a complete claim
+    /// does not allow on the command line.
+    fn resolve(i: &PlanInputs<'a>) -> Result<Self, DevError> {
+        let profile_name =
+            resolve_gate_profile(i.gate, i.test_cfg)?.or_else(|| i.profile_name.map(str::to_owned));
+        // Ad-hoc CLI features bypass profiles entirely (priority 1 in
+        // decide_active_sweeps), so an ad-hoc run reports no profile even
+        // when [test].default_profile is set.
+        let adhoc = !i.features.is_empty() || i.no_default_features;
+        let profile_label = if adhoc {
+            None
+        } else {
+            effective_profile_name(i.test_cfg, profile_name.as_deref())?
+        };
+        let (certifies, skip_phases) = profile_claim(&profile_label, i.test_cfg);
+        let claim = Claim::new(certifies);
+        reject_scoped_complete(claim, i.packages)?;
+        reject_extra_args_complete(claim, i.extra_args)?;
+        Ok(Self {
+            profile_name,
+            adhoc,
+            profile_label,
+            certifies,
+            claim,
+            skip_phases,
+        })
+    }
+}
+
+/// The lanes the test machinery runs and what they owe. Planned with the rest,
+/// and again on its own once the diagnostics are done: what they checked is
+/// settled by then, so nothing here plans or reports a lint lane.
+pub(super) struct TestPlan {
+    /// The tested sweeps: configured, then derived doctest carriers.
+    pub(super) sweeps: Vec<PlannedSweep>,
+    /// The test phase's selection, aligned with `sweeps`.
+    pub(super) selection: PhaseSelection,
+    /// Serial lanes run doctests inline.
+    pub(super) doctests: bool,
+    pub(super) serial_builds: SerialBuilds,
+    /// The doc-only lane rules' refusal, raised by [`TestPlan::doc_refusal`].
+    doc_only_refusal: Option<String>,
+    /// The ambient workspace snapshot this was planned from, present exactly
+    /// when workspace doctests are owed.
+    workspace_doctests: Option<Arc<CargoMetadata>>,
+    /// The line naming the derived carriers, or the ones a quarantine
+    /// suppresses.
+    carriers: Option<String>,
+}
+
+impl TestPlan {
+    /// The doc refusals, raised after the convention phases and again for each
+    /// later plan: a doc-only lane rule first, then, when workspace doctests
+    /// are owed, the workspace-shaped carrier rule. Judged against the
+    /// snapshot the lanes were planned from, so a plan never mixes its own
+    /// lanes with another observation of the workspace defaults.
+    pub(super) fn doc_refusal(&self) -> Result<(), DevError> {
         if let Some(message) = &self.doc_only_refusal {
             return Err(DevError::Config(message.clone()));
         }
         let Some(snapshot) = &self.workspace_doctests else {
             return Ok(());
         };
-        verify_workspace_doc_carrier(self.sweeps.tested(), self.doctests, whole(snapshot)?)
+        verify_workspace_doc_carrier(
+            &self.sweeps,
+            self.doctests,
+            snapshot.members_are_all_default(),
+        )
     }
+
+    fn lanes(&self) -> Vec<TestedLane> {
+        tested_lanes(&self.sweeps, &self.selection)
+    }
+
+    /// What this plan says that the workspace, not the config, decides.
+    fn disclosures(&self) -> Vec<Announcement> {
+        let mut out: Vec<_> = self
+            .carriers
+            .iter()
+            .cloned()
+            .map(Announcement::Console)
+            .collect();
+        out.extend(serial_reason("prepare", self.serial_builds).map(Announcement::Log));
+        out.extend(
+            feature_drop_lines(&[(&self.sweeps, &self.selection)])
+                .into_iter()
+                .map(Announcement::Log),
+        );
+        out
+    }
+
+    /// Say this plan where it differs from `planned`, which the run announced.
+    fn announce_over(&self, console: &ConsoleSession, planned: &Self) {
+        let disclosures = self.disclosures();
+        if disclosures == planned.disclosures() && self.lanes() == planned.lanes() {
+            return;
+        }
+        console.run_msg(&format!(
+            "the workspace changed since the test lanes were planned; planned again: {}",
+            output::count(self.sweeps.len(), "sweep")
+        ));
+        for line in &disclosures {
+            line.print(console);
+        }
+    }
+}
+
+/// What one check run will do. The fields `phase` runs from are `pub(super)`:
+/// `plan_check` is the one constructor, `cmd_check` reads the plan whole, and
+/// accessors would add a hop with no rule behind it.
+pub(crate) struct CheckPlan<'a> {
+    pub(super) run: Invocation<'a>,
+    pub(super) schedule: PhaseSchedule,
+    /// The `[[script_check]]` entries the claim owes.
+    pub(super) owed_scripts: Vec<ScriptCheck>,
+    /// The lanes clippy and rustdoc cover.
+    pub(super) linted: LintedLanes,
+    pub(super) diagnostic_serial_builds: bool,
+    pub(super) selections: CheckSelections,
+    pub(super) tests: TestPlan,
+    /// Everything planning said, to tell whether a later plan says otherwise.
+    narration: Vec<Announcement>,
+}
+
+impl<'a> CheckPlan<'a> {
+    /// Plan the run again after something that may have edited the workspace,
+    /// before any build phase, and run the new plan. It is always the new one,
+    /// also when its lanes are the same: the doc refusal judges the snapshot a
+    /// plan was made from. The markdown-only answer stands, since `tree` holds
+    /// the inventory the run started with.
+    pub(super) fn replan(
+        &mut self,
+        console: &ConsoleSession,
+        i: &PlanInputs<'a>,
+        tree: &LazyTree<'_>,
+    ) -> Result<(), DevError> {
+        let fresh = plan_check(console, i, tree, &Narrator::collecting())?;
+        if fresh.narration != self.narration || fresh.tests.lanes() != self.tests.lanes() {
+            console.run_msg("the workspace changed since this run was planned; planned again:");
+            for line in &fresh.narration {
+                line.print(console);
+            }
+        }
+        *self = fresh;
+        Ok(())
+    }
+
+    /// Plan the test lanes again once the diagnostics are done, and run those.
+    /// No refusal for a difference: nothing has been built for the tests or
+    /// listed yet, so a carrier the workspace has come to owe simply runs.
+    pub(super) fn replan_tests(
+        &mut self,
+        console: &ConsoleSession,
+        i: &PlanInputs<'a>,
+    ) -> Result<(), DevError> {
+        let fresh = self.current_tests(console, i)?;
+        fresh.announce_over(console, &self.tests);
+        self.tests = fresh;
+        Ok(())
+    }
+
+    /// Hold a complete claim's test lanes to the workspace as it is when the
+    /// warm-up builds are done and no script is running, read past the cache.
+    /// This covers every writer no stage stands for: a background script, a
+    /// build script, another process. The warm-up built the planned lanes, so
+    /// a workspace that asks for others refuses. A fact that leaves the lanes
+    /// alone, such as which of a carrier's packages owe doctests, is
+    /// preparation's to read and refuses nothing.
+    ///
+    /// It observes the workspace once more at a point where that can still
+    /// stop the run. It is no snapshot: the builds and listings after it, and
+    /// the tests, can write the tree again.
+    pub(super) fn hold(
+        &self,
+        console: &ConsoleSession,
+        i: &PlanInputs<'a>,
+    ) -> Result<(), DevError> {
+        crate::cargo::metadata::forget();
+        let now = self.current_tests(console, i)?;
+        let refusal = now.doc_refusal();
+        let Some(drift) = lane_drift(&self.tests.lanes(), &now.lanes()) else {
+            refusal?;
+            now.announce_over(console, &self.tests);
+            return Ok(());
+        };
+        let also = refusal
+            .err()
+            .map_or_else(String::new, |error| format!("\n{error}"));
+        Err(DevError::Refused(format!(
+            "the workspace changed during this run, and the test lanes it now asks for are not \
+             the ones this run built: {drift}. Rerun `brokkr check` on the current tree. A \
+             [[script_check]] that edits manifests belongs at stage `pre-clippy` or `pre-test`, \
+             which plan the lanes again.{also}"
+        )))
+    }
+
+    fn current_tests(
+        &self,
+        console: &ConsoleSession,
+        i: &PlanInputs<'a>,
+    ) -> Result<TestPlan, DevError> {
+        plan_tests(
+            console,
+            i,
+            &self.run,
+            &labels(self.linted.lint()),
+            self.schedule.skips(Phase::Test),
+            &FeatureOracle::at(i.project_root),
+        )
+    }
+}
+
+/// How the lanes of two test plans differ, or `None` when they are the same
+/// lanes in the same order.
+fn lane_drift(planned: &[TestedLane], now: &[TestedLane]) -> Option<String> {
+    if planned == now {
+        return None;
+    }
+    let named = |lanes: &[TestedLane], label: &str| lanes.iter().any(|l| l.label() == label);
+    let list = |what: &str, labels: Vec<&str>| {
+        (!labels.is_empty()).then(|| format!("{what} {}", labels.join(", ")))
+    };
+    let parts: Vec<String> = [
+        list(
+            "added",
+            now.iter()
+                .map(TestedLane::label)
+                .filter(|label| !named(planned, label))
+                .collect(),
+        ),
+        list(
+            "gone",
+            planned
+                .iter()
+                .map(TestedLane::label)
+                .filter(|label| !named(now, label))
+                .collect(),
+        ),
+        list(
+            "changed",
+            now.iter()
+                .filter(|lane| named(planned, lane.label()) && !planned.contains(lane))
+                .map(TestedLane::label)
+                .collect(),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    Some(if parts.is_empty() {
+        "their order".to_owned()
+    } else {
+        parts.join("; ")
+    })
+}
+
+fn labels(sweeps: &[PlannedSweep]) -> Vec<&str> {
+    sweeps.iter().map(|sweep| sweep.label.as_str()).collect()
+}
+
+/// Why `phases` build in one cargo chain, when nobody asked for that.
+fn serial_reason(phases: &str, builds: SerialBuilds) -> Option<String> {
+    builds
+        .reason()
+        .map(|reason| format!("{phases}: one cargo chain ({reason})"))
 }
 
 #[derive(Clone, Copy)]
@@ -241,195 +517,100 @@ impl PhaseSchedule {
 
 /// Plan one check run. Announcements are made through `narrate` in the order
 /// they are decided; an error returns after whatever was already said.
-#[allow(clippy::too_many_lines)]
 pub(super) fn plan_check<'a>(
     console: &ConsoleSession,
     i: &PlanInputs<'a>,
     tree: &LazyTree<'_>,
     narrate: &Narrator,
 ) -> Result<CheckPlan<'a>, DevError> {
-    let gate_name = resolve_gate_profile(i.gate, i.test_cfg)?;
-    let profile_name = gate_name.as_deref().or(i.profile_name);
-    let invocation = (i.project_root, i.packages, i.extra_args);
-    let mut active_sweeps = active_sweeps_resolved(
-        console,
-        i.check_entries,
-        i.test_cfg,
-        profile_name,
-        (i.features, i.no_default_features),
-        invocation,
-    )?;
-    // The profile that drove sweep selection, if any. Ad-hoc CLI features
-    // bypass profiles entirely (priority 1 in decide_active_sweeps), so an
-    // ad-hoc run reports no profile even when [test].default_profile is set.
-    let adhoc = !i.features.is_empty() || i.no_default_features;
-    let profile_label = if adhoc {
-        None
-    } else {
-        effective_profile_name(i.test_cfg, profile_name)?
-    };
-    let (certifies, skip_phases) = profile_claim(&profile_label, i.test_cfg);
-    let claim = Claim::new(certifies);
-    reject_scoped_complete(claim, i.packages)?;
-    reject_extra_args_complete(claim, i.extra_args)?;
+    let run = Invocation::resolve(i)?;
     // Each script check's `when` against the claim, decided once: the
     // background start, every stage and the post-test skipped count see only
     // the entries this run owes.
-    let owed_scripts = scripts_for_claim(console, i.script_checks, claim, narrate);
+    let owed_scripts = scripts_for_claim(console, i.script_checks, run.claim, narrate);
     // The `[[lint_sweep]]` lanes this run owes, planned like the tested ones
     // but never handed to the test machinery. An ad-hoc features run replaces
     // sweep selection wholesale, so it takes none.
-    let lint_lanes = if adhoc {
+    let lint_lanes = if run.adhoc {
         Vec::new()
     } else {
-        lint_lanes_for_claim(console, i.lint_sweeps, claim, invocation, narrate)?
+        let invocation = (i.project_root, i.packages, i.extra_args);
+        lint_lanes_for_claim(console, i.lint_sweeps, run.claim, invocation, narrate)?
     };
-    let lint_labels: Vec<&str> = lint_lanes.iter().map(|l| l.label.as_str()).collect();
-    profile::yield_numbers_to(&mut active_sweeps, i.check_entries, &lint_labels);
 
-    // Each planned cargo request carries the sweep's features projected onto
-    // its packages; the metadata snapshot that takes is read at most once,
-    // and only when some projection could drop a token.
+    // The prose-only shortcut keeps conventions in the markdown edit loop.
+    // Anything that shapes or demands the build waives the shortcut. A profile
+    // covers `--gate` and `certifies` too: both imply one is in effect.
+    let shaped = run.adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
+    let waived = i.force_rust || shaped || run.profile_label.is_some();
+    let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
+    let mut schedule = PhaseSchedule::new(run.skip_phases, &prose_skips, run.claim);
+
+    // Which lanes each phase is eligible to attempt, with which packages:
+    // decided here and read by every phase. A structural error (package mode
+    // over a selection naming no packages) fails before anything runs, with no
+    // trailer; a "nothing reached" refusal is stored and reported at its
+    // phase's boundary. Each planned cargo request carries the sweep's
+    // features projected onto its packages; the metadata snapshot that takes
+    // is read at most once, and only when some projection could drop a token.
     let oracle = FeatureOracle::at(i.project_root);
-    // A complete claim owes every tested build's doctests, unless a
-    // `[[quarantine]] category = "doctests"` entry justifies their absence:
-    // the carriers its configured lanes leave missing are derived here,
-    // before anything is selected, so every phase, the plan and the journal
-    // see them as lanes like any other.
-    let doctests_quarantined = i
-        .quarantine
-        .iter()
-        .any(|q| q.category.as_deref() == Some("doctests"));
-    let ambient_doc_metadata = claim
-        .enumerates_universe()
-        .then(|| workspace_doc_metadata(console, i.project_root, &[]))
-        .transpose()?;
-    let mut doc_facts = ambient_doc_metadata.as_deref().map(DocFacts::from_metadata);
-    if let Some(ambient_facts) = &doc_facts {
-        let mut lane_workspace_facts = None;
-        let derived = derive_doctest_carriers(
-            console,
-            &active_sweeps,
-            &lint_labels,
-            |sweep, attempt| {
-                let owes = |facts: &DocFacts| {
-                    attempt
-                        .runs()
-                        .iter()
-                        .any(|run| facts.obliges(&run.selection))
-                };
-                if sweep.env.is_empty() {
-                    return Ok(owes(ambient_facts));
-                }
-                let facts = sweep_doc_facts(console, i.project_root, sweep)?;
-                let required = owes(&facts);
-                if !ambient_facts.any_doctestable()
-                    && lane_workspace_facts.is_none()
-                    && facts.any_doctestable()
-                {
-                    lane_workspace_facts = Some(facts);
-                }
-                Ok(required)
-            },
-            &oracle,
-        )?;
-        if lane_workspace_facts.is_some() {
-            doc_facts = lane_workspace_facts;
-        }
-        if doctests_quarantined {
-            // Said, not run: the quarantine's reach is part of what the run is.
-            announce_quarantined_carriers(console, &derived, narrate);
-        } else {
-            announce_derived_carriers(console, &derived, narrate);
-            active_sweeps.extend(derived);
-        }
+    let skipped = schedule.skips(Phase::Test);
+    let tests = plan_tests(console, i, &run, &labels(&lint_lanes), skipped, &oracle)?;
+    if tests.selection.refusal().is_some() {
+        schedule.skips[Phase::Prepare as usize] = Some(PhaseSkip::TestRefused);
     }
-    let workspace_doctests = ambient_doc_metadata.filter(|_| {
-        !doctests_quarantined && doc_facts.as_ref().is_some_and(DocFacts::any_doctestable)
-    });
-    let sweeps = RunSweeps::new(active_sweeps, lint_lanes)?;
+    if let Some(line) = &tests.carriers {
+        narrate.run_msg(console, line);
+    }
+    let linted = LintedLanes::new(tests.sweeps.clone(), lint_lanes)?;
+    let selections = CheckSelections::build(
+        console,
+        linted.all(),
+        i.packages,
+        &|phase| schedule.skips(phase),
+        i.rustdoc_configured,
+        i.gated,
+        run.certifies,
+        &oracle,
+    )?;
+    // Two answers: a lint lane's env can configure a build dir for the
+    // diagnostic phases that run it, and must not reschedule preparation.
+    let diagnostic_serial_builds =
+        resolve_serial_builds(console, i.project_root, serial_configured(i), linted.all());
 
-    announce_profile_header(console, sweeps.tested(), &profile_label, narrate);
-    announce_lint_lanes(console, sweeps.lint(), narrate);
+    announce_profile_header(console, &tests.sweeps, &run.profile_label, narrate);
+    announce_lint_lanes(console, linted.lint(), narrate);
     announce_invocation_shaping(console, i.project_root, i.packages, i.extra_args, narrate);
     announce_adhoc_shaping(
         console,
         i.features,
         i.no_default_features,
         i.test_cfg,
-        profile_name,
+        run.profile_name.as_deref(),
         narrate,
     )?;
-
-    // Whether a serial lane runs doctests inline: off unless `[test] doctests
-    // = true` (their separate rustdoc pass is kept out of the edit loop for
-    // cost), and off under a complete claim, whose doctests run once per
-    // tested build, unfiltered, in its doc carriers - an inline pass would
-    // run them again under the lane's `skip`/`only`, which no audit can hold
-    // to anything.
-    let doctests = i.test_cfg.is_some_and(|c| c.doctests) && !claim.enumerates_universe();
-    // Two answers: a lint lane's env can configure a build dir for the
-    // diagnostic phases that run it, and must not reschedule preparation.
-    let serial_configured = i.test_cfg.is_some_and(|c| c.serial_builds);
-    let diagnostic_serial_builds =
-        resolve_serial_builds(console, i.project_root, serial_configured, sweeps.linted());
-    if let Some(reason) = diagnostic_serial_builds.reason() {
-        narrate.detail(
-            console,
-            &format!("clippy and rustdoc: one cargo chain ({reason})"),
-        );
+    for (phases, builds) in [
+        ("clippy and rustdoc", diagnostic_serial_builds),
+        ("prepare", tests.serial_builds),
+    ] {
+        if let Some(line) = serial_reason(phases, builds) {
+            narrate.detail(console, &line);
+        }
     }
-    let diagnostic_serial_builds = diagnostic_serial_builds.serial();
-    let serial_builds =
-        resolve_serial_builds(console, i.project_root, serial_configured, sweeps.tested());
-    if let Some(reason) = serial_builds.reason() {
-        narrate.detail(console, &format!("prepare: one cargo chain ({reason})"));
-    }
-    let serial_builds = serial_builds.serial();
-
     // A partial profile may skip phases (validated against Phase::ALL at
     // load time). Announce the omission up front - a narrowed run must
     // never look like a full one in the log.
-    announce_skipped_phases(console, skip_phases, narrate);
-
-    // The prose-only shortcut keeps conventions in the markdown edit loop.
-    // Anything that shapes or demands the build waives the shortcut. A profile
-    // covers `--gate` and `certifies` too: both imply one is in effect.
-    let shaped = adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
-    let waived = i.force_rust || shaped || profile_label.is_some();
-    let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
-    let mut schedule = PhaseSchedule::new(skip_phases, &prose_skips, claim);
-
-    // Which lanes each phase is eligible to attempt, with which packages:
-    // decided once, here, and read by every phase. A structural error (package
-    // mode over a selection naming no packages) fails before anything runs,
-    // with no trailer; a "nothing reached" refusal is stored and reported at
-    // its phase's boundary.
-    let selections = CheckSelections::build(
-        console,
-        &sweeps,
-        i.packages,
-        &|phase| schedule.skips(phase),
-        i.rustdoc_configured,
-        i.gated,
-        certifies,
-        &oracle,
-    )?;
-    if selections.test.refusal().is_some() {
-        schedule.skips[Phase::Prepare as usize] = Some(PhaseSkip::TestRefused);
-    }
-    // Keep the refusal for the existing boundary after the convention phases.
-    let doc_only_refusal =
-        verify_doc_only_rules(sweeps.tested(), &selections.test, i.extra_args, claim).err();
-    announce_package_rules(console, sweeps.linted(), &selections, narrate);
+    announce_skipped_phases(console, run.skip_phases, narrate);
+    let phases = [&selections.clippy, &selections.rustdoc, &tests.selection];
+    announce_package_rules(console, linted.all(), phases, narrate);
     // The host note is advisory. Lane preflight observes Cargo inputs after
     // script stages that can write them. Support and harness evidence comes
     // from the lane's own build, so probing it here would add a compile.
     announce_target_hosts(
         console,
         i.project_root,
-        sweeps.tested(),
-        selections.test.entries().iter(),
+        &tests.sweeps,
+        tests.selection.entries().iter(),
         |line| {
             narrate.run_msg(console, line);
         },
@@ -437,27 +618,150 @@ pub(super) fn plan_check<'a>(
     narrate_feature_drops(
         console,
         &[
-            (sweeps.linted(), &selections.clippy),
-            (sweeps.linted(), &selections.rustdoc),
-            (sweeps.tested(), &selections.test),
+            (linted.all(), &selections.clippy),
+            (linted.all(), &selections.rustdoc),
+            (&tests.sweeps, &tests.selection),
         ],
         narrate,
     );
 
     Ok(CheckPlan {
-        profile_label,
-        certifies,
-        claim,
-        skip_phases,
+        run,
         schedule,
         owed_scripts,
+        linted,
+        diagnostic_serial_builds: diagnostic_serial_builds.serial(),
+        selections,
+        tests,
+        narration: narrate.said(),
+    })
+}
+
+fn serial_configured(i: &PlanInputs<'_>) -> bool {
+    i.test_cfg.is_some_and(|c| c.serial_builds)
+}
+
+/// Plan the tested lanes alone: the sweeps, the doctest carriers a complete
+/// claim derives from them, and the test phase's selection. `lint_labels` are
+/// the run's lint lanes', which no tested lane may take. `skipped` is the
+/// schedule's answer for the test phase. Says nothing itself: the caller
+/// decides what of it is news.
+fn plan_tests(
+    console: &ConsoleSession,
+    i: &PlanInputs<'_>,
+    run: &Invocation<'_>,
+    lint_labels: &[&str],
+    skipped: bool,
+    oracle: &FeatureOracle<'_>,
+) -> Result<TestPlan, DevError> {
+    let mut sweeps = active_sweeps_resolved(
+        console,
+        i.check_entries,
+        i.test_cfg,
+        run.profile_name.as_deref(),
+        (i.features, i.no_default_features),
+        (i.project_root, i.packages, i.extra_args),
+    )?;
+    profile::yield_numbers_to(&mut sweeps, i.check_entries, lint_labels);
+    // The carriers are derived before anything is selected, so every phase,
+    // the plan and the journal see them as lanes like any other.
+    let OwedDoctests {
+        carriers,
+        announcement,
+        workspace,
+    } = if run.claim.enumerates_universe() {
+        owed_doctests(console, i, &sweeps, lint_labels, oracle)?
+    } else {
+        OwedDoctests::default()
+    };
+    sweeps.extend(carriers);
+
+    let selection = if skipped {
+        PhaseSelection::disabled(SelectionPhase::Test, &sweeps, PHASE_SKIPPED)
+    } else {
+        PhaseSelection::for_check(console, SelectionPhase::Test, &sweeps, i.packages, oracle)?
+    };
+    // Whether a serial lane runs doctests inline: off unless `[test] doctests
+    // = true` (their separate rustdoc pass is kept out of the edit loop for
+    // cost), and off under a complete claim, whose doctests run once per
+    // tested build, unfiltered, in its doc carriers - an inline pass would
+    // run them again under the lane's `skip`/`only`, which no audit can hold
+    // to anything.
+    let doctests = i.test_cfg.is_some_and(|c| c.doctests) && !run.claim.enumerates_universe();
+    let serial_builds =
+        resolve_serial_builds(console, i.project_root, serial_configured(i), &sweeps);
+    let doc_only_refusal =
+        verify_doc_only_rules(&sweeps, &selection, i.extra_args, run.claim).err();
+    Ok(TestPlan {
         sweeps,
-        doc_only_refusal,
-        workspace_doctests,
+        selection,
         doctests,
         serial_builds,
-        diagnostic_serial_builds,
-        selections,
+        doc_only_refusal,
+        workspace_doctests: workspace,
+        carriers: announcement,
+    })
+}
+
+/// What a complete claim owes in doctests beyond its configured lanes.
+#[derive(Default)]
+struct OwedDoctests {
+    /// One per tested build no `doc_only` entry carries; empty under a
+    /// `doctests` quarantine.
+    carriers: Vec<PlannedSweep>,
+    announcement: Option<String>,
+    /// The ambient snapshot, when some member has doctests the claim must run.
+    workspace: Option<Arc<CargoMetadata>>,
+}
+
+/// A complete claim owes every tested build's doctests, unless a
+/// `[[quarantine]] category = "doctests"` entry justifies their absence.
+fn owed_doctests(
+    console: &ConsoleSession,
+    i: &PlanInputs<'_>,
+    sweeps: &[PlannedSweep],
+    lint_labels: &[&str],
+    oracle: &FeatureOracle<'_>,
+) -> Result<OwedDoctests, DevError> {
+    let quarantined = i
+        .quarantine
+        .iter()
+        .any(|q| q.category.as_deref() == Some("doctests"));
+    let ambient = workspace_doc_metadata(console, i.project_root, &[])?;
+    let ambient_facts = DocFacts::from_metadata(&ambient);
+    // A member can be doctested under a lane's own env alone.
+    let mut any_doctestable = ambient_facts.any_doctestable();
+    let derived = derive_doctest_carriers(
+        console,
+        sweeps,
+        lint_labels,
+        |sweep, attempt| {
+            let owes = |facts: &DocFacts| {
+                attempt
+                    .runs()
+                    .iter()
+                    .any(|run| facts.obliges(&run.selection))
+            };
+            if sweep.env.is_empty() {
+                return Ok(owes(&ambient_facts));
+            }
+            let facts = sweep_doc_facts(console, i.project_root, sweep)?;
+            any_doctestable |= facts.any_doctestable();
+            Ok(owes(&facts))
+        },
+        oracle,
+    )?;
+    if quarantined {
+        // Said, not run: the quarantine's reach is part of what the run is.
+        return Ok(OwedDoctests {
+            announcement: Some(quarantined_carriers_line(&derived)),
+            ..OwedDoctests::default()
+        });
+    }
+    Ok(OwedDoctests {
+        announcement: derived_carriers_line(&derived),
+        carriers: derived,
+        workspace: any_doctestable.then_some(ambient),
     })
 }
 
@@ -508,23 +812,23 @@ pub(crate) fn cmd_check_audit(
         ))),
         None => plan_check(console, plan_inputs, &tree, &narrate),
     };
-    let narration = narrate.into_lines();
+    let narration = narrate.said();
+    let narration = narration.iter().map(Announcement::text);
     match planned {
         Ok(plan) => {
             console.run_msg(&format!("check plan: {}", plan_header(&plan, plan_inputs)));
-            for line in narration.iter().chain(&plan_lines(&plan, plan_inputs, a)) {
+            let lines = plan_lines(&plan, plan_inputs, a);
+            for line in narration.chain(lines.iter().map(String::as_str)) {
                 console.run_msg(&format!("  {line}"));
             }
-            // The audit judges the planning snapshot.
-            if let Err(error) = plan.doc_refusal(|snapshot| Ok(snapshot.members_are_all_default()))
-            {
+            if let Err(error) = plan.tests.doc_refusal() {
                 findings.push(format!("check refuses before the build phases: {error}"));
             }
         }
         Err(e) if is_stop(&e) => return Err(e),
         Err(e) => {
             console.run_msg("check plan (incomplete - planning refused):");
-            for line in &narration {
+            for line in narration {
                 console.run_msg(&format!("  {line}"));
             }
             findings.push(format!("check plan refused: {e}"));
@@ -698,12 +1002,12 @@ fn is_stop(e: &DevError) -> bool {
 
 /// The profile the plan resolved and what it claims.
 fn plan_header(plan: &CheckPlan<'_>, i: &PlanInputs<'_>) -> String {
-    let claim = match plan.certifies {
+    let claim = match plan.run.certifies {
         Some(Certifies::Complete) => "certifies complete",
         Some(Certifies::Partial) => "certifies partial",
         None => "certifies nothing",
     };
-    match &plan.profile_label {
+    match &plan.run.profile_label {
         Some(name) => format!("profile {name} ({claim})"),
         None if !i.features.is_empty() || i.no_default_features => {
             format!("ad-hoc features, no profile ({claim})")
@@ -716,8 +1020,8 @@ fn plan_header(plan: &CheckPlan<'_>, i: &PlanInputs<'_>) -> String {
 /// shape and every phase's disposition.
 fn plan_lines(plan: &CheckPlan<'_>, i: &PlanInputs<'_>, a: &AuditInputs<'_>) -> Vec<String> {
     let mut lines = Vec::new();
-    let tested = plan.sweeps.tested().len();
-    for (k, sweep) in plan.sweeps.linted().iter().enumerate() {
+    let tested = plan.tests.sweeps.len();
+    for (k, sweep) in plan.linted.all().iter().enumerate() {
         let kind = if k < tested { "tested" } else { "lint only" };
         lines.push(format!(
             "lane {} ({kind}): {}",
@@ -842,7 +1146,7 @@ fn phase_disposition(
         Phase::Clippy => selection(&plan.selections.clippy),
         Phase::Rustdoc if !plan.selections.rustdoc.is_enabled() => "not configured".to_owned(),
         Phase::Rustdoc => selection(&plan.selections.rustdoc),
-        Phase::Test => selection(&plan.selections.test),
+        Phase::Test => selection(&plan.tests.selection),
         Phase::Prepare => "planned (with the test phase)".to_owned(),
         Phase::Coverage => "planned (complete claim)".to_owned(),
         Phase::MemberCheck => match &plan.selections.members {
@@ -1038,47 +1342,29 @@ fn carrier_sources(derived: &[PlannedSweep]) -> String {
 
 /// Name the doctest carriers a complete claim added, and the lane each came
 /// from: a run that tests more than its config lists must say so.
-fn announce_derived_carriers(
-    console: &ConsoleSession,
-    derived: &[PlannedSweep],
-    narrate: &Narrator,
-) {
-    if derived.is_empty() {
-        return;
-    }
-    narrate.run_msg(
-        console,
-        &format!(
+fn derived_carriers_line(derived: &[PlannedSweep]) -> Option<String> {
+    (!derived.is_empty()).then(|| {
+        format!(
             "doctests: {} for the complete claim's tested builds no doc_only entry carries ({})",
             output::count(derived.len(), "derived carrier"),
             carrier_sources(derived)
-        ),
-    );
+        )
+    })
 }
 
 /// Name the tested builds whose doctests a `doctests` quarantine keeps from
 /// running, or that it suppresses none.
-fn announce_quarantined_carriers(
-    console: &ConsoleSession,
-    derived: &[PlannedSweep],
-    narrate: &Narrator,
-) {
+fn quarantined_carriers_line(derived: &[PlannedSweep]) -> String {
     if derived.is_empty() {
-        narrate.run_msg(
-            console,
-            "doctests: the `doctests` quarantine suppresses no carrier in this profile - \
-             every tested build with doctests has a doc_only entry",
-        );
-        return;
+        return "doctests: the `doctests` quarantine suppresses no carrier in this profile - \
+                every tested build with doctests has a doc_only entry"
+            .to_owned();
     }
-    narrate.run_msg(
-        console,
-        &format!(
-            "doctests: quarantined - {} not run ({})",
-            output::count(derived.len(), "derived carrier"),
-            carrier_sources(derived)
-        ),
-    );
+    format!(
+        "doctests: quarantined - {} not run ({})",
+        output::count(derived.len(), "derived carrier"),
+        carrier_sources(derived)
+    )
 }
 
 /// Log the profile and its sweep set. Run log only: the set is a function of
@@ -1163,10 +1449,10 @@ fn announce_invocation_shaping(
 fn announce_package_rules(
     console: &ConsoleSession,
     sweeps: &[PlannedSweep],
-    selections: &CheckSelections,
+    phases: [&PhaseSelection; 3],
     narrate: &Narrator,
 ) {
-    for line in package_rules_lines(sweeps, selections) {
+    for line in package_rules_lines(sweeps, phases) {
         narrate.run_msg(console, &line);
     }
 }
@@ -1182,9 +1468,9 @@ fn narrate_feature_drops(
     }
 }
 
-/// The lines of [`announce_package_rules`]; empty when it is silent.
-fn package_rules_lines(sweeps: &[PlannedSweep], selections: &CheckSelections) -> Vec<String> {
-    let phases = [&selections.clippy, &selections.rustdoc, &selections.test];
+/// The lines of [`announce_package_rules`]; empty when it is silent. `phases`
+/// are the clippy, rustdoc and test selections, over a prefix of `sweeps`.
+fn package_rules_lines(sweeps: &[PlannedSweep], phases: [&PhaseSelection; 3]) -> Vec<String> {
     let narrowing = phases.iter().any(|p| !p.overrides().is_empty());
     if !narrowing {
         return Vec::new();
@@ -1841,11 +2127,175 @@ sweeps = ["b"]
     }
 }
 
+/// A run's plan against a workspace that changes under it.
+#[cfg(test)]
+mod replan_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// A virtual workspace of library members, each `(name, doctested)`.
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new(name: &str, members: &[(&str, bool)]) -> Self {
+            let ws = Self(crate::test_scratch::cargo_fixture(name));
+            ws.defaults(members, members);
+            for (member, doctested) in members {
+                std::fs::create_dir_all(ws.0.join(member).join("src")).unwrap();
+                std::fs::write(ws.0.join(member).join("src/lib.rs"), "").unwrap();
+                ws.doctest(member, *doctested);
+            }
+            ws
+        }
+
+        fn defaults(&self, members: &[(&str, bool)], defaults: &[(&str, bool)]) {
+            let names = |list: &[(&str, bool)]| {
+                let quoted: Vec<String> = list.iter().map(|(m, _)| format!("{m:?}")).collect();
+                quoted.join(", ")
+            };
+            let manifest = format!(
+                "[workspace]\nresolver = \"2\"\nmembers = [{}]\ndefault-members = [{}]\n",
+                names(members),
+                names(defaults)
+            );
+            std::fs::write(self.0.join("Cargo.toml"), manifest).unwrap();
+        }
+
+        /// Edit a member's manifest: outside what the metadata cache notices.
+        fn doctest(&self, member: &str, doctested: bool) {
+            let manifest = format!(
+                "[package]\nname = {member:?}\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
+                 [lib]\ndoctest = {doctested}\n"
+            );
+            std::fs::write(self.0.join(member).join("Cargo.toml"), manifest).unwrap();
+        }
+    }
+
+    fn complete(entries: &[&str]) -> TestConfig {
+        let sweeps: Vec<String> = entries.iter().map(|e| format!("{e:?}")).collect();
+        toml::from_str(&format!(
+            "gate_profile = \"gate\"\n[profiles.gate]\ncertifies = \"complete\"\nsweeps = [{}]\n",
+            sweeps.join(", ")
+        ))
+        .unwrap()
+    }
+
+    fn entry(name: &str, packages: &[&str]) -> CheckEntry {
+        CheckEntry {
+            name: name.into(),
+            packages: packages.iter().map(|p| (*p).to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn inputs<'a>(
+        ws: &'a Workspace,
+        check_entries: &'a [CheckEntry],
+        test_cfg: &'a TestConfig,
+    ) -> PlanInputs<'a> {
+        PlanInputs {
+            project_root: &ws.0,
+            check_entries,
+            lint_sweeps: &[],
+            quarantine: &[],
+            test_cfg: Some(test_cfg),
+            gated: GatedPhases::default(),
+            script_checks: &[],
+            rustdoc_configured: false,
+            features: &[],
+            no_default_features: false,
+            packages: &[],
+            profile_name: None,
+            gate: true,
+            force_rust: false,
+            extra_args: &[],
+        }
+    }
+
+    fn tested<'a>(plan: &'a CheckPlan<'_>) -> Vec<&'a str> {
+        labels(&plan.tests.sweeps)
+    }
+
+    #[test]
+    fn a_plan_made_again_adds_the_carrier_an_edit_made_owed() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("replan-carrier", &[("a", false)]);
+        let (entries, cfg) = ([entry("default", &[])], complete(&["default"]));
+        let i = inputs(&ws, &entries, &cfg);
+        let tree = LazyTree::new(&ws.0);
+        let mut plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        assert_eq!(tested(&plan), ["default"]);
+        plan.hold(console, &i).unwrap();
+
+        ws.doctest("a", true);
+        crate::cargo::metadata::forget();
+        plan.replan(console, &i, &tree).unwrap();
+        assert_eq!(tested(&plan), ["default", "default (doctests)"]);
+        plan.tests.doc_refusal().unwrap();
+
+        // The same edit the other way, once the diagnostics have run: only
+        // the test lanes move.
+        ws.doctest("a", false);
+        crate::cargo::metadata::forget();
+        plan.replan_tests(console, &i).unwrap();
+        assert_eq!(tested(&plan), ["default"]);
+        assert_eq!(plan.linted.all().len(), 2);
+    }
+
+    #[test]
+    fn the_hold_refuses_a_build_that_came_to_owe_doctests() {
+        let console = &ConsoleSession::new();
+        // A workspace carrier exists from the start. What appears is the
+        // carrier of a second, package-scoped build.
+        let ws = Workspace::new("replan-hold", &[("a", true), ("b", false)]);
+        let entries = [entry("default", &[]), entry("only-b", &["b"])];
+        let cfg = complete(&["default", "only-b"]);
+        let i = inputs(&ws, &entries, &cfg);
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        assert_eq!(tested(&plan), ["default", "only-b", "default (doctests)"]);
+        plan.hold(console, &i).unwrap();
+
+        ws.doctest("b", true);
+        let refused = plan.hold(console, &i).unwrap_err().to_string();
+        assert!(refused.contains("added only-b (doctests)"), "{refused}");
+        assert!(refused.contains("Rerun `brokkr check`"), "{refused}");
+        assert!(!refused.contains("changed default"), "{refused}");
+    }
+
+    #[test]
+    fn the_hold_leaves_a_fact_that_moves_no_lane_to_preparation() {
+        let console = &ConsoleSession::new();
+        // The bare carrier already runs `b`'s doctests if it has any.
+        let ws = Workspace::new("replan-same-lanes", &[("a", true), ("b", false)]);
+        let (entries, cfg) = ([entry("default", &[])], complete(&["default"]));
+        let i = inputs(&ws, &entries, &cfg);
+        let tree = LazyTree::new(&ws.0);
+        let mut plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        ws.doctest("b", true);
+        plan.hold(console, &i).unwrap();
+
+        // Narrower defaults leave the lanes alone too, and yet the workspace
+        // carrier no longer covers the workspace. A plan made again must
+        // judge that from its own snapshot.
+        ws.defaults(&[("a", true), ("b", true)], &[("a", true)]);
+        crate::cargo::metadata::forget();
+        let lanes = plan.tests.lanes();
+        plan.replan(console, &i, &tree).unwrap();
+        assert_eq!(plan.tests.lanes(), lanes);
+        let refused = plan.tests.doc_refusal().unwrap_err().to_string();
+        assert!(refused.contains("no referenced sweep carries"), "{refused}");
+    }
+}
+
 #[cfg(test)]
 mod package_rules_tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::{CheckSelections, FeatureOracle, package_rules_lines};
+    use super::{
+        CheckSelections, FeatureOracle, PhaseSelection, SelectionPhase, package_rules_lines,
+    };
     use crate::profile::{PlannedSweep, SweepDecl};
 
     fn sweep(label: &str, packages: &[&str], excluded: &[&str]) -> PlannedSweep {
@@ -1866,10 +2316,9 @@ mod package_rules_tests {
     ) -> Vec<String> {
         let cli: Vec<String> = cli.iter().map(|p| (*p).to_owned()).collect();
         let oracle = FeatureOracle::unavailable();
-        let lanes = crate::check_cmd::RunSweeps::tested_only(sweeps.to_vec());
         let selections = CheckSelections::build(
             console,
-            &lanes,
+            sweeps,
             &cli,
             &|_| false,
             false,
@@ -1878,7 +2327,9 @@ mod package_rules_tests {
             &oracle,
         )
         .unwrap();
-        package_rules_lines(sweeps, &selections)
+        let test = PhaseSelection::for_check(console, SelectionPhase::Test, sweeps, &cli, &oracle)
+            .unwrap();
+        package_rules_lines(sweeps, [&selections.clippy, &selections.rustdoc, &test])
     }
 
     #[test]

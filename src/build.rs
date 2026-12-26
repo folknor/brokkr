@@ -245,14 +245,6 @@ impl BuildConfig {
 
 pub struct ProjectInfo {
     pub target_dir: PathBuf,
-    /// Whether a bare (no `-p`) cargo selection selects every workspace
-    /// member: `workspace_default_members` equals `workspace_members`. False
-    /// for a `[workspace] default-members` subset and for a non-virtual
-    /// workspace whose root package is the default. The parallel test lane
-    /// reads this to decide whether workspace-mode feature unification is a
-    /// faithful description of its own prebuild - see
-    /// `check_cmd/parallel.rs`.
-    pub bare_selection_is_whole_workspace: bool,
     /// Every workspace member, package id -> package name. The ids are in the
     /// form cargo's JSON messages carry as `package_id`: how `check` tells a
     /// workspace diagnostic from a dependency's, and names the package a
@@ -284,7 +276,6 @@ pub fn project_info(
 
     Ok(ProjectInfo {
         target_dir: PathBuf::from(&metadata.target_directory),
-        bare_selection_is_whole_workspace: metadata.members_are_all_default(),
         workspace_members: metadata.workspace_member_name_map(),
         default_members: metadata.default_member_ids().into_iter().collect(),
         workspace_root: PathBuf::from(&metadata.workspace_root),

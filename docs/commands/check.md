@@ -508,9 +508,9 @@ unobserved.
 
 ## Invocation selection
 
-brokkr decides once, before any phase runs, which sweeps each phase attempts
-and with which packages, and every phase reads that one answer. Per phase a
-sweep is one of:
+brokkr decides before any phase runs which sweeps each phase attempts and with
+which packages. Script checks that edit the workspace make it decide again
+(see "Scripts that edit manifests"). Per phase a sweep is one of:
 
 - **eligible**
 - **excluded**: the `-p` set names none of its packages
@@ -525,8 +525,8 @@ A sweep that isn't eligible builds nothing for that phase, its
 
 A `certifies = "complete"` run first adds the doctest carriers its tested
 builds are owed: one `ENTRY (doctests)` lane per build that no `doc_only`
-entry carries, named at the top of the run (see Doctests under `parallel` in
-`brokkr man sweeps`).
+entry carries, named at the top of the run (see `brokkr man sweeps
+doctests`).
 
 The `[[lint_sweep]]` entries the run's claim owes are lanes of clippy and
 rustdoc only, after the tested sweeps. Those two phases select, narrow and
@@ -538,6 +538,38 @@ When `-p` excludes every applicable sweep of an enabled phase, that phase
 refuses as a failed run instead of reading green. The test phase refuses
 before `prepare`, so a run that will test nothing compiles nothing for it.
 The `--json` trailer's `sweeps` lists the sweeps some phase started work on.
+
+### Scripts that edit manifests
+
+A `[[script_check]]` can change what the workspace asks of the run: add a
+member, change the default members, or turn a library's doctests on. What
+brokkr does depends on the script's `stage`:
+
+- **`pre-clippy`**: brokkr plans every lane again once the convention phases
+  have passed, before clippy builds anything. `--fix-gremlins` has the same
+  effect.
+- **`pre-test`**: brokkr plans the test lanes again before it builds them. A
+  doctest carrier the edit calls for runs in this same run. Clippy and rustdoc
+  are done by then and never see the edit, so a script whose edits they should
+  check belongs at `pre-clippy`.
+- **`post-test`**: the tests have run, and nothing is planned again.
+- **`background`**: a background command must not write what the build reads
+  (see `brokkr man conventions script_check-stage`).
+
+If the new plan differs, the run says that the workspace changed, then prints
+what planning has to say about the new lanes. brokkr reads `brokkr.toml` once,
+so a script's edit to it applies to the next run.
+
+A `certifies = "complete"` run also reads the workspace again after the test
+builds, before it lists any test, whether or not a script ran. If the test
+lanes the workspace now asks for aren't the ones it built, the run refuses in
+`prepare`. A build script, a background script or another process can cause
+that. An edit made later than this check isn't seen.
+
+| Refusal | Cause | Fix |
+| --- | --- | --- |
+| `the workspace changed during this run, and the test lanes it now asks for are not the ones this run built` | Something edited a manifest or a Cargo config while the run was building. The message names the lanes that were added, gone or changed | Rerun `brokkr check`. If a script makes the edit, give it `stage = "pre-clippy"` or `"pre-test"` |
+
 ## Feature projection
 
 A `[[check]]` entry's `features` are written against the entry's own
@@ -865,7 +897,9 @@ brokkr checks for its backup under `~/.brokkr/repairs`:
 In the last case, reconcile the file by hand, then delete the backup.
 When the filesystem reports creation time, brokkr includes it in the backup
 name so a new file can reuse the inode number. Backups without that time
-can still cause a refusal after reuse. Only the fixer checks for backups.
+can still cause a refusal after reuse. Only the fixer checks for backups,
+except that `strip_rustflags` recovers the Cargo config it is about to edit
+or put back (see `brokkr man config strip_rustflags`).
 
 The backup starts with two little-endian 64-bit unsigned lengths, for the
 original contents and the resolved path. The path bytes follow, then the
