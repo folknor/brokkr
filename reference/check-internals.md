@@ -41,6 +41,28 @@ stamp and content digest. A binary prefix can satisfy textlint without a
 full read. Filesystem reads check the inode and its stamp before and after
 reading.
 
+Cargo and rustup need the tree policy's edits on disk while a check runs. The
+snapshot judges the project's own files, so it reads and repairs through
+`tree_policy::View`. A moved toolchain pin and a filtered Cargo config stand
+under their own names with their own contents, and brokkr's sidecars don't
+exist. These rules keep the view exact:
+
+- It sees through the edits this process's holds recorded and no others. A
+  file that only looks like a sidecar is an ordinary file. The unlocked audit
+  holds no edits, so it reads the live tree.
+- It is keyed by the reserved directory's identity, not its path, and it
+  follows links itself. An alias of an edited file resolves like the file.
+- A pin recreated during the hold is the project's file from then on, as it is
+  when the hold ends.
+- Check's Git verdict excuses the worktree changes of the recorded edits only,
+  once the moved file is shown to match `HEAD`, or Git ignores the file by its
+  own name. A staged change always counts. Measurement and install recognize
+  an edit by its shape instead, whoever made it.
+
+Scanning before the edits are applied can't replace the view. Planning
+queries Cargo before the first scan, and background script checks can run
+Cargo beside all of them.
+
 Repairs write in place to preserve hard links, so an interruption can leave
 a file half written. `scope::tree::repair` makes that state recognizable:
 
@@ -791,10 +813,42 @@ config mutation runs under one process-wide fence; the watchdog takes it
 over for a bounded time and holds the reservation table while it restores,
 so a foreground release, which precedes the lock descriptor's close, waits
 for it. Next-run recovery, in a later process, reopens `.cargo` by checkout
-path and tries both Cargo config names. The first no-clobber
-rename checks filesystem support before brokkr writes scratch. Recovery
-still recognizes the v1 marker and sidecar names, including partial scratch
-at the reserved name.
+path and tries both Cargo config names. When brokkr installs a copy, the first
+no-clobber rename checks filesystem support before brokkr writes scratch.
+Recovery still recognizes the v1 marker and sidecar names, including partial
+scratch at the reserved name.
+
+A gremlin repair of a config with a copy installed rewrites the moved
+original, which the copy's marker names by hash. `tree_policy::begin_repair`
+replaces the copy first, under the fence and in this order:
+
+1. Plan every affected copy, since hard links can make one file the config of
+   several reserved directories. A repair that can't be filtered, or that
+   would need a new copy installed mid-run, is refused before anything
+   changes.
+2. Write the new copy as scratch, move it to the displaced name, and swap that
+   name with the live one by `RENAME_EXCHANGE`. Cargo finds a filtered config
+   throughout. A filesystem that can't exchange is found out here, after the
+   scratch is written, and the repair is refused.
+3. Verify what the swap took off the live path, by inode and by contents, and
+   remove it only if it is the old copy. Anything else is someone's save and
+   stays as a conflict.
+4. Sync each `.cargo`. Only then does the in-place repair of the original
+   start.
+
+The new copy has a v2 marker. It names the original both before and after the
+repair, and a check hash covers both names and the body, so an edit to any
+part of it shows. Recovery accepts the copy over either version, whichever
+one the repair left. Git cleanliness accepts it only over the version it was
+filtered from.
+
+Recovery finishes an interrupted repair of the original before it judges a
+copy. The repair's backup only mends contents and is never evidence about a
+copy: it belongs to the inode, so a fixer in another checkout can reach it
+through a hard link and use it up first. If the original stands alone and
+can't be mended, it stays at its reserved name, which is how a later run knows
+to retry. The displaced name, not the scratch name, takes part in the swap
+because recovery deletes scratch unread.
 
 ## Strays
 
@@ -2379,9 +2433,10 @@ the cfg values fail apart: a failed cfg probe still names the bare
 `[target.<triple>]` table, and a failed `-vV` leaves a host with no triple
 and nothing decided, never brokkr's own build facts. The runner key, the
 lint-allow and sweep placement and the rustflags notices share this
-observation; `strip_rustflags` runs inside lock acquisition, where no
-compiler may run under the exclusive compile lease, so it attributes no
-source switch.
+observation. `strip_rustflags` attributes no source switch. For `fmt`, `env`
+and `install --names` it runs inside lock acquisition, where no compiler may
+run under the exclusive compile lease. Other commands apply it once the hold
+is live, through the same code.
 
 One `--config` key serves the whole
 invocation, so brokkr chooses a target key only when the target layer

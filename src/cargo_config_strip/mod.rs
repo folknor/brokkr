@@ -82,10 +82,11 @@ pub(crate) fn activate(
     }
 
     // No source-switch attribution here: which target table a host build
-    // matches is the compiler chain's answer, and this runs while
-    // acquisition holds the exclusive compile lease, where a configured
-    // compiler or wrapper that enters the rustc guard as a compile would
-    // wait on this process.
+    // matches is the compiler chain's answer, and for a conditional hold
+    // (fmt, env, install --names) this runs while acquisition holds the
+    // exclusive compile lease. A configured compiler or wrapper that enters
+    // the rustc guard as a compile would wait on this process there. Other
+    // commands get here once the hold is live.
     let installed = transaction::install_selected(console, cargo_dir, names, |moved| {
         if moved != text.as_str() {
             scan = matching::filter_document(moved, specs, &file)?;
