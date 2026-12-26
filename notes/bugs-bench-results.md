@@ -13,11 +13,19 @@
    and they are never deduplicated through git history. Carry the context
    inline instead.
 
-These come from hunters who read the source and ran nothing. The examples are
-cases derived from the code, not observed failures.
+These were found by reading the source while other findings were resolved. The
+examples are cases derived from the code, not observed failures.
 
-## RES-025 - Invocation reads keep a copy of the whole plan per cell
+## RES-034 - A captured environment value with a newline breaks its line in the results views
 
-Reported from: bench-results.
+Reported from: work on keeping multiline param keys on one line.
 
-Invocation reads also retain every child, sample and duplicated plan. A plan with two competitors, many workloads and one round repeats the entire build matrix in every cell. Both stored plan bytes and decoded plan storage can grow quadratically in workload count. Keep the ability to recover the whole plan from any run, but consider interning the immutable plan and streaming per-cell projections into the summary.
+A variable that `capture_env` in `brokkr.toml` matches is stored with its value as it is, newlines included: `capture_env_entries` in `src/config_parts/invocation.rs` skips only values that aren't UTF-8. Three views print the value unescaped:
+
+- **The table**: `env_cell` in `src/bench/results/table.rs` joins the values and cuts the cell at 40 characters. A newline within those 40 splits the row, and the env column is padded to the length of the joined text.
+- **Compare**: `env_line` in `src/bench/results/compare.rs` prints both values when they differ, uncut. The rest of a value then starts a line of its own under the pair.
+- **The view of one run**: `context` in `src/bench/results/single.rs` prints each variable as a field, so the rest of a value starts at the left edge, where the field names are. `params` in the same file does this to a param key with a newline, which the table and compare now escape.
+
+It takes a captured variable whose value has a newline, such as a build label of several lines.
+
+Escape the names and values where these views print them, by the rule `param_key` in `src/bench/results/mod.rs` has for param keys: control characters and literal backslashes. Use it in `params` in `single.rs` too. The stored values stay as they are.

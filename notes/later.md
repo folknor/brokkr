@@ -22,6 +22,10 @@ Each bench child writes full stdout and stderr spools and can write a full repor
 
 A two-competitor invocation with two independent 300-key scalar fans creates 180,000 arms, running the pure hooks for each, for a schedule that cannot fit 100,000 slots. `plan::intern` also searches the accumulated keys linearly for each arm. The known round and competitor counts could stop the expansion as soon as the excess is provable.
 
+## Naming a run's rounds invocation in its own view
+
+`brokkr results UUID` prints no invocation ID, slot or phase for a run that `brokkr bench --rounds` stored, and neither do the table and `--compare`. `brokkr bench` prints the ID in its last line; after that, the way from a stored run to `brokkr results --invocation ID` is to read `document` in the output of `--json`. One field in the view would do, with the full ID, the round, the competitor and the workload, or the build for a build-phase run. The run in hand holds all of it. brokkr#300 asks that `--compare` point to `--invocation` too, so the wording should match. Sites: `format_single` in `src/bench/results/single.rs`, `docs/commands/results.md`.
+
 ## Non-UTF-8 paths in lease records
 
 FIFO creation and the child environment carry native filesystem bytes, but `Resource` in `src/reservations/store.rs` serializes `PathBuf` fields as JSON. A UTF-8 scratch alias resolving to a non-UTF-8 directory therefore fails record serialization before the FIFO is created, and so does a mutation claim on a non-UTF-8 entry. A lossless native path representation would support them end to end, and would need to keep reading the existing records.
