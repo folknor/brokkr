@@ -253,7 +253,8 @@ fn context(out: &mut String, run: &StoredRun) {
         "brokkr",
         &format!("{} {}", doc.brokkr_version, doc.argv.join(" ")),
     );
-    // Use the full ID for the sidecar lookup across both stores.
+    // `sidecar` takes a uuid prefix, and a short one can name several runs of
+    // the project, now or after another publication. The full uuid names one.
     if doc.iterations.iter().any(|i| !i.children.is_empty()) {
         field(
             out,

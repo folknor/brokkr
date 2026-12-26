@@ -4,7 +4,7 @@ Things brokkr might do one day. Each would make the project claim something it d
 
 ## Terminal width and escaping policy
 
-The status line fits the terminal in display cells and prints control characters as `?`. Nothing else does. Persistent output has no line-length or control-character policy, table widths count bytes or scalars rather than display cells, lock indentation has no width bound, and byte formatting differs between the lock report and the console. A policy would separate operator text, lossless data and private evidence in the types and give the renderer width and escaping rules. Sites: `src/output/console.rs`, `crates/paths/src/lib.rs`, `src/bench/results/table.rs`, `src/db/format/table.rs`, `src/lock/report.rs`.
+The status line fits the terminal in display cells and prints control characters as `?`. Nothing else does. Persistent output has no line-length or control-character policy, table widths count bytes or scalars rather than display cells, lock indentation has no width bound, and byte formatting differs between the lock report and the console. A policy would separate operator text, lossless data and private evidence in the types and give the renderer width and escaping rules. Sites: `src/output/console.rs`, `crates/paths/src/lib.rs`, `src/bench/results/table.rs`, `src/output/table.rs`, `src/lock/report.rs`.
 
 ## Kernel capability probing at startup
 
@@ -18,7 +18,7 @@ Ordinary Cargo streams have byte caps, but the test runner, newline assembly, sh
 
 ## Bench resource caps
 
-Each bench child writes full stdout and stderr spools and can write a full report before its size is checked. Call count, scratch bytes, handles and sample duration have no aggregate cap, binding builds the full Cartesian product before rounds enforces its slot bound, and sidecar evidence is bounded per child only. Iteration-level quotas would check bounds before expansion and reads. Sites: `src/reservations/iteration.rs`, `src/bench/params.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/library.rs`, `src/bench/lua.rs`, `src/sidecar.rs`.
+Each bench child writes full stdout and stderr spools and can write a full report before its size is checked. Call count, scratch bytes, handles, live spool bytes and the time a run may sample have no aggregate cap, and binding builds the full Cartesian product before rounds enforces its slot bound. What a run keeps is bounded across its children: sidecar samples, FIFO records and call-id census entries, hotpath reports, stderr tails and periodic host readings each have a run-wide budget. Iteration-level quotas would check bounds before expansion and reads. Sites: `src/reservations/iteration.rs`, `src/bench/params.rs`, `src/bench/runner/rounds/mod.rs`, `src/bench/library.rs`, `src/bench/lua.rs`, `src/sidecar.rs`.
 
 A two-competitor invocation with two independent 300-key scalar fans creates 180,000 arms, running the pure hooks for each, for a schedule that cannot fit 100,000 slots. `plan::intern` also searches the accumulated keys linearly for each arm. The known round and competitor counts could stop the expansion as soon as the excess is provable.
 
@@ -36,4 +36,4 @@ FIFO creation and the child environment carry native filesystem bytes, but `Reso
 
 ## Retention for durable stores
 
-`bench.db`, history and visual history are append-only; snapshots and rustflags caches accumulate until an explicit clean; the sidecar and results server log every repeat. A retention or archival policy per store (history is an operator decision), quotas for regenerable caches and rate-limited diagnostics would bound them. Sites: `src/bench/store/mod.rs`, `src/history.rs`, `src/visual/db.rs`, `src/runnables.rs`, `src/sidecar.rs`, `src/bin/results_server/http.rs`.
+`bench.db`, history and visual history are append-only; snapshots and rustflags caches accumulate until an explicit clean; the sidecar and results server log every repeat. A retention or archival policy per store (history is an operator decision), quotas for regenerable caches and rate-limited diagnostics would bound them. Sites: `crates/bench-store/`, `src/history.rs`, `src/visual/db.rs`, `src/runnables.rs`, `src/sidecar.rs`, `src/bin/results_server/http.rs`.

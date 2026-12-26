@@ -13,11 +13,14 @@
 //! child's executable and page-cache preparation are seen whatever the
 //! run's class.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::config_snapshot::Snapshot;
+use super::super::config_snapshot::{Snapshot, Table};
+use super::changes::{Policy, Summary, between};
 use super::{
-    config_diff, ms, params_summary, result_record, result_verdict, result_wall, stored_as, verdict,
+    config_diff, imported_record, ms, params_summary, result_record, result_verdict, result_wall,
+    stored_as, verdict,
 };
 use brokkr_bench_store::{Build, CaptureOutcome, MarkView, RunSummary, StoredRun, imported};
 
@@ -437,26 +440,55 @@ fn preparations_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     ))
 }
 
+/// The `record:` entries shown before the rest are counted. A script's record
+/// commonly holds a few dozen measurements, and timings among them always
+/// move.
+const RECORD_SHOWN: usize = 40;
+
 /// The result records' entries that moved, `hotpath` aside: what turns "12%
-/// faster" into "12% faster on 8% less work".
-fn record_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
+/// faster" into "12% faster on 8% less work". Each member of a table is a
+/// measurement of its own, so one that only one side has is listed by its
+/// members.
+fn record_line(a: &StoredRun, b: &StoredRun) -> Option<Summary> {
     let empty = serde_json::Map::new();
-    let (ra, rb) = (
-        result_record(a).unwrap_or(&empty),
-        result_record(b).unwrap_or(&empty),
+    let read = |run| Cow::Borrowed(result_record(run).unwrap_or(&empty));
+    let (mut ra, mut rb) = (read(a), read(b));
+    let row_ids = imported_record::prepare([
+        imported(&a.doc.brokkr_version).then(|| ra.to_mut()),
+        imported(&b.doc.brokkr_version).then(|| rb.to_mut()),
+    ]);
+    let moved = between(
+        Table::Json(&ra),
+        Table::Json(&rb),
+        Policy {
+            shown: RECORD_SHOWN,
+            members: true,
+            without: Some("hotpath"),
+        },
     );
-    let keys: BTreeSet<&String> = ra.keys().chain(rb.keys()).collect();
-    let moved: Vec<String> = keys
-        .into_iter()
-        .filter(|k| k.as_str() != "hotpath" && ra.get(*k) != rb.get(*k))
-        .map(|k| {
-            let show = |v: Option<&serde_json::Value>| {
-                v.map_or_else(|| "(absent)".to_owned(), ToString::to_string)
-            };
-            format!("{k} {} -> {}", show(ra.get(k)), show(rb.get(k)))
-        })
-        .collect();
-    (!moved.is_empty()).then(|| format!("    record: {}", moved.join(", ")))
+    let mut partial = row_ids > 0;
+    let mut parts = Vec::new();
+    if let Some(moved) = moved {
+        partial |= moved.partial;
+        parts.push(moved.text);
+    }
+    if row_ids > 0 {
+        parts.push(format!("old row ids differ ({row_ids})"));
+    }
+    (!parts.is_empty()).then(|| Summary {
+        text: format!("  record: {}", parts.join(", ")),
+        partial,
+    })
+}
+
+/// Names the pair when a line above shows only part of what differs. A run
+/// published later can take a side's place under the same prefixes, so the
+/// comparison itself says which runs it read.
+fn partial_line(a: &StoredRun, b: &StoredRun) -> String {
+    format!(
+        "  shown in part, whole under brokkr results UUID --json: A {}, B {}",
+        a.doc.uuid, b.doc.uuid
+    )
 }
 
 /// Runs under the key other than the shown one whose captured environment,
@@ -709,12 +741,13 @@ pub(crate) fn format_compare(
                 lines.extend(brokkr_line(x, y));
                 let a = Snapshot::decode(&x.doc.config);
                 let b = Snapshot::decode(&y.doc.config);
-                lines.extend(config_diff::describe(
-                    &x.config_digest,
-                    &a,
-                    &y.config_digest,
-                    &b,
-                ));
+                let config = config_diff::describe(&x.config_digest, &a, &y.config_digest, &b);
+                let record = record_line(x, y);
+                let partial = [&config, &record]
+                    .into_iter()
+                    .flatten()
+                    .any(|line| line.partial);
+                lines.extend(config.map(|line| line.text));
                 // A rename can leave the annotations under different names.
                 lines.extend(super::annotations::line(
                     (&x.doc.bench, &a),
@@ -733,7 +766,8 @@ pub(crate) fn format_compare(
                     &y.doc.conditions.captured_env,
                 ));
                 lines.extend(verdict_line(x, y));
-                lines.extend(record_line(x, y));
+                lines.extend(record.map(|line| line.text));
+                lines.extend(partial.then(|| partial_line(x, y)));
                 lines.extend(row.collapsed.clone());
                 lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y])));
                 let parse = |run: &StoredRun| {

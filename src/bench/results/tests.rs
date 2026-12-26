@@ -984,6 +984,70 @@ fn an_imported_run_pairs_with_a_script_run_and_the_comparison_says_so() {
     assert!(pointer(&out).contains(", both script runs: "), "{out}");
 }
 
+/// Whole database rows in two imported records: the metric that moved is
+/// shown and the ids of the old rows are only counted. The full uuids of the
+/// pair follow whenever part of a difference is left out, and not otherwise.
+#[test]
+fn a_comparison_bounds_its_values_and_names_the_runs_it_read() {
+    let path = scratch("bounded_values");
+    let with = |id: u8, commit: char, nodes: i64| {
+        let mut doc = imported(run(id, "cat", commit, i64::from(id) * 1_000, 100), true);
+        let row = |key: String, value: i64| {
+            serde_json::json!({"key": key, "run_id": id, "value_int": value,
+                "value_real": null, "value_text": null})
+        };
+        let mut kv: Vec<_> = (0..50).map(|i| row(format!("edges_{i:02}"), 5)).collect();
+        kv.push(row("nodes".into(), nodes));
+        let record = doc.iterations[0].record.as_mut().unwrap();
+        record.insert("legacy".into(), serde_json::json!({ "kv": kv }));
+        doc
+    };
+    let docs = [with(1, 'a', 100), with(2, 'b', 90)];
+    publish(&path, &docs);
+    let (out, _) = compared(&path);
+    assert!(
+        out.contains(
+            "\n  record: legacy.kv.nodes.value_int 100 -> 90, old row ids differ (51)\n  shown in \
+             part"
+        ),
+        "{out}"
+    );
+    for doc in &docs {
+        assert!(out.contains(&doc.uuid), "{out}");
+    }
+
+    // An edited script: one line, and neither version printed whole.
+    let path = scratch("bounded_script");
+    let script = |id: u8, commit: char, n: u32| {
+        let mut doc = run(id, "cat", commit, i64::from(id) * 1_000, 100);
+        doc.config = format!(
+            "[script]\nsource = '''\n{}local n = {n}\n{}'''\n",
+            "-- before\n".repeat(200),
+            "-- after\n".repeat(200)
+        );
+        doc
+    };
+    let docs = [script(3, 'a', 1), script(4, 'b', 2)];
+    publish(&path, &docs);
+    let (out, _) = compared(&path);
+    let line = out.lines().find(|l| l.contains("config differs")).unwrap();
+    assert!(
+        line.contains("local n = 1") && line.contains("local n = 2"),
+        "{line}"
+    );
+    assert!(line.len() < 220, "{line}");
+    assert!(out.contains(&docs[1].uuid), "{out}");
+
+    // A short value is whole, and nothing more is said.
+    let path = scratch("whole_values");
+    let mut a = run(5, "cat", 'a', 1_000, 100);
+    a.config = "[datasets.denmark]\nbbox = \"1,2,3,5\"\n".into();
+    publish(&path, &[a, run(6, "cat", 'b', 2_000, 100)]);
+    let (out, _) = compared(&path);
+    assert!(out.contains("bbox \"1,2,3,5\" -> \"1,2,3,4\"\n"), "{out}");
+    assert!(!out.contains("shown in part"), "{out}");
+}
+
 /// A version difference is named without making an arm, and an imported run
 /// is an arm of its own even with a script run's env and build.
 #[test]

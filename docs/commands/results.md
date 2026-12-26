@@ -288,12 +288,12 @@ rather than splitting it:
   imported run that is `legacy-import (results.db)` (see Legacy history),
   so the line also names a pair whose walls two different harnesses
   measured.
-- **`config differs:`**: the dotted paths of the stored config added (`+`),
-  removed (`-`) or changed, at most six, then counted. A config that reads
-  as neither TOML nor JSON is named by digest. The stored config is what the
-  run was made from (`brokkr man bench`, Stored runs), so a moved
-  setting shows as `config.PATH`, an edited script as `script.source` and a
-  moved project root as `run.project_root`.
+- **`config differs:`**: what differs between the stored configs, by dotted
+  path, at most six entries. See the shown values paragraphs after this
+  list. Two configs that don't both read as TOML, or both as JSON, are named
+  by digest. The stored config is what the run was made from (`brokkr man
+  bench`, Stored runs), so a moved setting shows as `config.PATH`, an edited
+  script as `script.source` and a moved project root as `run.project_root`.
 - **`annotations:`**: how the bench's `description`, `version`, `date` and
   `changelog` (`brokkr man bench-config`, Annotations) differ. See the
   annotations paragraph after this list.
@@ -336,7 +336,13 @@ rather than splitting it:
   trace on either side.
 - **`verdict:`**: the results' verdicts differ, nil against `""` included:
   the sides measured different answers.
-- **`record:`**: the result records' entries that moved, `hotpath` aside.
+- **`record:`**: what differs between the result records, by dotted path, at
+  most 40 entries, the record's own `hotpath` aside. See the shown values
+  paragraphs after this list, and Legacy history for an imported run's
+  record.
+- **`shown in part, whole under brokkr results UUID --json:`**: the full
+  UUIDs of the compared runs, when the `config differs:` or `record:` line
+  leaves out part of what differs.
 - **`hotpath captures unpaired:`**: a stage and occurrence one result
   iteration captured and the other didn't. Every capture both sides have
   gets its function diff after the comparison, as `record.hotpath` held on
@@ -356,6 +362,28 @@ rather than splitting it:
   its own brokkr, build and host differences, and names an imported commit
   that never resolved. A pointer within the query, never a substitute for
   the pair shown.
+
+The `config differs:` and `record:` lines show values as `PATH A -> B`,
+`+PATH = B` for one only B has and `-PATH = A` for one only A has. Control
+characters, newlines included, are escaped. Numbers compare as they are
+shown, so `1` differs from `1.0` and `0.0` from `-0.0`. Each value takes at
+most 80 characters:
+
+- **A value that fits** is whole.
+- **A longer changed value** is an excerpt that starts just before the first
+  difference, with `...` where it was cut. More may differ after it.
+- **A longer value on one side only** is cut at its end. In a record, a
+  table that doesn't fit is listed by its members instead.
+
+A list that both sides have is one value if it fits on both. Otherwise,
+brokkr sets aside the items that are equal at both ends and shows the rest
+by index, counting from zero: `ids[3] 5 -> 6`, or `ids[1..3] [1,2] ->
+ids[1..4] [9,8,7]` when the number of items changed. The end of a range is
+not part of it.
+
+When more entries differ than a line shows, each part of the config or
+record that changed takes a slot in turn, and brokkr counts the rest as
+`+N more`.
 
 The `annotations:` line reads each side's stored config on its own, under
 the name that side was stored as: `version 2 -> 3`, `date ... -> ...`, a
@@ -538,7 +566,10 @@ says what it is:
   `features`, `env`), so typed arms that differ in one don't pair. `env` can
   be ambiguous, as described after this list.
 - **Record**: the original row, its key-value pairs, iterations and hotpath
-  tables, under `legacy`.
+  tables, under `legacy`. `--compare` names a key-value pair by its key,
+  whatever order the pairs are in: `legacy.kv.nodes.value_int 100 -> 90`. It
+  counts the places where the old database's row ids differ and doesn't
+  show them: `old row ids differ (57)`.
 
 A `hotpath` or `alloc` run is stored as a timing run, so its class doesn't
 say that its build was instrumented, in `--compare` or in JSON's

@@ -17,10 +17,12 @@
 //! [`BenchReader::resolve`] is `brokkr sidecar`'s lookup, one run read whole.
 
 mod annotations;
+mod changes;
 mod compare;
 mod config_diff;
 pub(crate) use config_diff::CONFIG_DIFF_POLICIES;
 mod host;
+mod imported_record;
 mod json;
 mod rounds;
 mod selection;
