@@ -574,25 +574,57 @@ fn components(path: &Path) -> Vec<String> {
     out
 }
 
-/// Whether tripwire evidence names `file` (absolute): a module name matching
-/// `name.rs` or `name/mod.rs`, or a path literal that is a whole-component
-/// suffix of the file's path.
-fn names_file(evidence: &Evidence, file: &Path) -> bool {
-    match evidence {
-        Evidence::ModName { name, .. } => {
-            let is_mod_rs = file.file_name().is_some_and(|n| n == "mod.rs");
-            let module = if is_mod_rs {
-                file.parent().and_then(Path::file_name)
-            } else {
-                file.file_stem()
-            };
-            module.is_some_and(|m| m == name.as_str())
+/// Tripwire evidence keyed by what it can name, so a file looks up its own
+/// names and its cost does not grow with the workspace's evidence. Each key
+/// keeps the position of the first evidence that spelled it.
+struct EvidenceIndex<'a> {
+    evidence: &'a [(String, Evidence)],
+    modules: HashMap<&'a str, usize>,
+    /// Keyed by the literal's folded components.
+    paths: HashMap<Vec<String>, usize>,
+}
+
+impl<'a> EvidenceIndex<'a> {
+    fn new(evidence: &'a [(String, Evidence)]) -> Self {
+        let mut modules = HashMap::new();
+        let mut paths = HashMap::new();
+        for (at, (_, item)) in evidence.iter().enumerate() {
+            match item {
+                Evidence::ModName { name, .. } => {
+                    modules.entry(name.as_str()).or_insert(at);
+                }
+                Evidence::PathLiteral { value, .. } => {
+                    let wanted = components(Path::new(value));
+                    if !wanted.is_empty() {
+                        paths.entry(wanted).or_insert(at);
+                    }
+                }
+            }
         }
-        Evidence::PathLiteral { value, .. } => {
-            let wanted = components(Path::new(value));
-            let have = components(file);
-            !wanted.is_empty() && have.ends_with(&wanted)
+        Self {
+            evidence,
+            modules,
+            paths,
         }
+    }
+
+    /// The first evidence that names `file` (absolute): a module name matching
+    /// `name.rs` or `name/mod.rs`, or a path literal that is a whole-component
+    /// suffix of the file's path.
+    fn first_naming(&self, file: &Path) -> Option<&'a (String, Evidence)> {
+        let is_mod_rs = file.file_name().is_some_and(|n| n == "mod.rs");
+        let module = if is_mod_rs {
+            file.parent().and_then(Path::file_name)
+        } else {
+            file.file_stem()
+        };
+        let by_module = module
+            .and_then(|m| m.to_str())
+            .and_then(|m| self.modules.get(m));
+        let have = components(file);
+        let by_path = (0..have.len()).filter_map(|start| self.paths.get(&have[start..]));
+        let first = by_path.chain(by_module).min()?;
+        self.evidence.get(*first)
     }
 }
 
@@ -700,15 +732,7 @@ fn verdicts(
     sources: &mut Sources<'_>,
 ) -> Result<Classification, DevError> {
     let mut out = Classification::default();
-    let mut tripwire_checks = 0usize;
-    let evidence_bytes = walk
-        .evidence
-        .iter()
-        .map(|(_, item)| match item {
-            Evidence::PathLiteral { value, .. } => value.len(),
-            Evidence::ModName { name, .. } => name.len(),
-        })
-        .sum();
+    let tripwires = EvidenceIndex::new(&walk.evidence);
     for rel in rust_files {
         let abs = root.join(rel);
         let source = sources.get(&abs)?;
@@ -734,14 +758,7 @@ fn verdicts(
                 (FileMask::Production(mask), tests)
             }
             Some(o) if o.test => {
-                sources.charge_bytes(evidence_bytes)?;
-                tripwire_checks += walk.evidence.len();
-                if tripwire_checks > MAX_EDGES {
-                    return Err(limit("macro evidence comparisons", MAX_EDGES));
-                }
-                if let Some((from, evidence)) =
-                    walk.evidence.iter().find(|(_, e)| names_file(e, &abs))
-                {
+                if let Some((from, evidence)) = tripwires.first_naming(&abs) {
                     out.notes.push((
                         Some(rel.clone()),
                         format!(
@@ -1442,17 +1459,99 @@ mod tests {
 
     #[test]
     fn path_literal_evidence_matches_whole_components_only() {
-        let lit = |v: &str| Evidence::PathLiteral {
-            value: v.into(),
+        let names = |v: &str| {
+            let evidence = [path_literal(v)];
+            EvidenceIndex::new(&evidence)
+                .first_naming(Path::new("/w/src/state.rs"))
+                .is_some()
+        };
+        assert!(names("src/state.rs"));
+        assert!(names("./state.rs"));
+        assert!(!names("estate.rs"));
+        assert!(!names("other/state.rs"));
+        assert!(names("old/../src/state.rs"));
+        assert!(!names("src/../old/state.rs"));
+        assert!(!names("."));
+    }
+
+    fn path_literal(value: &str) -> (String, Evidence) {
+        let evidence = Evidence::PathLiteral {
+            value: value.into(),
             at: String::new(),
         };
-        let file = Path::new("/w/src/state.rs");
-        assert!(names_file(&lit("src/state.rs"), file));
-        assert!(names_file(&lit("./state.rs"), file));
-        assert!(!names_file(&lit("estate.rs"), file));
-        assert!(!names_file(&lit("other/state.rs"), file));
-        assert!(names_file(&lit("old/../src/state.rs"), file));
-        assert!(!names_file(&lit("src/../old/state.rs"), file));
+        (String::new(), evidence)
+    }
+
+    fn mod_name(name: &str) -> (String, Evidence) {
+        let evidence = Evidence::ModName {
+            name: name.into(),
+            at: String::new(),
+        };
+        (String::new(), evidence)
+    }
+
+    #[test]
+    fn the_first_evidence_naming_a_file_is_reported_whatever_its_kind() {
+        let evidence = [
+            path_literal("other.rs"),
+            path_literal("src/state.rs"),
+            mod_name("state"),
+            path_literal("state.rs"),
+            mod_name("nested"),
+            path_literal("nested/mod.rs"),
+            path_literal("src/state.rs"),
+        ];
+        let first = |evidence: &[(String, Evidence)], file: &str| {
+            let index = EvidenceIndex::new(evidence);
+            let found = index.first_naming(Path::new(file))?;
+            evidence.iter().position(|e| std::ptr::eq(e, found))
+        };
+        assert_eq!(first(&evidence, "/w/src/state.rs"), Some(1));
+        assert_eq!(first(&evidence[2..], "/w/src/state.rs"), Some(0));
+        assert_eq!(first(&evidence[3..], "/w/src/state.rs"), Some(0));
+        assert_eq!(first(&evidence, "/w/src/nested/mod.rs"), Some(4));
+        assert_eq!(first(&evidence, "/w/src/mod.rs"), None);
+    }
+
+    #[test]
+    fn many_test_files_beside_much_macro_evidence_still_classify() {
+        const FILES: usize = 300;
+        const LITERALS: usize = 300;
+        const { assert!(FILES * LITERALS > MAX_EDGES) };
+        let mut lib = String::from("fn f() { log!(");
+        for n in 0..LITERALS {
+            lib.push_str(&format!("\"data/{n}.rs\", "));
+        }
+        lib.push_str("\"t7.rs\"); }\n");
+        for n in 0..FILES {
+            lib.push_str(&format!("#[cfg(test)]\nmod t{n};\n"));
+        }
+        let root = Path::new("/virtual");
+        let lib_path = root.join("lib.rs");
+        let roots = [Root {
+            path: lib_path.clone(),
+            test: false,
+        }];
+        let files: Vec<PathBuf> = (0..FILES).map(|n| format!("t{n}.rs").into()).collect();
+        let resolve = |path: &Path, _| {
+            let bytes: &[u8] = if path == lib_path {
+                lib.as_bytes()
+            } else if path.parent() == Some(root) {
+                b"fn t() {}"
+            } else {
+                return Source::Absent;
+            };
+            Source::Present {
+                canon: path.to_owned(),
+                bytes: Arc::from(bytes),
+            }
+        };
+        let c = classify(root, &roots, &files, &resolve, true).unwrap();
+        for file in &files {
+            let vetoed = file == Path::new("t7.rs");
+            assert_eq!(c.mask(file) == Some(&FileMask::Test), !vetoed, "{file:?}");
+        }
+        assert_eq!(c.notes.len(), 1);
     }
 
     #[test]
