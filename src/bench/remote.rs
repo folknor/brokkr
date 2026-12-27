@@ -142,21 +142,31 @@ impl Client {
         }
     }
 
-    /// The destination check before a run is measured: the server answers
-    /// and speaks this brokkr's protocol. It proves reachability, not that a
-    /// publication will be stored.
-    pub(crate) fn probe(&self, console: &ConsoleSession) -> Result<(), DevError> {
-        let route = match self.agent.config().proxy() {
+    fn route(&self) -> &'static str {
+        match self.agent.config().proxy() {
             None => "direct (no proxy configured)",
             Some(proxy) if proxy.is_no_proxy(&self.server.endpoint) => {
                 "direct (proxy bypass matches)"
             }
-            Some(proxy) => match proxy.protocol() {
-                ureq::ProxyProtocol::Http => "HTTP CONNECT proxy",
-                ureq::ProxyProtocol::Https => "HTTPS CONNECT proxy",
-                _ => "configured proxy protocol unsupported by this build",
-            },
-        };
+            Some(proxy) => {
+                let forward =
+                    self.server.endpoint.scheme_str() == Some("http") && !proxy.force_tunnel();
+                match proxy.protocol() {
+                    ureq::ProxyProtocol::Http if forward => "HTTP forward proxy",
+                    ureq::ProxyProtocol::Https if forward => "HTTPS forward proxy",
+                    ureq::ProxyProtocol::Http => "HTTP CONNECT proxy",
+                    ureq::ProxyProtocol::Https => "HTTPS CONNECT proxy",
+                    _ => "configured proxy protocol unsupported by this build",
+                }
+            }
+        }
+    }
+
+    /// The destination check before a run is measured: the server answers
+    /// and speaks this brokkr's protocol. It proves reachability, not that a
+    /// publication will be stored.
+    pub(crate) fn probe(&self, console: &ConsoleSession) -> Result<(), DevError> {
+        let route = self.route();
         console.detail(&format!("results server {} route: {route}", self.shown()));
         let body = self.retried(|remaining| {
             let sent = endpoint::get(&self.agent, self.server.endpoint.clone())

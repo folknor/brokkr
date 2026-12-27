@@ -452,6 +452,22 @@ fn a_refusal_before_any_uncertainty_is_final_and_not_stored() {
 }
 
 #[test]
+fn a_proxy_forwards_plain_http_writes_by_default() {
+    let (proxy, seen) = serve(backed_by("forward"));
+    let proxy = ureq::Proxy::new(&proxy.endpoint.to_string()).unwrap();
+    let server = ResultsServer::parse("http://results.invalid:8650").unwrap();
+    let client = Client::with_proxy(&server, QUICK, QUICK, Some(proxy)).unwrap();
+    assert_eq!(client.route(), "HTTP forward proxy");
+    client
+        .publish(&ConsoleSession::new(), &run(10, "cat", 'a', 1_000, 500))
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(seen[0].path, "http://results.invalid:8650/bench");
+}
+
+#[test]
 fn writes_use_the_direct_connect_and_bypassed_routes() {
     let console = &ConsoleSession::new();
     let (direct, direct_seen) = serve(backed_by("direct_and_bypassed"));
@@ -469,11 +485,13 @@ fn writes_use_the_direct_connect_and_bypassed_routes() {
         .host(proxy.endpoint.host().unwrap())
         .port(proxy.endpoint.port_u16().unwrap())
         .no_proxy("127.0.0.1")
+        .force_tunnel(true)
         .build()
         .unwrap();
     let tunneled = ResultsServer::parse("http://results.invalid:8650").unwrap();
-    let error = Client::with_proxy(&tunneled, QUICK, QUICK, Some(proxy.clone()))
-        .unwrap()
+    let client = Client::with_proxy(&tunneled, QUICK, QUICK, Some(proxy.clone())).unwrap();
+    assert_eq!(client.route(), "HTTP CONNECT proxy");
+    let error = client
         .publish(console, &run(10, "cat", 'a', 1_000, 500))
         .unwrap_err()
         .to_string();

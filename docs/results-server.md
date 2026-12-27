@@ -31,7 +31,9 @@ proxy environment. brokkr uses the first proxy value it can parse from
 `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and
 `http_proxy`, in that order. `NO_PROXY` takes precedence over `no_proxy`,
 even when empty.
-These bypass rules match against the server's host. The bench run log
+These bypass rules match against the server's host. When brokkr uses an
+HTTP or HTTPS proxy, it forwards plain HTTP requests through the proxy
+and uses a CONNECT tunnel for HTTPS destinations. The bench run log
 records the selected route, including when a bypass rule matches or the
 selected proxy protocol is unavailable in this build.
 
