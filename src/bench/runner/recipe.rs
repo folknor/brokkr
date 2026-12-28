@@ -162,7 +162,7 @@ mod tests {
     use std::sync::Arc;
 
     fn git(console: &ConsoleSession, root: &Path, args: &[&str]) -> String {
-        let mut command = crate::process::spawn::ChildPolicy::plain_command("git");
+        let mut command = crate::git::git_command();
         for (name, _) in std::env::vars_os() {
             if name.to_string_lossy().starts_with("GIT_") {
                 command.env_remove(name);

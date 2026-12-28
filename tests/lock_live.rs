@@ -31,7 +31,11 @@ impl Host {
         let (project, home) = (root.join("project"), root.join("home"));
         std::fs::create_dir(&project).unwrap();
         std::fs::create_dir(&home).unwrap();
-        let git = Command::new("git")
+        let mut git = Command::new("git");
+        for name in brokkr_child_env::GIT_REPOSITORY_ENV {
+            git.env_remove(name);
+        }
+        let git = git
             .args(["init", "--quiet", "--template="])
             .current_dir(&project)
             .status()

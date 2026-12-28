@@ -61,16 +61,6 @@ const ABANDONED: &str = "abandoned";
 
 pub(super) const LFS_SKIP: [(&str, &str); 1] = [("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")];
 
-/// What Git takes its repository, checkout and index from ahead of where it
-/// runs. A caller's values name the live checkout, which `git reset --hard`
-/// would then reset, so nothing run to write a slot's checkout inherits them.
-pub(super) const REPOSITORY_ENV: [&str; 4] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-];
-
 /// What [`CUTTING_MARK`] says. An empty one, which is what a brokkr that let
 /// `git worktree add` write the files left, says neither.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -529,7 +519,6 @@ pub(super) fn populate(
             OsStr::new(commit.as_str()),
         ],
         &LFS_SKIP,
-        &[],
     )?;
     let registration = verified_registration(console, git_root, &checkout, commit)?;
     Mark {
@@ -553,7 +542,6 @@ pub(super) fn populate(
             "--no-recurse-submodules".into(),
         ],
         &LFS_SKIP,
-        &REPOSITORY_ENV,
     );
     if let Err(error) = written {
         // Both say that no child writes there: it was reaped, or a stop
@@ -597,7 +585,6 @@ pub(super) fn verified_registration(
             "HEAD".into(),
         ],
         &[],
-        &REPOSITORY_ENV,
     )?;
     if head.trim_ascii_end() != commit.as_str().as_bytes() {
         return Err(DevError::Refused(format!(
@@ -665,7 +652,6 @@ fn post_checkout(
             "1".into(),
         ],
         &LFS_SKIP,
-        &REPOSITORY_ENV,
     )?;
     Ok(())
 }

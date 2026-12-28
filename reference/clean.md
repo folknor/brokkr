@@ -343,8 +343,9 @@ without a checkout, `git reset --hard`, then the origin's post-checkout hook. Th
 process writing the files is then brokkr's direct child, limited to one
 checkout worker and killed with brokkr, and Git holds no lock while it writes.
 Filters and anything a hook detaches are outside that bound. The reset
-names its registration and checkout explicitly and inherits none of the
-caller's repository variables, which would lead it to the live checkout.
+names its registration and checkout explicitly. Like every Git command brokkr
+runs for itself, it inherits none of the caller's repository variables, which
+would lead it to the live checkout.
 
 The index is the last thing the reset writes. A marked checkout without
 one that is provably its own is abandoned. Its files cannot show whether

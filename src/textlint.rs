@@ -1510,6 +1510,9 @@ mod tests {
             "child-environment-keys-use-catalogue" => {
                 (rust, r#"const KEY: &str = "BROKKR_EXAMPLE";"#)
             }
+            "git-commands-have-one-constructor" => {
+                (rust, concat!("ChildPolicy::plain_command(", r#""git")"#))
+            }
             "launch-paths-keep-their-spelling" => {
                 ("src/runnables.rs", "path.display().to_string()")
             }

@@ -189,6 +189,17 @@ region = "string"
 test_code = "skip"
 message = "use the shared child environment catalogue, brokkr_child_env"
 
+# brokkr's own Git commands start from one constructor, which drops the
+# caller's GIT_DIR and the like. The excluded file holds the sources of fixture
+# programs that run git themselves.
+[[textlint]]
+name = "git-commands-have-one-constructor"
+pattern = '\b(?:plain_command|full_env|plain_capture|Command::new)\s*\(\s*"git"'
+paths = ["src/**/*.rs", "crates/**/*.rs"]
+exclude = ["src/git/command.rs", "src/bench/runner/run_tests.rs"]
+multiline = true
+message = "start Git through crate::git, so it never inherits the caller's repository variables"
+
 # These launch sites take native paths, or validate them where Cargo requires
 # a text argument. Keep display formatting out of those values.
 [[textlint]]

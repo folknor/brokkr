@@ -17,7 +17,7 @@ pub(crate) fn test_git_tree(console: &ConsoleSession, module: &str, name: &str) 
     let root = crate::test_scratch::SCRATCH.dir(module, name);
     let status = crate::output::child::command_status(
         console,
-        crate::process::spawn::ChildPolicy::plain_command("git")
+        crate::git::git_command()
             .args(["init", "--quiet", "--template="])
             .current_dir(&root),
     )

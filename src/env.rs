@@ -776,9 +776,7 @@ mod tests {
             ] {
                 let result = crate::output::child::command_output(
                     console,
-                    crate::process::spawn::ChildPolicy::plain_command("git")
-                        .args(args)
-                        .current_dir(dir),
+                    crate::git::git_command().args(args).current_dir(dir),
                 )?;
                 assert!(result.status.success(), "{result:?}");
             }

@@ -302,11 +302,12 @@ fn the_origins_hook_runs_in_the_new_checkout_as_git_runs_it() {
     );
 }
 
-/// `git reset --hard` obeys an inherited `GIT_DIR` and `GIT_WORK_TREE` over
-/// the directory it runs in.
+/// Git obeys an inherited `GIT_DIR` and the like over the directory it runs in,
+/// so a Git hook that runs brokkr could have it judge, reset and remove by
+/// another repository.
 #[test]
-fn a_callers_git_variables_never_lead_the_checkout_to_the_live_tree() {
-    const CHILD: &str = "BROKKR_TEST_CUT_LIVE_TREE";
+fn a_callers_git_variables_reach_no_question_about_a_worktree() {
+    const CHILD: &str = "BROKKR_TEST_CUT_CALLERS_GIT";
     if let Some(origin) = std::env::var_os(CHILD) {
         let console = ConsoleSession::new();
         let origin = PathBuf::from(origin);
@@ -317,29 +318,44 @@ fn a_callers_git_variables_never_lead_the_checkout_to_the_live_tree() {
             commit,
         };
         let lock = fixture.hold();
-        populate(
+        let tree = fixture.create(&lock).unwrap();
+        assert_eq!(tree.checkout, fixture.checkout(1));
+        assert_eq!(fixture.create(&lock).unwrap().checkout, tree.checkout);
+
+        let edited = tree.checkout.join("z.txt");
+        std::fs::write(&edited, b"work\n").unwrap();
+        assert!(super::super::is_dirty(&fixture.console, &tree.checkout).unwrap());
+        let sampled = crate::git::TreeState::read_for_install(
             &fixture.console,
-            &lock,
-            &fixture.origin,
-            &fixture.slot(1),
-            &fixture.commit,
-        )
-        .unwrap();
-        assert!(fixture.checkout(1).join("z.txt").exists());
+            &tree.checkout,
+            &tree.checkout,
+        );
+        assert!(sampled.unwrap().for_install(&fixture.console));
+        std::fs::write(&edited, b"last\n").unwrap();
+        let removed =
+            remove_one(&fixture.console, &lock, &fixture.origin, &fixture.slot(1)).unwrap();
+        assert!(matches!(removed, Removal::Removed));
+        let registered = registrations(&fixture.console, &fixture.origin).unwrap();
+        assert_eq!(registered.len(), 1, "only the origin is left");
         return;
     }
-    let fixture = Fixture::new("cut_live_tree");
-    let live = fixture.origin.join("z.txt");
+    let fixture = Fixture::new("cut_callers_git");
+    // The repository the caller is in: another HEAD, and an edit of its own.
+    let caller = Fixture::new("cut_callers_repository");
+    caller.git(&["commit", "--quiet", "--allow-empty", "-m", "further"]);
+    let live = caller.origin.join("z.txt");
     std::fs::write(&live, b"uncommitted\n").unwrap();
+    let git_dir = caller.origin.join(".git");
     let ran = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "worktree::cut::tests::a_callers_git_variables_never_lead_the_checkout_to_the_live_tree",
+            "worktree::cut::tests::a_callers_git_variables_reach_no_question_about_a_worktree",
             "--nocapture",
         ])
         .env(CHILD, &fixture.origin)
-        .env("GIT_DIR", fixture.origin.join(".git"))
-        .env("GIT_WORK_TREE", &fixture.origin)
+        .env("GIT_DIR", &git_dir)
+        .env("GIT_WORK_TREE", &caller.origin)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
         .output()
         .unwrap();
     assert!(

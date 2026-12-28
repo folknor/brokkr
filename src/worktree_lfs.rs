@@ -301,7 +301,7 @@ mod tests {
     fn git(console: &crate::output::ConsoleSession, dir: &Path, args: &[&str]) {
         let out = crate::output::child::command_output(
             console,
-            crate::process::spawn::ChildPolicy::plain_command("git")
+            crate::git::git_command()
                 .args(["-c", "user.email=t@example.invalid", "-c", "user.name=t"])
                 .args(args)
                 .current_dir(dir),

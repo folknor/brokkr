@@ -14,6 +14,8 @@ use brokkr_provenance::{short_commit, valid_object_id};
 mod command;
 mod tree_state;
 
+#[cfg(test)]
+pub(crate) use command::git_command;
 pub(crate) use command::{
     ReadDeadline, checkout_root, fold_nul_records, is_ignored, run, run_mutation, run_read,
     run_reserved_mutation, visible_paths,

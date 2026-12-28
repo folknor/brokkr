@@ -307,8 +307,9 @@ function bench(params)
 end"""
 "#;
 
-/// Environment that would point a git call of this test, brokkr's own
-/// included, at another repository or index, or override its config.
+/// Environment that would point a git a fixture bench starts at another
+/// repository or index, or override the config of any git call of this test.
+/// Only brokkr's own calls drop the first kind.
 const GIT_REDIRECTS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -340,7 +341,7 @@ impl Fixture {
         for var in GIT_REDIRECTS {
             assert!(
                 std::env::var_os(var).is_none(),
-                "{var} is set: the fixture's git calls, and brokkr's, would reach another repository"
+                "{var} is set: a git call of the fixture would reach another repository or its config"
             );
         }
         assert!(
@@ -543,7 +544,7 @@ fn mode(run: &store::RunDocument) -> &str {
 }
 
 fn git(console: &ConsoleSession, root: &Path, args: &[&str]) -> String {
-    let mut command = crate::process::spawn::ChildPolicy::plain_command("git");
+    let mut command = crate::git::git_command();
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("GIT_") {
             command.env_remove(name);

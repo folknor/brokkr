@@ -79,7 +79,11 @@ fn git_output(args: &[&str], deadline: Instant, cap: usize) -> io::Result<Output
             "build Git budget exhausted",
         ));
     }
-    let mut child = Command::new("git")
+    let mut command = Command::new("git");
+    for name in brokkr_child_env::GIT_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    let mut child = command
         .args(["-c", "core.fsmonitor=false"])
         .args(args)
         .env("GIT_NO_LAZY_FETCH", "1")

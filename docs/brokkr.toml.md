@@ -69,6 +69,20 @@ descends from the config directory to find the checkout: one config directory
 may sit above several, and guessing which you meant is how a command operates
 on the wrong tree.
 
+brokkr's own Git commands look for the repository from the directory they run
+in. They ignore the variables that name another one, such as `GIT_DIR`,
+`GIT_WORK_TREE` and `GIT_INDEX_FILE`. Git exports some of these to hooks and
+aliases. Two things follow:
+
+- A brokkr command in a commit hook judges the files on disk and the checkout's
+  own index, not the temporary index Git makes for `git commit -a` or `git
+  commit PATH`.
+- brokkr can't use a repository that Git finds only through `GIT_DIR`, or
+  objects it finds only through `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
+
+Git configuration set in the environment still applies. The programs brokkr
+runs for you, such as tests, scripts and cargo, inherit all of these variables.
+
 **Run brokkr from inside the checkout, not from the directory holding
 `brokkr.toml`.** From the config directory, every cargo-driving command would
 point at a directory with no `Cargo.toml`. brokkr refuses by name

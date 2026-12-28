@@ -1627,6 +1627,15 @@ Nextest applies a test package's `cargo::rustc-env` values after that
 config for the package's own tests. A build script that emits a transport
 key can replace it there.
 
+The catalogue also lists the names Git obeys over its working directory, such
+as `GIT_DIR` and `GIT_INDEX_FILE`. `git_command` in `src/git/command.rs` drops
+them from every Git command brokkr runs for itself, and `build.rs` does the
+same for the version stamp. brokkr chooses the checkout by directory, so an
+answer about another repository is always wrong. Startup doesn't remove the
+names from the process, because programs brokkr starts for the caller, `brokkr
+lock run -- git` among them, are owed the caller's environment. A textlint rule
+refuses a Git command started any other way.
+
 ### The version handshake
 
 The guard answers `brokkr-rustc-guard --brokkr-guard-info` with a protocol

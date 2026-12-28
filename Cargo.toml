@@ -187,6 +187,8 @@ toml.workspace = true
 # Git object IDs and cleanliness for the version string, shared with the
 # runtime (crates/provenance).
 brokkr-provenance = { path = "crates/provenance" }
+# What the script's Git commands must not inherit (crates/child-env).
+brokkr-child-env = { path = "crates/child-env" }
 
 [target.'cfg(unix)'.build-dependencies]
 # The build script shares the runtime's pipe poll and bounds Git group cleanup.

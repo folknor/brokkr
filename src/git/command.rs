@@ -45,6 +45,17 @@ impl ReadDeadline {
     }
 }
 
+/// The start of every Git command brokkr runs for itself. Git answers for the
+/// directory the command runs in, whatever repository the caller's environment
+/// names. A caller of this can still name one of its own.
+pub(crate) fn git_command() -> Command {
+    let mut command = ChildPolicy::plain_command("git");
+    for name in brokkr_child_env::GIT_REPOSITORY_ENV {
+        command.env_remove(name);
+    }
+    command
+}
+
 pub(crate) fn run(
     console: &ConsoleSession,
     cwd: &Path,
@@ -62,7 +73,7 @@ pub(crate) fn run_read(
     env: &[(&str, &str)],
     deadline: ReadDeadline,
 ) -> Result<Vec<u8>, DevError> {
-    let mut command = ChildPolicy::plain_command("git");
+    let mut command = git_command();
     command
         .current_dir(cwd)
         .args(args)
@@ -92,7 +103,7 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
     let reader_state = Arc::clone(&state);
     let label = format!("git {operation} in {}", crate::output::path(cwd));
     let record_cap = ChildOptions::DEFAULT.capture_cap.stdout;
-    let mut command = ChildPolicy::plain_command("git");
+    let mut command = git_command();
     command
         .current_dir(cwd)
         .args(args)
@@ -149,25 +160,21 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
     Ok(result)
 }
 
-/// A mutation under no reservation, with `env` over the inherited environment
-/// and `unset` taken out of it. Git dies with brokkr, so none goes on writing
-/// a checkout unseen by the next command. It lends the child no lease and
-/// marks it with no run token, unlike [`run_reserved_mutation`]: a checkout can
-/// start an SSH master or a credential cache that outlives it, which would
-/// hold the lease and be killed for the token.
+/// A mutation under no reservation, with `env` over the inherited environment.
+/// Git dies with brokkr, so none goes on writing a checkout unseen by the next
+/// command. It lends the child no lease and marks it with no run token, unlike
+/// [`run_reserved_mutation`]: a checkout can start an SSH master or a credential
+/// cache that outlives it, which would hold the lease and be killed for the
+/// token.
 pub(crate) fn run_mutation(
     console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     env: &[(&str, &str)],
-    unset: &[&str],
 ) -> Result<Vec<u8>, DevError> {
-    let mut command = ChildPolicy::plain_command("git");
+    let mut command = git_command();
     command.envs(env.iter().copied());
-    for name in unset {
-        command.env_remove(name);
-    }
     crate::shutdown::die_with_parent(&mut command);
     run_mutation_with(console, command, cwd, operation, args, None)
 }
@@ -179,7 +186,7 @@ pub(crate) fn run_reserved_mutation(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     claim: &crate::reservations::Mutation,
 ) -> Result<Vec<u8>, DevError> {
-    let command = ChildPolicy::plain_command("git");
+    let command = git_command();
     run_mutation_with(console, command, cwd, operation, args, Some(claim))
 }
 

@@ -24,7 +24,7 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind, Read as _};
 use std::path::{Path, PathBuf};
 
-use super::cut::{LFS_SKIP, REPOSITORY_ENV, joined, verified_registration};
+use super::cut::{LFS_SKIP, joined, verified_registration};
 use super::directory_present;
 use crate::error::DevError;
 use crate::git::{Commit, TreeState};
@@ -76,7 +76,6 @@ pub(super) fn lockfiles(
                 object,
             ],
             &LFS_SKIP,
-            &REPOSITORY_ENV,
         )?;
         let Some(mut file) = crate::worktree_lock::open_lock(&dest)? else {
             continue;

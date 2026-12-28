@@ -122,6 +122,32 @@ pub const HOTPATH_OUTPUT_PATH_ENV: &str = "HOTPATH_OUTPUT_PATH";
 // a make recipe runs through an intermediary.
 pub const JOBSERVER_KEYS: [&str; 3] = ["MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"];
 
+// What Git takes its repository, checkout, index, object storage and source of
+// attributes from ahead of the directory it runs in. brokkr's own Git commands
+// answer for the directory brokkr runs them in, so none inherits these. A Git
+// hook or alias that runs brokkr exports some of them. Programs brokkr starts
+// for the caller keep them.
+// Git's configuration variables are left out on purpose, as are its discovery
+// limits, pathspec modes and replacement ref switches (GIT_NO_REPLACE_OBJECTS,
+// GIT_REPLACE_REF_BASE). They are the caller's settings, and none makes Git
+// answer for another repository. So this is not the list
+// `git rev-parse --local-env-vars` prints.
+pub const GIT_REPOSITORY_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_ATTR_SOURCE",
+    "GIT_PREFIX",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+];
+
 // Presence in a sweep or profile env map is a config error, even for empty
 // values. The first three names select Cargo's isolation inputs. The other
 // spawn-stamped keys (cohort, orphan token) are left loadable on purpose:
