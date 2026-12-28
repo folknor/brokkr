@@ -1077,6 +1077,7 @@ mod tests {
             (&["install"][..], false),
             (&["lock"][..], false),
             (&["lock", "--json"][..], true),
+            (&["lock", "--live"][..], true),
             (&["lock", "run", "--", "sh", "-c", "true"][..], true),
         ] {
             let parsed = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()));

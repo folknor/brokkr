@@ -18,7 +18,6 @@
 
 use crate::output::ConsoleSession;
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 #[cfg(test)]
@@ -26,6 +25,9 @@ use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
+use super::flock::GlobalFlock;
+use super::journal::{Journal, now_ms};
+use super::queue::WaiterRecord;
 use super::record::{RecordPaths, RecordWriter};
 use super::schema::{Identity, Scope};
 use super::{
@@ -328,7 +330,12 @@ pub(super) fn acquire_at_with(
     })?;
     let mut flocked = Flocked {
         records: RecordWriter::new(Arc::clone(&records)),
-        fd,
+        flock: GlobalFlock::new(
+            console,
+            fd,
+            acq_id,
+            Journal::new(&layout, Arc::clone(&directory)),
+        ),
         service: None,
         path: path.to_owned(),
         ticket: None,
@@ -338,11 +345,14 @@ pub(super) fn acquire_at_with(
             let inherited = crate::hold::inherited_capability_hash();
             let (ticket, did_wait) = wait_for_flock(
                 console,
-                flocked.fd.as_raw_fd(),
+                &mut flocked.flock,
                 inherited.as_ref(),
                 &queue,
                 &records,
-                &|| waiter_record(&identity),
+                &WaiterRecord {
+                    identity: identity.clone(),
+                    joined_ms: now_ms(),
+                },
                 super::queue_first(),
             )?;
             flocked.ticket = Some(ticket);
@@ -350,7 +360,7 @@ pub(super) fn acquire_at_with(
         }
         #[cfg(test)]
         FlockWait::NonBlocking => {
-            try_flock(flocked.fd.as_raw_fd(), &queue, &records)?;
+            try_flock(flocked.flock.file().as_raw_fd(), &queue, &records)?;
             false
         }
     };
@@ -358,7 +368,7 @@ pub(super) fn acquire_at_with(
     refuse_if_stopping(console)?;
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
-    let draining = flocked.publish_draining(identity, acq_id, effects.service)?;
+    let draining = flocked.publish_draining(identity, effects.service)?;
     let drained = draining.drain(console, ctx, &layout, &directory, effects.drain)?;
     let authorized = drained.authorize(console, effects.tree, effects.mint_capability, ctx)?;
     let guard = authorized.into_live(console, effects.cgroup, effects.maintenance);
@@ -401,7 +411,7 @@ struct Flocked {
     // Retire the service, then invalidate the records and close the flock.
     service: Option<crate::lock_service::Service>,
     records: RecordWriter,
-    fd: File,
+    flock: GlobalFlock,
     path: PathBuf,
     ticket: Option<super::queue::Ticket>,
 }
@@ -410,7 +420,6 @@ impl Flocked {
     fn publish_draining(
         mut self,
         identity: Identity,
-        acq_id: AcqId,
         start: ServiceStart,
     ) -> Result<Draining, DevError> {
         let metadata_error = |source| {
@@ -421,11 +430,13 @@ impl Flocked {
         };
         // The empty line stops new foreign compiles while the compile lease
         // drains; the guard reads it under its shared lease.
-        brokkr_lock::auth::write(&self.fd, None).map_err(metadata_error)?;
+        brokkr_lock::auth::write(self.flock.file(), None).map_err(metadata_error)?;
+        let acq_id = self.flock.id().clone();
         self.service = start(&acq_id, &identity, &self.records.paths)?;
         let state = LockState {
             identity: Arc::new(identity),
             acq_id,
+            acquired_ms: self.flock.acquired_ms(),
             auth: None,
             draining: true,
             children: Vec::new(),
@@ -530,7 +541,7 @@ impl Drained {
             .publish_owner(&self.state)
             .map_err(metadata_error)?;
         // Publishing the live hash requires the exclusive compile lease.
-        brokkr_lock::auth::write(&self.flocked.fd, self.state.auth.as_ref())
+        brokkr_lock::auth::write(self.flocked.flock.file(), self.state.auth.as_ref())
             .map_err(metadata_error)?;
 
         drop(self.compile_lease.take());
@@ -565,7 +576,7 @@ impl Authorized {
     ) -> LockGuard {
         let Flocked {
             records,
-            fd,
+            flock,
             service,
             path,
             ticket: _,
@@ -586,7 +597,7 @@ impl Authorized {
         let inner = Arc::new(LockInner {
             console: console.clone(),
             records: Mutex::new(records),
-            fd,
+            flock,
             service,
             path,
             state: Mutex::new(self.state),
@@ -628,7 +639,7 @@ brokkr_policy::declare! {
     }
 }
 
-/// Take the exclusive flock on `fd`, waiting for the current holder if there is
+/// Take the exclusive flock, waiting for the current holder if there is
 /// one - unless that holder is this process's own ancestor.
 ///
 /// # Why a waiting descendant refuses
@@ -658,8 +669,8 @@ brokkr_policy::declare! {
 ///
 /// # The queue
 ///
-/// The acquirer joins the lock queue in `queue` with the record `record`
-/// builds before its first attempt, so every waiter is one `brokkr kill` can
+/// The acquirer joins the lock queue in `queue` with `waiter` before its
+/// first attempt, so every waiter is one `brokkr kill` can
 /// see and cancel, and admission follows the queue's order
 /// (`super::queue`, Admission order): the exclusive try runs only on this
 /// waiter's turn. A join that fails refuses: no waiter waits unrecorded. Each
@@ -671,21 +682,22 @@ brokkr_policy::declare! {
 /// for one that did.
 pub(super) fn wait_for_flock(
     console: &ConsoleSession,
-    fd: RawFd,
+    flock: &mut GlobalFlock,
     inherited: Option<&AuthHash>,
     queue: &Path,
     records: &RecordPaths,
-    record: &dyn Fn() -> super::queue::WaiterRecord,
+    waiter: &WaiterRecord,
     first: bool,
 ) -> Result<(super::queue::Ticket, bool), DevError> {
-    let mut ticket =
-        super::queue::Ticket::join(console, queue, &record(), first).map_err(|source| {
+    let mut ticket = super::queue::Ticket::join(console, queue, flock.id(), waiter, first)
+        .map_err(|source| {
             if crate::shutdown::should_unwind() {
                 DevError::Interrupted
             } else {
                 DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
             }
         })?;
+    flock.queued(waiter);
     // History counts queue contention through admission or cancellation.
     // Start after join so a first-try win is zero even if joining took time.
     let mut wait_clock = WaitClock {
@@ -707,7 +719,7 @@ pub(super) fn wait_for_flock(
             }
         }
         if let Some(mine) = inherited
-            && let Some(info) = ancestor_holder(fd, records, mine)
+            && let Some(info) = ancestor_holder(flock.file().as_raw_fd(), records, mine)
         {
             return Err(DevError::Lock(LockError::acquisition(nested_refusal(
                 &info,
@@ -721,7 +733,10 @@ pub(super) fn wait_for_flock(
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
-        let admitted = ticket.admit(&mut || exclusive_try(fd)).map_err(|source| {
+        let admitted = ticket.admit(&mut || flock.try_take());
+        // Also when the admission failed after the try won.
+        flock.record_win(waiter);
+        let admitted = admitted.map_err(|source| {
             DevError::Lock(LockError::acquisition(AcquireRefusal::QueueAdmit {
                 source,
             }))
@@ -761,7 +776,7 @@ impl Drop for WaitClock {
 }
 
 /// One non-blocking exclusive try on `fd`: `Ok(true)` taken, `Ok(false)` held.
-fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
+pub(super) fn exclusive_try(fd: RawFd) -> std::io::Result<bool> {
     // SAFETY: the acquisition owns fd. An interrupt is a missed poll.
     if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(true);
@@ -794,17 +809,6 @@ fn announce_cancelled(console: &ConsoleSession) {
     console.lock_msg(
         "cancelled by `brokkr kill` while waiting for the brokkr lock; this command did not run",
     );
-}
-
-/// The queue record a waiter publishes: who it is, in its own namespace, and
-/// what it was asked to do.
-fn waiter_record(identity: &Identity) -> super::queue::WaiterRecord {
-    super::queue::WaiterRecord {
-        identity: identity.clone(),
-        joined: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    }
 }
 
 /// One exclusive flock attempt that does not wait, and does not pass a

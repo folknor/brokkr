@@ -41,7 +41,7 @@ Every project measures through script benches: `brokkr bench NAME` runs a bench 
 | `sidecar <uuid>` | Read a script-bench child's samples, markers and counters from the same store |
 | `clean [--worktrees]` | Remove scratch/temp files; `--worktrees` also purges persistent benchmark worktrees |
 | `history` | Browse global command history |
-| `lock` | Show who holds the benchmark lock, and the live serves |
+| `lock` | Show who holds the benchmark lock, and the live serves. `--live` prints a JSON line for each change (`brokkr man hygiene lock-live`) |
 | `serve [TARGET]` | Bare: list the live background servers. `TARGET`: build it as `run` does and serve it in the background without holding the lock; measurements refuse while it lives. `--stop [WHICH]` stops one (`brokkr man serve`) |
 
 `check` filters cargo output into one line per diagnostic. Compilation noise is stripped; each error or warning becomes `error[CODE] file:line:col message` or `warning[rule] file:line:col message`. Passing tests are aggregated (for example, `cargo test: N passed (M suites, elapsed)`), failures become `FAILED name location message`, and the check ends with each failed test's whole message. There is no unfiltered mode for diagnostics - the one-line form is the whole surface - though a parse failure still falls back to dumping the raw streams, since a stream brokkr could not read is the one case where the unprocessed text is all there is. `--json` appends a single machine-readable summary line.

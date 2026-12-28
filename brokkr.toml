@@ -393,6 +393,8 @@ paths = [
     "src/guard.rs",
     "src/litehtml/cmd.rs",
     "src/lock/hold_protocol.rs",
+    "src/lock/journal.rs",
+    "src/lock/live.rs",
     "src/lock/queue.rs",
     "src/lock/record.rs",
     "src/lock/service.rs",

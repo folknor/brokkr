@@ -26,6 +26,7 @@ pub(crate) enum LockAccess {
     ReadOnly,
     ReadWrite,
     ReadWriteCreate,
+    ReadAppendCreate,
 }
 
 /// Publish the open file description only after taking its flock. The caller
@@ -104,7 +105,11 @@ pub(crate) fn open_lock(path: &Path, access: LockAccess) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(!matches!(access, LockAccess::ReadOnly))
-        .create(matches!(access, LockAccess::ReadWriteCreate))
+        .append(matches!(access, LockAccess::ReadAppendCreate))
+        .create(matches!(
+            access,
+            LockAccess::ReadWriteCreate | LockAccess::ReadAppendCreate
+        ))
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{LockInfo, LockState};
 use crate::pending_lock::{self, LockAccess, PublishError, open_lock, try_shared};
-use brokkr_lock::{LockLayout, PrivateDir};
+use brokkr_lock::{AcqId, LockLayout, PrivateDir};
 
 brokkr_policy::declare! {
     pub(crate) RECORD_POLICIES in "src/lock/record.rs" {
@@ -20,6 +20,9 @@ brokkr_policy::declare! {
         "Holder lock record size cap";
     }
 }
+
+/// More than the process tokens written before the acquisition ID.
+const OWNER_ID_PREFIX: u64 = 4096;
 
 pub(super) struct RecordPaths {
     owner: PathBuf,
@@ -49,8 +52,28 @@ impl RecordPaths {
         &self.directory
     }
 
+    /// The owner record alone, without its child census.
+    pub(super) fn read_owner(&self) -> Option<LockInfo> {
+        read_record(&self.owner)
+    }
+
+    /// The live holder's ID. It precedes the invocation in the record, so
+    /// this reads a bounded prefix however long the arguments are.
+    pub(super) fn read_owner_id(&self) -> Option<AcqId> {
+        let file = open_lock(&self.owner, LockAccess::ReadOnly).ok()?;
+        if try_shared(&file).ok()? {
+            return None;
+        }
+        let mut prefix = Vec::new();
+        file.take(OWNER_ID_PREFIX).read_to_end(&mut prefix).ok()?;
+        let line = prefix
+            .split(|byte| *byte == b'\n')
+            .find_map(|line| line.strip_prefix(b"acq="))?;
+        AcqId::parse(std::str::from_utf8(line).ok()?)
+    }
+
     pub(super) fn read(&self) -> Option<LockInfo> {
-        let owner = read_record(&self.owner)?;
+        let owner = self.read_owner()?;
         let base = read_record(&self.snapshot)
             .filter(|snapshot| snapshot.acq_id == owner.acq_id && !owner.draining)
             .unwrap_or(owner);

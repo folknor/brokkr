@@ -239,6 +239,7 @@ pub(super) fn run(
             full,
         }) => run_man(console, topic.as_deref(), sections, *full, detection),
         Command::Lock(cli::LockCmd { json: true, .. }) => crate::lock_cmd::cmd_lock_json(console),
+        Command::Lock(cli::LockCmd { live: true, .. }) => crate::lockfile::live::follow(console),
         Command::Lock(_) => cmd_lock(console),
         Command::CheckHistory(query) => {
             let root = state_root

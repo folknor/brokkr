@@ -553,6 +553,65 @@ or null when unknown. A `root` that isn't UTF-8 has replacement characters.
 If brokkr can't inspect the lock or the queue, it prints no object and
 exits 1.
 
+### Live
+
+`brokkr lock --live` keeps running and prints one JSON object per line
+whenever a command enters the queue, takes the lock, releases it or leaves
+without it. It takes no lock and is in no queue, so it can run beside a
+measurement, and `brokkr kill` doesn't stop it. It ends when you stop it, or
+with exit 0 when whoever reads its output goes away. A stream looks like
+this, with the IDs shortened here:
+
+```text
+{"event":"version","version":1}
+{"event":"acquired","at_unix_ms":1798480000120,"id":"5f0c...","project":"elivagar","command":"bench","args":"bench tilegen","root":"/work/elivagar"}
+{"event":"ready"}
+{"event":"queued","at_unix_ms":1798480031007,"id":"a91e...","project":"nidhogg","command":"check","args":"check","root":"/work/nidhogg"}
+{"event":"released","at_unix_ms":1798480044310,"id":"5f0c..."}
+{"event":"acquired","at_unix_ms":1798480044395,"id":"a91e...","project":"nidhogg","command":"check","args":"check","root":"/work/nidhogg"}
+```
+
+The first line is the version of this format. The lines up to `ready` are the
+starting state: `acquired` for the holder, then `queued` for each waiting
+command in queue order, with the times those things happened. Every later
+line is a change:
+
+- **`queued`**: a command began to wait. Each command that takes the lock
+  queues first, also when the lock is free.
+- **`acquired`**: a command took the lock. It replaces whatever holder the
+  stream showed before.
+- **`released`**: the holder is done with the lock.
+- **`left`**: a waiting command gave up or was cancelled, and never had the
+  lock.
+- **`gap`**: the stream fell too far behind and can have missed commands that
+  came and went. The holder and the queue are right again within about a
+  second. It has a time and no ID.
+- **`binary_replaced`**: a new brokkr was installed over the one that prints
+  the stream, which goes on as it was. Start it again to run the new one. It
+  has a time and no ID.
+
+`at_unix_ms` is in milliseconds since the Unix epoch. `id` is the same from a
+command's first line to its last, and a command that takes the lock several
+times has a new one each time. `project`, `command`, `args` and `root` are as
+in `--json`. Ignore events and fields you don't know, since a later brokkr can
+add some without a new version.
+
+These cases need care when you read the stream:
+
+- A command that is killed can't report it. brokkr notices within about a
+  second and prints `released` or `left` with the time it noticed.
+- A command cancelled just as it takes the lock has `acquired` and
+  `released`, though it did no work.
+- The order of the `queued` lines isn't a promise of who goes next.
+- When the lock is held but its holder's record can't be read, the starting
+  state has an `acquired` whose fields are all null. The next `acquired` can
+  be the same hold under its ID, and the next `released` ends it whatever ID
+  it has. Take that ID out of the queue too.
+- A waiter whose record can't be read has an `id` and null for the rest.
+
+If brokkr can't inspect the lock or the queue when it starts, it exits 1
+without a `ready` line.
+
 ## kill
 
 `brokkr kill` stops your own project's brokkr commands, never another

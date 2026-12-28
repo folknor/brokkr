@@ -361,7 +361,8 @@ In depth: `brokkr man measure`.",
     /// Show lock status, or run any command under the lock (`lock run -- COMMAND`)
     ///
     /// Bare lists the holder, its processes, the queue and the live serves.
-    /// `--json` prints the holder and the queue as one JSON object.
+    /// `--json` prints the holder and the queue as one JSON object. `--live`
+    /// keeps running and prints a JSON line for each change.
     ///
     /// In depth: `brokkr man lock-run`, and `brokkr man hygiene lock`.
     #[command(display_order = 6)]
@@ -1638,6 +1639,10 @@ pub(crate) struct LockCmd {
     /// Print the holder and the queue as one JSON object on stdout.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Print a JSON line whenever a command enters the queue, takes the lock,
+    /// releases it or leaves without it, until stopped.
+    #[arg(long, conflicts_with = "json")]
+    pub(crate) live: bool,
     #[command(subcommand)]
     pub(crate) action: Option<LockAction>,
 }

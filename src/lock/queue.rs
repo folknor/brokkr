@@ -4,6 +4,8 @@
 //!
 //! A waiter prepares a flocked record before publishing its token and
 //! sequence together in the order file. That atomic replacement is arrival.
+//! The token is the ID of the acquisition it waits for, so a command has one
+//! ID from its arrival to its release.
 //! The record's flock proves liveness across PID namespaces. Its name stays
 //! stable through forfeiture and rejoin, so cancellation can always rename
 //! it to `TOKEN.cancel`. Claim unlinks the same name once the holder can
@@ -43,7 +45,7 @@ use crate::pending_lock::{
 };
 
 use super::schema::{Fields, Identity, write_version};
-use brokkr_lock::RunToken;
+use brokkr_lock::{AcqId, RunToken};
 
 /// A published waiter.
 const QUEUED_EXT: &str = "queued";
@@ -80,13 +82,14 @@ brokkr_policy::declare! {
     }
 }
 
-const JOINED: &str = "joined";
+const JOINED_MS: &str = "joined_ms";
 
-/// The common invocation identity with its queue join time.
+/// The common invocation identity, and when it began to wait in Unix
+/// milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaiterRecord {
     pub identity: Identity,
-    pub joined: u64,
+    pub joined_ms: i64,
 }
 
 impl WaiterRecord {
@@ -94,7 +97,7 @@ impl WaiterRecord {
         let mut bytes = Vec::new();
         write_version(&mut bytes)?;
         self.identity.write_process(&mut bytes)?;
-        writeln!(bytes, "{JOINED}={}", self.joined)?;
+        writeln!(bytes, "{JOINED_MS}={}", self.joined_ms)?;
         self.identity.write_invocation(&mut bytes)?;
         Ok(bytes)
     }
@@ -105,7 +108,7 @@ impl WaiterRecord {
         identity.process?;
         Some(Self {
             identity,
-            joined: fields.raw(JOINED)?.parse().ok()?,
+            joined_ms: fields.raw(JOINED_MS)?.parse().ok()?,
         })
     }
 }
@@ -131,9 +134,11 @@ impl Ticket {
     pub(super) fn join(
         console: &ConsoleSession,
         dir: &Path,
+        id: &AcqId,
         record: &WaiterRecord,
         first: bool,
     ) -> io::Result<Self> {
+        let token = RunToken::from(id);
         let directory = PrivateDir::create(dir)?;
         let dir = directory.fd_path();
         if let Err(error) = sweep(&dir) {
@@ -141,8 +146,8 @@ impl Ticket {
         }
         let bytes = record.encode()?;
         for _ in 0..JOIN_ATTEMPTS {
-            match Self::prepare(&dir, &bytes) {
-                Ok((token, file)) => {
+            match Self::prepare(&dir, &token, &bytes) {
+                Ok(file) => {
                     let ticket = Self {
                         dir,
                         directory,
@@ -180,18 +185,18 @@ impl Ticket {
         )))
     }
 
-    fn prepare(dir: &Path, bytes: &[u8]) -> Result<(RunToken, File), PublishError> {
-        let token = mint_token().map_err(PublishError::Failed)?;
-        let file = pending_lock::publish_with(
-            &entry_path(dir, &token, PENDING_EXT),
-            &entry_path(dir, &token, QUEUED_EXT),
+    fn prepare(dir: &Path, token: &RunToken, bytes: &[u8]) -> Result<File, PublishError> {
+        // A fresh stage each time: a sweep may still own the last one's name.
+        let stage = mint_token().map_err(PublishError::Failed)?;
+        pending_lock::publish_with(
+            &entry_path(dir, &stage, PENDING_EXT),
+            &entry_path(dir, token, QUEUED_EXT),
             |file| {
                 file.write_all(&0u64.to_le_bytes())?;
                 file.write_all(bytes)
             },
             |from, to| fs::rename(from, to),
-        )?;
-        Ok((token, file))
+        )
     }
 
     fn open_mutex(&self) -> io::Result<File> {
@@ -404,6 +409,14 @@ impl Order {
             ticket.seq = self.last;
         }
         Ok(())
+    }
+
+    /// Every place in admission order, the retired ones last: a record there
+    /// is live until its waiter claims it.
+    fn listed(&self) -> impl Iterator<Item = &Place> {
+        let waiting = |ticket: &&Place| ticket.seq > self.retired;
+        let retired = |ticket: &&Place| ticket.seq <= self.retired;
+        (self.tickets.iter().filter(waiting)).chain(self.tickets.iter().filter(retired))
     }
 
     fn prune(&mut self, dir: &Path) {
@@ -636,22 +649,24 @@ pub(super) fn would_follow(dir: &Path, first: bool) -> io::Result<bool> {
     order.has_predecessor(dir, order.entry_index(first), &mut Observations::default())
 }
 
+/// The live entries in [`list`]'s order, without reading their records. One
+/// that cannot be inspected counts as live.
+pub(super) fn live(dir: &Path) -> io::Result<Vec<RunToken>> {
+    let order = Order::load(dir)?;
+    let live = |ticket: &&Place| !matches!(live_record(dir, &ticket.token), Ok(None));
+    let tokens = order
+        .listed()
+        .filter(live)
+        .map(|ticket| ticket.token.clone());
+    Ok(tokens.collect())
+}
+
 /// Read the committed order, then the live records it references.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let order = Order::load(dir)?;
     let mut out = Vec::new();
     let mut bytes_left = MAX_RECORD_BYTES * 2;
-    for ticket in order
-        .tickets
-        .iter()
-        .filter(|ticket| ticket.seq > order.retired)
-        .chain(
-            order
-                .tickets
-                .iter()
-                .filter(|ticket| ticket.seq <= order.retired),
-        )
-    {
+    for ticket in order.listed() {
         let (standing, record) = match live_record(dir, &ticket.token) {
             Ok(Some((file, standing))) => (
                 standing,
@@ -786,8 +801,12 @@ mod tests {
                 "check".into(),
                 "check % \n".into(),
             ),
-            joined: 100,
+            joined_ms: 100,
         }
+    }
+
+    fn id() -> AcqId {
+        AcqId::mint().unwrap()
     }
 
     #[test]
@@ -873,11 +892,11 @@ mod tests {
     }
 
     fn join(dir: &Path, scope: &str) -> Ticket {
-        Ticket::join(&ConsoleSession::new(), dir, &record(scope), false).unwrap()
+        Ticket::join(&ConsoleSession::new(), dir, &id(), &record(scope), false).unwrap()
     }
 
     fn join_first(dir: &Path, scope: &str) -> Ticket {
-        Ticket::join(&ConsoleSession::new(), dir, &record(scope), true).unwrap()
+        Ticket::join(&ConsoleSession::new(), dir, &id(), &record(scope), true).unwrap()
     }
 
     fn listed(dir: &Path) -> Vec<RunToken> {
@@ -1028,7 +1047,7 @@ mod tests {
     fn an_exhausted_sequence_refuses_a_new_ticket() {
         let dir = scratch("sequence_exhausted");
         fs::write(dir.join(ORDER), format!("{} 0\n", u64::MAX)).unwrap();
-        let error = Ticket::join(&ConsoleSession::new(), &dir, &record("p"), false)
+        let error = Ticket::join(&ConsoleSession::new(), &dir, &id(), &record("p"), false)
             .err()
             .expect("sequence is exhausted");
         assert!(error.to_string().contains("sequence is exhausted"));
@@ -1038,7 +1057,8 @@ mod tests {
     #[test]
     fn a_prepared_waiter_becomes_visible_with_its_place() {
         let dir = scratch("join_visibility");
-        let (staged, _file) = Ticket::prepare(&dir, &record("staged").encode().unwrap())
+        let staged = mint_token().unwrap();
+        let _file = Ticket::prepare(&dir, &staged, &record("staged").encode().unwrap())
             .unwrap_or_else(|_| panic!("prepare failed"));
         let later = join(&dir, "later");
         let seen = list(&dir).unwrap();

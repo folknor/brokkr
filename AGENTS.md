@@ -69,7 +69,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `env` - host facts, tool versions, datasets, and brokkr's own store sizes.
 - `wc [threshold]` - tracked `.rs` files over `threshold` lines (default 800).
 - `history` - global command history.
-- `lock [--json]`, `lock run -- COMMAND`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).
+- `lock [--json | --live]`, `lock run -- COMMAND`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).
 - `fstrim [PATH...]` - sync and trim filesystems under the lock, through the installed helper.
 - `sidecar <uuid>` - sidecar profiler data.
 - `fmt` - `cargo fmt` wrapper, locked only when the tree has a policy or interrupted edit to apply or recover.

@@ -8,7 +8,7 @@
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use crate::error::{DevError, LockError};
 use crate::lock_service::termination::Permit;
@@ -80,7 +80,7 @@ fn lock_json(
         .map(|entry| {
             let waiter = entry.record.as_ref().ok().map(|record| {
                 let mut value = identity(&record.identity);
-                value["waiting_s"] = wait_duration(record.joined, now)
+                value["waiting_s"] = wait_duration(record.joined_ms, now)
                     .map(|waited| waited.as_secs())
                     .into();
                 value
@@ -135,7 +135,7 @@ fn waiter_pid(identity: &Identity) -> Option<u32> {
 fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
     let identity = &record.identity;
     let mut label = invocation_label(identity);
-    let waited = wait_duration(record.joined, SystemTime::now())
+    let waited = wait_duration(record.joined_ms, SystemTime::now())
         .map_or_else(|| "n/a".into(), output::format_duration);
     let pid = waiter_pid(identity)
         .map(|pid| format!("PID {pid}, "))
@@ -147,13 +147,10 @@ fn waiter_label(record: &lockfile::queue::WaiterRecord) -> String {
     label
 }
 
-fn wait_duration(joined: u64, now: SystemTime) -> Option<Duration> {
-    // Zero is used by the queue publisher when its wall clock is unavailable.
-    if joined == 0 {
-        return None;
-    }
-    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
-    now.checked_sub(joined).map(Duration::from_secs)
+/// `None` when the clock was set back past the start of the wait.
+fn wait_duration(joined_ms: i64, now: SystemTime) -> Option<Duration> {
+    let waited = crate::wall_clock::unix_millis(now) - i128::from(joined_ms);
+    u64::try_from(waited).ok().map(Duration::from_millis)
 }
 
 fn unreadable_waiter(token: &brokkr_lock::RunToken, why: &str) -> String {
@@ -209,7 +206,7 @@ fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<
             Ok(record) => {
                 let identity = &record.identity;
                 rows.push(vec![
-                    wait_duration(record.joined, now)
+                    wait_duration(record.joined_ms, now)
                         .map_or_else(|| "n/a".into(), output::format_duration),
                     if cancelled { "cancelled" } else { "" }.to_owned(),
                     waiter_pid(identity)
@@ -1680,17 +1677,19 @@ fn report_kill_delivery(
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, KillScope, Scope, UNIX_EPOCH, wait_duration};
+    use super::{Duration, KillScope, Scope, wait_duration};
     use std::path::Path;
+    use std::time::UNIX_EPOCH;
 
     #[test]
-    fn wait_duration_distinguishes_zero_from_an_unusable_clock() {
+    fn wait_duration_distinguishes_zero_from_a_clock_set_back() {
         let now = UNIX_EPOCH + Duration::from_secs(10);
-        assert_eq!(wait_duration(9, now), Some(Duration::from_secs(1)));
-        assert_eq!(wait_duration(10, now), Some(Duration::ZERO));
-        assert_eq!(wait_duration(11, now), None);
-        assert_eq!(wait_duration(0, now), None);
-        assert_eq!(wait_duration(1, UNIX_EPOCH - Duration::from_secs(1)), None);
+        assert_eq!(wait_duration(9_000, now), Some(Duration::from_secs(1)));
+        assert_eq!(wait_duration(10_000, now), Some(Duration::ZERO));
+        assert_eq!(wait_duration(10_001, now), None);
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(wait_duration(1, before), None);
+        assert_eq!(wait_duration(-2_000, before), Some(Duration::from_secs(1)));
     }
 
     /// A lock whose holder cannot be read must not read as free, and an

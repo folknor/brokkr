@@ -117,8 +117,10 @@ strings for padded tags.
 (text and JSON), the `wc` table and `lock --json` fail if a data write or
 flush fails, including on a broken pipe. The `wc` table prints a file name as
 it is, or quoted when it holds a control character or invalid UTF-8, so each
-file takes one row. `man` treats a broken pipe as successful completion for readers such as pagers that may
-close early. The guard's handshake and decision fixtures use stdout and
+file takes one row. `man` treats a broken pipe as successful completion for
+readers such as pagers that may close early. `lock --live` does too, since
+its reader decides when it ends. It polls stdout for a hangup while it waits,
+so it doesn't outlive a reader on a quiet host. The guard's handshake and decision fixtures use stdout and
 exit 2 on a failed write or flush. Guard diagnostics use one best-effort
 stderr writer.
 

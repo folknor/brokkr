@@ -57,6 +57,8 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::target_platform::TARGET_PLATFORM_POLICIES,
     crate::lockfile::HOLD_PROTOCOL_POLICIES,
     crate::lockfile::queue::QUEUE_POLICIES,
+    crate::lockfile::EVENT_JOURNAL_POLICIES,
+    crate::lockfile::live::LIVE_POLICIES,
     crate::pending_lock::PENDING_LOCK_POLICIES,
     crate::lock_cmd::LOCK_CMD_POLICIES,
     crate::lockfile::collector::COLLECTOR_POLICIES,

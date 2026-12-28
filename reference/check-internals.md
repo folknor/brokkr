@@ -1922,8 +1922,10 @@ record holds:
 - its command line
 
 The queue uses `src/pending_lock.rs` to flock and fill `TOKEN.pending`,
-then rename it to `TOKEN.queued`. A sweep that wins the pending file race
-makes the join retry with a fresh token, up to three attempts. The record
+then rename it to `TOKEN.queued`. The queued name's token is the ID of the
+acquisition the command waits for, and the pending name has one of its own.
+A sweep that wins the pending file race makes the join retry with a fresh
+pending name, up to three attempts. The record
 becomes visible to queue readers when its token and numeric sequence
 appear together in the atomically replaced order file.
 
@@ -2021,6 +2023,36 @@ concurrent with the kill and may survive it. The holder policy stops the
 holder whatever it is, including an acquisition whose cancel just committed:
 a cancel guarantees the waiter does no work, not that it has released the
 lock.
+
+### Event journal
+
+`brokkr lock --live` prints what the commands write to
+`$HOME/.brokkr/brokkr.lock.events`, one line per transition. A hold can be
+shorter than any useful poll and a release changes no file, so no observer
+could see them all by looking.
+
+`src/lock/flock.rs` owns the lock descriptor from before the queue wait until
+it closes, and is the only writer of an acquisition's lines. It notes a win
+inside the admission mutex and writes the line after leaving it, also when
+the admission then fails. The acquired and released lines are both written
+under the global flock, so the journal has the holders in order. A failed
+write is reported after the descriptor closes, since a console can block.
+
+`src/lock/journal.rs` coordinates writers with flocks on the journal's inode,
+shared for an append and exclusive for a rotation. A writer never waits for
+one: after a few tries the line is lost and the command warns. Rotation keeps
+one predecessor. It is due at the first append past the size threshold that
+finds no other append in progress, so the threshold isn't a hard cap. Readers
+take no flock, because a slow reader must not decide how much the commands
+keep.
+
+`src/lock/live.rs` keeps a model of the holder and the waiters by ID. It
+drains the journal every poll, and once a second also looks at the owner
+record and the queue records, which prove who is alive by their flocks. It
+drains the journal again after the look and doesn't let the look judge an ID
+or a holder those lines touched. It probes the global lock only at startup
+and when the holder's record has died, since a shared probe of a free lock
+can make an acquirer miss a try.
 
 ### Recorded scope
 
@@ -2146,6 +2178,13 @@ caps, and script budgets at call sites covered by the index.
 | Lock queue join attempts | 3 | Fixed | `src/lock/queue.rs` |
 | Lock waiter record byte cap | 33554432 bytes | Fixed | `src/lock/queue.rs` |
 | Waiter cancellation confirmation poll | 50 ms | Fixed | `src/lock/queue.rs` |
+| Lock event journal rotation threshold | 1048576 bytes | Fixed | `src/lock/journal.rs` |
+| Lock event journal append attempts | 5 | Fixed | `src/lock/journal.rs` |
+| Lock event journal append retry interval | 1 ms | Fixed | `src/lock/journal.rs` |
+| Lock event stream journal poll | 250 ms | Fixed | `src/lock/live.rs` |
+| Lock event stream liveness check interval | 1s | Fixed | `src/lock/live.rs` |
+| Lock event stream unreadable holder retries | 3 | Fixed | `src/lock/live.rs` |
+| Lock event stream unreadable holder retry interval | 100 ms | Fixed | `src/lock/live.rs` |
 | Pending lock artifact grace | 60s | Fixed | `src/pending_lock.rs` |
 | Waiter cancellation confirmation budget | 2s | Fixed | `src/lock_cmd.rs` |
 | Unreadable lock record retries | 3 | Fixed | `src/lock_cmd.rs` |

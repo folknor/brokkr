@@ -35,6 +35,7 @@ const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
 const BOOT_ID: &str = "boot_id";
 const ACQ: &str = "acq";
+const ACQUIRED_MS: &str = "acquired_ms";
 const PID_NS: &str = "pid_ns";
 const TIME_NS: &str = "time_ns";
 const CODEX_THREAD: &str = "codex_thread";
@@ -447,6 +448,8 @@ pub(crate) fn decode_path(hex: &str) -> Option<PathBuf> {
 pub struct Record {
     pub identity: Identity,
     pub acq_id: Option<AcqId>,
+    /// When the flock was won, in Unix milliseconds.
+    pub acquired_ms: Option<i64>,
     pub auth: Option<AuthHash>,
     pub draining: bool,
     pub(crate) children: Vec<RecordedProcess>,
@@ -459,6 +462,9 @@ impl Record {
         write_version(out)?;
         self.identity.write_process(out)?;
         write_acq(out, self.acq_id.as_ref())?;
+        if let Some(at) = self.acquired_ms {
+            writeln!(out, "{ACQUIRED_MS}={at}")?;
+        }
         text(out, AUTH, self.auth.as_ref().map_or("", AuthHash::as_str))?;
         writeln!(out, "{DRAINING}={}", u8::from(self.draining))?;
         number(
@@ -500,6 +506,9 @@ impl Record {
         Some(Self {
             identity,
             acq_id: fields.acquisition()?,
+            acquired_ms: optional(fields.raw(ACQUIRED_MS).unwrap_or_default(), |at| {
+                at.parse().ok()
+            })?,
             auth: optional(&fields.required_text(AUTH)?, AuthHash::parse)?,
             draining: parse_bool(
                 fields
@@ -622,6 +631,7 @@ mod tests {
                 ..Identity::default()
             },
             acq_id: Some(id),
+            acquired_ms: Some(-7),
             children: vec![RecordedProcess::parse("2", "").unwrap()],
             progress: Some((1, 2)),
             ..Record::default()
@@ -631,6 +641,7 @@ mod tests {
         let decoded = Record::decode(std::str::from_utf8(&bytes).unwrap()).unwrap();
         assert_eq!(decoded.identity, record.identity);
         assert_eq!(decoded.acq_id, record.acq_id);
+        assert_eq!(decoded.acquired_ms, record.acquired_ms);
         assert_eq!(decoded.children, record.children);
         assert_eq!(decoded.progress, record.progress);
     }

@@ -2,7 +2,8 @@
 //! re-entry and release.
 //!
 //! The fresh-hold order is in `hold_protocol`, the waiter queue in `queue`,
-//! lock-file I/O in `record`, and holder uptime and hints in `presentation`.
+//! lock-file I/O in `record`, the lock descriptor in `flock`, the event
+//! journal in `journal` and its follower in `live`, and holder uptime and hints in `presentation`.
 //! The control socket, `service.rs` here, is mounted as `crate::lock_service`.
 //! The holder report is built from
 //! `observe`, `activity`, `collector`, `cgroup` and `report`. The record
@@ -14,7 +15,6 @@
 //! the real ones.
 
 use crate::output::ConsoleSession;
-use std::fs::File;
 use std::os::unix::io::{FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -26,8 +26,12 @@ use brokkr_lock::{AcqId, AuthHash, LockLayout, PrivateDir};
 pub(crate) mod activity;
 pub(crate) mod cgroup;
 pub(crate) mod collector;
+mod flock;
 mod hold_protocol;
 pub(crate) use hold_protocol::HOLD_PROTOCOL_POLICIES;
+mod journal;
+pub(crate) use journal::EVENT_JOURNAL_POLICIES;
+pub(crate) mod live;
 pub(crate) mod observe;
 pub(super) mod presentation;
 pub(crate) mod queue;
@@ -52,6 +56,8 @@ struct LockState {
     identity: Arc<Identity>,
     /// This acquisition's public ID, naming its control socket.
     acq_id: AcqId,
+    /// When the flock was won, in Unix milliseconds.
+    acquired_ms: Option<i64>,
     /// Hash of this acquisition's capability nonce (`crate::hold`). `None`
     /// during the drain and throughout an inert test hold. Empty `auth` makes
     /// the drain safe: a guard that reads it refuses, so no
@@ -77,6 +83,7 @@ impl LockState {
         LockInfo {
             identity: self.identity.as_ref().clone(),
             acq_id: Some(self.acq_id.clone()),
+            acquired_ms: self.acquired_ms,
             auth: self.auth.clone(),
             draining: self.draining,
             children: self.children.iter().map(|child| **child).collect(),
@@ -121,7 +128,7 @@ struct LockInner {
     console: ConsoleSession,
     // Make the records inactive before closing the global flock.
     records: Mutex<RecordWriter>,
-    fd: File,
+    flock: flock::GlobalFlock,
     service: Option<crate::lock_service::Service>,
     /// The lock file this flock is on. Re-entry matches on it, so a test
     /// lock on a scratch path can never alias the real global lock.
@@ -183,7 +190,7 @@ impl LockInner {
 
 impl Drop for LockInner {
     fn drop(&mut self) {
-        if let Err(error) = brokkr_lock::auth::write(&self.fd, None) {
+        if let Err(error) = brokkr_lock::auth::write(self.flock.file(), None) {
             self.console.warn_forced(&format!(
                 "lock: failed to withdraw compile authorization: {error}"
             ));
@@ -266,7 +273,7 @@ impl LockGuard {
     /// lock held: only `crate::fstrim` hands one to a child, which it reaps
     /// before the hold can drop.
     pub(crate) fn duplicate_flock(&self) -> std::io::Result<OwnedFd> {
-        brokkr_exec_fd::duplicate_for_child(std::os::fd::AsFd::as_fd(&self.inner.fd))
+        brokkr_exec_fd::duplicate_for_child(std::os::fd::AsFd::as_fd(self.inner.flock.file()))
     }
 
     /// Take the phase from the fresh [`acquire_for_command`] guard once.
@@ -870,6 +877,7 @@ mod tests {
                     String::new(),
                 )),
                 acq_id: AcqId::mint().unwrap(),
+                acquired_ms: None,
                 auth: auth.cloned(),
                 draining: false,
                 children: Vec::new(),
@@ -910,7 +918,7 @@ mod tests {
                 "check".into(),
                 "check".into(),
             ),
-            joined: 0,
+            joined_ms: 0,
         }
     }
 
@@ -924,13 +932,21 @@ mod tests {
         // Only the descendant check reads the lock path, through a probe of
         // its own; the fd names the same file in every caller here.
         let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        let layout = LockLayout::at(&path);
+        let directory = Arc::new(layout.directory(true)?);
+        let mut flock = flock::GlobalFlock::new(
+            console,
+            fd.try_clone()?.into(),
+            AcqId::mint().unwrap(),
+            journal::Journal::new(&layout, directory),
+        );
         wait_for_flock(
             console,
-            fd.as_raw_fd(),
+            &mut flock,
             inherited,
             queue,
             &record_paths(&path),
-            &waiter_record,
+            &waiter_record(),
             false,
         )
     }

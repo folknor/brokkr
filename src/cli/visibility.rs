@@ -164,10 +164,11 @@ impl CommandSpec {
                 command,
                 Command::Deps(deps) if deps.json || deps.metadata
             ),
-            // The JSON object, or the output of the command `lock run` runs.
+            // The JSON object, the event lines, or the output of the command
+            // `lock run` runs.
             StdoutPolicy::LockData => matches!(
                 command,
-                Command::Lock(lock) if lock.json || lock.action.is_some()
+                Command::Lock(lock) if lock.json || lock.live || lock.action.is_some()
             ),
         }
     }

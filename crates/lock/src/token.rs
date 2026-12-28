@@ -151,6 +151,13 @@ impl RunToken {
     }
 }
 
+/// A waiter's queue record is named by the acquisition it waits for.
+impl From<&AcqId> for RunToken {
+    fn from(id: &AcqId) -> Self {
+        Self(id.0.clone())
+    }
+}
+
 impl std::fmt::Debug for RunToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("RunToken").field(&self.as_str()).finish()
