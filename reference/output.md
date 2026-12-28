@@ -3,7 +3,7 @@
 This page is the contract for operator output: the lines brokkr prints about
 what it is doing, as opposed to the data a command produces. The console
 channel and its streams come first, then shutdown warnings, data output,
-durations, paths and cargo diagnostic levels.
+durations, byte counts, paths and cargo diagnostic levels.
 
 ## Console channel
 
@@ -143,6 +143,26 @@ listing, its lock-wait annotation and the invalidation preview. History
 detail keeps its integer millisecond fields. Numeric measurement fields and
 the positive-integer frontmatter duration grammar keep their own formats.
 `measure::ProfiledMode::print_note` emits the allocation-profile caveats.
+
+## Byte counts
+
+Compact byte counts use binary units with a one-letter suffix, and the
+renderer follows from what the figure claims:
+
+- **Measured size**: `output::format_bytes` rounds to the nearest figure. It
+  prints one decimal below 100 units and whole units above, so 1.9 GiB is
+  `1.9G` and 146 GiB is `146G`. A count that rounds to 1024 units moves to the
+  next unit.
+- **Lower bound**: `output::format_at_least_bytes` prints the whole phrase,
+  `at least 1.9G`, and rounds down. Use it when part of a tree could not be
+  read.
+- **Free share**: `disk_gate::percent` cuts the percentage to a tenth. The
+  floors are whole percentages, so the printed share is below a floor exactly
+  when the decision says it is.
+
+Decisions compare exact bytes, never a printed figure. Byte figures beside a
+free share round to the nearest, because no floor is stated in bytes. The
+lock report, memory figures and sidecar columns keep their own units.
 
 ## Paths
 

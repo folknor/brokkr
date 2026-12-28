@@ -354,13 +354,16 @@ fn validate_fixture(
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
     let (bytes, complete) = dir_size(target_dir);
     Ok(Some(format!(
-        "{}: {}, {}, {}, target {}{}",
+        "{}: {}, {}, {}, target {}",
         f.name,
         output::count(f.variants.len(), "variant"),
         output::count(manifest.files.len(), "file"),
         output::count(expectations, "expectation"),
-        if complete { "" } else { "at least " },
-        output::format_bytes(bytes)
+        if complete {
+            output::format_bytes(bytes)
+        } else {
+            output::format_at_least_bytes(bytes)
+        }
     )))
 }
 

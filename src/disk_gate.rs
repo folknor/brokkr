@@ -41,9 +41,12 @@ pub(crate) fn below(space: Space, floor: u64) -> bool {
     u128::from(space.available) * 100 < u128::from(space.total.get()) * u128::from(floor)
 }
 
-#[allow(clippy::cast_precision_loss)] // a display percentage
-pub(crate) fn percent(space: Space) -> f64 {
-    space.available as f64 * 100.0 / space.total.get() as f64
+/// The free share as shown beside a floor: `4.9%`. Cut to a tenth, never
+/// rounded, so for a floor in whole percent the figure is under it exactly
+/// when [`below`] says so. Rounded, 4.96% would read `5.0%, below 5%`.
+pub(crate) fn percent(space: Space) -> String {
+    let tenths = u128::from(space.available) * 1000 / u128::from(space.total.get());
+    format!("{}.{}%", tenths / 10, tenths % 10)
 }
 
 /// Inspect the final environment after Cargo setup has evaluated
@@ -288,7 +291,7 @@ fn check_with_probe(
         match fs.space {
             Ok(space) if below(space, MIN_FREE_PERCENT) && low_bytes.insert(fs.mount_id) => {
                 failures.push(format!(
-                    "{label} ({}) is on {}, which has {} available of {} ({:.1}%, below {MIN_FREE_PERCENT}%)",
+                    "{label} ({}) is on {}, which has {} available of {} ({}, below {MIN_FREE_PERCENT}%)",
                     output::path(path),
                     output::path(&fs.mount_point),
                     output::format_bytes(space.available),
@@ -413,6 +416,28 @@ mod tests {
         assert!(!low(5, 100));
         assert!(!low(50, 100));
         assert!(low(0, u64::MAX));
+    }
+
+    #[test]
+    fn a_shown_share_falls_on_the_same_side_of_a_floor_as_the_decision() {
+        let space = |available, total| Space {
+            available,
+            total: std::num::NonZeroU64::new(total).unwrap(),
+        };
+        for (available, total, shown, low) in [
+            (496, 10_000, "4.9%", true),
+            (500, 10_000, "5.0%", false),
+            (504, 10_000, "5.0%", false),
+            (0, 10_000, "0.0%", true),
+            (u64::MAX, u64::MAX, "100.0%", false),
+        ] {
+            let space = space(available, total);
+            assert_eq!(percent(space), shown);
+            assert_eq!(below(space, MIN_FREE_PERCENT), low);
+        }
+        let under_pressure = space(996, 10_000);
+        assert_eq!(percent(under_pressure), "9.9%");
+        assert!(below(under_pressure, PRESSURE_FREE_PERCENT));
     }
 
     #[test]

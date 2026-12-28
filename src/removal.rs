@@ -132,10 +132,7 @@ impl Tally {
         if !counts.removed && !counts.unmeasured && counts.cargo.is_none() {
             return None;
         }
-        let mut line = format!(
-            "freed about {}",
-            crate::output::format_bytes_rounded(counts.bytes)
-        );
+        let mut line = format!("freed about {}", crate::output::format_bytes(counts.bytes));
         if counts.unmeasured {
             line.push_str(" (some worktree removals could not be measured)");
         }
@@ -150,7 +147,7 @@ impl Tally {
             }) => {
                 line.push_str(&format!(
                     ", plus {} by Cargo's count",
-                    crate::output::format_bytes_rounded(*bytes)
+                    crate::output::format_bytes(*bytes)
                 ));
                 if *incomplete {
                     line.push_str(" (incomplete)");

@@ -340,7 +340,7 @@ fn pressure<'a, 's>(probe: &'a Probe<'s>) -> impl Iterator<Item = &'a Filesystem
 fn describe(pressure: &Filesystem<'_>) -> Vec<String> {
     let space = pressure.space;
     let mut lines = vec![format!(
-        "{} has {:.1}% free ({} of {}), under {PRESSURE_FREE_PERCENT}%; brokkr state there:",
+        "{} has {} free ({} of {}), under {PRESSURE_FREE_PERCENT}%; brokkr state there:",
         output::path(&pressure.mount_point),
         percent(space),
         output::format_bytes(space.available),
@@ -379,8 +379,8 @@ pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<V
             Measured::Unreadable(e) => format!("unreadable: {e}"),
             Measured::Found(u) => match u.first_unreadable {
                 Some(path) => format!(
-                    "at least {} (could not read {})",
-                    output::format_bytes(u.bytes),
+                    "{} (could not read {})",
+                    output::format_at_least_bytes(u.bytes),
                     output::path(&path)
                 ),
                 None => output::format_bytes(u.bytes),
@@ -402,7 +402,7 @@ pub(crate) fn write_env(out: &mut impl Write, state_root: &Path) -> io::Result<V
         let names: Vec<&str> = fs.stores.iter().map(|s| s.name).collect();
         writeln!(
             out,
-            "{:<12} {}  {} free / {} ({:.1}%)  {}",
+            "{:<12} {}  {} free / {} ({})  {}",
             "",
             output::path(&fs.mount_point),
             output::format_bytes(fs.space.available),

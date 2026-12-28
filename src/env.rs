@@ -543,9 +543,9 @@ fn free_share(space: Space) -> String {
 
     let pct = percent(space);
     if below(space, MIN_FREE_PERCENT) {
-        format!(" ({pct:.1}%, below the {MIN_FREE_PERCENT}% build admission floor)")
+        format!(" ({pct}, below the {MIN_FREE_PERCENT}% build admission floor)")
     } else {
-        format!(" ({pct:.0}%)")
+        format!(" ({pct})")
     }
 }
 
@@ -856,7 +856,7 @@ expected = "pass"
 
     #[test]
     fn free_share_shows_percent_and_flags_the_gate_floor() {
-        assert_eq!(free_share(space(43, 100)), " (43%)");
+        assert_eq!(free_share(space(43, 100)), " (43.0%)");
         assert_eq!(
             free_share(space(3, 100)),
             " (3.0%, below the 5% build admission floor)"

@@ -980,66 +980,77 @@ mod duration_tests {
     }
 }
 
-/// A byte count in binary units, `df`-style: `512B`, `3K`, `14G`, `1.8T`.
-/// Shared by `brokkr env`'s storage rows and the free-space gate.
-#[allow(clippy::cast_precision_loss)] // a display figure
+/// A measured byte count in binary units, rounded to the nearest figure shown:
+/// `512B`, `3.0K`, `14.6G`, `146G`. One decimal below 100 units.
 pub fn format_bytes(b: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    const TB: u64 = GB * 1024;
-    if b >= TB {
-        format!("{:.1}T", b as f64 / TB as f64)
-    } else if b >= GB {
-        format!("{}G", b / GB)
-    } else if b >= MB {
-        format!("{}M", b / MB)
-    } else if b >= KB {
-        format!("{}K", b / KB)
-    } else {
-        format!("{b}B")
-    }
+    bytes_in_units(b, Rounding::Nearest)
 }
 
-/// [`format_bytes`] rounded to the nearest figure, with one decimal below ten
-/// units, for a total where `1G` for 1.9 GiB would mislead.
-#[allow(clippy::cast_precision_loss)] // a display figure
-pub(crate) fn format_bytes_rounded(b: u64) -> String {
+/// `at least 1.9G`: a count known to be a lower bound. It rounds down, since
+/// rounding up could state more than was counted.
+pub(crate) fn format_at_least_bytes(b: u64) -> String {
+    format!("at least {}", bytes_in_units(b, Rounding::Down))
+}
+
+#[derive(Clone, Copy)]
+enum Rounding {
+    Nearest,
+    Down,
+}
+
+fn bytes_in_units(b: u64, rounding: Rounding) -> String {
+    // Each figure divides the original count, so none is rounded twice.
+    let divide = |n: u128, unit: u128| match rounding {
+        Rounding::Nearest => (n + unit / 2) / unit,
+        Rounding::Down => n / unit,
+    };
     if b < 1024 {
         return format!("{b}B");
     }
-    let mut value = b as f64 / 1024.0;
-    let mut units = ["K", "M", "G", "T"].into_iter();
-    let mut unit = units.next().unwrap_or_default();
-    while value.round() >= 1024.0
-        && let Some(next) = units.next()
-    {
-        value /= 1024.0;
-        unit = next;
+    let b = u128::from(b);
+    let (mut unit, mut suffix) = (1024, "K");
+    for larger in ["M", "G", "T"] {
+        if divide(b, unit) < 1024 {
+            break;
+        }
+        (unit, suffix) = (unit * 1024, larger);
     }
-    if value < 9.95 {
-        format!("{value:.1}{unit}")
+    let tenths = divide(b * 10, unit);
+    if tenths < 1000 {
+        format!("{}.{}{suffix}", tenths / 10, tenths % 10)
     } else {
-        format!("{value:.0}{unit}")
+        format!("{}{suffix}", divide(b, unit))
     }
 }
 
 #[cfg(test)]
 mod count_tests {
     #[test]
-    fn rounded_bytes_keep_a_decimal_below_ten_and_promote_at_a_boundary() {
+    fn byte_counts_round_to_nearest_and_lower_bounds_round_down() {
+        const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
-        for (bytes, shown) in [
-            (0, "0B"),
-            (1023, "1023B"),
-            (1024, "1.0K"),
-            (GIB * 19 / 10, "1.9G"),
-            (GIB * 10 - 1, "10G"),
-            (GIB * 146 / 10, "15G"),
-            (GIB - 1, "1.0G"),
-            (GIB * 2048 * 1024, "2048T"),
+        for (bytes, nearest, bound) in [
+            (0, "0B", "0B"),
+            (1023, "1023B", "1023B"),
+            (1024, "1.0K", "1.0K"),
+            (16 * MIB, "16.0M", "16.0M"),
+            (256 * MIB, "256M", "256M"),
+            (GIB * 199 / 100, "2.0G", "1.9G"),
+            (GIB * 146 / 10, "14.6G", "14.5G"),
+            // Just under 100 units, whole units take over from tenths.
+            (GIB * 100 - 1, "100G", "99.9G"),
+            // 1023.46 MiB: rounding its tenths again would reach 1024.
+            (MIB * 102_346 / 100, "1023M", "1023M"),
+            (MIB * 2047 / 2, "1.0G", "1023M"),
+            (GIB * 1024 * 146 / 10, "14.6T", "14.5T"),
+            (GIB * 2048 * 1024, "2048T", "2048T"),
+            (u64::MAX, "16777216T", "16777215T"),
         ] {
-            assert_eq!(super::format_bytes_rounded(bytes), shown);
+            assert_eq!(super::format_bytes(bytes), nearest);
+            assert_eq!(
+                super::format_at_least_bytes(bytes),
+                format!("at least {bound}")
+            );
         }
     }
 
