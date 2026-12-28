@@ -39,7 +39,7 @@ pub(crate) fn config(limits: Limits) -> Result<Config, String> {
         .map_err(|error| format!("invalid request head limit: {error}"))?;
     Ok(Config {
         transport: straumr_server::TransportConfig {
-            connection_timeout: Some(limits.connection),
+            connection_timeout: limits.connection,
             write_timeout: limits.connection,
             ..straumr_server::TransportConfig::default()
         },

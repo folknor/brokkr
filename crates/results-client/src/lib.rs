@@ -4,7 +4,7 @@
 //! [`agent`].
 
 use straumr_tls::TlsConnector;
-use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore};
+use straumr_tls::tls::{ClientConfig, ClientPolicy, RootCertStore, Trust};
 use ureq::http::Uri;
 use ureq::http::uri::{Authority, InvalidUri, PathAndQuery};
 use ureq::unversioned::resolver::DefaultResolver;
@@ -125,9 +125,8 @@ pub fn with_probe(uri: &Uri, probe: &str) -> Result<Uri, String> {
 /// A message naming why TLS cannot be set up. It fails for an `http` URL too:
 /// the agent is built before it sees one.
 pub fn agent(config: ureq::config::Config) -> Result<ureq::Agent, String> {
-    let tls = ClientConfig::builder(ClientPolicy::public())
-        .roots(RootCertStore::mozilla())
-        .build()
+    let tls = Trust::roots(RootCertStore::mozilla())
+        .and_then(|trust| ClientConfig::builder(ClientPolicy::public(), trust).build())
         .and_then(|tls| TlsConnector::new(&tls))
         .map_err(|e| format!("TLS cannot be set up: {e}"))?;
     let chain =
