@@ -17,9 +17,9 @@ use crate::test_runner;
 use super::display::{RepeatState, lone_test_tag, show_failed_invocation, show_reproduction};
 use super::plan::{
     BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepOutcome,
-    Unselected, direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags,
-    prebuild_targets, prepare_sweep, project_targets, resolve_eligible, resolve_package,
-    resolve_sweeps, run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
+    direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags, prebuild_targets,
+    prepare_sweep, project_targets, resolve_eligible, resolve_package, resolve_sweeps,
+    run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
 };
 use super::verdict::{
     OneRun, Outcome, RunReport, SweepReport, aggregate_exit, ceilings_for, format_repeat_summary,
@@ -124,11 +124,7 @@ pub(super) fn run_sweeps(
     )?;
 
     let (pkg, source) = resolve_package(package, dev_config, &project)?;
-    let PackageSweeps {
-        sweeps,
-        unselected,
-        selection,
-    } = select_for_package(
+    let PackageSweeps { sweeps, selection } = select_for_package(
         console,
         sweeps,
         &pkg,
@@ -177,7 +173,7 @@ pub(super) fn run_sweeps(
     let mut reports: Vec<SweepReport<'_>> = Vec::new();
 
     if multi {
-        console.test_msg(&sweep_plan_line(&sweeps, &selection, &unselected, &pkg));
+        console.test_msg(&sweep_plan_line(&sweeps, &selection, &pkg));
     }
     // No per-sweep header lines: every line that belongs to one sweep says
     // which (the build line, the PASS/FAIL tags), when several run.
@@ -216,7 +212,7 @@ pub(super) fn run_sweeps(
             // so it says so here.
             LaneEntry::Excluded(e) => {
                 if !multi {
-                    let why = exclusion_describe(e, unselected.get(ordinal).copied().flatten());
+                    let why = exclusion_describe(e);
                     console.test_msg(&format!("SKIP {pkg}::{name} - {why}"));
                 }
                 reports.push(sweep_report(
@@ -290,7 +286,6 @@ pub(super) fn run_sweeps(
 /// The run's sweeps as [`select_for_package`] leaves them, index for index.
 struct PackageSweeps {
     sweeps: Vec<PlannedSweep>,
-    unselected: Vec<Option<Unselected>>,
     selection: check_cmd::PhaseSelection,
 }
 
@@ -317,8 +312,7 @@ fn select_for_package(
     profile_override: Option<bool>,
     project_root: &Path,
 ) -> Result<PackageSweeps, DevError> {
-    let (sweeps, unselected) = project_targets(console, sweeps, pkg, project_root)?;
-    let untargeted: Vec<bool> = unselected.iter().map(Option::is_some).collect();
+    let (sweeps, untargeted) = project_targets(console, sweeps, pkg, project_root)?;
     let test_cfg = dev_config.test.as_ref();
     let profile_of = |s: &PlannedSweep| resolve_eligible(profile_override, test_cfg, s);
     let oracle = check_cmd::FeatureOracle::at(project_root);
@@ -338,11 +332,7 @@ fn select_for_package(
         selection.entries().iter(),
         |message| console.run_msg(message),
     );
-    Ok(PackageSweeps {
-        sweeps,
-        unselected,
-        selection,
-    })
+    Ok(PackageSweeps { sweeps, selection })
 }
 
 /// `report` tagged with its sweep: `ordinal` among the planned sweeps, and the

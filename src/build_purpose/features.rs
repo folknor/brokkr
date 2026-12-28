@@ -49,6 +49,7 @@ struct DeclaredDep {
 /// One workspace member's routing surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MemberFeatures {
+    doctestable_library: bool,
     name: String,
     features: BTreeSet<String>,
     deps: Vec<DeclaredDep>,
@@ -69,6 +70,7 @@ impl WorkspaceFeatures {
             .iter()
             .filter_map(|id| meta.package(id))
             .map(|pkg| MemberFeatures {
+                doctestable_library: pkg.doctestable_library().is_some(),
                 name: pkg.name.clone(),
                 features: pkg.features.keys().cloned().collect(),
                 deps: pkg
@@ -90,6 +92,12 @@ impl WorkspaceFeatures {
     /// The members, for what a package operand or selection reaches.
     pub(crate) fn roster(&self) -> &WorkspaceMembers {
         &self.roster
+    }
+
+    /// An explicit --doc ignores the manifest's doctest opt-out.
+    pub(crate) fn has_doc_library(&self, name: &str) -> bool {
+        self.member(name)
+            .is_some_and(|member| member.doctestable_library)
     }
 
     fn member(&self, name: &str) -> Option<&MemberFeatures> {
@@ -237,14 +245,33 @@ impl<'a> FeatureOracle<'a> {
         }
     }
 
+    /// Only the ambient workspace can reuse the feature projection snapshot.
+    pub(crate) fn in_env(
+        &self,
+        console: &ConsoleSession,
+        env: &[(&str, &str)],
+    ) -> Result<std::borrow::Cow<'_, WorkspaceFeatures>, DevError> {
+        if env.is_empty() {
+            return self.get(console).map(std::borrow::Cow::Borrowed);
+        }
+        let metadata =
+            crate::cargo::metadata::load(console, self.root()?, Query::workspace(), env, None)?;
+        Ok(std::borrow::Cow::Owned(WorkspaceFeatures::from_metadata(
+            &metadata,
+        )))
+    }
+
+    fn root(&self) -> Result<&Path, DevError> {
+        self.root
+            .ok_or_else(|| DevError::Build("no workspace metadata is available".to_owned()))
+    }
+
     pub(crate) fn get(&self, console: &ConsoleSession) -> Result<&WorkspaceFeatures, DevError> {
         if let Some(snapshot) = self.snapshot.get() {
             return Ok(snapshot);
         }
-        let root = self
-            .root
-            .ok_or_else(|| DevError::Build("no workspace metadata is available".to_owned()))?;
-        let metadata = crate::cargo::metadata::load(console, root, Query::workspace(), &[], None)?;
+        let metadata =
+            crate::cargo::metadata::load(console, self.root()?, Query::workspace(), &[], None)?;
         Ok(self
             .snapshot
             .get_or_init(|| WorkspaceFeatures::from_metadata(&metadata)))

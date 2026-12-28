@@ -279,12 +279,23 @@ them by pattern would also skip legitimate module tests. `brokkr test NAME`
 runs the full `cargo test` default, so a deliberately named doctest still
 runs; within a doc-only sweep it runs `--doc NAME`.
 
-`test_exclude_packages` on a `doc_only` sweep is the supported way to keep a
-package, such as a bin-only crate, out of the doctest lane. It holds under
-`brokkr check -p`: the `-p` intersection drops the excluded package from that
-sweep, and a sweep left with nothing is excluded from the test phase. So
-`-p EXCLUDED` never becomes `cargo test --doc -p EXCLUDED`. This is a
-contract, pinned by a test.
+With `brokkr check -p`, brokkr applies the sweep's `packages` or
+`test_exclude_packages` rules first. For a `doc_only` sweep, it then skips
+each Cargo resolution where every operand matches a workspace member and
+none of those members has a library that `cargo test --doc` can test. A
+library with `doctest = false` counts because you asked for `--doc`. A
+bin-only package or a `cdylib`-only library doesn't count.
+
+For example, if `foo` has a library and `tool` has only a binary,
+`-p foo -p tool` keeps both in a combined run. Removing `tool` could change
+the features Cargo builds `foo` with. With `feature_unification = "package"`,
+brokkr skips the separate run for `tool`. If no resolution remains, brokkr
+excludes the sweep from the test phase. That sweep then allows a forwarded
+target selector such as `--bins`.
+
+This rule leaves Cargo to judge any resolution with an unmatched operand.
+It doesn't apply to sweeps without a package override, derived carriers,
+inline doctests or a forwarded `--doc`.
 
 ### Parallel test binaries
 

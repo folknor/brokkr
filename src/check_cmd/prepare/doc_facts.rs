@@ -34,15 +34,6 @@ pub(crate) struct DocFacts {
     libraries: BTreeMap<PathBuf, crate::test_runner::LibraryDoctest>,
 }
 
-/// A target rustdoc can run doctests for, whatever its `doctest` flag says.
-pub(super) fn rustdoc_testable(target: &crate::cargo::metadata::CargoTarget) -> bool {
-    target
-        .crate_types
-        .iter()
-        .chain(&target.kind)
-        .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
-}
-
 impl DocFacts {
     pub(crate) fn from_metadata(meta: &crate::cargo::metadata::CargoMetadata) -> Self {
         let doctestable = meta
@@ -50,9 +41,8 @@ impl DocFacts {
             .iter()
             .filter(|pkg| meta.is_member(&pkg.id))
             .filter(|pkg| {
-                pkg.targets
-                    .iter()
-                    .any(|target| target.doctest.unwrap_or(false) && rustdoc_testable(target))
+                pkg.doctestable_library()
+                    .is_some_and(|lib| lib.doctest.unwrap_or(false))
             })
             .map(|pkg| pkg.name.clone())
             .collect::<BTreeSet<_>>();
@@ -61,7 +51,7 @@ impl DocFacts {
             .iter()
             .filter(|pkg| meta.is_member(&pkg.id))
             .filter_map(|pkg| {
-                let lib = pkg.targets.iter().find(|target| rustdoc_testable(target))?;
+                let lib = pkg.doctestable_library()?;
                 let dir = Path::new(&pkg.manifest_path).parent()?;
                 Some((
                     crate::test_runner::canonical_package_dir(dir),
@@ -217,7 +207,11 @@ mod doc_facts_tests {
                 lib("doc_only", false, true),
                 {
                     "id": "path+file:///x/cdy#cdy@0.1.0", "name": "cdy",
-                    "targets": [{ "name": "cdy", "kind": ["cdylib"], "crate_types": ["cdylib"], "doctest": true }],
+                    "manifest_path": "/x/cdy/Cargo.toml",
+                    "targets": [
+                        { "name": "cdy", "kind": ["cdylib"], "crate_types": ["cdylib"], "doctest": true },
+                        { "name": "plugin", "kind": ["example"], "crate_types": ["rlib"], "doctest": true },
+                    ],
                 },
             ],
             "workspace_members": [
@@ -239,6 +233,12 @@ mod doc_facts_tests {
             "doctests without a library harness oblige a stream"
         );
         assert!(!facts.obliges(&only("cdy")), "rustdoc tests no cdylib");
+        assert!(
+            facts
+                .rustdoc_dispositions()
+                .values()
+                .all(|lib| lib.package != "cdy")
+        );
         // The default selection is the default members; an exclusion list is
         // the whole workspace less it; an override replaces both.
         assert!(!facts.obliges(&Selection::Bare));

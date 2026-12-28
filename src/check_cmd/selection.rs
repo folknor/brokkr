@@ -1301,6 +1301,8 @@ pub(crate) enum AdmissionRule {
     /// for that. `check` admits it, and a package-mode lane then projects the
     /// selectors onto each resolution (`prepare::lane_selections`).
     NoSelectedTarget,
+    /// No selected member in this resolution has a library for --doc.
+    NoDocLibrary,
 }
 
 /// A package the invocation named and a sweep's rules did not admit.
@@ -1327,6 +1329,13 @@ impl std::fmt::Display for AdmissionNote {
                     self.package
                 )
             }
+            AdmissionRule::NoDocLibrary => {
+                write!(
+                    f,
+                    "-p {} has no library that `cargo test --doc` can test",
+                    self.package
+                )
+            }
             AdmissionRule::NoSelectedTarget => {
                 write!(
                     f,
@@ -1348,6 +1357,45 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    /// Drop whole resolutions only. Removing a bin from a combined build
+    /// could change the features of the library tested alongside it. Cargo
+    /// must still judge any operand we cannot resolve.
+    fn filter_doc_resolutions(
+        &mut self,
+        console: &ConsoleSession,
+        sweep: &PlannedSweep,
+        oracle: &FeatureOracle<'_>,
+    ) -> Result<(), DevError> {
+        let env: Vec<_> = sweep
+            .env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let workspace = oracle.in_env(console, &env)?;
+        let empty = |operands: &[String]| {
+            let selected = workspace.roster().matching_any(operands);
+            selected.unmatched.is_empty()
+                && selected
+                    .members
+                    .iter()
+                    .all(|m| !workspace.has_doc_library(&m.name))
+        };
+        let per_package = sweep.effective_unification().is_per_package();
+        if per_package || empty(&self.kept) {
+            self.kept.retain(|package| {
+                if per_package && !empty(std::slice::from_ref(package)) {
+                    return true;
+                }
+                self.notes.push(AdmissionNote {
+                    package: package.clone(),
+                    rule: AdmissionRule::NoDocLibrary,
+                });
+                false
+            });
+        }
+        Ok(())
+    }
+
     fn keep(&mut self, operand: &str) {
         if !self.kept.iter().any(|kept| kept == operand) {
             self.kept.push(operand.to_owned());
@@ -1908,7 +1956,7 @@ impl Display for SelectionRefusal {
                 ..
             } => write!(
                 f,
-                "-p {}: every sweep's config rules the selection out; zero tests ran",
+                "-p {}: no test sweep admits the selection; zero tests ran",
                 packages.join(" -p ")
             ),
             Self::NothingReached {
@@ -2031,7 +2079,7 @@ impl PhaseSelection {
         let mut shapes: Vec<(EffectiveBuild, LaneIdx)> = Vec::new();
         let mut projections: Vec<(ExecProjection, LaneIdx)> = Vec::new();
         let entries = Lanes::try_from_sweeps(sweeps, |i, sweep| -> Result<LaneEntry, DevError> {
-            let admission = match provenance {
+            let mut admission = match provenance {
                 Some(_) => PackageRules::of(sweep, phase).admit(console, overrides, oracle)?,
                 None => Admission::default(),
             };
@@ -2062,6 +2110,13 @@ impl PhaseSelection {
                     reason: DERIVED_CARRIER,
                     admission,
                 }));
+            }
+            if phase == SelectionPhase::Test
+                && !admission.kept.is_empty()
+                && sweep.lane_exec().is_doc_only()
+                && !sweep.origin.is_derived_carrier()
+            {
+                admission.filter_doc_resolutions(console, sweep, oracle)?;
             }
             let Admission { kept, notes } = admission;
             // The domain the sweep's feature tokens were written against:
@@ -2772,7 +2827,7 @@ mod tests {
             source,
             &[],
             profile_of,
-            &FeatureOracle::unavailable(),
+            &FeatureOracle::empty(),
         )
     }
 
@@ -3019,6 +3074,136 @@ mod tests {
         assert!(err.contains("names no packages"), "{err}");
         let excl = package_mode(excluding("pkg", &["x"]));
         assert!(for_check(console, SelectionPhase::Test, &[excl], &[]).is_err());
+    }
+
+    #[test]
+    fn doc_only_overrides_keep_or_drop_whole_resolutions() {
+        let console = &ConsoleSession::new();
+        let root = crate::test_scratch::cargo_fixture("doc-resolutions");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = ['foo', 'tool']\nresolver = '2'\n",
+        )
+        .unwrap();
+        for (name, target) in [("foo", "lib"), ("tool", "main")] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join(format!("src/{target}.rs")), "").unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = '{name}'\nversion = '0.1.0'\nedition = '2024'\n"),
+            )
+            .unwrap();
+        }
+        let oracle = FeatureOracle::at(&root);
+        let docs = with_exec(sweep("docs"), LaneExec::doc_only());
+        let split = package_mode(with_exec(
+            listed("split", &["foo", "tool"]),
+            LaneExec::doc_only(),
+        ));
+        let select = |lane: &PlannedSweep, packages: &[&str]| {
+            PhaseSelection::for_check(
+                console,
+                SelectionPhase::Test,
+                std::slice::from_ref(lane),
+                &s(packages),
+                &oracle,
+            )
+            .unwrap()
+        };
+        let index = LaneIdx::new(0);
+        for packages in [["foo", "tool"], ["tool", "unknown"]] {
+            let combined = select(&docs, &packages);
+            assert_eq!(
+                combined.attempt(index).unwrap().runs()[0].selection,
+                cli(&packages)
+            );
+        }
+        let narrowed = select(&split, &["tool", "foo"]);
+        let attempt = narrowed.attempt(index).unwrap();
+        assert_eq!(attempt.selection(), &cli(&["foo"]));
+        assert_eq!(attempt.runs().len(), 1);
+        assert_eq!(attempt.runs()[0].resolution.as_deref(), Some("foo"));
+        assert_eq!(
+            narrowed.entry(index).unwrap().notes()[0].rule,
+            AdmissionRule::NoDocLibrary
+        );
+        assert_eq!(select(&split, &[]).attempt(index).unwrap().runs().len(), 2);
+        let empty = select(&docs, &["tool"]);
+        assert!(empty.attempt(index).is_none());
+        assert!(
+            empty
+                .refusal()
+                .unwrap()
+                .to_string()
+                .contains("zero tests ran")
+        );
+    }
+
+    #[test]
+    fn only_an_attempted_doc_lane_refuses_a_forwarded_selector_on_replan() {
+        use crate::check_cmd::check_plan::{Narrator, PlanInputs, plan_check};
+        use crate::check_cmd::conventions::LazyTree;
+        use crate::config::CheckEntry;
+
+        let console = &ConsoleSession::new();
+        let root = crate::test_scratch::cargo_fixture("doc-selector");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+        let manifest =
+            "[workspace]\n[package]\nname = 'tool'\nversion = '0.1.0'\nedition = '2024'\n";
+        std::fs::write(root.join("Cargo.toml"), manifest).unwrap();
+        let entries = [
+            CheckEntry {
+                name: "full".into(),
+                ..Default::default()
+            },
+            CheckEntry {
+                name: "docs".into(),
+                doc_only: true,
+                env: [("DOC_LANE".into(), "1".into())].into(),
+                ..Default::default()
+            },
+        ];
+        let inputs = PlanInputs {
+            project_root: &root,
+            check_entries: &entries,
+            lint_sweeps: &[],
+            quarantine: &[],
+            test_cfg: None,
+            gated: GatedPhases::default(),
+            script_checks: &[],
+            rustdoc_configured: false,
+            features: &[],
+            no_default_features: false,
+            packages: &s(&["tool"]),
+            profile_name: None,
+            gate: false,
+            force_rust: true,
+            extra_args: &s(&["--bins"]),
+        };
+        let tree = LazyTree::new(&root);
+        let mut plan = plan_check(console, &inputs, &tree, &Narrator::collecting()).unwrap();
+        plan.tests.doc_refusal().unwrap();
+        assert!(plan.tests.selection.attempt(LaneIdx::new(0)).is_some());
+        assert!(plan.tests.selection.attempt(LaneIdx::new(1)).is_none());
+
+        std::fs::write(root.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("{manifest}[lib]\ndoctest = false\n"),
+        )
+        .unwrap();
+        crate::cargo::metadata::forget();
+        plan.replan_tests(console, &inputs).unwrap();
+        assert!(plan.tests.selection.attempt(LaneIdx::new(1)).is_some());
+        assert!(
+            plan.tests
+                .doc_refusal()
+                .unwrap_err()
+                .to_string()
+                .contains("--bins")
+        );
     }
 
     #[test]
@@ -3406,7 +3591,7 @@ mod tests {
         let test = for_check(console, SelectionPhase::Test, &sweeps, &s(&["z"])).unwrap();
         assert_eq!(
             test.refusal().unwrap().to_string(),
-            "-p z: every sweep's config rules the selection out; zero tests ran"
+            "-p z: no test sweep admits the selection; zero tests ran"
         );
         assert!(test.check_refusal().is_err());
         let clippy = for_check(console, SelectionPhase::Clippy, &sweeps, &s(&["z"])).unwrap();
@@ -4595,7 +4780,7 @@ mod invocation_selection_tests {
             phase,
             std::slice::from_ref(sweep),
             &s(cli),
-            &FeatureOracle::unavailable(),
+            &FeatureOracle::empty(),
         )
         .unwrap();
         sel.entry(LaneIdx::new(0)).unwrap().clone()
