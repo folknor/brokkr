@@ -30,3 +30,24 @@ only that uncommitted work is kept.
 It takes someone committing inside a brokkr worktree without a branch, then
 another cut that evicts it or a retry that replaces it. A HEAD that is neither
 the slot's commit nor reachable from a ref would be the test.
+
+## WTC-021 - An exported pathspec mode makes the blob and index lookups fail
+
+Reported from: work on keeping the caller's repository variables out of
+brokkr's Git commands.
+
+The `ls-tree` and `ls-files --stage` lookups in `src/git/tree_state.rs` pass
+`--literal-pathspecs` and inherit the caller's pathspec modes. With
+`GIT_GLOB_PATHSPECS=1` or `GIT_ICASE_PATHSPECS=1`, Git refuses the combination
+and exits 128. A failed lookup reads as no match, so a tree edit brokkr made
+itself is not recognised as its own and the tree can count as dirty. The Git
+refusal was reproduced with git alone, the effect in brokkr was read from the
+code.
+
+`git_command` leaves the pathspec modes inherited on purpose, as the caller's
+settings (`GIT_REPOSITORY_ENV` in `crates/child-env`). `outside_path_deps` in
+`src/worktree.rs` sets them to 0 for its own read, which these lookups could do
+too.
+
+It takes a caller that exports one of these variables, or a Git alias run with
+the matching global option, such as `git --icase-pathspecs ALIAS`.

@@ -61,3 +61,16 @@ tree policy edit is recovered only when a `brokkr.toml` is found. If a command
 was killed while a checkout's Cargo config was moved aside, and the
 `brokkr.toml` is removed afterwards, these commands run without that config.
 With `build.target-dir` in it, `target_directory` in the answer is wrong.
+
+## CFG-021 - The litehtml file commands resolve their operands against the project root
+
+Reported from: work on the global `-C DIR` option.
+
+`prepare`, `html-extract` and `outline` join their input and output operands to
+the project root (`src/litehtml/cmd.rs`). Neither their help
+(`src/cli/schema.rs`) nor `docs/commands/visual.md` says so. When
+`brokkr.toml` is one level above the working directory, a relative operand
+names a different file from the one the shell means: the input is reported
+missing or another file is read, and the output is written beside the config.
+
+It takes a litehtml checkout below its config directory.
