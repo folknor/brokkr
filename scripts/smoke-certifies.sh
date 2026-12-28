@@ -299,6 +299,46 @@ sweeps = ["default"]
 skip = ["skipme"]
 only = ["skipme", "tests::adds"]
 
+# Required tests: one entry whose test is there, and one whose test was
+# renamed away while its filter stays live on root's other `shared::` test.
+# That second shape is what no filter check can see. Both ride beside the
+# gate's own lanes, so nothing else about the claim is wrong.
+[[check]]
+name = "required"
+packages = ["certifies-smoke"]
+curated = true
+only = ["tests::adds", "zz_queued_one"]
+required_tests = [
+  { binary = "certifies-smoke", test = "tests::adds" },
+  { binary = "certifies-smoke::hang", test = "zz_queued_one" },
+]
+
+[[check]]
+name = "required-gone"
+packages = ["certifies-smoke"]
+curated = true
+only = ["shared::"]
+required_tests = [{ binary = "certifies-smoke", test = "shared::renamed_away" }]
+
+[test.profiles.lane-required]
+sweeps = ["required"]
+
+[test.profiles.lane-required-gone]
+sweeps = ["required-gone"]
+
+[test.profiles.gate-required]
+certifies = "complete"
+lanes = ["lane-serial", "lane-iso", "lane-required"]
+
+[test.profiles.gate-required-gone]
+certifies = "complete"
+lanes = ["lane-serial", "lane-iso", "lane-required-gone"]
+
+[test.profiles.partial-required-gone]
+certifies = "partial"
+skip_phases = ["clippy"]
+sweeps = ["required-gone"]
+
 [[quarantine]]
 pattern = "skipme"
 issue = "B1"
@@ -372,6 +412,7 @@ expect_json() {
 green='.schema == 2 and .failed_phase == null and .termination == null
   and .policy_coverage.status == "passed" and .policy_coverage.plan_complete
   and .policy_coverage.orphaned == 0 and .policy_coverage.dead_filters == 0
+  and .policy_coverage.unmet_requirements == 0
   and .execution_accounting.scope == "binary_tests"
   and .execution_accounting.status == "complete"
   and .execution_accounting.expected_executions > 0
@@ -480,6 +521,33 @@ expect "dead only = exit 1" 1 $rc
 # land in `coverage`, with exactly one of the two filters named.
 expect_json "gate-dead-only failed on coverage with one dead filter" \
   '.failed_phase == "coverage" and .policy_coverage.dead_filters == 1'
+
+echo "=== --profile gate-required: required tests that run and pass ==="
+check_json check --profile gate-required --json
+expect "met required tests = exit 0" 0 $rc
+expect_json "gate-required certified" "$green"
+
+echo "=== --profile gate-required-gone: a required test that is gone fails ==="
+check_json check --profile gate-required-gone --json
+expect "missing required test = exit 1" 1 $rc
+# The filter is live and every execution passed, so the requirement is the
+# only thing that can have failed the phase.
+expect_json "gate-required-gone failed on coverage with one unmet requirement" \
+  '.failed_phase == "coverage" and .policy_coverage.unmet_requirements == 1
+   and .policy_coverage.dead_filters == 0 and .policy_coverage.orphaned == 0
+   and .execution_accounting.status == "complete"'
+
+echo "=== --profile partial-required-gone: a partial claim judges it too ==="
+check_json check --profile partial-required-gone --json
+expect "missing required test under partial = exit 1" 1 $rc
+expect_json "partial-required-gone failed in coverage, with no policy audit" \
+  '.failed_phase == "coverage" and .policy_coverage == null'
+
+echo "=== --profile partial-required-gone -- -- --skip: not owed ==="
+# The forwarded skip takes out the required name, so the narrowed run owes
+# nothing and stays a passing partial one.
+check_json check --profile partial-required-gone --json -- -- --skip shared::renamed_away
+expect "a forwarded skip lifts the requirement = exit 10" 10 $rc
 
 echo "=== --profile hang-partial: a watchdog kill names what it left ==="
 # Proves the downstream's real case end to end: a hang on a serial lane under

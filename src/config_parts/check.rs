@@ -134,9 +134,8 @@ impl LintSweep {
 /// or use `--features` on the CLI for one-shot runs.
 ///
 /// `build_packages` rebuilds each listed cargo package with the same
-/// feature flags before the test phase, so `tests/cli_*.rs`
-/// `CliInvoker` calls hit a binary built for the sweep's feature set
-/// so CLI integration tests use binaries built for the same feature set.
+/// feature flags before the test phase, so CLI integration tests run
+/// binaries built for the sweep's feature set.
 ///
 /// `features` is a configured list, not an argv: each run projects it onto
 /// the packages that run selects, dropping a token that only a package
@@ -212,6 +211,13 @@ pub struct CheckEntry {
     /// name contains one of these), ANDed with any profile `only` filters.
     #[serde(default)]
     pub only: Vec<String>,
+    /// Tests this entry has to run and pass, each named by its binary and its
+    /// whole path. Selects nothing: a filter says what runs, this says what
+    /// must have. Judged once the tests have run
+    /// (`check_cmd::required_tests`), per build of the entry, over the lanes
+    /// that run it. Never part of the build shape.
+    #[serde(default)]
+    pub required_tests: Vec<RequiredTest>,
     /// This entry exists to run a hand-picked subset: its build shape's
     /// non-run pairs are exempt from a `complete` profile's coverage
     /// universe (reported in the trailer, like `test_exclude_packages`),
@@ -320,6 +326,88 @@ pub struct CheckEntry {
     /// build shape.
     #[serde(default)]
     pub doc_only: bool,
+}
+
+/// One `required_tests` entry: a test by its binary and its whole path, both
+/// compared by equality.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequiredTest {
+    pub binary: RequiredBinary,
+    /// The path libtest lists, such as `vm::frame::tests::grows`.
+    pub test: String,
+}
+
+/// A test binary as the config names it, in the spelling reports use for one:
+/// `PACKAGE` for the library's harness, `PACKAGE::TARGET` for an integration
+/// test, `PACKAGE::KIND/TARGET` for a bin, example or bench. That spelling is
+/// a config contract here, whatever the engine that shares it does later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredBinary {
+    pub package: String,
+    /// The target kind as cargo's selectors name it: `lib`, `test`, `bin`,
+    /// `example` or `bench`.
+    pub kind: &'static str,
+    /// `None` for the library, which a package has one of whatever its name.
+    pub target: Option<String>,
+}
+
+// By hand: the derive takes the `&'static str` for data borrowed from the
+// input and asks for a `'static` one.
+impl<'de> Deserialize<'de> for RequiredBinary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl TryFrom<String> for RequiredBinary {
+    type Error = String;
+
+    fn try_from(id: String) -> Result<Self, String> {
+        let word = |s: &str| {
+            !s.is_empty()
+                && !s
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, ':' | '/' | '@' | '*' | '?'))
+        };
+        let (package, rest) = match id.split_once("::") {
+            Some((package, rest)) => (package, Some(rest)),
+            None => (id.as_str(), None),
+        };
+        let parsed = match rest {
+            None => Some(("lib", None)),
+            Some(rest) => match rest.split_once('/') {
+                None => Some(("test", Some(rest))),
+                Some((kind, target)) => ["bin", "example", "bench"]
+                    .into_iter()
+                    .find(|known| *known == kind)
+                    .map(|kind| (kind, Some(target))),
+            },
+        };
+        match parsed {
+            Some((kind, target)) if word(package) && target.is_none_or(word) => Ok(Self {
+                package: package.to_owned(),
+                kind,
+                target: target.map(str::to_owned),
+            }),
+            _ => Err(format!(
+                "{id:?} names no test binary; write `PACKAGE` for the library's tests, \
+                 `PACKAGE::TARGET` for an integration test, or `PACKAGE::bin/TARGET` \
+                 (`example/`, `bench/`) for another target's"
+            )),
+        }
+    }
+}
+
+impl std::fmt::Display for RequiredBinary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.package)?;
+        match (&self.target, self.kind) {
+            (None, _) => Ok(()),
+            (Some(target), "test") => write!(f, "::{target}"),
+            (Some(target), kind) => write!(f, "::{kind}/{target}"),
+        }
+    }
 }
 
 /// Which test harness runs a `[[check]]` sweep's test phase.
@@ -1038,6 +1126,28 @@ fn reject_reserved_sweep_env(env: &BTreeMap<String, String>, at: &str) -> Result
     Ok(())
 }
 
+/// Each `required_tests` path is a whole test path, and no pair is listed twice.
+fn validate_required_tests(required_tests: &[RequiredTest], at: &str) -> Result<(), DevError> {
+    for (i, required) in required_tests.iter().enumerate() {
+        // libtest lists no name with whitespace in it, so such a path could
+        // only ever be missing.
+        if required.test.is_empty() || required.test.chars().any(char::is_whitespace) {
+            return Err(DevError::Config(format!(
+                "{at} has `required_tests` test {:?}; write the test's whole path, as \
+                 `cargo test -- --list` prints it.",
+                required.test
+            )));
+        }
+        if required_tests[..i].contains(required) {
+            return Err(DevError::Config(format!(
+                "{at} lists `{}` in {} twice in `required_tests`.",
+                required.test, required.binary
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate one `[[check]]` entry's fields (name, package lists, env, and the
 /// rustflags/filter fields). Split out of `parse_check` to keep that function
 /// under the line ceiling; duplicate-name detection stays in the caller since
@@ -1070,6 +1180,7 @@ fn validate_check_entry(entry: &CheckEntry, section: &str) -> Result<(), DevErro
         }
     }
     validate_exclude_tests(&entry.exclude_tests, &at)?;
+    validate_required_tests(&entry.required_tests, &at)?;
     for s in &entry.skip {
         validate_filter_floor("skip", s, &at)?;
     }
@@ -1228,6 +1339,14 @@ fn validate_check_entry_doc_only(entry: &CheckEntry) -> Result<(), DevError> {
             "[[check]] entry '{}' sets `doc_only` with `skip`/`only` filters; doctests cannot \
              be enumerated, so these filters could never be checked for liveness. Scope with \
              `packages` or features instead.",
+            entry.name
+        )));
+    }
+    if !entry.required_tests.is_empty() {
+        return Err(DevError::Config(format!(
+            "[[check]] entry '{}' sets `doc_only` with `required_tests`; a doc-only run has no \
+             test binaries, so it can never run one of them. Put the key on an entry that runs \
+             the tests.",
             entry.name
         )));
     }
@@ -1640,7 +1759,7 @@ fn collect_run_profiles(
 /// run-shaping fields beside `lanes`, every lane exists, lanes don't nest,
 /// and a lane never declares `certifies` (the claim belongs to the
 /// composing profile). Under a `complete` claim, every lane must
-/// individually satisfy the interim no-narrowing rule.
+/// also pass [`validate_complete_profile`] itself.
 fn validate_lanes_profile(
     name: &str,
     def: &ProfileDef,
@@ -2087,6 +2206,47 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("exclude_tests"), "got: {err}");
+    }
+
+    #[test]
+    fn required_tests_name_a_binary_and_a_whole_path() {
+        let entry = |list: &str| parse_check(&check_table(&format!("required_tests = [{list}]\n")));
+        let checks = entry(
+            "{ binary = \"core\", test = \"vm::t\" }, { binary = \"core::cli\", test = \"t\" }, \
+             { binary = \"core::bin/tool\", test = \"t\" }",
+        )
+        .unwrap();
+        let seen: Vec<_> = checks[0]
+            .required_tests
+            .iter()
+            .map(|r| (r.binary.kind, r.binary.target.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("lib", None), ("test", Some("cli")), ("bin", Some("tool"))]
+        );
+        for r in &checks[0].required_tests {
+            let id = r.binary.to_string();
+            assert_eq!(RequiredBinary::try_from(id).unwrap(), r.binary);
+        }
+        for bad in [
+            "{ binary = \"\", test = \"t\" }",
+            "{ binary = \"core::\", test = \"t\" }",
+            "{ binary = \"core::lib/core\", test = \"t\" }",
+            "{ binary = \"core::a::b\", test = \"t\" }",
+            "{ binary = \"core::cli*\", test = \"t\" }",
+            "{ binary = \"core\", test = \"\" }",
+            "{ binary = \"core\", test = \"two words\" }",
+            "{ binary = \"core\" }",
+            "{ target = \"lib\", binary = \"core\", test = \"t\" }",
+            "{ binary = \"core\", test = \"t\" }, { binary = \"core\", test = \"t\" }",
+        ] {
+            assert!(entry(bad).is_err(), "{bad}");
+        }
+        // Needs no filter beside it, and has nothing to run on a doc entry.
+        let doc = "doc_only = true\nrequired_tests = [{ binary = \"core\", test = \"t\" }]\n";
+        let err = parse_check(&check_table(doc)).unwrap_err().to_string();
+        assert!(err.contains("required_tests"), "{err}");
     }
 
     #[test]

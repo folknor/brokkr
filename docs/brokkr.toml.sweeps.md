@@ -94,6 +94,7 @@ own sections below:
   selected, `test = false` or not. It is also a profile key, where an
   explicit value replaces an inherited one (`false` clears it). It isn't
   spelled `tests = ["lib"]`, which names an integration test called `lib`.
+- **`required_tests`** (default `[]`): see required_tests below.
 - **`profile_required`** (default `false`): see profile below.
 
 ### Package operands
@@ -320,7 +321,7 @@ required there (see doctests below).
 `--doc` is exclusive, so a doc-only entry owns cargo target selection
 outright. brokkr refuses these on it:
 
-- entry `tests`, `lib_tests` and `exclude_tests`
+- entry `tests`, `lib_tests`, `exclude_tests` and `required_tests`
 - forwarded target selectors
 - entry-level `skip` and `only`, since doctests can't be enumerated and a
   filter on them could never be audited for liveness
@@ -353,6 +354,55 @@ coverage audit, so `curated` accepts the key. Under a complete claim the
 universe enumeration still lists every built harness, an excluded one
 included: exclusion stops its tests running, not its listing. brokkr refuses
 `lib_tests` and `exclude_tests` with `doc_only`.
+
+### required_tests
+
+The `required_tests` key (default `[]`) names tests the entry has to run and
+pass. A filter can't promise that. It matches by substring in every binary
+the sweep selects, so when the test you wrote it for is deleted or renamed,
+any other test whose path holds the text keeps it alive:
+
+```toml
+[[check]]
+name = "faults"
+features = ["fault-injection"]
+lib_tests = true
+tests = ["integration"]
+only = ["fault_injection::", "error_boundary_fault_sweep"]
+curated = true
+required_tests = [
+    { binary = "dellingr", test = "vm::fault_injection::tests::fires_only_once" },
+    { binary = "dellingr::integration", test = "failures::error_boundary_fault_sweep" },
+]
+```
+
+`test` is the whole path, as `cargo test -- --list` prints it. `binary` is
+spelled the way brokkr's reports spell one:
+
+| `binary` | The tests of |
+| --- | --- |
+| `PACKAGE` | the package's library, whatever `[lib] name` says |
+| `PACKAGE::TARGET` | the integration test `TARGET` |
+| `PACKAGE::bin/TARGET` | the bin `TARGET`; `example/` and `bench/` work the same |
+
+Both are compared whole, with no globs. The key selects nothing, so the
+sweep's own keys still have to select the test. It needs no filter beside it
+and doesn't depend on `curated`. It isn't part of the build shape.
+
+A required test that is missing, filtered out or `#[ignore]`d fails
+`brokkr check` under every profile, in the `coverage` phase. A sweep that
+runs ignored tests (`include_ignored`) can require one. The rules for lanes,
+builds and narrowed runs are in `brokkr man test-lanes required-tests`.
+
+The key can't show that a test still needs its feature. If someone removes
+the `#[cfg(feature = "...")]` from a required test, it still runs in this
+sweep, so the check stays green.
+
+These are load errors:
+
+- a `binary` in no form above, or a `test` that is empty or holds whitespace
+- the same test listed twice
+- the key on a `doc_only` entry, which has no test binaries
 
 ### profile
 
@@ -637,8 +687,8 @@ and `feature_unification`. It also takes `when` (see when below). These keys
 are unknown and a load error:
 
 - every test-shaping key: `tests`, `lib_tests`, `exclude_tests`, `skip`,
-  `only`, `curated`, `parallel`, `harness`, `fail_fast`, `doc_only`,
-  `build_packages` and `test_exclude_packages`
+  `only`, `required_tests`, `curated`, `parallel`, `harness`, `fail_fast`,
+  `doc_only`, `build_packages` and `test_exclude_packages`
 - `profile_required`, since no command overrides a lint sweep's profile
 
 The entry is the whole shape. No profile references a lint sweep, and no
@@ -1340,8 +1390,9 @@ rename.
 
 The rule complements the test phase's `zero tests ran` refusal, which
 catches a sweep whose filters together select no work at run time. A live
-sibling `only` hides a dead one from that refusal. More is in
-`brokkr man test-lanes`.
+sibling `only` hides a dead one from that refusal. A filter that is live on
+the wrong test passes both; `required_tests` names the test itself (see
+required_tests above). More is in `brokkr man test-lanes`.
 
 ### isolation
 
@@ -1415,8 +1466,8 @@ are load errors:
 - a lane declaring `certifies` itself, since the claim belongs to the
   composing profile
 
-Under `certifies = "complete"`, every lane must satisfy the interim
-no-narrowing rule on its own. `brokkr test` under a lanes profile keeps one
+Under `certifies = "complete"`, no lane may use `extends` either (see
+certifies below). `brokkr test` under a lanes profile keeps one
 sweep per build shape, since it drops filters anyway.
 
 ### certifies

@@ -4,9 +4,9 @@ This page covers the test-running half of `brokkr check`, and the lanes
 `brokkr test` shares: how sweeps run, what a complete profile audits, and
 what a failed run reports. The reference part is "test" and its lane
 subsections, "nextest", "coverage", "Diagnostic continuation", "Feature
-unification", "member_check", "Dead filters" and "Test environment". The
-command, its output and sweep selection are in `brokkr man check`; time
-ceilings are in `brokkr man hygiene`.
+unification", "member_check", "Dead filters", "Required tests" and "Test
+environment". The command, its output and sweep selection are in
+`brokkr man check`; time ceilings are in `brokkr man hygiene`.
 
 ## test
 
@@ -777,7 +777,8 @@ the doctest block and the run's termination:
   "policy_coverage": {
     "status": "passed", "plan_complete": true,
     "pairs": 0, "selected": 0, "ignored": 0, "quarantined": 0,
-    "curated": 0, "orphaned": 0, "dead_filters": 0
+    "curated": 0, "orphaned": 0, "dead_filters": 0,
+    "unmet_requirements": 0
   },
   "execution_accounting": {
     "scope": "binary_tests", "status": "incomplete",
@@ -798,10 +799,13 @@ A doctest carrier entry also lists two fields when non-empty:
 - **`declined`**: the libraries a derived carrier declined for their
   manifest's `doctest = false`
 
-`policy_coverage.status` is `passed`, `failed` (orphans, stale entries or
-dead filters) or `incomplete`. `dead_filters` counts the dead `skip` and
-`only` filters (see "Dead filters"). It's a field of its own because a dead
-filter moves no pair between the other buckets. The execution counts
+`policy_coverage.status` is `passed`, `failed` (orphans, stale entries, dead
+filters or unmet requirements) or `incomplete`. `dead_filters` counts the
+dead `skip` and `only` filters (see "Dead filters"), and
+`unmet_requirements` the required tests no lane selects (see "Required
+tests"). They're fields of their own because neither moves a pair between the
+other buckets. A required test that was selected and didn't pass shows in the
+execution counts. The execution counts
 partition the expected executions, and `anomalies` is counted beside them.
 
 All three blocks are present whenever the `prepare` phase ran, on a failed
@@ -1351,6 +1355,75 @@ degenerate wherever it's declared. Loading also knows the config location
 exactly. Because the floor is a load error, a `brokkr.toml` with a
 three-character filter doesn't load at all, and every command fails, not only
 `check`. For a broad filter, write a longer substring; no opt-in flag exists.
+
+## Required tests
+
+A `[[check]]` entry's `required_tests` names tests its run has to run and
+pass, by binary and whole path (see `brokkr man sweeps required_tests` for
+the key). brokkr judges them once the test phase ends, under every profile.
+An unmet one fails a green test phase in the `coverage` phase:
+
+```text
+[error]   required test: `vm::frame::tests::grows` in dellingr ([[check]] 'faults') - sweep 'faults': the sweep selects no such test in that binary
+```
+
+A requirement is met when a lane of the entry ran that test and it passed.
+brokkr takes both from the plan and the journal of the run (see "coverage"),
+so it needs no listing of its own and works on serial, parallel, isolated and
+nextest lanes.
+
+### Lanes and builds
+
+- **Lanes that run one build answer together.** Two profiles can split an
+  entry with opposing `skip` and `only`, and a profile that composes both as
+  `lanes` meets the requirement through either. A profile that runs only the
+  half without the test fails.
+- **Each build answers for itself.** Two lanes with different `env` compile
+  the entry twice, and the test must run in both. Under
+  `feature_unification = "package"`, so must each `packages` entry that
+  selects the test's package. If a test belongs in only one of the builds,
+  give that build an entry of its own.
+
+### Missing evidence
+
+On a green test phase, a requirement brokkr can't show to be met counts as
+unmet. That happens when no lane shows the test ran and:
+
+- a lane has no inventory (`test_threads` other than 1 on a plain libtest
+  sweep, or no harness isolation)
+- the test's binary can't be listed
+- a lane was rebuilt after the plan was made, so the plan no longer describes
+  it
+- the run has no complete journal
+
+A lane that can't say takes nothing away from one that ran the test.
+
+A failed test phase stays the run's verdict. Beside it brokkr prints only the
+requirements that no lane selects, since a stopped run leaves tests unrun for
+reasons of its own.
+
+### Narrowed runs
+
+The invocation can put a requirement out of scope, and the run log then names
+the requirement it doesn't owe. The decision uses the arguments, the config and the
+workspace's member list, never what the build holds. So deleting a test or
+its target can't take its requirement away. A requirement isn't owed when:
+
+- a CLI `-p` leaves out its package, with no forwarded `--workspace` to bring
+  it back
+- a forwarded target selector leaves out its binary, such as `-- --lib` for
+  an integration test. On a lane with target selectors of its own the two
+  union, so nothing is left out. `--benches` counts as naming benches alone,
+  though cargo can run library and bin harnesses for it too.
+- a forwarded test name, `--skip`, `--exact` or `--ignored` leaves out the
+  test's name
+- a forwarded argument replaces what is built: package selection, features,
+  the cargo profile, `--target`, `--config`, `--manifest-path` or
+  `--no-run`. brokkr doesn't check whether the replacement changes anything.
+
+Any other forwarded argument, such as `--offline`, leaves it owed. An ad-hoc
+`--features` run takes no `[[check]]` entry, `brokkr test` runs one test, and
+a run that skips the test phase runs none, so none of them judges the key.
 
 ## Test environment
 

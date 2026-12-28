@@ -185,6 +185,44 @@ impl LibtestArgs {
         libtest_args(args).any(LibtestArg::ignored_mode)
     }
 
+    /// Whether libtest given `args` would run a test called `name`, as far as
+    /// the arguments alone say: the positional filters union, a `--skip` wins
+    /// over them, and `--exact` makes both whole-name. An `#[ignore]`
+    /// attribute is not known here. `--ignored` without `--include-ignored`
+    /// runs only the tests a plain run leaves out, so it reads as running
+    /// none of a plain run's.
+    pub(crate) fn admits(args: &[String], name: &str) -> bool {
+        let mut exact = false;
+        let mut ignored_only = false;
+        let mut lifts_ignore = false;
+        let mut filters = Vec::new();
+        let mut skips = Vec::new();
+        for arg in libtest_args(args.iter().map(String::as_str)) {
+            match arg {
+                LibtestArg::Filter(filter) => filters.push(filter),
+                LibtestArg::Separator => {}
+                LibtestArg::Option("--exact", _) => exact = true,
+                LibtestArg::Option("--ignored", _) => ignored_only = true,
+                LibtestArg::Option("--include-ignored", _) => lifts_ignore = true,
+                LibtestArg::Option(..) => {
+                    if let Some(("--skip", Some(value))) = arg.option() {
+                        skips.push(value);
+                    }
+                }
+            }
+        }
+        let matches = |pattern: &&str| {
+            if exact {
+                name == *pattern
+            } else {
+                name.contains(*pattern)
+            }
+        };
+        (filters.is_empty() || filters.iter().any(matches))
+            && !skips.iter().any(matches)
+            && (!ignored_only || lifts_ignore)
+    }
+
     /// Whether a literal filter must follow libtest's separator to avoid
     /// being read as an option. Other names lead the options, the position a
     /// custom harness without separator support also accepts.
@@ -361,6 +399,34 @@ mod tests {
             "--test-threads=2",
         ] {
             assert!(LibtestArgs::validate_passthrough(&[flag.into()]).is_err());
+        }
+    }
+    #[test]
+    fn admission_follows_libtest_over_the_arguments_alone() {
+        let admits = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            LibtestArgs::admits(&args, "vm::tests::exact_name")
+        };
+        for args in [
+            &[][..],
+            &["other", "tests::exact"],
+            &["--exact", "vm::tests::exact_name"],
+            &["--exact", "--skip", "exact_name"],
+            &["--skip", "--ignored", "--nocapture"],
+            &["--include-ignored"],
+            &["--test-threads", "1"],
+        ] {
+            assert!(admits(args), "{args:?}");
+        }
+        for args in [
+            &["other"][..],
+            &["--exact", "tests::exact_name"],
+            &["exact_name", "--skip", "vm::"],
+            &["--skip=vm::"],
+            &["--ignored"],
+            &["--", "--ignored"],
+        ] {
+            assert!(!admits(args), "{args:?}");
         }
     }
     #[test]

@@ -63,6 +63,7 @@ pub(crate) use lane_env::{
     LaneEnv, TestAllowPlacement, announce_target_hosts, lane_env, refuse_target_runner,
     refuse_target_sweep_args, resolve_sweep_target, sweep_target_facts,
 };
+pub(super) use listing::lane_filter_args;
 use listing::{ListingPolicy, ListingRequest, list_resolutions, wants_existence};
 pub(super) use universe::{LaneUniverse, UniverseEnumeration};
 pub(crate) use universe::{NO_UNIVERSE_SELECTORS, Universe, UniverseSelectors, universe_selectors};
@@ -572,7 +573,7 @@ fn project_selections(
 }
 
 /// Cargo passes its positional TESTNAME ahead of the arguments after `--`.
-fn forwarded_harness_args(forwarded: &ForwardedArgs) -> Vec<String> {
+pub(super) fn forwarded_harness_args(forwarded: &ForwardedArgs) -> Vec<String> {
     forwarded
         .positional_test_name()
         .map(str::to_owned)

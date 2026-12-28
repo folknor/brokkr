@@ -148,6 +148,7 @@ mod member_check;
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;
 mod fixture_lint;
+mod required_tests;
 pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
 mod nextest_lane;
 pub(crate) use nextest_lane::{NEXTEST_LANE_POLICIES, is_generated_config_name};

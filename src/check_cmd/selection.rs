@@ -110,6 +110,22 @@ pub(crate) enum CargoTargetSelector {
     Nothing,
 }
 
+impl CargoTargetSelector {
+    /// Whether this selects the target `name` of the normalized `kind`
+    /// (`lib` for every library flavour).
+    pub(crate) fn selects(&self, kind: &str, name: &str) -> bool {
+        match self {
+            Self::Named {
+                kind: wanted,
+                name: pattern,
+            } => kind == *wanted && crate::profile::target_selector_matches(pattern, name),
+            Self::Kind(wanted) => kind == *wanted,
+            Self::Everything => true,
+            Self::Nothing => false,
+        }
+    }
+}
+
 impl From<&crate::profile::TargetSelector> for CargoTargetSelector {
     fn from(selector: &crate::profile::TargetSelector) -> Self {
         match selector {
@@ -332,6 +348,54 @@ impl ForwardedArgs {
         self.classified
             .iter()
             .any(|arg| matches!(arg, ForwardedCargoArg::Package(_)))
+    }
+
+    /// Whether `--workspace` or its alias `--all` is forwarded.
+    pub(crate) fn selects_workspace(&self) -> bool {
+        self.classified
+            .iter()
+            .any(|arg| matches!(arg, ForwardedCargoArg::Workspace(_)))
+    }
+
+    /// The first forwarded argument that asks for another project, package
+    /// set, platform, feature set or cargo profile than the lane's own, or
+    /// for no test run at all. A redundant one (`--release` on a release
+    /// sweep) counts: what cargo makes of an override is not modelled here.
+    /// An argument this does not know is not one of them.
+    pub(crate) fn build_override(&self) -> Option<&str> {
+        self.classified.iter().find_map(|arg| {
+            let token = match arg {
+                ForwardedCargoArg::Package(tokens) => return Some(tokens[0].as_str()),
+                ForwardedCargoArg::Unsupported(tokens) | ForwardedCargoArg::Other(tokens) => {
+                    tokens[0].as_str()
+                }
+                ForwardedCargoArg::Target { .. } | ForwardedCargoArg::Workspace(_) => return None,
+            };
+            let head = token.split_once('=').map_or(token, |(head, _)| head);
+            let long = [
+                "--no-run",
+                "--manifest-path",
+                "--config",
+                "--target",
+                "--features",
+                "--all-features",
+                "--no-default-features",
+                "--release",
+                "--profile",
+            ]
+            .contains(&head);
+            // `-r` can sit in a cluster ahead of the option that takes the
+            // rest of it.
+            let short = matches!(short_operand(token), Some(('F', _)))
+                || (!token.starts_with("--")
+                    && token.strip_prefix('-').is_some_and(|flags| {
+                        flags
+                            .chars()
+                            .take_while(|flag| matches!(flag, 'r' | 'v' | 'q' | 'h'))
+                            .any(|flag| flag == 'r')
+                    }));
+            (long || short).then_some(token)
+        })
     }
 
     fn package_mode_selectors(&self) -> Vec<String> {
@@ -4686,6 +4750,49 @@ mod invocation_selection_tests {
         let (cargo, libtest) = (forwarded.cargo(), forwarded.libtest());
         assert_eq!(cargo, &["--test", "read_paths"]);
         assert!(libtest.is_empty());
+    }
+
+    /// Every spelling of an argument that replaces the lane's build is found,
+    /// and one that only changes how cargo works is not.
+    #[test]
+    fn a_build_override_is_told_from_an_execution_option() {
+        let found = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+            ForwardedArgs::parse(&args)
+                .build_override()
+                .map(str::to_owned)
+        };
+        for args in [
+            &["-Ffoo"][..],
+            &["-vFfoo"],
+            &["-F", "foo"],
+            &["--features=foo"],
+            &["--no-default-features"],
+            &["-r"],
+            &["-qr"],
+            &["--profile", "dev"],
+            &["--manifest-path=x/Cargo.toml"],
+            &["--no-run"],
+            &["-pfoo"],
+            &["--exclude", "foo"],
+        ] {
+            assert_eq!(found(args).as_deref(), Some(args[0]), "{args:?}");
+        }
+        for args in [
+            &["--offline"][..],
+            &["-j", "4"],
+            &["-j4"],
+            &["-Zfoo-r"],
+            &["-vv"],
+            &["--workspace"],
+            &["--target-dir", "t"],
+            &["--lib"],
+            &["name"],
+            &["--not-known"],
+            &["--", "--release"],
+        ] {
+            assert_eq!(found(args), None, "{args:?}");
+        }
     }
 
     #[test]

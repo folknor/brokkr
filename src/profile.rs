@@ -68,6 +68,9 @@ pub struct SweepDecl {
     /// universe. Audit policy only - never part of the build shape, and the
     /// audit exempts a shape only when *every* sweep producing it is curated.
     pub curated: bool,
+    /// The `[[check]]` entry's `required_tests`. An obligation on the run,
+    /// never part of the selection or the build shape.
+    pub required_tests: Vec<crate::config::check::RequiredTest>,
     /// The `[[check]]` entry's `profile` and `profile_required`: the cargo
     /// profile this sweep compiles and runs under, or `Unset` for the
     /// command's default (dev under `brokkr check`; the CLI/`[test] debug`
@@ -225,6 +228,7 @@ impl PlannedSweep {
         };
         declaration.filters = LaneFilters::default();
         declaration.curated = false;
+        declaration.required_tests = Vec::new();
         Self {
             declaration,
             effective_unification: self.effective_unification,
@@ -1014,6 +1018,7 @@ fn sweep_decl_from_entry(
         rustflags: entry.rustflags.clone(),
         lane_exec: lane_exec.with_entry_fail_fast(entry.fail_fast),
         curated: entry.curated,
+        required_tests: entry.required_tests.clone(),
         profile_pin: entry.profile_pin(),
         target_spec: entry
             .target

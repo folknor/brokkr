@@ -786,6 +786,7 @@ mod json_summary_tests {
                 curated: 0,
                 orphaned: 0,
                 dead_filters: 0,
+                unmet_requirements: 0,
             },
             execution_accounting: ExecutionAccounting {
                 scope: "binary_tests",

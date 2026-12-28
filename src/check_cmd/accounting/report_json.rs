@@ -76,6 +76,7 @@ pub(crate) struct PolicyCoverage {
     pub(crate) curated: usize,
     pub(crate) orphaned: usize,
     pub(crate) dead_filters: usize,
+    pub(crate) unmet_requirements: usize,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]

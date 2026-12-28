@@ -160,7 +160,10 @@ pub(super) fn list_resolutions(
 
 /// The libtest argv that selects what a lane runs: its positional filters,
 /// its `skip`/`include_ignored` args, and any forwarded ones.
-pub(super) fn lane_filter_args(sweep: &PlannedSweep, libtest_extra: &[String]) -> Vec<String> {
+pub(in crate::check_cmd) fn lane_filter_args(
+    sweep: &PlannedSweep,
+    libtest_extra: &[String],
+) -> Vec<String> {
     let filters = sweep.lane_filters();
     let mut args = filters.name_filters();
     args.extend(filters.libtest_args());

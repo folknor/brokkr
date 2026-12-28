@@ -473,15 +473,9 @@ pub(super) fn filter_binaries<'a>(
     binaries
         .iter()
         .filter(|b| {
-            selectors.iter().any(|s| match s {
-                CargoTargetSelector::Named { kind, name } => {
-                    selector_kind(b) == *kind
-                        && crate::profile::target_selector_matches(name, &b.target)
-                }
-                CargoTargetSelector::Kind(kind) => selector_kind(b) == *kind,
-                CargoTargetSelector::Everything => true,
-                CargoTargetSelector::Nothing => false,
-            })
+            selectors
+                .iter()
+                .any(|s| s.selects(selector_kind(b), &b.target))
         })
         .collect()
 }

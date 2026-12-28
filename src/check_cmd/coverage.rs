@@ -242,13 +242,15 @@ fn shapes_from_plan(plan: &AccountingPlan) -> Vec<ShapeCoverage> {
 /// could classify, the dead filters whose every sweep was prepared - and is
 /// never a pass. Stale quarantine entries are not judged there: an entry
 /// matching nothing in the classified shapes may be matching in a shape that
-/// could not be prepared.
+/// could not be prepared. `unmet` holds the `required_tests` no lane selects
+/// (`required_tests::unmet`), which fail policy as an orphan does.
 #[allow(clippy::too_many_lines)]
 pub(super) fn report_policy(
     console: &ConsoleSession,
     plan: &AccountingPlan,
     sweeps: &[PlannedSweep],
     quarantine: &[QuarantineEntry],
+    unmet: &[String],
 ) -> (PolicyCoverage, bool) {
     let shapes = shapes_from_plan(plan);
     let report = classify(&shapes, quarantine);
@@ -281,7 +283,8 @@ pub(super) fn report_policy(
     };
     let dead = &plan.dead_filters;
 
-    let failing = !report.orphans.is_empty() || !stale.is_empty() || !dead.is_empty();
+    let failing =
+        !report.orphans.is_empty() || !stale.is_empty() || !dead.is_empty() || !unmet.is_empty();
     let green = !failing && plan.complete;
     if !green && !quarantine.is_empty() {
         console.run_msg(&quarantine_rollup(quarantine, &report.per_entry));
@@ -324,6 +327,7 @@ pub(super) fn report_policy(
     }
 
     report_dead_filters(console, dead);
+    super::required_tests::report(console, unmet);
 
     if green {
         let curated_frag = if stats.curated > 0 {
@@ -365,6 +369,7 @@ pub(super) fn report_policy(
             curated: stats.curated,
             orphaned: stats.orphaned,
             dead_filters: dead.len(),
+            unmet_requirements: unmet.len(),
         },
         failing || !plan.complete,
     )

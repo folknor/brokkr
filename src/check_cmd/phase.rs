@@ -39,10 +39,10 @@ use super::watchdog::{CheckRun, WATCHDOG_EXIT_CODE, active_check_run, phase_elap
 use super::{
     BackgroundScripts, Benches, CargoPreparer, FinishInput, LaneInputs, LazyTree, ProfilePrep,
     TestPhaseArgs, TestPhaseFailure, TestTiming, build_profile, emit_timings, finish_check,
-    fmt_wall, prepare_profile, repair_gremlins, report_dead_filters, report_policy, run_bench,
-    run_clippy_phase, run_dependency_rules, run_gremlins, run_header, run_manifest,
+    fmt_wall, prepare_profile, repair_gremlins, report_dead_filters, report_policy, required_tests,
+    run_bench, run_clippy_phase, run_dependency_rules, run_gremlins, run_header, run_manifest,
     run_member_check_phase, run_publish_cycle, run_rustdoc_phase, run_script_checks, run_stop,
-    run_test_phase, run_textlint, runtime_budget, universe_selectors,
+    run_test_phase, run_textlint, runtime_budget, universe_selectors, workspace_doc_metadata,
 };
 use crate::output::ConsoleSession;
 
@@ -696,6 +696,8 @@ pub(super) struct Prepared {
     /// not because a stop interrupted them - there is nothing to continue.
     test_phase_ran: bool,
     journal_marker_unconfirmed: bool,
+    /// The `required_tests` this run owes, settled before anything was listed.
+    required: Vec<required_tests::Obligation>,
 }
 
 /// Run clippy, the test phase and - under a `complete` claim - the `prepare`
@@ -842,6 +844,7 @@ fn unavailable_preparation(sweeps: &[PlannedSweep], certifying: bool) -> Prepare
         paths: None,
         test_phase_ran: false,
         journal_marker_unconfirmed: false,
+        required: Vec::new(),
     }
 }
 
@@ -966,6 +969,24 @@ fn run_prepare_phase(
     // Read again: the join and the hold drop the cached workspace, and the
     // authoritative builds must not run on a warm-up's view of it.
     let workspace = LaneWorkspace::read(console, a.project_root)?;
+    // Before anything is listed, and from no listing: what the build holds
+    // can't decide whether a required test is owed.
+    let owed = required_tests::obligations(
+        &tests.sweeps,
+        &tests.selection,
+        &ForwardedArgs::parse(extra_args),
+        |sweep| {
+            let env: Vec<(&str, &str)> = sweep
+                .env
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            workspace_doc_metadata(console, a.project_root, &env)
+        },
+    )?;
+    for line in &owed.exempt {
+        console.detail(line);
+    }
     let mut preparer = CargoPreparer::new(shared.over(&workspace), extra_args, builds);
     let prep = prepare_profile(
         console,
@@ -1039,6 +1060,7 @@ fn run_prepare_phase(
         paths,
         test_phase_ran: false,
         journal_marker_unconfirmed: false,
+        required: owed.obligations,
     })
 }
 
@@ -1130,14 +1152,24 @@ fn finish_build_phases(
         } else {
             // No claim to audit, but the inventory and the journal are as real:
             // what a stop left unresolved is read from them the same way.
-            run_report.record_continuation(continuation_of(&prepared));
+            let (records, recon) = reconcile_prepared(&prepared);
+            run_report.record_continuation(continuation_of(&prepared, &records, &recon));
             // A dead filter is a finding on every profile: a renamed test a
             // `skip` no longer excludes resurfaces elsewhere looking like a
-            // hang or an unrelated failure. Reported on any outcome, failing
-            // only a green test phase, as the certifying audit does.
+            // hang or an unrelated failure. So is a required test that did
+            // not run. Reported on any outcome, failing only a green test
+            // phase, as the certifying audit does.
             let dead = &prepared.prep.dead_filters;
             report_dead_filters(console, dead);
-            if test_failure.is_none() && !dead.is_empty() {
+            let unmet = required_tests::unmet(
+                &prepared.required,
+                &plan.tests.sweeps,
+                &prepared.prep.plan,
+                &recon,
+                test_failure.is_none(),
+            );
+            required_tests::report(console, &unmet);
+            if test_failure.is_none() && !(dead.is_empty() && unmet.is_empty()) {
                 return in_phase(run, console, Phase::Coverage, || {
                     Err(PhaseFailure::Findings(Phase::Coverage))
                 });
@@ -1226,15 +1258,18 @@ fn reconcile_prepared(prepared: &Prepared) -> (Vec<JournalRecord>, Reconciliatio
     )
 }
 
-/// The continuation report of a run no claim audits. `None` when the run left
-/// nothing unresolved - or left no record to continue from.
-fn continuation_of(prepared: &Prepared) -> Option<ContinuationReport> {
+/// The continuation report of a run, from its reconciliation. `None` when the
+/// run left nothing unresolved - or left no record to continue from.
+fn continuation_of(
+    prepared: &Prepared,
+    records: &[JournalRecord],
+    recon: &Reconciliation,
+) -> Option<ContinuationReport> {
     prepared.paths.as_ref()?;
     if !prepared.test_phase_ran {
         return None;
     }
-    let (records, recon) = reconcile_prepared(prepared);
-    build_continuation(&prepared.prep.plan, &recon, &records)
+    build_continuation(&prepared.prep.plan, recon, records)
 }
 
 fn preparation_failure_message(complete: bool, expected: usize) -> String {
@@ -1255,7 +1290,8 @@ fn preparation_failure_message(complete: bool, expected: usize) -> String {
 /// flag refuses every new process.
 ///
 /// On a green test phase the audit can fail the run two ways: policy (an
-/// orphan, a stale quarantine entry, a dead filter) and accounting (an
+/// orphan, a stale quarantine entry, a dead filter, a required test no lane
+/// selects) and accounting (an
 /// execution not passed, an anomaly, a journal cut short - the green
 /// invariant). On a failed test phase the failure is the run's verdict and
 /// the audit contributes its worksheet and counts.
@@ -1268,16 +1304,10 @@ fn audit_coverage(
 ) -> AuditOutcome {
     let plan = &prepared.prep.plan;
     let (records, recon) = reconcile_prepared(prepared);
-    let (policy, policy_failed) = report_policy(console, plan, sweeps, quarantine);
+    let unmet = required_tests::unmet(&prepared.required, sweeps, plan, &recon, tests_green);
+    let (policy, policy_failed) = report_policy(console, plan, sweeps, quarantine, &unmet);
     let accounting = ExecutionAccounting::of(&recon);
-    let continuation = if prepared.test_phase_ran {
-        prepared
-            .paths
-            .as_ref()
-            .and_then(|_| build_continuation(plan, &recon, &records))
-    } else {
-        None
-    };
+    let continuation = continuation_of(prepared, &records, &recon);
     // A failed run's continuation block opens with the unresolved count and
     // the expected total; the counts line would restate them.
     let restated = !tests_green
@@ -1666,7 +1696,13 @@ mod continuation_gate_tests {
             }),
             test_phase_ran: ran,
             journal_marker_unconfirmed: false,
+            required: Vec::new(),
         }
+    }
+
+    fn continuation(p: &Prepared) -> Option<ContinuationReport> {
+        let (records, recon) = reconcile_prepared(p);
+        continuation_of(p, &records, &recon)
     }
 
     #[test]
@@ -1738,8 +1774,8 @@ mod continuation_gate_tests {
                 charged: None,
             }),
         ];
-        assert!(continuation_of(&prepared("gate_ran", true, &killed)).is_some());
-        assert!(continuation_of(&prepared("gate_not_ran", false, &killed)).is_none());
+        assert!(continuation(&prepared("gate_ran", true, &killed)).is_some());
+        assert!(continuation(&prepared("gate_not_ran", false, &killed)).is_none());
     }
 
     /// A run that persisted no plan has no record to continue from.
@@ -1747,6 +1783,6 @@ mod continuation_gate_tests {
     fn a_run_without_a_persisted_plan_has_no_continuation() {
         let mut p = prepared("gate_no_plan", true, &[]);
         p.paths = None;
-        assert!(continuation_of(&p).is_none());
+        assert!(continuation(&p).is_none());
     }
 }
