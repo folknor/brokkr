@@ -162,8 +162,23 @@ impl TreeSnapshot {
                 "markdown-only check: {reason}. Rerun brokkr check on the current tree."
             ))
         };
+        if let Some(reason) = self.change(console)? {
+            return Err(changed(&reason));
+        }
+        let dirt = crate::git::TreeState::read_for_check(console, &self.root, &self.view)?.dirt;
+        if !matches!(dirt, Dirt::Clean | Dirt::ProseOnly) {
+            return Err(changed("the checkout has non-markdown changes"));
+        }
+        Ok(())
+    }
+
+    /// What changed since this snapshot was taken, in the inventory or in a
+    /// path it observed. `None` when nothing did.
+    pub(crate) fn change(&self, console: &ConsoleSession) -> Result<Option<String>, DevError> {
         if inventory(console, &self.root, &self.view)? != self.files {
-            return Err(changed("the Git file inventory changed during the run"));
+            return Ok(Some(
+                "the Git file inventory changed during the run".to_owned(),
+            ));
         }
         // The snapshot is used only on the convention thread. Keep the map
         // borrow away from filesystem I/O even during final validation.
@@ -181,18 +196,14 @@ impl TreeSnapshot {
                         && !path.file.borrow().failed_repair
                         && path.file.borrow().stamp == Stamp::from(&meta) => {}
                 _ => {
-                    return Err(changed(&format!(
+                    return Ok(Some(format!(
                         "{} changed during the run",
                         output::path(&rel)
                     )));
                 }
             }
         }
-        let dirt = crate::git::TreeState::read_for_check(console, &self.root, &self.view)?.dirt;
-        if !matches!(dirt, Dirt::Clean | Dirt::ProseOnly) {
-            return Err(changed("the checkout has non-markdown changes"));
-        }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn presence(&self, rel: &Path) -> Result<bool, DevError> {

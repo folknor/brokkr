@@ -649,6 +649,8 @@ pub(crate) struct CheckCmd {
     /// comma-separated), skipping every other phase. For iterating on
     /// one failing rule - the run is not a gate, so it refuses every
     /// flag that shapes or certifies one. Combines with `--script`.
+    /// Without it, the run gets up to 10s to finish without waiting when
+    /// another command holds the lock.
     #[arg(long = "textlint", value_name = "NAME", value_delimiter = ',',
         conflicts_with_all = SELECTION_CONFLICTS)]
     pub(crate) textlint_names: Vec<String>,

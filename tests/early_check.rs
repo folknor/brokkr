@@ -1,6 +1,7 @@
 //! `brokkr check` against a lock someone else holds: what its early pass
-//! rejects without queueing, and what it leaves for the locked run. Drives the
-//! real executable, since the pass is a process of its own.
+//! rejects without queueing, which textlint selection it answers, and what it
+//! leaves for the locked run. Drives the real executable, since the pass is a
+//! process of its own.
 
 #![allow(
     clippy::unwrap_used,
@@ -145,6 +146,8 @@ impl Fixture {
     fn queues(&self, args: &[&str]) -> String {
         let (stdout, status) = self.check(args);
         assert_eq!(status, None, "{stdout}");
+        // A signal leaves no exit code either.
+        assert!(stdout.contains(WAITING), "{stdout}");
         assert!(!stdout.contains("a brokkr bug"), "{stdout}");
         stdout
     }
@@ -234,6 +237,106 @@ fn a_tree_that_needs_a_repair_is_left_alone_until_the_lock() {
         fs::read_to_string(fixture.project.join("a.md")).unwrap(),
         "a \u{2014} b\n"
     );
+}
+
+const SELECT: &[&str] = &["--textlint", "no-todo"];
+
+#[test]
+fn a_textlint_selection_is_answered_without_the_lock() {
+    // The code file is uncommitted, as it is for someone working on a rule.
+    let code = ("a.rs", "fn main() {}\n");
+    let passing = Fixture::new("selection_passes", NO_TODO, &[("a.txt", "done\n"), code]);
+    let (stdout, status) = passing.check(SELECT);
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(stdout.contains("textlint: ok (1 rule, 1 file)"), "{stdout}");
+    assert!(stdout.contains("selection passed"), "{stdout}");
+    assert!(!passing.project.join(".brokkr").exists());
+
+    let failing = Fixture::new("selection_fails", NO_TODO, &[("a.txt", "FIXME\n"), code]);
+    let (stdout, status) = failing.check(SELECT);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert_eq!(stdout.matches("[no-todo] finish it").count(), 1, "{stdout}");
+    assert!(!stdout.contains("selection passed"), "{stdout}");
+    assert!(!failing.project.join(".brokkr").exists());
+}
+
+#[test]
+fn a_selection_that_names_a_script_takes_the_lock() {
+    let config = format!(
+        "{NO_TODO}[[script_check]]\nname = \"gate\"\ncommand = \"echo fine\"\nexpect = \"fine\"\n"
+    );
+    let fixture = Fixture::new("selection_script", &config, &[("a.txt", "FIXME\n")]);
+    fixture.queues(&["--script", "gate"]);
+    let both = fixture.queues(&["--textlint", "no-todo", "--script", "gate"]);
+    assert!(!both.contains("finish it"), "{both}");
+}
+
+#[test]
+fn a_name_no_entry_has_never_waits() {
+    let fixture = Fixture::new("selection_typo", NO_TODO, &[]);
+    for flag in ["--textlint", "--script"] {
+        let (stdout, status) = fixture.check(&[flag, "no-tood"]);
+        assert_eq!(status, Some(1), "{stdout}");
+        assert!(stdout.contains("no-tood"), "{stdout}");
+    }
+}
+
+/// The holder can be a brokkr working in this same checkout.
+#[test]
+fn a_checkout_brokkr_is_editing_is_not_judged() {
+    let aside = ("rust-toolchain.toml.brokkr-disabled", "[toolchain]\n");
+    let fixture = Fixture::new("standing_edit", NO_TODO, &[("a.txt", "FIXME\n"), aside]);
+    for args in [&[][..], SELECT] {
+        let stdout = fixture.queues(args);
+        assert!(stdout.contains("brokkr's own edits stand"), "{stdout}");
+        assert!(!stdout.contains("finish it"), "{stdout}");
+    }
+}
+
+/// Cargo would read a pin the locked run hides, so only a rule that needs
+/// Cargo waits.
+#[test]
+fn a_rule_that_asks_cargo_waits_where_the_pin_would_be_hidden() {
+    let config = format!(
+        "disable_toolchain = true\n{NO_TODO}[[textlint]]\nname = \"scoped\"\npattern = 'FIXME'\n\
+         paths = [\"**/*.rs\"]\nmessage = \"finish it\"\ntest_code = \"skip\"\n"
+    );
+    let files = [
+        ("a.txt", "done\n"),
+        ("a.rs", "// FIXME\n"),
+        ("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n[lib]\npath = \"a.rs\"\n",
+        ),
+    ];
+    let fixture = Fixture::new("selection_probe", &config, &files);
+    let (stdout, status) = fixture.check(SELECT);
+    assert_eq!(status, Some(0), "{stdout}");
+    // The other rule has a finding now. It must not show before the wait.
+    fs::write(fixture.project.join("a.txt"), "FIXME\n").unwrap();
+    let stdout = fixture.queues(&["--textlint", "no-todo,scoped"]);
+    assert!(stdout.contains("cargo can't be asked yet"), "{stdout}");
+    assert!(stdout.contains("disable_toolchain"), "{stdout}");
+    assert!(!stdout.contains("finish it"), "{stdout}");
+}
+
+/// State brokkr keeps out of Git's sight is in nobody's way. State that Git
+/// lists is, even with a marker, since a locked run writes there.
+#[test]
+fn only_state_that_git_lists_defers_a_selection() {
+    let state = |name: &str, marker: &str| {
+        let fixture = Fixture::new(name, NO_TODO, &[("a.txt", "done\n")]);
+        let dir = fixture.project.join(".brokkr");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".gitignore"), marker).unwrap();
+        fs::write(dir.join("old.txt"), "FIXME\n").unwrap();
+        fixture
+    };
+    let (stdout, status) = state("hidden_state", "*\n").check(SELECT);
+    assert_eq!(status, Some(0), "{stdout}");
+    let stdout = state("listed_state", "").queues(SELECT);
+    assert!(stdout.contains("Git lists brokkr's own state"), "{stdout}");
 }
 
 #[test]

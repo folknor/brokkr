@@ -300,9 +300,7 @@ impl TreePolicy {
     /// Cargo and rustup take their own inputs from disk, so a changed config
     /// or a hidden pin cannot be substituted in their probes here.
     pub(crate) fn audit_probe_block(&self, dir: &Path) -> Result<Option<&'static str>, DevError> {
-        if cargo_config_strip::has_leftovers(dir)
-            || toolchain::moved_paths().any(|(_, aside)| audit_path_exists(&dir.join(aside)))
-        {
+        if edits_stand(dir) {
             return Ok(Some(
                 "the check would recover or inspect interrupted tree policy edits",
             ));
@@ -363,6 +361,47 @@ impl TreePolicy {
 
 fn audit_path_exists(path: &Path) -> bool {
     !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Whether an edit stands in `dir` now, made by a live hold or left by an
+/// interrupted one. What can't be read counts as one.
+pub(crate) fn edits_stand(dir: &Path) -> bool {
+    cargo_config_strip::has_leftovers(dir)
+        || toolchain::moved_paths().any(|(_, aside)| audit_path_exists(&dir.join(aside)))
+}
+
+/// Why `files`, Git's list for `root`, may show brokkr's edits instead of the
+/// project's own files. For a process without a hold, which has no [`View`]
+/// through them. A hold started in a subdirectory edits that one, so every
+/// directory in the list counts.
+///
+/// An untracked pin moved aside in a subdirectory, to a name Git ignores, is
+/// in no list and is not found here.
+pub(crate) fn edit_in(root: &Path, files: &[PathBuf]) -> Option<String> {
+    use cargo_config_strip::transaction::{BASES, is_sidecar_of};
+
+    if edits_stand(root) {
+        return Some("brokkr's own edits stand in the checkout".to_owned());
+    }
+    files.iter().find_map(|rel| {
+        let leaf = rel.file_name()?;
+        let shown = || crate::output::path(rel);
+        if toolchain::moved_paths().any(|(_, aside)| aside.as_os_str() == leaf)
+            || BASES.iter().any(|base| is_sidecar_of(base, leaf))
+        {
+            return Some(format!("{} has a name brokkr moves files to", shown()));
+        }
+        // Git keeps listing a tracked pin that was moved.
+        if toolchain::FILES.iter().any(|name| leaf == *name) && !audit_path_exists(&root.join(rel))
+        {
+            return Some(format!("{} is listed by Git but absent", shown()));
+        }
+        let dir = rel.parent()?;
+        (BASES.iter().any(|base| leaf == *base)
+            && dir.file_name().is_some_and(|name| name == ".cargo")
+            && cargo_config_strip::has_leftovers(&root.join(dir.parent()?)))
+        .then(|| format!("{} may be brokkr's filtered copy", shown()))
+    })
 }
 
 /// A directory and the policy to apply to it, carried into lock acquisition.
@@ -642,6 +681,34 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&aside)?, original);
         assert!(!pin.exists());
+        Ok(())
+    }
+
+    /// A hold started in `member` edits that directory, so its edits show
+    /// only through the list.
+    #[test]
+    fn an_edit_in_a_subdirectory_shows_in_the_file_list() -> Result<(), DevError> {
+        use crate::cargo_config_strip::transaction::{MODERN, ORIGINAL};
+
+        let root = crate::test_scratch::SCRATCH.dir("tree_policy", "edit_in");
+        let cargo_dir = root.join("member/.cargo");
+        std::fs::create_dir_all(&cargo_dir)?;
+        let config = Path::new("member/.cargo").join(MODERN);
+        let pin = Path::new("member").join(toolchain::FILES[0]);
+        std::fs::write(root.join(&config), "[build]\n")?;
+        std::fs::write(root.join(&pin), "[toolchain]\n")?;
+        let files = [config.clone(), pin.clone()];
+        assert_eq!(edit_in(&root, &files), None);
+
+        let aside = Path::new("member").join(toolchain::aside_name(toolchain::FILES[0]));
+        std::fs::rename(root.join(&pin), root.join(&aside))?;
+        assert!(edit_in(&root, &files).is_some_and(|why| why.contains("absent")));
+        assert!(edit_in(&root, std::slice::from_ref(&aside)).is_some());
+        std::fs::rename(root.join(&aside), root.join(&pin))?;
+        assert_eq!(edit_in(&root, &files), None);
+
+        std::fs::write(cargo_dir.join(format!("{MODERN}{ORIGINAL}")), "[build]\n")?;
+        assert!(edit_in(&root, &files).is_some_and(|why| why.contains("filtered copy")));
         Ok(())
     }
 

@@ -398,6 +398,9 @@ fn multiline_incompatible(rule: &AuthoredTextlintRule) -> Option<&'static str> {
 /// job.
 pub struct TextlintScan {
     pub violations: Vec<TextlintViolation>,
+    /// What the test-code classifier says about files a rule selects. The
+    /// caller prints them as warnings.
+    pub notes: Vec<String>,
     /// Dead scope of the rules that set `require_live_paths`: a violation of
     /// the rule with no file or line to point at.
     pub dead_scope: Vec<DeadScope>,
@@ -590,6 +593,7 @@ fn scan_with(
     if rules.is_empty() {
         return Ok(TextlintScan {
             violations: Vec::new(),
+            notes: Vec::new(),
             dead_scope: Vec::new(),
             files: 0,
             classifier_error: None,
@@ -608,6 +612,7 @@ fn scan_with(
     for c in compiled.iter().filter(|c| c.require_live_paths) {
         dead_scope.extend(select(c, files, &present)?.dead_scope());
     }
+    let mut notes = Vec::new();
     let (classification, withheld, classifier_error) = match classify(tree, &compiled, files) {
         // A stop request is not a verdict to report beside findings: the
         // phase must see it now, not after scanning the rest of the tree.
@@ -615,27 +620,36 @@ fn scan_with(
         Err(error) => (None, Withheld::TestCode, Some(error)),
         Ok(None) => (None, Withheld::Nothing, None),
         Ok(Some(c)) => {
-            for note in classification_notes(&c, &compiled) {
-                console.warn(&format!("[[textlint]] test_code: {note}"));
-            }
+            notes.extend(
+                classification_notes(&c, &compiled)
+                    .map(|note| format!("[[textlint]] test_code: {note}")),
+            );
             let (pairs, refusal) = refuse_unresolved(&c, &compiled, files);
             (Some(c), Withheld::Pairs(pairs), refusal)
         }
     };
     let mut scan = TextlintScan {
         violations: Vec::new(),
+        notes,
         dead_scope,
         files: 0,
         classifier_error,
         incomplete: None,
     };
-    scan_selected(
+    let scanned = scan_selected(
         tree,
         &compiled,
         classification.as_ref(),
         &withheld,
         &mut scan,
-    )?;
+    );
+    if let Err(error) = scanned {
+        // The caller gets no scan to print them from.
+        for note in &scan.notes {
+            console.warn(note);
+        }
+        return Err(error);
+    }
     Ok(scan)
 }
 

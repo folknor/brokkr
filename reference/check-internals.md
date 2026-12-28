@@ -134,11 +134,52 @@ The phases run in a process of their own, started from the same executable:
   the parent reports it as a brokkr bug.
 
 The parent rejects only on a complete finding record together with the
-worker's dedicated exit status. A crash, a cut-off script, a changed config
-fingerprint or anything malformed says nothing about the tree, so the check
-queues. A rejection goes through `finish_check` like any verdict.
+worker's dedicated exit status. The record has to be the only answer, the last
+line and of the kind asked for, so a check can't pass on a selection's answer. A
+crash, a cut-off script, a changed config fingerprint or anything malformed says
+nothing about the tree, so the check queues. An ordinary check's rejection goes
+through `finish_check` like any verdict.
 
-What a later write could change is not judged early:
+A selection that names only textlint rules (`check --textlint NAME`) runs in
+the same worker when the lock is taken, under the same restrictions and
+ceiling. There a pass is final too:
+
+- An ordinary check is a gate over what it builds, so its early pass earns
+  nothing. A selection certifies nothing. It says whether the rules match the
+  checkout as it is on disk, and holding the lock doesn't stop an editor.
+- Queueing a pass would cost the wait on exactly the answer someone iterating
+  on a rule is after.
+- The lock stays the fallback. Never taking it would turn the ceiling into a
+  failure for a scan that needs longer.
+
+The worker sends the judgment as data (`TextlintReport`), and the parent prints
+it with the function the locked run uses. A scan that could not finish sends no
+judgment, even if it has findings. When the lock is free a selection takes it.
+The names are resolved before the lock, since that needs only the config.
+
+Before any verdict the worker checks that it read the project's own files
+(`require_settled` in `preflight.rs`). A process without the hold has no
+`tree_policy::View` through brokkr's edits, so it defers when one stands in the
+build root or shows in Git's list, when an interrupted repair of the Cargo
+config is owed, when Git lists brokkr's own state, or when the inventory or an
+observed file changed since the snapshot. The edit check comes before the change
+check, so an edit undone in between is seen as a change.
+
+Where the locked run would hide a pin or filter the Cargo config, `early.rs`
+also refuses `cargo metadata`, because Cargo reads both from disk. A textlint
+rule that has to tell test code from production code in a Rust file then can't
+finish. A rule that doesn't ask Cargo still can.
+
+This is not a proof that the locked run would agree. Known gaps:
+
+- An untracked pin moved aside by a hold started in a subdirectory, to a name
+  Git ignores, is in no list. The lock record doesn't name the holder's build
+  root.
+- A tracked link into a `.brokkr` that doesn't exist yet resolves only once a
+  locked run has created it.
+
+What a later write could change is not judged early. The first half of the first
+point holds for a selection too, and the rest is about ordinary checks:
 
 - A `.brokkr` that Git doesn't ignore yet defers the whole pass, since dispatch
   hides it before the locked run scans. So does a failed Git status, which

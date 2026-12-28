@@ -1,11 +1,12 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    CheckMode, ServeRequest, reject_check_early, require_detection, run_build, run_check,
+    CheckMode, ServeRequest, check_before_lock, require_detection, run_build, run_check,
     run_clippy, run_deps, run_install, run_man, run_program, run_serve, run_wc,
 };
 use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
+use crate::check_cmd::Next;
 use crate::clean::CleanOpts;
 use crate::clean::{cargo_clean_package, cmd_clean};
 use crate::cli::{Cli, Command};
@@ -84,9 +85,12 @@ pub(super) fn run(
         .map(|d| &d.project_root)
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
-    // Before project state and the run log: a check rejected here never ran.
-    if let (Command::Check(check), Some(state_root)) = (&cli.command, state_root) {
-        reject_check_early(console, check, detection, state_root)?;
+    // Before project state and the run log: a check that ends here leaves
+    // neither.
+    if let (Command::Check(check), Some(state_root)) = (&cli.command, state_root)
+        && check_before_lock(console, check, detection, state_root)? == Next::Done
+    {
+        return Ok(());
     }
     if spec.initializes_project_state(&cli.command, reads_only) {
         init_project_state(console, state_root.map(project::ProjectRoot::as_path));
@@ -510,14 +514,7 @@ pub(super) fn cargo_tree_needs_lock(
     dir: &std::path::Path,
     policy: &crate::tree_policy::TreePolicy,
 ) -> bool {
-    policy.is_active()
-        || crate::cargo_config_strip::has_leftovers(dir)
-        || crate::toolchain::moved_paths().any(|(_, aside)| {
-            !matches!(
-                std::fs::symlink_metadata(dir.join(aside)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            )
-        })
+    policy.is_active() || crate::tree_policy::edits_stand(dir)
 }
 
 /// Tree policy and launch must see the same subcommand-selected peers.

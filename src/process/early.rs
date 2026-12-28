@@ -25,9 +25,21 @@ const GIT_READS: &[&str] = &[
     "status",
 ];
 
+/// Why Cargo can't be asked about this tree now.
+static CARGO_BLOCK: OnceLock<String> = OnceLock::new();
+
 /// Hold this process to the rule until it exits.
 pub(crate) fn restrict() {
     ACTIVE.store(true, Ordering::SeqCst);
+}
+
+/// Refuse Cargo too, from now on. For a tree whose toolchain pin or Cargo
+/// config the locked run would edit first: Cargo reads both from disk, so its
+/// answer now may not be the one that run gets. A phase that has to ask can't
+/// finish, which is no violation. Call it before anything can ask, since the
+/// metadata cache would keep an earlier answer.
+pub(crate) fn block_cargo(why: String) {
+    CARGO_BLOCK.set(why).ok();
 }
 
 pub(crate) fn active() -> bool {
@@ -48,8 +60,16 @@ pub(crate) fn refuse(what: &str) -> DevError {
 
 /// Refuse `command` unless it only asks Git or Cargo about the tree.
 pub(super) fn admit(command: &Command) -> Result<(), DevError> {
-    if !active() || only_asks(command) {
+    if !active() {
         return Ok(());
+    }
+    if only_asks(command) {
+        return match CARGO_BLOCK.get() {
+            Some(why) if command.get_program() == "cargo" => Err(DevError::Refused(format!(
+                "cargo can't be asked yet: {why}"
+            ))),
+            _ => Ok(()),
+        };
     }
     let program = command.get_program().to_string_lossy();
     let first = command.get_args().next().unwrap_or_default();

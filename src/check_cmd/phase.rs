@@ -409,9 +409,9 @@ fn run_selected_entries(
     textlint_names: &[String],
     script_names: &[String],
 ) -> Result<(), DevError> {
-    let rules = select_named(textlint_rules, textlint_names, |r| &r.name, "[[textlint]]")?;
-    let checks = select_named(script_checks, script_names, |c| &c.name, "[[script_check]]")?;
-    console.run_msg("selected entries only - not a gate; run `brokkr check` before committing");
+    let (rules, checks) =
+        select_entries(textlint_rules, script_checks, textlint_names, script_names)?;
+    announce_selection(console);
     let started = std::time::Instant::now();
     let textlint = {
         let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::Textlint, "");
@@ -429,7 +429,7 @@ fn run_selected_entries(
         }
         run_script_checks(console, project_root, &checks, Stage::PreClippy)
     };
-    let elapsed = output::format_duration(started.elapsed());
+    let elapsed = started.elapsed();
     if active_check_run()
         .and_then(|run| run.seal_verdict(std::time::Instant::now()))
         .is_some()
@@ -448,22 +448,47 @@ fn run_selected_entries(
         .into_iter()
         .filter_map(Result::err)
         .collect();
-    if failed.is_empty() {
-        console.run_msg(&format!("selection passed ({elapsed})"));
-        return Ok(());
-    }
-    selection_failure(console, &failed)
+    finish_selection(console, &failed, elapsed)
 }
 
-/// Finish a failed `--textlint`/`--script` selection after showing every
-/// pending diagnostic. Exit 1 leaves the reports as the last output.
-fn selection_failure(console: &ConsoleSession, failed: &[DevError]) -> Result<(), DevError> {
+pub(super) fn announce_selection(console: &ConsoleSession) {
+    console.run_msg("selected entries only - not a gate; run `brokkr check` before committing");
+}
+
+/// Close a `--textlint`/`--script` selection. A failed one shows every pending
+/// diagnostic, and exit 1 leaves the reports as the last output.
+pub(super) fn finish_selection(
+    console: &ConsoleSession,
+    failed: &[DevError],
+    elapsed: std::time::Duration,
+) -> Result<(), DevError> {
+    if failed.is_empty() {
+        console.run_msg(&format!(
+            "selection passed ({})",
+            output::format_duration(elapsed)
+        ));
+        return Ok(());
+    }
     for e in failed {
         if e.has_pending_diagnostic() {
             console.error(&e.to_string());
         }
     }
     Err(DevError::ExitCode(1))
+}
+
+/// The rules and script checks a selection names. Reads the config alone, so
+/// dispatch asks it before the lock and a typo never waits.
+pub(crate) fn select_entries(
+    textlint_rules: &[TextlintRule],
+    script_checks: &[ScriptCheck],
+    textlint_names: &[String],
+    script_names: &[String],
+) -> Result<(Vec<TextlintRule>, Vec<ScriptCheck>), DevError> {
+    Ok((
+        select_named(textlint_rules, textlint_names, |r| &r.name, "[[textlint]]")?,
+        select_named(script_checks, script_names, |c| &c.name, "[[script_check]]")?,
+    ))
 }
 
 /// The entries whose name is in `names`, in config order. Each requested name
@@ -1491,7 +1516,7 @@ mod select_named_tests {
     #[test]
     fn a_failed_selection_exits_one_without_an_error_echo_of_its_reports() {
         let console = &crate::output::ConsoleSession::new();
-        use super::{DevError, selection_failure};
+        use super::{DevError, finish_selection};
 
         let shown = console.report_error("textlint: a violation".into());
         let (held, _) =
@@ -1501,8 +1526,8 @@ mod select_named_tests {
             DevError::ReportedDiagnostic(held),
             DevError::Config("scan failed".into()),
         ];
-        let (result, diagnostics) =
-            console.capture_errors(|| selection_failure(console, &failures));
+        let (result, diagnostics) = console
+            .capture_errors(|| finish_selection(console, &failures, std::time::Duration::ZERO));
         assert!(matches!(result, Err(DevError::ExitCode(1))));
         assert_eq!(
             diagnostics,

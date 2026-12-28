@@ -108,11 +108,19 @@ verdict to the locked run in these cases:
 
 - A file needs a gremlin repair. The repair waits for the lock, so brokkr names
   the file and judges nothing.
+- brokkr's own edits of a toolchain pin or a Cargo config stand in the checkout,
+  usually because the command holding the lock works there too. The same goes
+  for a pin that Git lists but that isn't there.
+- A file changed while brokkr read the tree, or Git lists files under
+  `.brokkr/`.
 - A `background` script check can write, or brokkr has to edit the toolchain
   pin or a Cargo config first. No script check runs early.
-- A phase can't finish, or the 10s pass.
+- A phase can't finish, or the 10s pass. A phase that has to ask Cargo can't
+  finish where brokkr would edit the toolchain pin or the Cargo config first.
 
-An `--audit`, `--textlint` or `--script` run has no early phases.
+A `--textlint` run without `--script` can finish here, with a pass as well as a
+failure (see "Selected entries"). It says `judged without waiting for the lock`.
+A run that names a script takes the lock, and an `--audit` never needs it.
 
 ### Waiting beneath a brokkr
 
@@ -526,7 +534,8 @@ To enforce a budget, set `[test.check_runtime]` in `brokkr.toml`. See
 enforced overrun exits 1 after the phases pass. An unscoped `--gate` and
 `--profile` run qualify, as does a full unprofiled check. Prose-only,
 partial, scoped, repair and selected-entry runs appear in history. An
-`--audit` invocation only plans and leaves no runtime row.
+`--audit` invocation only plans and leaves no runtime row, and neither does a
+textlint selection that finished without the lock.
 
 ### Runtime history
 
@@ -707,10 +716,16 @@ clippy before reaching it each time. It is never a gate:
   trailer is a verdict a machine could read as a pass.
 - It repairs no gremlins, since it runs no gremlins phase.
 - A name that matches no entry is an error listing the known names, so a typo
-  can't print a green run.
+  can't print a green run. It fails before the lock wait.
 - A failing selection exits 1 with no closing `[error]` echo of the phases'
   own reports, which printed in full. An error that isn't a phase report,
   such as an IO error from the scan, is its only diagnostic and prints.
+
+When the lock is taken, a run that names only textlint rules gets up to 10s to
+finish without it, under the rules in "Failing before the wait". Its answer is
+final either way, since it only says whether the rules match the files on disk.
+It writes no run log and no `check-history` row. If it can't finish there, it
+says why and waits for the lock. A run that names a script always takes the lock.
 
 It selects what runs for you, never what runs for a gate. That's also why no
 per-entry "`-p` applies to me" key exists: it would let a narrowed run skip a

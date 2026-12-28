@@ -205,19 +205,20 @@ pub(super) fn run_textlint(
         phase_inert(console, Phase::Textlint);
         return Ok(());
     }
+    let judged = judge_textlint(console, tree.get(console)?, rules)?;
+    show_textlint(console, &judged.report, judged.incomplete)
+}
 
-    let tree = tree.get(console)?;
-    let scan = crate::textlint::scan(console, tree, rules)?;
-    let violations = scan.violations;
-    let incomplete = match (scan.classifier_error, scan.incomplete) {
-        (Some(classifier), Some(limit)) => {
-            console.warn(&classifier.to_string());
-            Some(limit)
-        }
-        (error, None) | (None, error) => error,
-    };
-
-    if violations.is_empty() && scan.dead_scope.is_empty() {
+/// Print a judgment and return its verdict.
+pub(super) fn show_textlint(
+    console: &ConsoleSession,
+    report: &TextlintReport,
+    incomplete: Option<DevError>,
+) -> Result<(), DevError> {
+    for warning in &report.warnings {
+        console.warn(warning);
+    }
+    if report.findings.is_empty() {
         if let Some(error) = incomplete {
             return Err(error);
         }
@@ -229,30 +230,72 @@ pub(super) fn run_textlint(
             Phase::Textlint.label(),
             Some(format!(
                 "{}, {}",
-                output::count(rules.len(), "rule"),
-                output::count(scan.files, "file")
+                output::count(report.rules, "rule"),
+                output::count(report.files, "file")
             )),
         );
         return Ok(());
     }
-
-    // Dead scope has no file to prioritize by, so it leads, in rule order.
-    let lines: Vec<String> = scan
-        .dead_scope
-        .iter()
-        .map(crate::textlint::format_dead_scope)
-        .chain(
-            tree_order(violations, tree, |v| v.file.as_path())
-                .iter()
-                .map(crate::textlint::format_one),
-        )
-        .collect();
-    let reported = report_findings(console, Phase::Textlint, &lines, Clone::clone);
+    let reported = report_findings(console, Phase::Textlint, &report.findings, Clone::clone);
     // Print findings before returning any reason the scan could not finish.
     match incomplete {
         Some(error) => Err(error),
         None => reported,
     }
+}
+
+/// What a textlint scan says, ready to print in another process.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TextlintReport {
+    pub(super) warnings: Vec<String>,
+    /// Rendered and in display order.
+    pub(super) findings: Vec<String>,
+    pub(super) rules: usize,
+    pub(super) files: usize,
+}
+
+pub(super) struct TextlintJudgment {
+    pub(super) report: TextlintReport,
+    /// Why the scan could not finish. The findings stand, but their absence
+    /// then says nothing.
+    pub(super) incomplete: Option<DevError>,
+}
+
+pub(super) fn judge_textlint(
+    console: &ConsoleSession,
+    tree: &scope::TreeSnapshot,
+    rules: &[TextlintRule],
+) -> Result<TextlintJudgment, DevError> {
+    let scan = crate::textlint::scan(console, tree, rules)?;
+    let mut warnings = scan.notes;
+    let incomplete = match (scan.classifier_error, scan.incomplete) {
+        (Some(classifier), Some(limit)) => {
+            warnings.push(classifier.to_string());
+            Some(limit)
+        }
+        (error, None) | (None, error) => error,
+    };
+    // Dead scope has no file to prioritize by, so it leads, in rule order.
+    let findings = scan
+        .dead_scope
+        .iter()
+        .map(crate::textlint::format_dead_scope)
+        .chain(
+            tree_order(scan.violations, tree, |v| v.file.as_path())
+                .iter()
+                .map(crate::textlint::format_one),
+        )
+        .collect();
+    Ok(TextlintJudgment {
+        report: TextlintReport {
+            warnings,
+            findings,
+            rules: rules.len(),
+            files: scan.files,
+        },
+        incomplete,
+    })
 }
 
 /// The `[manifest]` phase: native structural `Cargo.toml` conventions. Inert

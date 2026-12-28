@@ -394,27 +394,51 @@ fn config_fingerprint(
     Ok(hasher.finish())
 }
 
-/// Reject a check that would fail in its first seconds before it queues for
-/// the lock. `Ok(())` goes on to the lock.
-pub(super) fn reject_check_early(
+/// What a check can settle before it queues for the lock: a name no entry has,
+/// a failure in its first seconds, or a whole textlint selection.
+pub(super) fn check_before_lock(
     console: &ConsoleSession,
     check: &cli::CheckCmd,
     detection: Option<&project::Detection>,
     state_root: &project::ProjectRoot,
-) -> Result<(), DevError> {
+) -> Result<check_cmd::Next, DevError> {
+    if !check.textlint_names.is_empty() || !check.script_names.is_empty() {
+        let user;
+        let config = match detection {
+            Some(d) => &d.config,
+            None => {
+                user = config::load_user_only(console)?;
+                &user
+            }
+        };
+        check_cmd::select_entries(
+            &config.textlint,
+            &config.script_checks,
+            &check.textlint_names,
+            &check.script_names,
+        )?;
+    }
+    if !check_cmd::early_pass_applies(check) {
+        return Ok(check_cmd::Next::Lock);
+    }
     // Dispatch hides brokkr's own state from Git after this point, so until
     // then a scan could judge files the locked run never sees.
-    if state_root.state().owes_self_ignore() || !check_cmd::early_pass_applies(check) {
-        return Ok(());
+    if state_root.state().owes_self_ignore() {
+        if !check.textlint_names.is_empty() {
+            console.run_msg(
+                "brokkr's state is not hidden from Git yet, so the selection waits for the lock",
+            );
+        }
+        return Ok(check_cmd::Next::Lock);
     }
     let (Some(argv), Ok(fingerprint)) =
         (startup::cli_argv(), config_fingerprint(console, detection))
     else {
-        return Ok(());
+        return Ok(check_cmd::Next::Lock);
     };
     let no_lints = config::LintsConfig::default();
     let lints = detection.and_then(|d| d.config.lints.as_ref());
-    check_cmd::reject_early(
+    check_cmd::ask_early(
         console,
         check,
         argv,
@@ -1182,6 +1206,23 @@ pub(super) fn run_check(
         let policy = detection.map_or_else(crate::tree_policy::TreePolicy::default, |d| {
             crate::tree_policy::TreePolicy::of(&d.config)
         });
+        if mode == CheckMode::Early {
+            let block = match policy.audit_probe_block(project_root) {
+                Ok(why) => why.map(str::to_owned),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(why) = block {
+                crate::process::early::block_cargo(why);
+            }
+            if !textlint_names.is_empty() {
+                return check_cmd::run_early_selection(
+                    console,
+                    project_root,
+                    textlint_rules,
+                    textlint_names,
+                );
+            }
+        }
         let plan = check_cmd::PlanInputs {
             project_root,
             check_entries,
