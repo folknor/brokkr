@@ -38,7 +38,7 @@ Every project measures through script benches: `brokkr bench NAME` runs a bench 
 |---------|-------------|
 | `check` | Run configured conventions, rustdoc and clippy checks, and test sweeps (extra cargo arguments are forwarded) |
 | `test [-p <PKG>] <NAME>` | Run matching cargo tests with ignored tests included; profile comes from CLI flags, the selected sweep, and `[test] debug`. Package selection uses `-p`, `[test] default_package`, then the project's built-in default. `-N` repeats; `-j` sets cargo's compile parallelism. |
-| `env` | Show the selected `brokkr.toml` path and its `project` value, hostname, kernel, governor, memory, drives, the free space of the data, scratch and target filesystems (never walked for size), tool versions, dataset status, and brokkr's own state: each store's allocated size, the free space of each filesystem holding one, and any filesystem under 10% free |
+| `env` | Show the selected `brokkr.toml` path and its `project` value or `project cfg: none found`, hostname, kernel, governor, memory, drives, the free space of the data, scratch and target filesystems (never walked for size), tool versions, dataset status, and brokkr's own state: each store's allocated size, the free space of each filesystem holding one, and any filesystem under 10% free |
 | `results` | Query this project's script-bench runs in the bench store (the configured results server, else the per-user `bench.db`), and mark runs after the fact |
 | `sidecar <uuid>` | Read a script-bench child's samples, markers and counters from the same store |
 | `clean [--worktrees]` | Remove scratch/temp files; `--worktrees` also purges persistent benchmark worktrees |
@@ -207,8 +207,10 @@ For a one-off run with no storage, use `brokkr run NAME -- <args>`.
 
 Run `brokkr env` to check which configuration applies. The `project cfg:` row
 shows the path and the project name, for example `../brokkr.toml (project = "pbfhogg")`.
-If neither directory has a `brokkr.toml`, the command reports the missing file
-and exits with an error.
+If neither the working directory nor its parent has a `brokkr.toml`, the row
+reads `project cfg: none found`. You still get host facts, tool versions and
+store sizes, and the command exits 0. If brokkr finds a config but can't load
+it, the command fails.
 
 Each project has a `brokkr.toml` in its root:
 

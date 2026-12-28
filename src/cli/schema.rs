@@ -290,7 +290,11 @@ In depth: `brokkr man clippy`."
     /// In depth: `brokkr man deps`.
     #[command(display_order = 0)]
     Deps(DepsCmd),
-    /// Show the brokkr.toml path, project name and environment information
+    /// Show host facts, tool versions and the project config, if any
+    ///
+    /// Show the brokkr.toml path and project name. If neither the working
+    /// directory nor its parent has a brokkr.toml, print "project cfg: none found"
+    /// and exit successfully. A config that fails to load is still an error.
     #[command(display_order = 1)]
     Env(EnvCmd),
     /// Query benchmark results
@@ -1217,7 +1221,7 @@ pub(crate) struct DepsCmd {
 // `brokkr env`'s arguments; see `Command::Env`.
 #[derive(Args)]
 pub(crate) struct EnvCmd {
-    /// Hash dataset inputs that have no cached digest. Reads each in full.
+    /// Hash dataset inputs that have no cached digest. Reads each in full. Without a project there is nothing to hash.
     #[arg(long, conflicts_with = "policies")]
     pub(crate) hash: bool,
 
@@ -1225,7 +1229,7 @@ pub(crate) struct EnvCmd {
     #[arg(long)]
     pub(crate) policies: bool,
 
-    /// Also show policy values resolved for this host and project.
+    /// Also show host values and, when a project exists, its resolved values.
     #[arg(long, requires = "policies")]
     pub(crate) effective: bool,
 }

@@ -17,12 +17,11 @@ use crate::host::storage::{MountId, Space, StorageInfo, StorageProbe};
 use crate::output;
 use crate::output::child::{CaptureCap, ProbeFailure, run_probe};
 use crate::preflight::digest::CacheMiss;
-use crate::project::Project;
+use crate::project::{Detection, Project};
 
 /// Environment information for `brokkr env`.
 pub struct EnvInfo {
-    project_config: PathBuf,
-    project_name: String,
+    project_config: Option<(PathBuf, String)>,
     pub hostname: String,
     pub kernel: crate::host::kernel::KernelInfo,
     pub cpu: crate::host::cpu::CpuInfo,
@@ -53,18 +52,31 @@ pub struct UserConfigStatus {
     pub results_server: Option<String>,
 }
 
-/// Collect all environment information.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn collect(
+fn collect_host(
     console: &ConsoleSession,
+    hostname: String,
+    project: Option<&Project>,
+    invocation_dir: &Path,
+) -> EnvInfo {
+    EnvInfo {
+        project_config: None,
+        hostname,
+        kernel: crate::host::kernel::collect(),
+        cpu: crate::host::cpu::collect(),
+        default_parallel: crate::cpu_topology::current().cache_domain,
+        memory: crate::host::memory::collect(),
+        drives: Vec::new(),
+        storage: Vec::new(),
+        tools: collect_tools(console, project, invocation_dir),
+        datasets: Vec::new(),
+        user_config: None,
+    }
+}
+
+fn collect_storage(
     paths: &ResolvedPaths,
     target_dir: Option<&Path>,
-    project: &Project,
-    project_root: &Path,
-    invocation_dir: &Path,
-    sources: &crate::config::ConfigSources,
-    on_miss: CacheMiss,
-) -> EnvInfo {
+) -> Vec<(&'static str, Option<StorageProbe>)> {
     let storage_paths = [
         ("data", Some(paths.data_dir.as_path())),
         ("scratch", Some(paths.scratch_dir.as_path())),
@@ -72,42 +84,22 @@ pub(crate) fn collect(
     ];
     let paths_to_probe: Vec<_> = storage_paths.iter().filter_map(|&(_, path)| path).collect();
     let mut probed = crate::host::storage::probe_paths(&paths_to_probe).into_iter();
-    let storage = storage_paths
+    storage_paths
         .into_iter()
         .map(|(label, path)| (label, path.and_then(|_| probed.next())))
-        .collect();
-
-    EnvInfo {
-        project_config: project_root.join("brokkr.toml"),
-        project_name: project.name().to_owned(),
-        hostname: paths.hostname.clone(),
-        kernel: crate::host::kernel::collect(),
-        cpu: crate::host::cpu::collect(),
-        default_parallel: crate::cpu_topology::current().cache_domain,
-        memory: crate::host::memory::collect(),
-        drives: collect_drives(paths),
-        storage,
-        tools: collect_tools(console, project, invocation_dir),
-        datasets: paths.dataset_status(console, project_root, on_miss),
-        user_config: collect_user_config(sources),
-    }
+        .collect()
 }
 
 /// Print the built-in policy index and, when requested, its resolved companions.
-pub(crate) fn cmd_policies(
+fn cmd_policies(
     console: &ConsoleSession,
-    effective: Option<&crate::project::Detection>,
+    effective: bool,
+    detection: Option<&Detection>,
 ) -> Result<(), DevError> {
     let mut report = Vec::new();
     crate::policy::write_index(&mut report)?;
-    if let Some(detection) = effective {
-        let hostname = crate::config::hostname()?;
-        write_effective_policies(
-            &mut report,
-            &hostname,
-            &detection.config,
-            &detection.project_config,
-        )?;
+    if effective {
+        write_effective_policies(&mut report, &crate::config::hostname()?, detection)?;
     }
     console.write_stdout_bytes(&report)?;
     Ok(())
@@ -116,8 +108,7 @@ pub(crate) fn cmd_policies(
 fn write_effective_policies(
     out: &mut impl Write,
     hostname: &str,
-    config: &crate::config::DevConfig,
-    project: &crate::config::project_config::ProjectConfig,
+    detection: Option<&Detection>,
 ) -> io::Result<()> {
     use crate::config::project_config::ProjectConfig;
     use crate::profile::LaneBudget;
@@ -125,11 +116,15 @@ fn write_effective_policies(
     let topology = crate::cpu_topology::current();
     let (parallel, source) = LaneBudget::CacheDomain.resolve();
     writeln!(out, "\n## Effective values for {hostname:?}")?;
-    writeln!(
-        out,
-        "\n- Retained worktrees: {}",
-        config.worktree_keep(hostname)
-    )?;
+    if let Some(detection) = detection {
+        writeln!(
+            out,
+            "\n- Retained worktrees: {}",
+            detection.config.worktree_keep(hostname)
+        )?;
+    } else {
+        writeln!(out, "\n- project cfg: none found")?;
+    }
     writeln!(out, "- Default parallel test budget: {parallel}{source}")?;
     writeln!(
         out,
@@ -141,6 +136,10 @@ fn write_effective_policies(
         "- Artifact hash worker limit: {}",
         crate::test_runner::hash_reader_count()
     )?;
+    let Some(detection) = detection else {
+        return Ok(());
+    };
+    let config = &detection.config;
     for sweep in &config.check {
         if let Some(policy) = sweep.parallel {
             let (budget, source) = policy.lane_budget().resolve();
@@ -158,7 +157,7 @@ fn write_effective_policies(
             bench.iterations
         )?;
     }
-    if let ProjectConfig::Litehtml(litehtml) = project {
+    if let ProjectConfig::Litehtml(litehtml) = &detection.project_config {
         let ratio = brokkr_policy::Value::Ratio(litehtml.effective_fallback_aspect_ratio());
         writeln!(out, "- Litehtml placeholder fallback aspect ratio: {ratio}")?;
         writeln!(
@@ -183,15 +182,59 @@ fn write_effective_policies(
 /// Collect and print the environment report for `brokkr env`.
 pub(crate) fn cmd_env(
     console: &ConsoleSession,
-    dev_config: &crate::config::DevConfig,
-    project: &Project,
-    project_root: &crate::project::ProjectRoot,
-    build_root: &crate::project::BuildRoot,
-    sources: &crate::config::ConfigSources,
-    on_miss: CacheMiss,
+    args: &crate::cli::EnvCmd,
+    detection: Option<&Detection>,
 ) -> Result<(), DevError> {
+    if args.policies {
+        return cmd_policies(console, args.effective, detection);
+    }
     let interrupts = crate::shutdown::SigtermGuard::install(console);
     let hostname = crate::config::hostname()?;
+    let mut warnings = Vec::new();
+    let (info, state_root) = if let Some(detection) = detection {
+        let on_miss = if args.hash {
+            CacheMiss::Hash
+        } else {
+            CacheMiss::Skip
+        };
+        let info = collect_project(console, hostname, detection, on_miss, &mut warnings)?;
+        (info, detection.project_root.as_path())
+    } else {
+        let cwd = crate::startup::cwd()?;
+        (collect_host(console, hostname, None, cwd), cwd)
+    };
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    let mut report = Vec::new();
+    write_report(&mut report, &info)?;
+    writeln!(
+        report,
+        "{:<12} {}",
+        "fstrim:",
+        crate::fstrim::env_status(console)
+    )?;
+    let pressure = crate::health::write_env(&mut report, state_root)?;
+    console.write_stdout_bytes(&report)?;
+    for warning in warnings.into_iter().chain(pressure) {
+        console.warn(&warning);
+    }
+    if interrupts.leave() {
+        return Err(DevError::Interrupted);
+    }
+    Ok(())
+}
+
+fn collect_project(
+    console: &ConsoleSession,
+    hostname: String,
+    detection: &Detection,
+    on_miss: CacheMiss,
+    warnings: &mut Vec<String>,
+) -> Result<EnvInfo, DevError> {
+    let dev_config = &detection.config;
+    let project_root = &detection.project_root;
+    let build_root = &detection.build_root;
     let host = crate::config::select_host(dev_config, &hostname);
     let paths = host.resolve_paths(&hostname, project_root.as_path());
     // A worktree slot's verified destination, or its refusal, outranks a
@@ -221,49 +264,34 @@ pub(crate) fn cmd_env(
         return Err(DevError::Interrupted);
     }
 
-    let info = collect(
+    let mut info = collect_host(
         console,
-        &paths,
-        target_dir.as_deref().ok(),
-        project,
-        project_root.as_path(),
+        hostname,
+        Some(&detection.project),
         build_root.as_path(),
-        sources,
-        on_miss,
     );
-    if crate::shutdown::should_unwind() {
-        return Err(DevError::Interrupted);
-    }
-    let mut report = Vec::new();
-    write_report(&mut report, &info)?;
-    writeln!(
-        report,
-        "{:<12} {}",
-        "fstrim:",
-        crate::fstrim::env_status(console)
-    )?;
-    let pressure = crate::health::write_env(&mut report, project_root.as_path())?;
-    console.write_stdout_bytes(&report)?;
+    info.project_config = Some((
+        project_root.as_path().join("brokkr.toml"),
+        detection.project.name().to_owned(),
+    ));
+    info.drives = collect_drives(&paths);
+    info.storage = collect_storage(&paths, target_dir.as_deref().ok());
+    info.datasets = paths.dataset_status(console, project_root.as_path(), on_miss);
+    info.user_config = collect_user_config(&detection.config_sources);
     if let Err(reason) = target_dir {
-        console.warn(&format!("target storage is unavailable ({reason})"));
+        warnings.push(format!("target storage is unavailable ({reason})"));
     }
     if let Some(reason) = slot_unknown {
-        console.warn(&format!(
+        warnings.push(format!(
             "worktree slot check unavailable ({reason}); the target row assumes this is not a brokkr worktree"
         ));
     }
-    for warning in pressure {
-        console.warn(&warning);
-    }
-    if let Some(note) = host.unmatched_note(&hostname) {
-        console.warn(&format!(
+    if let Some(note) = host.unmatched_note(&info.hostname) {
+        warnings.push(format!(
             "{note}. Host-specific settings are ignored and defaults apply."
         ));
     }
-    if interrupts.leave() {
-        return Err(DevError::Interrupted);
-    }
-    Ok(())
+    Ok(info)
 }
 
 fn resolve_target_dir(
@@ -346,7 +374,9 @@ fn collect_user_config(sources: &crate::config::ConfigSources) -> Option<UserCon
 /// Format the host report as stdout data.
 fn write_report(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
     write_header(out, info)?;
-    write_drives(out, info)?;
+    if !info.drives.is_empty() {
+        write_drives(out, info)?;
+    }
     write_storage(out, info)?;
     write_tools(out, info)?;
     write_datasets(out, info)
@@ -395,13 +425,16 @@ fn write_header(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
         format_optional_gib(info.memory.swap_free_mb),
     )?;
     writeln!(out, "{:<12} {}", "io_uring:", info.kernel.io_uring.status())?;
-    writeln!(
-        out,
-        "{:<12} {} (project = {:?})",
-        "project cfg:",
-        output::path(&info.project_config),
-        info.project_name,
-    )?;
+    if let Some((path, name)) = &info.project_config {
+        writeln!(
+            out,
+            "{:<12} {} (project = {name:?})",
+            "project cfg:",
+            output::path(path)
+        )?;
+    } else {
+        writeln!(out, "project cfg: none found")?;
+    }
     if let Some(uc) = &info.user_config {
         let summary = if uc.present {
             format!(
@@ -640,7 +673,7 @@ const TOOL_PROBE_LIMIT: Duration = Duration::from_secs(3);
 /// git revision.
 fn collect_tools(
     console: &ConsoleSession,
-    project: &Project,
+    project: Option<&Project>,
     invocation_dir: &Path,
 ) -> Vec<(String, String)> {
     let mut tools: Vec<(String, String)> = crate::cli::tools_in(project)
@@ -650,10 +683,12 @@ fn collect_tools(
             (name.to_owned(), format_tool_version(probe))
         })
         .collect();
-    tools.push((
-        project.name().to_owned(),
-        read_git_rev(console, invocation_dir),
-    ));
+    if let Some(project) = project {
+        tools.push((
+            project.name().to_owned(),
+            read_git_rev(console, invocation_dir),
+        ));
+    }
     tools
 }
 
@@ -792,18 +827,14 @@ mod tests {
                 assert!(result.status.success(), "{result:?}");
             }
         }
-        let (project, config, _, sources) = crate::config::load_with_sources(console, &parent)?;
-        let paths = crate::config::resolve_paths(&config, "fixture", &parent);
-        let info = collect(
+        let detection = Detection::load(console, parent.clone(), child.clone())?;
+        let info = collect_project(
             console,
-            &paths,
-            None,
-            &project,
-            &parent,
-            &child,
-            &sources,
+            "fixture".into(),
+            &detection,
             CacheMiss::Skip,
-        );
+            &mut Vec::new(),
+        )?;
         let mut report = Vec::new();
         write_header(&mut report, &info)?;
         let expected = format!(
@@ -819,7 +850,7 @@ mod tests {
         assert_ne!(revision, read_git_rev(console, &parent));
         assert_eq!(
             info.tools.last(),
-            Some(&(project.name().to_owned(), revision))
+            Some(&(detection.project.name().to_owned(), revision))
         );
         Ok(())
     }
@@ -860,9 +891,9 @@ expected = "pass"
             root.join("local.toml"),
             "[bench.parse]\nscript = 'x = 1'\niterations = 7\n",
         )?;
-        let (_, config, project, _) = crate::config::load_with_sources(console, &root)?;
+        let detection = Detection::load(console, root.clone(), root)?;
         let mut report = Vec::new();
-        write_effective_policies(&mut report, "policy-test", &config, &project)?;
+        write_effective_policies(&mut report, "policy-test", Some(&detection))?;
         let report = String::from_utf8(report)?;
         for expected in [
             "Retained worktrees: 13",

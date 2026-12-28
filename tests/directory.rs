@@ -186,3 +186,67 @@ fn the_version_flag_is_recognised_behind_a_directory() {
     let ran = host.brokkr(&["-C", "/", "--brokkr-early-check", "1", "check"]);
     assert_eq!(ran.status, Some(2), "{}", ran.stderr);
 }
+
+#[test]
+fn env_reports_the_host_beyond_the_config_search_depth() {
+    let host = Host::new("env_absent");
+    fs::create_dir(host.root.join("project/checkout/deeper")).unwrap();
+    let dir = "../project/checkout/deeper";
+    for args in [vec!["env"], vec!["-C", dir, "env", "--hash"]] {
+        let ran = host.brokkr(&args);
+        assert_eq!(ran.status, Some(0), "{}", ran.stderr);
+        assert!(
+            ran.stdout
+                .lines()
+                .any(|line| line == "project cfg: none found")
+        );
+        for row in [
+            "hostname:",
+            "kernel:",
+            "cpu:",
+            "tools:       cargo ",
+            "fstrim:",
+            "state:",
+        ] {
+            assert!(
+                ran.stdout.lines().any(|line| line.starts_with(row)),
+                "{row} in {}",
+                ran.stdout
+            );
+        }
+        for row in ["user cfg:", "drives:", "storage:", "datasets:"] {
+            assert!(!ran.stdout.contains(row), "{}", ran.stdout);
+        }
+        assert!(!ran.stderr.contains("target storage"), "{}", ran.stderr);
+    }
+    assert!(!host.root.join("caller/.brokkr").exists());
+    let defaults = host.brokkr(&["env", "--policies"]);
+    assert_eq!(defaults.status, Some(0), "{}", defaults.stderr);
+    assert!(defaults.stdout.starts_with("| Policy |"));
+    assert!(!defaults.stdout.contains("## Effective values"));
+    let effective = host.brokkr(&["env", "--policies", "--effective"]);
+    assert_eq!(effective.status, Some(0), "{}", effective.stderr);
+    let extra = effective.stdout.strip_prefix(&defaults.stdout).unwrap();
+    assert!(extra.contains("project cfg: none found"));
+    assert!(extra.contains("Default parallel test budget"));
+    assert!(!extra.contains("Retained worktrees"));
+}
+
+#[test]
+fn env_fails_when_the_selected_config_cannot_load() {
+    let host = Host::new("env_invalid");
+    fs::write(host.root.join("project/brokkr.toml"), "project = [").unwrap();
+    for flags in [
+        &[][..],
+        &["--hash"],
+        &["--policies"],
+        &["--policies", "--effective"],
+    ] {
+        let mut args = vec!["-C", "../project/checkout", "env"];
+        args.extend_from_slice(flags);
+        let ran = host.brokkr(&args);
+        assert_eq!(ran.status, Some(1), "{}", ran.stderr);
+        assert!(ran.stderr.contains("brokkr.toml"), "{}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    }
+}

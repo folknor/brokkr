@@ -2081,7 +2081,8 @@ Refresh the table when adding or changing a declaration. The index test
 compares the generated table with this page.
 
 `brokkr env --policies --effective` appends host and project values to the
-generated table. It uses the same resolvers as worktree retention, test
+generated table. Without a project it appends only the host values and
+reports `project cfg: none found`. It uses the same resolvers as worktree retention, test
 concurrency and litehtml rendering. The nextest run log records the thread
 count passed to the engine after profile resolution. Bench iteration counts
 come from the composed benches before any invocation-specific override. The results

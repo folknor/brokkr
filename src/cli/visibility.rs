@@ -107,7 +107,7 @@ Man => ("man", Visibility::Any, None, None, true, None, &[]; Reserved),
 Crit => ("crit", Visibility::Any, Optional, None, true, Some(RunLogKind::Crit), &["cargo"]; Console, Direct),
 Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(RunLogKind::ScriptBench), &["cargo"]; Console, Direct),
 Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; DepsData),
-Env => ("env", Visibility::Any, Required, None, false, Some(RunLogKind::Shared), &["cargo"]; Reserved),
+Env => ("env", Visibility::Any, Optional, None, false, Some(RunLogKind::Shared), &["cargo"]; Reserved),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(RunLogKind::Shared), &["cargo"]; Console),
@@ -335,10 +335,13 @@ impl CommandSpec {
 }
 
 /// Tool probes for an environment report follow the applicable commands.
-pub(crate) fn tools_in(project: &Project) -> Vec<&'static str> {
+pub(crate) fn tools_in(project: Option<&Project>) -> Vec<&'static str> {
     let mut tools: Vec<_> = COMMANDS
         .iter()
-        .filter(|id| visible_to(&id.spec().applies, project))
+        .filter(|id| match project {
+            Some(project) => visible_to(&id.spec().applies, project),
+            None => id.spec().config != ConfigNeed::Required,
+        })
         .flat_map(|id| id.spec().tools.iter().copied())
         .collect();
     tools.sort_unstable();

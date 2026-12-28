@@ -15,7 +15,9 @@ bounds. Run `brokkr env --policies` for a Markdown table of policy defaults
 and their override settings. Add `--effective` to see values resolved from
 the current host and composed project config. The effective report includes
 worktree retention, test concurrency and script bench iteration counts
-before any command-specific flags. Both modes skip Cargo probes.
+before any command-specific flags. Both modes skip Cargo probes. Without a
+project, `--policies` still prints the table. Adding `--effective` reports
+`project cfg: none found` and shows only the host values below the table.
 
 Libtest lanes use brokkr's JSON event stream, and a forwarded `--format` value
 can't replace it. Raw passthrough also refuses `--format` and

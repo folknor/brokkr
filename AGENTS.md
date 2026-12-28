@@ -66,7 +66,7 @@ A workspace rooted at the `brokkr` package: the `brokkr` binary, plus the `brokk
 - `check` / `test` - the validation pipeline. A markdown-only dirty tree runs the prose phases only.
 - `bench`, `clippy`, `deps`, `crit`, `run` / `build` / `install`, `serve`, `stack`, `clean`, `results` - see their docs above.
 - `man [TOPIC] [SECTION...]` - read the bundled docs.
-- `env` - selected `brokkr.toml` path and `project` value, host facts, tool versions, datasets, and brokkr's own store sizes.
+- `env` - selected `brokkr.toml` path and `project` value or `project cfg: none found`, host facts, tool versions, datasets, and brokkr's own store sizes.
 - `wc [threshold]` - tracked `.rs` files over `threshold` lines (default 800).
 - `history` - global command history.
 - `lock [--json | --live]`, `lock run -- COMMAND`, `strays [--kill]`, `guard [--install|--remove]`, `kill [--hard] [--project NAME | --all]` - lock status and queue, process hygiene, and stopping this project's commands (another project's only when named).

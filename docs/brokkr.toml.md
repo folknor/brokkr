@@ -56,6 +56,12 @@ If a candidate's metadata lookup fails with an error such as a symbolic
 link loop, brokkr warns on stderr and continues the search. A missing
 file is skipped silently.
 
+Run `brokkr env` to see the selected path and its `project` value. If neither
+directory has a config, brokkr prints `project cfg: none found` and exits 0.
+You still get the host report with tool versions and store sizes. Without a
+project, brokkr skips configured paths and datasets, so `--hash` has nothing
+to hash. If brokkr finds a config but can't load it, all modes of `env` fail.
+
 The one-level-up layout is for driving a checkout that isn't yours: brokkr's
 state (`.brokkr/`, `data/`) stays in the parent and the foreign repo stays
 clean. That layout splits two roots which coincide in the ordinary case:

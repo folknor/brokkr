@@ -73,10 +73,12 @@ pub(super) fn run(
         .as_ref()
         .map(|args| args.request(&require_detection(detection)?.config.benches))
         .transpose()?;
-    let reads_only = bench.as_ref().map_or_else(
-        || cli::CommandSpec::reads_only(&cli.command),
-        BenchRequest::reads_only,
-    );
+    // Without a project env only probes the host. It needs no local state or log.
+    let reads_only = (detection.is_none() && matches!(cli.command, Command::Env(_)))
+        || bench.as_ref().map_or_else(
+            || cli::CommandSpec::reads_only(&cli.command),
+            BenchRequest::reads_only,
+        );
     let fallback_roots = if detection.is_none() && spec.config != cli::ConfigNeed::None {
         Some(project::unconfigured_roots()?)
     } else {
@@ -232,6 +234,7 @@ pub(super) fn run(
         })
         .transpose()?;
     match &cli.command {
+        Command::Env(args) => cmd_env(console, args, detection),
         Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(console, args, cargo_tree_lock.as_ref()),
         Command::Man(cli::ManCmd {
             topic,
@@ -593,32 +596,11 @@ fn run_project(
         | Command::Build(_)
         | Command::Install(_)
         | Command::Wc(_)
+        | Command::Env(_)
         | Command::Man(_)
         | Command::Deps(_) => {
             unreachable!("top-level command dispatch must not re-enter through run_project")
         }
-        Command::Env(cli::EnvCmd {
-            policies: true,
-            effective,
-            ..
-        }) => crate::env::cmd_policies(console, effective.then_some(detection)),
-        Command::Env(cli::EnvCmd {
-            policies: false,
-            hash,
-            ..
-        }) => cmd_env(
-            console,
-            dev_config,
-            project,
-            &detection.project_root,
-            &detection.build_root,
-            &detection.config_sources,
-            if hash {
-                crate::preflight::digest::CacheMiss::Hash
-            } else {
-                crate::preflight::digest::CacheMiss::Skip
-            },
-        ),
         Command::Results(cli::ResultsCmd {
             query,
             commit,
