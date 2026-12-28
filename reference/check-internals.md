@@ -88,6 +88,24 @@ one where the marker itself was cut short. Truncating first would leave a
 bare prefix, which looks the same as someone's own edit. Recovery refuses
 such a prefix and reports the backup path.
 
+A torn config would stop `check` before the locked run that recovers it.
+Config composition therefore reads through an unfinished repair
+(`scope::read_repairable_text`): when the text of a regular file is refused, it
+asks the same judgement as recovery and composes from the saved original. These
+rules hold it together:
+
+- It writes nothing. Composition runs before the lock, in an audit and in the
+  early pass.
+- It takes no lock on the target. A repair gives up when it finds one, so a
+  reader could fail a healthy check.
+- It can't tell an interrupted repair from a running one, and needn't: the
+  original is a version of the file either way.
+- It reads again when the file's stamp moved during the read. A repair that
+  starts and finishes between two reads would otherwise supply half of each
+  version, as valid TOML. After a few attempts it fails.
+- Install's recheck compares the bytes on disk and never the substitute, since
+  a repair begun or undone during the wait changes the checkout.
+
 After the cut, a positional reread must match the intended bytes under a
 stable stamp. Brokkr checks the selected name against that stamp before
 updating the shared observation. Only cooperating writers respect the lock.
@@ -120,13 +138,19 @@ tests run project code. Clippy stays locked because it compiles.
 
 The phases run in a process of their own, started from the same executable:
 
-- **No state crosses over.** The metadata cache lives for the process, so an
-  answer from before the wait can't reach the locked run.
+- **No state crosses over.** The worker loads the config itself and compares
+  its fingerprint with the parent's. Within a process `CheckConfig`
+  (`src/main_parts/check.rs`) loads it once, and the pass and the locked run
+  judge by the same one. Without a `brokkr.toml` it is the user-wide layer, and
+  both roots are the working directory without a second search. The metadata
+  cache lives for the process, so an answer from before the wait can't reach the
+  locked run.
 - **It can be ended.** The parent stops the worker at the ceiling whatever it is
   doing. brokkr's own children of the worker stay in its process group, which
-  dies with it. Before a forced stop the parent also takes a census of what
-  left the group. A descendant that left the group and lost its parent first
-  isn't found.
+  dies with it. At the ceiling or its own stop the parent also takes a census
+  of what left the group, as far as it can. While a script runs the worker
+  adopts orphans, so they are in the census too. Before that a descendant that
+  left the group and lost its parent isn't found.
 - **It can't start work.** `src/process/early.rs` judges every launch by its
   argv at the spawn boundary: Git reads, `cargo metadata --no-deps` and
   read-only script checks. What a script starts is limited by its read-only
@@ -140,22 +164,35 @@ crash, a cut-off script, a changed config fingerprint or anything malformed says
 nothing about the tree, so the check queues. An ordinary check's rejection goes
 through `finish_check` like any verdict.
 
-A selection that names only textlint rules (`check --textlint NAME`) runs in
-the same worker when the lock is taken, under the same restrictions and
-ceiling. There a pass is final too:
+A selection (`check --textlint NAME`, `--script NAME` or both) runs in the same
+worker when the lock is taken, under the same restrictions and ceiling. There a
+pass is final too:
 
 - An ordinary check is a gate over what it builds, so its early pass earns
-  nothing. A selection certifies nothing. It says whether the rules match the
-  checkout as it is on disk, and holding the lock doesn't stop an editor.
+  nothing. A selection certifies nothing. It says whether the entries match the
+  checkout as it is on disk, and holding the lock doesn't stop an editor. Nor
+  does it hold still the tools, services or sibling checkouts a script reads.
 - Queueing a pass would cost the wait on exactly the answer someone iterating
   on a rule is after.
 - The lock stays the fallback. Never taking it would turn the ceiling into a
   failure for a scan that needs longer.
 
-The worker sends the judgment as data (`TextlintReport`), and the parent prints
-it with the function the locked run uses. A scan that could not finish sends no
-judgment, even if it has findings. When the lock is free a selection takes it.
-The names are resolved before the lock, since that needs only the config.
+The worker sends the judgment as data (`SelectionReport`), and the parent prints
+it with the functions the locked run uses. The parent accepts it only if it
+covers as many rules and scripts as the selection names. A scan or a script
+that could not finish leaves no judgment, even if there are findings. When the
+lock is free a selection takes it. The names are resolved before the lock,
+since that needs only the config.
+
+A selection is answered whole or not at all. Running the scripts that don't
+need the lock ahead of the rest would split the verdict, and it would break the
+order in which a writer feeds a later reader.
+
+Which scripts may run here is `ScriptCheck::runs_unlocked`, from the
+`needs_lock` key. brokkr can't see what a command reads, so the project has to
+say it. The stage can't: a `background` entry is kept apart from tests, and a
+`pre-test` one may be there only to run after clippy. A read-only `pre-clippy`
+entry is the exception, because the promise was documented for that stage.
 
 Before any verdict the worker checks that it read the project's own files
 (`require_settled` in `preflight.rs`). A process without the hold has no
@@ -164,6 +201,23 @@ build root or shows in Git's list, when an interrupted repair of the Cargo
 config is owed, when Git lists brokkr's own state, or when the inventory or an
 observed file changed since the snapshot. The edit check comes before the change
 check, so an edit undone in between is seen as a change.
+
+A script's reads can't be observed. Before the first script the worker
+therefore observes every path Git lists (`TreeSnapshot::observe_all`), so an
+edit of any of them while a script runs defers the verdict. A script reads the
+tree as it is on disk, so the worker also asks `TreePolicy::owed_edit` before
+the scripts and before their verdict: a pin or a Cargo config can appear in
+between.
+
+After each script the worker ends whatever the script left running
+(`early::end_descendants`). Its children have no process group of their own to
+kill, so it adopts their orphans as a subreaper and kills until the kernel says
+that it has no child left. An empty process walk would prove nothing, since a
+walk can miss a process that forks. If there still are children once
+the reap grace (`REAP_GRACE`) is over, there is no verdict. Unlike the cleanup
+under the lock this also ends a process that left its group. An entry gets no
+group here because the parent has to be able to end the whole worker from every
+forced ending, and it couldn't find the entry's group in all of them.
 
 Where the locked run would hide a pin or filter the Cargo config, `early.rs`
 also refuses `cargo metadata`, because Cargo reads both from disk. A textlint
@@ -177,9 +231,12 @@ This is not a proof that the locked run would agree. Known gaps:
   root.
 - A tracked link into a `.brokkr` that doesn't exist yet resolves only once a
   locked run has created it.
+- A script can read what the observation doesn't cover: ignored files, the Git
+  index and `HEAD`, the files of a submodule, the spelling of a link, and a file
+  that appeared and went while the script ran.
 
-What a later write could change is not judged early. The first half of the first
-point holds for a selection too, and the rest is about ordinary checks:
+What a later write could change is not judged early. The first sentence of the
+first point holds for a selection too, and the rest is about ordinary checks:
 
 - A `.brokkr` that Git doesn't ignore yet defers the whole pass, since dispatch
   hides it before the locked run scans. So does a failed Git status, which
@@ -187,7 +244,8 @@ point holds for a selection too, and the rest is about ordinary checks:
 - A pending gremlin repair defers the whole pass. Judging the files as if they
   were repaired could reject what the locked run accepts.
 - Pre-clippy scripts run in order up to the first that may write, since a later
-  one can depend on it. Owed tree edits or a background writer defer them all.
+  one can depend on it. One before it that needs the lock is left out and holds
+  nothing back. Owed tree edits or a background writer defer them all.
 - Dependency rules and publish cycle read manifests, so any pre-clippy or
   background writer defers them. A rule that names a sweep is left out and
   always waits, because it makes Cargo resolve.
@@ -423,9 +481,20 @@ Each lane entry records three facts:
   phase; *not applicable* (rustdoc's `doc_only` doctest carriers); or
   *disabled*. A phase is disabled by a profile's `skip_phases`, the
   markdown-only shortcut, or, for rustdoc, a missing `[rustdoc]` table.
-  Nothing is computed or validated for a disabled phase. Admission is exactly
-  the package rules above, with the exclusion list checked before the
-  packages list.
+  Nothing is computed or validated for a disabled phase.
+
+`PhaseSelection::construct` checks the exclusion list before the packages
+list. For `brokkr test`, a target selector that leaves nothing comes next.
+Only then does a configured `doc_only` test lane under an override check for
+a library. Each plan reads workspace metadata under the sweep's declared
+environment. A resolution drops out only if every operand matches and no
+selected member has a `CargoPackage::doctestable_library`. A combined
+resolution stays whole because removing a member can change its features.
+
+The remaining operands determine the selection before `Attempt::build`.
+An empty lane gets no support requests and can't refuse a forwarded target
+selector. Derived carriers, inline doctests and forwarded `--doc` don't use
+this admission rule.
 
 ### Package operands
 
@@ -450,9 +519,9 @@ while the workspace facts behind it change, and preparation reads those facts
 itself. Equality is by spelling for the same reason. `foo` and `foo@1.2.3` are
 two builds, which can cost a redundant doctest pass and never loses one.
 
-Admission reads the workspace only when a rule exists and some operand is more
-than a plain name. Names compare exactly as strings, so an ordinary `-p` run
-pays nothing. An operand admitted whole stays as you wrote it and isn't
+The package lists need metadata only when a rule exists and some operand
+is more than a plain name. Names compare exactly as strings. An operand
+admitted whole stays as you wrote it and isn't
 replaced by the sweep's spelling, so sweeps narrowed to one package still
 dedupe. Where the rules split a glob, or package mode needs one resolution per
 member, brokkr passes each member's package ID. A bare name could be ambiguous
@@ -602,7 +671,7 @@ it. That refusal therefore takes precedence over any preparation,
 Its text is:
 
 ```text
--p x: every sweep's config rules the selection out; zero tests ran
+-p x: no test sweep admits the selection; zero tests ran
 ```
 
 A disabled phase never refuses. Nor does rustdoc when every sweep is a
@@ -1651,10 +1720,10 @@ is the failure the per-acquisition nonce exists to prevent.
 
 ### Script checks
 
-A script check has to stay cheap, and one that doesn't declare `writes = true`
-has to be safe beside another command's hold. `script_check::run_one` is the
-one place that runs an entry, and `spawn_script_check` the one place that
-starts it, so every stage and `--script` get the same restrictions:
+A script check has to stay cheap, and one that doesn't need the lock
+(`ScriptCheck::runs_unlocked`) has to be safe beside another command's hold.
+`script_check::run_one` is the one place that runs an entry, and
+`spawn_script_check` the one place that starts it, so every stage and `--script` get the same restrictions:
 
 - **No writes by default.** The child enters a user and mount namespace of its
   own, in which `mount_setattr` makes every mount read-only
@@ -1681,7 +1750,8 @@ outside cargo's wrapper is seen by neither the guard nor the config rule. In
 a read-only entry it can use processor time but has nowhere to put its output.
 
 The process group is killed once an entry's output settles. A process that left
-the group can outlive the entry, and with `writes = true` the lock too.
+the group can outlive the entry, and with `writes = true` the lock too. The
+early pass cleans up differently (see "The early pass").
 
 ### The spawn choke point
 
@@ -2227,7 +2297,7 @@ caps, and script budgets at call sites covered by the index.
 | Nextest slow periods before termination | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest test ceiling termination grace | 0s | Fixed | `src/check_cmd/nextest_lane.rs` |
 | Nextest failures before a fail-fast lane stops | 1 | Fixed | `src/check_cmd/nextest_lane.rs` |
-| Failed test output kept for the closing report | 33554432 bytes | Fixed | `src/check_cmd/nextest_lane.rs` |
+| Failed test output kept for the closing report | 33554432 bytes | Fixed | `src/check_cmd/report.rs` |
 | Rustc guard authorization prefix cap | 8388608 bytes | Fixed | `crates/lock/src/auth.rs` |
 | Results server connection cap | 256 | Fixed | `src/bin/results_server/main.rs` |
 | Results server admitted request cap | 64 | Fixed | `src/bin/results_server/main.rs` |
@@ -2864,6 +2934,37 @@ summary when the tally is non-zero.
 `the_name_list_completes_a_short_failure_roster`,
 `the_rendered_report_names_every_failing_test` and
 `an_unattributable_failure_is_counted_not_dropped` pin these rules.
+
+### Whole failure messages
+
+The one-line `FAILED` entries are an index parsed out of reconstructed text,
+and their location and message are a guess: a message can quote another
+program's panic. The reconstructor indents captured output inside the detail
+block, so a quoted test run can't pose as the block's own structure. A panic
+on a thread not named after the test doesn't displace one that is.
+
+The whole message never comes from that text. The reconstructor attaches it to
+the observation of an accepted failed record (`FailureText`), beside the event
+rather than in it, since the journal stores the event. `LaneTap::sink` files
+it with the stream's origin, before the journal append. It only collects,
+because it runs on the thread that reads the test's pipe: console or log I/O
+there would age the tests still running and could outlast the drain grace.
+
+The check's own thread reports what was collected
+(`LaneTap::report_failures`): after each serial resolution and each isolated
+test, and after every lane however it ended. So a failure ahead of a timeout
+or an interrupt is reported, and sequential runs don't accumulate. A record
+that a reader brokkr had to abandon files after that point is not reported.
+
+Each failure prints whole on the console once. The closing report holds it
+until the verdict, within a byte budget the nextest lane shares. One that
+doesn't fit prints at once. The run log gets every failure but is never the
+promised copy, since a log at its cap drops its middle.
+
+A record with no captured output (`--nocapture`) leaves the message on the
+process's stderr. The run then reports that whole stream, headed as shared
+rather than charged to a test. That decision comes before the verdict, so a
+timeout doesn't skip it.
 
 ### Serial failure report
 
@@ -3629,6 +3730,35 @@ executable, every harness it listed with no tests at all. Such a harness is
 built and spawned on every run for nothing, which `test = false` on its
 target would spare.
 
+### Required tests
+
+A `[[check]]` entry's `required_tests` become obligations between the warm-up
+builds and the inventory pass, and are judged after the test phase
+(`src/check_cmd/required_tests.rs`). The two halves read different sources on
+purpose:
+
+- **Owed** (`obligations`) comes from the config, the lane selection, the
+  forwarded arguments and `cargo metadata`'s member list. It never reads what
+  a build held. A test or target that disappears must not excuse the
+  requirement that names it.
+- **Met** (`unmet`) comes from the plan and the reconciled journal. It lists
+  nothing itself.
+
+An obligation is one requirement of one build: entry, declared shape and, in
+package mode, resolution. Lanes of one build share the obligation, and builds
+never answer for each other. Exemption by forwarded target selectors and
+libtest arguments is therefore decided over the whole group: some lane
+admitted the name before the arguments, and none does after them. A lane that
+never admitted the test must not decide it alone in either direction.
+
+An execution is a witness only with a `Passed` outcome in a closed journal
+with no errors, since a hole could hide the record that superseded a lane's
+plan. A superseded, unavailable or unlisted lane is unknown, which fails a
+green run without a witness and says nothing on a red one. Under a complete
+claim only the selection is judged, because execution accounting already
+fails on an expected test that didn't pass. Both paths reconcile the journal
+once and share the result with the diagnostic continuation.
+
 ### The lane snapshot
 
 In the inventory pass, each lane is built again, alone, with its support
@@ -4148,10 +4278,12 @@ doctest-only invocation because Cargo rejects `--doc --no-run`.
 
 On a strict session, only a carrier's rustdoc may connect. brokkr journals
 each rustdoc stream with its Cargo resolution. For configured `doc_only`
-and forwarded `--doc` invocations, every resolution owes a stream because
-Cargo requires a library. For a derived carrier or an inline doctest pass,
-each resolution owes a stream if it selects a member with a doctested
-target. The plan records these obligations in `doc_required`.
+and forwarded `--doc` invocations, every resolution in the attempt owes a
+stream, even for a library with `doctest = false`. For a derived carrier or
+an inline doctest pass, `DocFacts` requires a stream only if a selected
+member's `doctestable_library` has `doctest` on. An example with crate type
+`rlib` never counts. The plan records only the resolutions that owe a stream
+in `doc_required`.
 
 A carrier **completed** when all of these hold:
 
@@ -4320,6 +4452,12 @@ harnesses discovered before the first test runs. Then one lane per sweep and
 `-N` iteration records the matched executions in its journal. A doc-only
 sweep's lane expects nothing. A timeout, a watchdog kill or an interrupt
 prints the same report as a `check` run.
+
+A doc-only sweep over a package with no library rustdoc can test is excluded
+in the run's selection, as a sweep whose test targets the package lacks is.
+Deciding it there, from metadata, keeps the sweep's support builds from
+running and lets `--timeout` stand, which only an attempted doc-only sweep
+refuses. An operand that selects no member is left to cargo.
 
 One Cargo stderr adapter classifies launch banners, build completion,
 failure wrappers, process exits and backtrace hints. Its fixtures cover

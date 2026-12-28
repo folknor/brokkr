@@ -1056,6 +1056,68 @@ pub(crate) fn cargo_program(
     hit.into_os_string()
 }
 
+/// The toolchain rustup selects in `project_root`, as `RUSTUP_TOOLCHAIN`
+/// takes it: a name, or the path of a toolchain given by path. `None` when the
+/// `cargo` on PATH is not known to be the rustup proxy: a cargo without rustup
+/// heeds no selection, and a script that runs rustup's can't be told from one.
+///
+/// Asked for by identity, not taken from where `rustup which cargo` points: a
+/// toolchain without a cargo borrows another's.
+pub(crate) fn active_rustup_toolchain(
+    console: &ConsoleSession,
+    project_root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<Option<String>, DevError> {
+    let path_var = env.get_os("PATH");
+    let Some(rustup) =
+        crate::process::spawn::lookup_executable("cargo", project_root, path_var.as_deref())
+            .ok()
+            .and_then(|hit| rustup_behind(&hit))
+    else {
+        return Ok(None);
+    };
+    let stdout = probe_bytes(
+        console,
+        project_root,
+        env,
+        rustup.as_os_str(),
+        &["show", "active-toolchain"],
+    )?;
+    let text = String::from_utf8_lossy(&stdout);
+    toolchain_name(&text)
+        .map(|name| Some(name.to_owned()))
+        .ok_or_else(|| {
+            DevError::Build(format!(
+                "`rustup show active-toolchain` named no toolchain: {:?}",
+                text.trim()
+            ))
+        })
+}
+
+/// The first line of `rustup show active-toolchain`, less the reason in
+/// parentheses. A name has no space, so the first one ends it. A toolchain
+/// given by path can hold anything, and only a toolchain file gives one.
+fn toolchain_name(report: &str) -> Option<&str> {
+    let line = report.lines().next()?.trim();
+    let reason = if line.starts_with('/') {
+        " (overridden by '"
+    } else {
+        " ("
+    };
+    let name = line.split_once(reason).map_or(line, |(name, _)| name);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The rustup that `cargo` is a proxy of. A link to the proxy from another
+/// directory has no `rustup` beside it, but the file it reaches does.
+fn rustup_behind(cargo: &Path) -> Option<PathBuf> {
+    [Some(cargo.to_owned()), cargo.canonicalize().ok()]
+        .into_iter()
+        .flatten()
+        .find(|cargo| is_rustup_proxy(cargo))
+        .map(|cargo| cargo.with_file_name("rustup"))
+}
+
 /// Whether `cargo` is rustup's proxy: the same file (device and inode, through
 /// any symlink) as the `rustup` in its directory. rustup installs its proxies
 /// as hard links to itself.
@@ -1310,6 +1372,49 @@ fn cargo_version(text: &str) -> Option<(u64, u64)> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn an_active_toolchain_is_read_without_its_reason() {
+        for (report, name) in [
+            ("stable-x (default)\n", Some("stable-x")),
+            (
+                "stable-x\nactive because: it's the default\n",
+                Some("stable-x"),
+            ),
+            (
+                "nightly-x (directory override for '/w (old)')\n",
+                Some("nightly-x"),
+            ),
+            (
+                "/opt/Rust (local)/dev (overridden by '/w/rust-toolchain.toml')\n",
+                Some("/opt/Rust (local)/dev"),
+            ),
+            ("\n", None),
+            ("", None),
+        ] {
+            assert_eq!(toolchain_name(report), name, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_the_proxy_leads_to_its_rustup() {
+        let dir = crate::test_scratch::SCRATCH.dir("target_platform", "rustup_behind");
+        let (home, links) = (dir.join("home"), dir.join("links"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        std::fs::write(home.join("rustup"), "").unwrap();
+        std::fs::hard_link(home.join("rustup"), home.join("cargo")).unwrap();
+        std::os::unix::fs::symlink(home.join("cargo"), links.join("cargo")).unwrap();
+        for cargo in [home.join("cargo"), links.join("cargo")] {
+            let rustup = rustup_behind(&cargo).unwrap();
+            assert_eq!(
+                rustup.canonicalize().unwrap(),
+                home.join("rustup").canonicalize().unwrap()
+            );
+        }
+        std::fs::write(links.join("native"), "").unwrap();
+        assert_eq!(rustup_behind(&links.join("native")), None);
+    }
 
     #[test]
     fn cfg_decides_only_what_the_triple_fixes() {

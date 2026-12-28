@@ -6,10 +6,13 @@
 //! boundary in `super::spawn` asks it. A launch is judged by the command it is
 //! about to run, so no caller has to declare that it is harmless.
 
+use std::io;
 use std::process::Command;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::child_wait::REAP_GRACE;
+use super::reap::POLL;
 use crate::error::DevError;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -56,6 +59,88 @@ pub(crate) fn violation() -> Option<&'static str> {
 pub(crate) fn refuse(what: &str) -> DevError {
     VIOLATION.get_or_init(|| what.to_owned());
     DevError::Internal(format!("{what} is not allowed before the brokkr lock"))
+}
+
+/// Become the parent of every process a script check orphans from now on, so
+/// that [`end_descendants`] can account for it. Right before a script and not
+/// at startup: a helper that an earlier Git or Cargo query left is not the
+/// script's.
+pub(crate) fn adopt_orphans() -> io::Result<()> {
+    const ON: libc::c_ulong = 1;
+    const UNUSED: libc::c_ulong = 0;
+    // SAFETY: prctl with integer arguments.
+    let set = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, ON, UNUSED, UNUSED, UNUSED) };
+    if set == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// End whatever a finished script check left running. Everything this process
+/// starts stays in its own process group, by which its parent ends it, so
+/// there is no group per entry to kill as there is under the lock.
+///
+/// The kernel says when it is done, not the walk over `/proc`: every orphan is
+/// adopted here ([`adopt_orphans`]), so no children means no descendants. The
+/// walk only finds what to kill, and one that can't see enough of them ends in
+/// an error at the budget. It reaps every child, so nothing else may be
+/// waiting for one: the worker starts its children one at a time.
+pub(crate) fn end_descendants() -> io::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        let children = reap_any()?;
+        if matches!(children, Children::None) {
+            return Ok(());
+        }
+        if started.elapsed() >= REAP_GRACE {
+            return Err(io::Error::other("a process it started is still running"));
+        }
+        if matches!(children, Children::Reaped) {
+            continue;
+        }
+        crate::shutdown::kill_descendants(std::process::id());
+        std::thread::sleep(POLL);
+    }
+}
+
+enum Children {
+    None,
+    /// One had ended and is reaped now.
+    Reaped,
+    Running,
+}
+
+/// `__WALL` covers a child made with another exit signal than `SIGCHLD`.
+fn reap_any() -> io::Result<Children> {
+    loop {
+        // SAFETY: an all-zero siginfo_t is a valid value; waitid writes into it.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid, writable siginfo_t for the call.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &raw mut info,
+                libc::WEXITED | libc::WNOHANG | libc::__WALL,
+            )
+        };
+        if result == 0 {
+            // SAFETY: waitid succeeded, so si_pid is initialised (zero when no
+            // child had ended).
+            return Ok(if unsafe { info.si_pid() } == 0 {
+                Children::Running
+            } else {
+                Children::Reaped
+            });
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ECHILD) => return Ok(Children::None),
+            Some(libc::EINTR) => {}
+            _ => return Err(error),
+        }
+    }
 }
 
 /// Refuse `command` unless it only asks Git or Cargo about the tree.

@@ -21,14 +21,16 @@
 //! from a crash to a scan that could not finish, says nothing about the tree,
 //! so the check queues as if there had been no early pass.
 //!
-//! # A textlint selection can also pass here
+//! # A selection can also pass here
 //!
-//! `check --textlint NAME` certifies nothing. It answers whether the named
-//! rules match the checkout as it is on disk, and holding the lock would not
-//! make that answer better. So while the lock is taken it runs in the same
-//! process under the same limits ([`run_early_selection`]), and a pass is as
-//! final as a finding. What it can't settle there it settles under the lock.
-//! A selection that names a script takes the lock.
+//! `check --textlint NAME` and `--script NAME` certify nothing. They answer
+//! whether the named entries match the checkout as it is on disk, and holding
+//! the lock would not make that answer better. So while the lock is taken a
+//! selection runs in the same process under the same limits
+//! ([`run_early_selection`]), and a pass is as final as a finding. It is
+//! answered whole or not at all: one script that needs the lock
+//! (`ScriptCheck::runs_unlocked`), or anything that can't be settled here,
+//! leaves all of it to the locked run.
 
 brokkr_policy::declare! {
     pub(crate) PREFLIGHT_POLICIES in "src/check_cmd/preflight.rs" {
@@ -49,7 +51,8 @@ use serde::{Deserialize, Serialize};
 
 use super::check_plan::{Invocation, Narrator, PlanInputs, plan_schedule, scripts_for_claim};
 use super::conventions::{
-    TextlintReport, judge_textlint, report_script_stage, run_script_entry, show_textlint,
+    ScriptReport, TextlintReport, judge_textlint, report_script_stage, run_script_entry,
+    show_scripts, show_textlint,
 };
 use super::phase::{announce_selection, finish_selection};
 use super::phase_type::Early;
@@ -69,8 +72,9 @@ use crate::output::{self, ConsoleSession};
 use crate::process::early;
 use crate::process::spawn::{self, ChildPolicy};
 use crate::scope::TreeSnapshot;
+use crate::script_check::Outcome;
 use crate::shutdown::{ChildIsolation, SigtermGuard};
-use crate::tree_policy;
+use crate::tree_policy::{self, TreePolicy};
 
 /// Selects the early pass's process in `main`. Private: the arguments after it
 /// are the config fingerprint and the check's own argv.
@@ -95,9 +99,40 @@ enum Line {
     /// A phase tried something `crate::process::early` refuses.
     Violation(String),
     Found(Finding),
-    /// A textlint selection, judged to the end.
-    Selected(TextlintReport),
+    /// A selection, judged to the end.
+    Selected(SelectionReport),
 }
+
+/// Both halves of a selection. One that names no entry of a kind has that
+/// half empty, with a count of zero.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SelectionReport {
+    textlint: TextlintReport,
+    scripts: ScriptReport,
+}
+
+impl SelectionReport {
+    /// Whether this is an answer about that many entries. Each half is printed
+    /// by its count, so one that names nothing can't have a finding.
+    fn covers(&self, rules: usize, scripts: usize) -> bool {
+        self.textlint.rules == rules
+            && self.scripts.total == scripts
+            && (rules > 0 || self.textlint.findings.is_empty())
+            && self.scripts.failures.len() <= scripts
+    }
+
+    fn status(&self) -> i32 {
+        if self.textlint.findings.is_empty() && self.scripts.failures.is_empty() {
+            PASSED
+        } else {
+            FOUND
+        }
+    }
+}
+
+/// The entries a selection names, resolved.
+type Selected = (Vec<TextlintRule>, Vec<ScriptCheck>);
 
 /// A phase that failed, and what the verdict says beside it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -146,9 +181,9 @@ pub(crate) struct EarlyInputs<'a> {
     pub(crate) textlint_rules: &'a [TextlintRule],
     pub(crate) manifest_cfg: Option<&'a ManifestConfig>,
     pub(crate) dependency_rules: &'a [DependencyRule],
-    /// The locked run edits the tree before its scripts see it, so no script
-    /// can be judged now.
-    pub(crate) tree_edits_owed: bool,
+    /// Where the locked run edits the tree before its scripts see it, no
+    /// script can be judged now.
+    pub(crate) tree_policy: &'a TreePolicy,
 }
 
 /// Run the early phases in this process, which must already be restricted.
@@ -168,19 +203,19 @@ fn refuse_violation(console: &ConsoleSession) -> Result<(), DevError> {
     Err(DevError::ExitCode(EXIT_FAILURE))
 }
 
-/// Judge the `[[textlint]]` rules a selection names, in this process, which
-/// must already be restricted. Always ends in one of the exit statuses above.
+/// Judge the entries a selection names, in this process, which must already be
+/// restricted. Always ends in one of the exit statuses above.
 pub(crate) fn run_early_selection(
     console: &ConsoleSession,
     root: &Path,
-    rules: &[TextlintRule],
-    names: &[String],
+    policy: &TreePolicy,
+    selected: &Selected,
 ) -> Result<(), DevError> {
-    let judged = judge_selection(console, root, rules, names);
+    let judged = judge_selection(console, root, policy, selected);
     refuse_violation(console)?;
     match judged {
         Ok(report) => {
-            let status = selection_status(&report);
+            let status = report.status();
             send(console, &Line::Selected(report))?;
             Err(DevError::ExitCode(status))
         }
@@ -190,7 +225,7 @@ pub(crate) fn run_early_selection(
             let why = text.lines().next().unwrap_or_default();
             Err(defer(
                 console,
-                format!("textlint could not finish early ({why})"),
+                format!("the early run could not finish ({why})"),
             ))
         }
     }
@@ -199,25 +234,61 @@ pub(crate) fn run_early_selection(
 fn judge_selection(
     console: &ConsoleSession,
     root: &Path,
-    rules: &[TextlintRule],
-    names: &[String],
-) -> Result<TextlintReport, DevError> {
-    send(console, &Line::Running(Phase::Textlint.as_str().to_owned()))?;
-    let (rules, _) = super::select_entries(rules, &[], names, &[])?;
+    policy: &TreePolicy,
+    (rules, checks): &Selected,
+) -> Result<SelectionReport, DevError> {
+    // Asked before anything runs, since one of them leaves nothing to report.
+    if let Some(check) = checks.iter().find(|check| !check.runs_unlocked()) {
+        let what = if check.may_write() {
+            "can write files"
+        } else {
+            "needs the lock"
+        };
+        let why = format!("script-check {:?} {what}", check.name);
+        return Err(defer(console, why));
+    }
+    if !checks.is_empty() {
+        require_unedited(console, root, policy)?;
+    }
     let tree = settled_tree(console, root)?;
-    let judged = judge_textlint(console, &tree, &rules)?;
-    if let Some(error) = judged.incomplete {
-        return Err(error);
+    let mut report = SelectionReport::default();
+    if !rules.is_empty() {
+        send(console, &Line::Running(Phase::Textlint.as_str().to_owned()))?;
+        let judged = judge_textlint(console, &tree, rules)?;
+        if let Some(error) = judged.incomplete {
+            return Err(error);
+        }
+        report.textlint = judged.report;
+    }
+    if !checks.is_empty() {
+        tree.observe_all()?;
+        require_unedited(console, root, policy)?;
+        for check in checks {
+            send(
+                console,
+                &Line::Running(format!("script-check {:?}", check.name)),
+            )?;
+            report
+                .scripts
+                .add(check, &judge_script(console, check, root)?);
+        }
+        require_unedited(console, root, policy)?;
     }
     require_settled(console, &tree)?;
-    Ok(judged.report)
+    Ok(report)
 }
 
-fn selection_status(report: &TextlintReport) -> i32 {
-    if report.findings.is_empty() {
-        PASSED
-    } else {
-        FOUND
+/// Defer when the locked run would edit the tree before a script sees it. A
+/// pin or a Cargo config can appear while the script runs, so a script's
+/// verdict needs this on both sides of it.
+fn require_unedited(
+    console: &ConsoleSession,
+    root: &Path,
+    policy: &TreePolicy,
+) -> Result<(), DevError> {
+    match policy.owed_edit(root) {
+        Some(why) => Err(defer(console, why)),
+        None => Ok(()),
     }
 }
 
@@ -326,6 +397,9 @@ fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> 
         }
         match result {
             Err(DevError::ReportedDiagnostic(_)) if !errors.is_empty() => {
+                if phase == Phase::ScriptCheck {
+                    require_unedited(console, root, i.tree_policy)?;
+                }
                 require_settled(console, tree.get(console)?)?;
                 send(
                     console,
@@ -358,16 +432,19 @@ fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> 
                 _ => Err(unwired(phase)),
             })?,
             Early::ReadOnlyScripts => {
-                if i.tree_edits_owed || background_writer {
+                if background_writer {
                     continue;
                 }
-                for check in scripts
-                    .iter()
-                    .filter(|c| c.stage == Stage::PreClippy)
-                    // A later entry can depend on what this one writes.
-                    .take_while(|c| !c.may_write())
-                {
-                    attempt(phase, &|| judge_script(console, check, root))?;
+                for check in early_scripts(console, i, &scripts, &tree)? {
+                    attempt(phase, &|| {
+                        let outcome = judge_script(console, check, root)?;
+                        let failed = if outcome.passed {
+                            Vec::new()
+                        } else {
+                            vec![(check, outcome)]
+                        };
+                        report_script_stage(console, 1, &failed, "check")
+                    })?;
                 }
             }
             Early::Manifests => {
@@ -392,6 +469,32 @@ fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> 
         }
     }
     Ok(())
+}
+
+/// The pre-clippy entries an ordinary check can judge now, in order. None
+/// where the locked run would edit the tree before they see it.
+fn early_scripts<'s>(
+    console: &ConsoleSession,
+    i: &EarlyInputs<'_>,
+    scripts: &'s [ScriptCheck],
+    tree: &LazyTree<'_>,
+) -> Result<Vec<&'s ScriptCheck>, DevError> {
+    let early: Vec<&ScriptCheck> = scripts
+        .iter()
+        .filter(|c| c.stage == Stage::PreClippy)
+        // A later entry can depend on what this one writes. One that only
+        // needs the lock promises later ones nothing.
+        .take_while(|c| !c.may_write())
+        .filter(|c| c.runs_unlocked())
+        .collect();
+    if early.is_empty() {
+        return Ok(early);
+    }
+    tree.get(console)?.observe_all()?;
+    if i.tree_policy.owed_edit(i.plan.project_root).is_some() {
+        return Ok(Vec::new());
+    }
+    Ok(early)
 }
 
 /// Defer when the locked run would rewrite a file first: what the phases would
@@ -422,7 +525,7 @@ fn judge_script(
     console: &ConsoleSession,
     check: &ScriptCheck,
     root: &Path,
-) -> Result<(), DevError> {
+) -> Result<Outcome, DevError> {
     let outcome = run_script_entry(console, check, root)?;
     let cut_off = outcome.timed_out.is_some()
         || outcome.signal.is_some()
@@ -434,12 +537,7 @@ fn judge_script(
             check.name
         )));
     }
-    let failed = if outcome.passed {
-        Vec::new()
-    } else {
-        vec![(check, outcome)]
-    };
-    report_script_stage(console, 1, &failed, "check")
+    Ok(outcome)
 }
 
 fn send(console: &ConsoleSession, line: &Line) -> Result<(), DevError> {
@@ -460,11 +558,10 @@ pub(crate) enum Next {
 }
 
 /// Whether this invocation runs the early pass: an ordinary check or a
-/// textlint selection that would have to wait. One its own ancestor's hold,
+/// selection that would have to wait. One its own ancestor's hold,
 /// compile or script check refuses anyway goes straight to that refusal.
 pub(crate) fn early_pass_applies(check: &crate::cli::CheckCmd) -> bool {
     !check.audit
-        && check.script_names.is_empty()
         && crate::hold::inherited_capability_hash().is_none()
         && !crate::hold::inside_admitted_compilation()
         && !crate::hold::inside_script_check()
@@ -473,21 +570,22 @@ pub(crate) fn early_pass_applies(check: &crate::cli::CheckCmd) -> bool {
 }
 
 /// Run the early pass. `Err` is its verdict as the command's result, and
-/// [`Next::Done`] a selection that passed. `fingerprint` identifies the config
+/// [`Next::Done`] a selection that passed. `selected` is what the flags name,
+/// `None` for an ordinary check. `fingerprint` identifies the config
 /// as this process read it; a worker that loads another one judges nothing.
 pub(crate) fn ask_early(
     console: &ConsoleSession,
     check: &crate::cli::CheckCmd,
+    selected: Option<&Selected>,
     argv: &[String],
     fingerprint: u64,
     lints: &LintsConfig,
 ) -> Result<Next, DevError> {
     let started = Instant::now();
-    let asked = if check.textlint_names.is_empty() {
-        Asked::Check
-    } else {
-        Asked::Selection
-    };
+    let asked = selected.map_or(Asked::Check, |(rules, checks)| Asked::Selection {
+        rules: rules.len(),
+        scripts: checks.len(),
+    });
     let guard = SigtermGuard::install(console);
     let answer = ask_worker(console, argv, fingerprint, &guard, started, asked);
     if guard.leave() {
@@ -508,7 +606,7 @@ pub(crate) fn ask_early(
         Ok(Answer::Defer(why)) => {
             let what = match asked {
                 Asked::Check => "every check",
-                Asked::Selection => "the selection",
+                Asked::Selection { .. } => "the selection",
             };
             console.run_msg(&format!("{why}, so {what} waits for the lock"));
         }
@@ -517,7 +615,7 @@ pub(crate) fn ask_early(
         )),
         // Nothing to report is what an ordinary check mostly gets.
         Ok(Answer::Nothing) | Err(_) => {
-            if asked == Asked::Selection {
+            if asked != Asked::Check {
                 console
                     .run_msg("the early run gave no answer, so the selection waits for the lock");
             }
@@ -529,23 +627,27 @@ pub(crate) fn ask_early(
 /// Print a selection the worker judged, as the locked run would have.
 fn show_selection(
     console: &ConsoleSession,
-    report: &TextlintReport,
+    report: &SelectionReport,
     started: Instant,
 ) -> Result<(), DevError> {
     announce_selection(console);
     console.run_msg("judged without waiting for the lock: no run log, no check-history row");
-    let failed: Vec<DevError> = show_textlint(console, report, None)
-        .err()
-        .into_iter()
-        .collect();
+    let mut failed = Vec::new();
+    if report.textlint.rules > 0 {
+        failed.extend(show_textlint(console, &report.textlint, None).err());
+    }
+    if report.scripts.total > 0 {
+        failed.extend(show_scripts(console, &report.scripts).err());
+    }
     finish_selection(console, &failed, started.elapsed())
 }
 
-/// What the worker was asked. A check must never pass on a selection's answer.
+/// What the worker was asked. A check must never pass on a selection's answer,
+/// nor a selection on an answer about fewer entries than it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Asked {
     Check,
-    Selection,
+    Selection { rules: usize, scripts: usize },
 }
 
 /// What the worker's run amounts to.
@@ -554,7 +656,7 @@ enum Answer {
     /// It found nothing, or could not tell.
     Nothing,
     Found(Box<Finding>),
-    Selected(TextlintReport),
+    Selected(SelectionReport),
     Defer(String),
     Violation(String),
     /// The limit passed in this phase.
@@ -636,7 +738,11 @@ fn answer(stdout: &[u8], ending: &Ending, whole: bool, late: bool, asked: Asked)
             (Ok(Line::Defer(why)), _) => last = Answer::Defer(why),
             (Ok(Line::Violation(what)), _) => last = Answer::Violation(what),
             (Ok(Line::Found(finding)), Asked::Check) => last = Answer::Found(Box::new(finding)),
-            (Ok(Line::Selected(report)), Asked::Selection) => last = Answer::Selected(report),
+            (Ok(Line::Selected(report)), Asked::Selection { rules, scripts })
+                if report.covers(rules, scripts) =>
+            {
+                last = Answer::Selected(report);
+            }
             _ => malformed = true,
         }
     }
@@ -645,7 +751,7 @@ fn answer(stdout: &[u8], ending: &Ending, whole: bool, late: bool, asked: Asked)
     }
     let status = match &last {
         Answer::Found(_) => FOUND,
-        Answer::Selected(report) => selection_status(report),
+        Answer::Selected(report) => report.status(),
         Answer::Defer(_) => DEFERRED,
         Answer::Violation(_) => EXIT_FAILURE,
         _ => 0,
@@ -746,15 +852,22 @@ mod tests {
 
     #[test]
     fn a_selection_is_answered_only_by_its_one_last_record_and_status() {
+        const ASKED: Asked = Asked::Selection {
+            rules: 1,
+            scripts: 0,
+        };
         let line = |line: Line| serde_json::to_string(&line).unwrap() + "\n";
         let record = |findings: &[&str]| {
-            let report = TextlintReport {
+            let textlint = TextlintReport {
                 warnings: Vec::new(),
                 findings: findings.iter().map(|&f| f.to_owned()).collect(),
                 rules: 1,
                 files: 2,
             };
-            line(Line::Selected(report))
+            line(Line::Selected(SelectionReport {
+                textlint,
+                ..SelectionReport::default()
+            }))
         };
         let read = |stdout: &str, status, whole, asked| {
             let ending = Ending::Exited(status);
@@ -777,21 +890,48 @@ mod tests {
                 false,
             ),
         ] {
-            let answer = read(&stdout, status, true, Asked::Selection);
+            let answer = read(&stdout, status, true, ASKED);
             assert_eq!(
                 matches!(answer, Answer::Selected(_)),
                 answered,
                 "{stdout} {status}"
             );
         }
-        let cut = read(&clean, PASSED, false, Asked::Selection);
+        let cut = read(&clean, PASSED, false, ASKED);
         assert!(matches!(cut, Answer::Nothing));
+
+        // Nor does an answer that leaves out half of what was asked.
+        let both = Asked::Selection {
+            rules: 1,
+            scripts: 1,
+        };
+        let half = read(&clean, PASSED, true, both);
+        assert!(matches!(half, Answer::Nothing));
+        let mut whole = SelectionReport::default();
+        whole.textlint.rules = 1;
+        whole.scripts.total = 1;
+        whole.scripts.failures.push("gate: failed".into());
+        let whole = line(Line::Selected(whole));
+        for (status, answered) in [(FOUND, true), (PASSED, false)] {
+            let answer = read(&whole, status, true, both);
+            assert_eq!(matches!(answer, Answer::Selected(_)), answered);
+        }
+
+        let mut stray = SelectionReport::default();
+        stray.scripts.total = 1;
+        stray.textlint.findings.push("a.txt:1: [r] m".into());
+        let scripts_only = Asked::Selection {
+            rules: 0,
+            scripts: 1,
+        };
+        let stray = read(&line(Line::Selected(stray)), FOUND, true, scripts_only);
+        assert!(matches!(stray, Answer::Nothing));
 
         // A gate must never pass on a selection's answer.
         let gate = read(&clean, PASSED, true, Asked::Check);
         assert!(matches!(gate, Answer::Nothing));
         let finding = String::from_utf8(found()).unwrap();
-        let crossed = read(&finding, FOUND, true, Asked::Selection);
+        let crossed = read(&finding, FOUND, true, ASKED);
         assert!(matches!(crossed, Answer::Nothing));
     }
 

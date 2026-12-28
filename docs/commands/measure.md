@@ -47,7 +47,7 @@ for a table. The view selectors are mutually exclusive:
 call stream.
 
 Use the sample filters with `--samples` or `--stat`. `--fields` requires
-`--samples`. `--counters` also accepts `--phase`.
+`--samples`. `--counters` also accepts `--phase` and `--occurrence`.
 
 A UUID is required except for `--compare`. It names a script-bench run, and
 `--run` and `--child` pick which of its children a view reads (see
@@ -247,10 +247,13 @@ These flags filter and project `--samples` output (and, where noted,
   finite and fit in signed microseconds. The end can equal or follow the
   start. For both range endpoints and `--where` on `t`, brokkr truncates
   fractions of a microsecond toward zero.
-- **`--phase FOO`**: restrict to a marker phase, by the name-resolution rules
-  in "Marker views".
+- **`--phase FOO`**: restrict to every occurrence of a marker phase, by the
+  name-resolution rules in "Phase selection".
+- **`--occurrence N`**: with `--phase`, only its Nth occurrence, counted from
+  1.
 - **`--stat FIELD`**: prints min, max and avg, plus p50 and p95 as
-  linear-interpolation percentiles. `--stat t` reports seconds.
+  linear-interpolation percentiles. `--stat t` reports seconds. A selection
+  with no samples prints `samples  0` and no statistics.
 
 brokkr checks `--range`, `--where` and the field names in `--fields` and
 `--stat` before opening a history store. Invalid filters are errors even
@@ -447,17 +450,6 @@ prints. A child with no samples still lists its calls.
 **`--markers`** prints raw marker events in arrival order, each with its
 `run` and, when tagged, `call`. It does no pairing or segment projection.
 
-**`--phase FOO`** is resolved in one stream of one run, the process stream or
-the `--call` stream, first match in time order:
-
-1. an exact marker name, from that marker to the next
-2. a completed `FOO_START`..`FOO_END` span
-3. the first marker name containing `FOO`, from that marker to the next
-
-A match on a call's last marker has no known end and is an error. With
-`--samples` or
-`--stat`, `--call` needs `--phase`, and the samples stay process-wide.
-
 **`--durations`** works per `(run, call)` stream: each `FOO_START` pairs with
 the next later `FOO_END`. Unmatched starts and markers not used by a span
 render as standalone points. Overlapping same-name spans in one stream pair
@@ -477,6 +469,57 @@ Every chronological projection orders a stream's markers by timestamp, with
 arrival order breaking ties, since a thread stamps a marker before it
 competes for the write. The projections are segments, spans and phase
 lookup.
+
+### Phase selection
+
+`--phase FOO` is resolved in one stream of one run, the process stream or the
+`--call` stream, to one name. It then selects every occurrence of that name:
+
+1. an exact marker name selects its segments, each from that marker to the
+   next
+2. a `FOO_START`/`FOO_END` base name selects its completed spans, paired as
+   `--durations` pairs them
+3. text contained in exactly one marker name selects that marker's segments
+
+An exact marker name wins, so a marker named `FOO` hides the spans of
+`FOO_START` and `FOO_END`. Text contained in several marker names is an error
+listing them. So is a `FOO` whose only match is `FOO_END`, since what follows
+that marker isn't `FOO`.
+
+The occurrences are combined as a union: a sample or counter inside two
+overlapping spans counts once. `--range`, `--where`, `--every`, `--tail` and
+`--head` apply to the combined rows, not to each occurrence.
+
+`--occurrence N` selects one occurrence, counted from 1 in start order.
+Zero-length ones count. For a marker name, N is the ordinal `--compare`
+shows. For a span name, it's the position among that name's `--durations`
+records.
+
+A call's last marker has no known end. A selection that includes it is an
+error, even when the name has other occurrences; `--occurrence` selects one
+of those. With `--samples` or `--stat`, `--call` needs `--phase`, and the
+samples stay process-wide.
+
+Every view with `--phase` prints a line on stderr with the resolved name, how
+many occurrences it has and the time the selected ones cover, overlaps
+counted once. For a span name, the line also counts the `FOO_START` and
+`FOO_END` markers that no span used. `--stat` prints these lines before its
+statistics:
+
+- `phase`: the resolved name
+- `spans` or `segments`: how many occurrences the name has
+- `occurrence`: the one selected, with `--occurrence`
+- `sampled`: how many selected occurrences contain a sample that passed
+  every filter
+
+Compare `sampled` with the occurrence count before trusting a statistic over
+short spans: at one sample every 100 ms, most of them can go unsampled. One
+sample inside two overlapping spans counts for both, so `sampled` can exceed
+`samples`.
+
+`--stat` describes the raw readings, each sample weighing the same. A
+cumulative field or `hwm` therefore includes what happened between the
+occurrences too.
 
 ### Counter views
 
@@ -854,8 +897,11 @@ a brokkr started beneath the lock holder included, are under "Refusals" in
 | `config: bench run ID: ...` | The selected iterations launched several children without `--child`, or fewer than `--child` names (see "Selecting a child"). | Pass `--child N`, or a `--run` that launched the child you want. |
 | `usage: --run N: bench run ID has N iterations` | `--run` names an iteration the run doesn't have. | Pass an iteration the run has, or `--run all`. |
 | `usage: VIEW reads one run; pass --run N instead of --run all` | The default summary, `--stalls` and `--phase` read one timeline (see "Streams in views"). | Pass `--run N`. |
-| `config: --phase: no marker matching 'NAME'. Available:` | The phase doesn't resolve in the selected stream (see "Marker views"). | Pass one of the listed names. |
-| `config: --phase: 'NAME' resolves to the last marker of call 'ID'` | That phase has no known end (see "Marker views"). | Pick an earlier phase of the call. |
+| `config: --phase: no marker matching 'NAME'. Available:` | The phase doesn't resolve in the selected stream (see "Phase selection"). | Pass one of the listed marker or span names. |
+| `config: --phase: 'NAME' is part of several marker names` | NAME is no marker or span name, and several marker names contain it. | Pass one of the listed names. |
+| `config: --phase: 'NAME' has NAME_END markers and no NAME_START` | The starts weren't captured, so no span is known. | Pass `NAME_END` for what follows the end markers. |
+| `config: --phase: 'NAME' resolves to the last marker of call 'ID'` | That occurrence has no known end (see "Phase selection"). | Pass `--occurrence N` for an earlier one, or pick an earlier phase of the call. |
+| `config: --occurrence: no occurrence N of 'NAME', which has COUNT` | The phase occurs fewer times than that. | Pass a number from 1 to COUNT. |
 | `config: --call: no call 'ID' in the selected runs` | The selected runs know nothing of that call. | Pass a call id the run recorded. |
 | `usage: --call: 'ID' is not a call id` | The id breaks the call id grammar (see "Call streams"). | Pass 1 to 64 bytes of `A-Z a-z 0-9 _ . -`. |
 | `usage: --call with --samples or --stat needs --phase` | Samples are process-wide, so a call needs a phase to give a window. | Add `--phase NAME`. |

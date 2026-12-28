@@ -6,7 +6,6 @@
 //! alone, whose file can change, or be a pipe that answers only once.
 
 use super::bootstrap::parse_cli;
-use super::dispatch::cargo_tree_needs_lock;
 use crate::cli::Command;
 use crate::config::{ConfigSources, DevConfig};
 use crate::error::DevError;
@@ -155,27 +154,29 @@ pub(super) fn run_early_check(console: &ConsoleSession, args: &[OsString]) -> Re
 }
 
 /// What a check can settle before it queues for the lock: a name no entry has,
-/// a failure in its first seconds, or a whole textlint selection.
+/// a failure in its first seconds, or a whole selection of named entries.
 pub(super) fn check_before_lock(
     console: &ConsoleSession,
     check: &cli::CheckCmd,
     inputs: CheckInputs<'_>,
 ) -> Result<check_cmd::Next, DevError> {
-    if !check.textlint_names.is_empty() || !check.script_names.is_empty() {
-        check_cmd::select_entries(
+    let selected = if check.textlint_names.is_empty() && check.script_names.is_empty() {
+        None
+    } else {
+        Some(check_cmd::select_entries(
             &inputs.config.textlint,
             &inputs.config.script_checks,
             &check.textlint_names,
             &check.script_names,
-        )?;
-    }
+        )?)
+    };
     if !check_cmd::early_pass_applies(check) {
         return Ok(check_cmd::Next::Lock);
     }
     // Dispatch hides brokkr's own state from Git after this point, so until
     // then a scan could judge files the locked run never sees.
     if inputs.project_root.state().owes_self_ignore() {
-        if !check.textlint_names.is_empty() {
+        if selected.is_some() {
             console.run_msg(
                 "brokkr's state is not hidden from Git yet, so the selection waits for the lock",
             );
@@ -189,6 +190,7 @@ pub(super) fn check_before_lock(
     check_cmd::ask_early(
         console,
         check,
+        selected.as_ref(),
         argv,
         inputs.fingerprint(),
         inputs.config.lints.as_ref().unwrap_or(&no_lints),
@@ -240,20 +242,17 @@ pub(super) fn run_check(
     if mode != CheckMode::Run {
         let policy = crate::tree_policy::TreePolicy::of(config);
         if mode == CheckMode::Early {
-            let block = match policy.audit_probe_block(project_root) {
-                Ok(why) => why.map(str::to_owned),
-                Err(error) => Some(error.to_string()),
-            };
-            if let Some(why) = block {
+            if let Some(why) = policy.owed_edit(project_root) {
                 crate::process::early::block_cargo(why);
             }
-            if !check.textlint_names.is_empty() {
-                return check_cmd::run_early_selection(
-                    console,
-                    project_root,
+            if !check.textlint_names.is_empty() || !check.script_names.is_empty() {
+                let selected = check_cmd::select_entries(
                     &config.textlint,
+                    &config.script_checks,
                     &check.textlint_names,
-                );
+                    &check.script_names,
+                )?;
+                return check_cmd::run_early_selection(console, project_root, &policy, &selected);
             }
         }
         let plan = check_cmd::PlanInputs {
@@ -283,7 +282,7 @@ pub(super) fn run_check(
                     textlint_rules: &config.textlint,
                     manifest_cfg: config.manifest.as_ref(),
                     dependency_rules: &config.dependency_rules,
-                    tree_edits_owed: cargo_tree_needs_lock(project_root, &policy),
+                    tree_policy: &policy,
                 },
             );
         }

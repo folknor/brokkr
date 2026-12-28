@@ -295,6 +295,15 @@ impl TreePolicy {
         self.disable_toolchain || !self.strip_rustflags.is_empty()
     }
 
+    /// Why a locked run would change or recover something in `dir` before it
+    /// reads it. A policy that can't be judged counts as one that would.
+    pub(crate) fn owed_edit(&self, dir: &Path) -> Option<String> {
+        match self.audit_probe_block(dir) {
+            Ok(why) => why.map(str::to_owned),
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
     /// Explain why the live inputs cannot stand in for the locked tree.
     /// Audit can establish that a strip is a no-op by filtering in memory.
     /// Cargo and rustup take their own inputs from disk, so a changed config
@@ -455,6 +464,12 @@ impl HeldTree {
         )?;
         held.record();
         Ok(held)
+    }
+
+    pub(crate) fn moved_a_pin(&self) -> bool {
+        self.toolchain
+            .as_ref()
+            .is_some_and(|pins| !pins.moved().is_empty())
     }
 
     /// Tell [`View`] and [`begin_repair`] which edits are this hold's.

@@ -2,6 +2,7 @@
 
 use std::num::NonZeroUsize;
 
+use super::PhaseSelection;
 use crate::cli::SidecarCmd;
 use crate::error::DevError;
 use crate::sidecar::{SAMPLE_FIELDS, Sample};
@@ -28,13 +29,13 @@ impl TimelineFilters {
     }
 
     /// Keep indices so the caller can carry each sample's iteration alongside it.
-    pub(crate) fn indices(&self, samples: &[Sample], phase: Option<(i64, i64)>) -> Vec<usize> {
+    pub(crate) fn indices(&self, samples: &[Sample], phase: Option<&PhaseSelection>) -> Vec<usize> {
         let mut indices: Vec<usize> = samples
             .iter()
             .enumerate()
             .filter(|(_, sample)| {
                 let timestamp = sample.timestamp_us;
-                phase.is_none_or(|(start, end)| (start..end).contains(&timestamp))
+                phase.is_none_or(|phase| phase.contains(timestamp))
                     && self.range.is_none_or(|range| range.contains(timestamp))
                     && self
                         .predicate
@@ -350,8 +351,11 @@ mod tests {
             head: Some(1),
             tail: Some(1),
         };
-        assert_eq!(filters.indices(&samples, Some((3, 10))), [8]);
-        assert!(filters.indices(&samples, Some((9, 10))).is_empty());
+        let phase = |start, end| {
+            crate::sidecar_fmt::phase::tests::selection(&[(start, "a_START"), (end, "a_END")], "a")
+        };
+        assert_eq!(filters.indices(&samples, Some(&phase(3, 10))), [8]);
+        assert!(filters.indices(&samples, Some(&phase(9, 10))).is_empty());
         assert!(filters.indices(&[], None).is_empty());
     }
 }

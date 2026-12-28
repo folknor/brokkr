@@ -7,9 +7,9 @@ use crate::output::ConsoleSession;
 use crate::request::SidecarQuery;
 use crate::sidecar::Sample;
 use crate::sidecar_fmt::{
-    CallStreams, print_call_timelines, print_counters, print_field_stat, print_marker_durations,
-    print_phase_summary, resolve_phase_range, sidecar_marker_json, sidecar_sample_json_projected,
-    stream_markers,
+    CallStreams, PhaseQuery, PhaseSelection, print_call_timelines, print_counters,
+    print_field_stat, print_marker_durations, print_phase_summary, sidecar_marker_json,
+    sidecar_sample_json_projected, stream_markers,
 };
 
 /// A view whose answer is one process timeline: concatenated runs would make
@@ -81,16 +81,16 @@ pub(super) fn phase_summary(
 }
 
 /// `--phase` for the sample and counter views, in the selected stream of one
-/// run. `--call` without `--phase` cannot select samples: no call window is
-/// known.
-fn phase_window(
+/// run, with a notice of what it selected: the rows on stdout cannot say.
+/// `--call` without `--phase` cannot select samples: no call window is known.
+fn phase_selection(
     console: &ConsoleSession,
     src: &Source,
     run_filter: Option<usize>,
     q: &SidecarQuery,
     samples: &[Sample],
-) -> Result<Option<(i64, i64)>, DevError> {
-    let Some(ref phase_name) = q.phase else {
+) -> Result<Option<PhaseSelection>, DevError> {
+    let Some(ref name) = q.phase else {
         return Ok(None);
     };
     let run = one_run(run_filter, "--phase")?;
@@ -100,15 +100,19 @@ fn phase_window(
         .call
         .as_deref()
         .and_then(|call| calls.iter().find(|s| s.call == call));
-    resolve_phase_range(
-        phase_name,
+    let selection = PhaseSelection::resolve(
+        PhaseQuery {
+            name,
+            occurrence: q.occurrence,
+        },
         &markers,
         samples,
         q.call.as_deref(),
         span,
         src.process(console, run),
-    )
-    .map(Some)
+    )?;
+    console.sidecar_msg(&selection.notice());
+    Ok(Some(selection))
 }
 
 fn sample_call_needs_phase(q: &SidecarQuery) -> Result<(), DevError> {
@@ -126,29 +130,31 @@ struct FilteredSamples {
     samples: Vec<Sample>,
     runs: Vec<Option<usize>>,
     indices: Vec<usize>,
+    phase: Option<PhaseSelection>,
 }
 
-/// The selected runs' samples and filter indices. Resolve the phase before
-/// returning `None` for a selection with no samples.
+/// The selected runs' samples, the phase and the filter indices. The phase is
+/// resolved before the notice that nothing was sampled.
 fn filtered_samples(
     console: &ConsoleSession,
     src: &Source,
     q: &SidecarQuery,
-) -> Result<Option<FilteredSamples>, DevError> {
+) -> Result<FilteredSamples, DevError> {
     sample_call_needs_phase(q)?;
     let run_filter = src.run_filter(console, q.run.as_deref())?;
     src.check_call(console, run_filter, q.call.as_deref())?;
     let (samples, runs) = src.samples(run_filter)?;
-    let window = phase_window(console, src, run_filter, q, &samples)?;
+    let phase = phase_selection(console, src, run_filter, q, &samples)?;
     if samples.is_empty() {
-        return Ok(None);
+        console.result_msg("no sidecar samples for this result");
     }
-    let indices = q.filters.indices(&samples, window);
-    Ok(Some(FilteredSamples {
+    let indices = q.filters.indices(&samples, phase.as_ref());
+    Ok(FilteredSamples {
         samples,
         runs,
         indices,
-    }))
+        phase,
+    })
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
@@ -157,15 +163,12 @@ pub(super) fn samples(
     src: &Source,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
-    let Some(FilteredSamples {
+    let FilteredSamples {
         samples,
         runs,
         indices,
-    }) = filtered_samples(console, src, q)?
-    else {
-        console.result_msg("no sidecar data for this result");
-        return Ok(());
-    };
+        ..
+    } = filtered_samples(console, src, q)?;
     let fields = if q.fields.is_empty() {
         None
     } else {
@@ -268,9 +271,9 @@ pub(super) fn counters(
     let run_filter = src.run_filter(console, q.run.as_deref())?;
     src.check_call(console, run_filter, q.call.as_deref())?;
     // The phase is validated before any empty result can return.
-    let window = if q.phase.is_some() {
+    let phase = if q.phase.is_some() {
         let (samples, _) = src.samples(run_filter)?;
-        phase_window(console, src, run_filter, q, &samples)?
+        phase_selection(console, src, run_filter, q, &samples)?
     } else {
         None
     };
@@ -293,13 +296,11 @@ pub(super) fn counters(
             return Ok(());
         }
     }
-    if let Some((start_us, end_us)) = window {
-        // The window belongs to the stream it resolved in; another call's
-        // counters inside the same interval are not that phase's.
+    if let Some(phase) = phase {
+        // The phase belongs to the stream it resolved in; another call's
+        // counters inside the same intervals are not that phase's.
         let stream = q.call.as_deref();
-        counters.retain(|c| {
-            c.call.as_deref() == stream && c.timestamp_us >= start_us && c.timestamp_us < end_us
-        });
+        counters.retain(|c| c.call.as_deref() == stream && phase.contains(c.timestamp_us));
     }
     print_counters(&counters, q.human);
     Ok(())
@@ -311,13 +312,13 @@ pub(super) fn stat(
     field: &str,
     q: &SidecarQuery,
 ) -> Result<(), DevError> {
-    let Some(FilteredSamples {
-        samples, indices, ..
-    }) = filtered_samples(console, src, q)?
-    else {
-        console.result_msg("no sidecar data for this result");
-        return Ok(());
-    };
+    let FilteredSamples {
+        samples,
+        indices,
+        phase,
+        ..
+    } = filtered_samples(console, src, q)?;
     let filtered: Vec<&Sample> = indices.into_iter().map(|i| &samples[i]).collect();
-    print_field_stat(&filtered, field)
+    print_field_stat(&filtered, field, phase.as_ref());
+    Ok(())
 }

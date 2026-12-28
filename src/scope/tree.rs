@@ -208,6 +208,18 @@ impl TreeSnapshot {
         Ok(None)
     }
 
+    /// Observe every listed path, for a reader whose own reads can't be seen.
+    /// From here on [`Self::change`] covers all of them.
+    pub(crate) fn observe_all(&self) -> Result<(), DevError> {
+        for rel in &self.files {
+            if crate::shutdown::should_unwind() {
+                return Err(DevError::Interrupted);
+            }
+            self.observe(rel)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn presence(&self, rel: &Path) -> Result<bool, DevError> {
         self.observe(rel).map(|found| found.is_some())
     }

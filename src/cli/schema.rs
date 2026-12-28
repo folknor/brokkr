@@ -91,6 +91,7 @@ Output (default text mode, no flags):
     `--message-format=json` so every diagnostic carries its lint code,
     not just the first occurrence per rule.
   - Tests: one line per failure on failure, compact summary on pass.
+    The run ends with the whole message of every failed test.
     Never capped - every failing test in every suite is listed.
 
 Which diagnostics are shown (every diagnostic phase):
@@ -268,6 +269,9 @@ In depth: `brokkr man clippy`."
     /// Phase-based; each phase emits zero or more findings. Duplicate-version
     /// findings include blame attribution (which direct dependency anchors
     /// an old version).
+    ///
+    /// --metadata stands in for `cargo metadata --no-deps`, and --package-list
+    /// for `cargo package --list`.
     ///
     /// In depth: `brokkr man deps`.
     #[command(display_order = 0)]
@@ -509,8 +513,9 @@ Examples:
     /// own process after one build, so a failing or crashing harness never
     /// hides the ones after it; every failure is listed, tagged with its
     /// harness.
-    /// Always: --include-ignored and --nocapture. Test thread count comes
-    /// from the selected profile when set, otherwise it defaults to one.
+    /// Matching tests run one at a time: always --include-ignored,
+    /// --nocapture and --test-threads=1. A profile's `test_threads` does not
+    /// apply.
     /// Adds --release unless dev profile is selected. Profile precedence,
     /// per sweep: `--debug` / `--release` on the CLI, then the sweep's
     /// `[[check]] profile`, then `[test] debug` in brokkr.toml (default
@@ -649,8 +654,8 @@ pub(crate) struct CheckCmd {
     /// comma-separated), skipping every other phase. For iterating on
     /// one failing rule - the run is not a gate, so it refuses every
     /// flag that shapes or certifies one. Combines with `--script`.
-    /// Without it, the run gets up to 10s to finish without waiting when
-    /// another command holds the lock.
+    /// The run gets up to 10s to finish without waiting when another
+    /// command holds the lock.
     #[arg(long = "textlint", value_name = "NAME", value_delimiter = ',',
         conflicts_with_all = SELECTION_CONFLICTS)]
     pub(crate) textlint_names: Vec<String>,
@@ -659,7 +664,9 @@ pub(crate) struct CheckCmd {
     /// comma-separated), whatever its stage or `when`, skipping every
     /// other phase.
     /// For iterating on one failing script - not a gate. Combines with
-    /// `--textlint`.
+    /// `--textlint`. When another command holds the lock, the run gets up
+    /// to 10s to finish without waiting, unless an entry needs the lock
+    /// (`brokkr man conventions script_check-needs_lock`).
     #[arg(long = "script", value_name = "NAME", value_delimiter = ',',
         conflicts_with_all = SELECTION_CONFLICTS)]
     pub(crate) script_names: Vec<String>,
@@ -1170,6 +1177,19 @@ pub(crate) struct DepsCmd {
     #[arg(long)]
     pub(crate) no_fail: bool,
 
+    /// Print the workspace as `cargo metadata --no-deps` does: Cargo's
+    /// format 1 JSON document, unchanged. Resolves nothing and needs no
+    /// lockfile. Doesn't wait for the lock unless brokkr has an edit to make
+    /// or recover in the checkout.
+    #[arg(long, conflicts_with_all = ["no_fail", "focus"])]
+    pub(crate) metadata: bool,
+
+    /// List the files `cargo package` would put in each default member's
+    /// archive, or in PKG's. PKG is then a Cargo package spec or glob.
+    /// Uncommitted files count.
+    #[arg(long, conflicts_with_all = ["no_fail", "metadata"])]
+    pub(crate) package_list: bool,
+
     /// Optional package spec (`name` or `name@version`). When set,
     /// suppress the other phases and print every Normal-kind chain
     /// from a workspace member down to the named package. Useful
@@ -1392,10 +1412,14 @@ pub(crate) struct SidecarCmd {
     #[arg(long, value_name = "N", conflicts_with = "compare")]
     pub(crate) child: Option<usize>,
 
-    /// Filter to a marker phase (e.g. "STAGE2"). Requires --samples,
-    /// --stat, or --counters.
+    /// Filter to a marker phase (e.g. "STAGE2"), every occurrence of it.
+    /// Requires --samples, --stat, or --counters.
     #[arg(long, requires = "phased_view")]
     pub(crate) phase: Option<String>,
+
+    /// Only the Nth occurrence of --phase, counted from 1 in time order.
+    #[arg(long, requires = "phase", value_name = "N")]
+    pub(crate) occurrence: Option<std::num::NonZeroUsize>,
 
     /// Keep only counters whose name contains this substring (e.g.
     /// `--grep s1a_`). Requires --counters. A run emitting a progress
@@ -1537,6 +1561,10 @@ mod sidecar_args_tests {
         assert!(parse(&["uuid", "--stat", "rss", "--fields", "rss"]).is_err());
         assert!(parse(&["uuid", "--counters", "--grep", "work", "--phase", "work"]).is_ok());
         assert!(parse(&["uuid", "--markers", "--phase", "work"]).is_err());
+        let nth = |n| parse(&["uuid", "--samples", "--phase", "work", "--occurrence", n]);
+        assert!(nth("2").is_ok());
+        assert!(nth("0").is_err());
+        assert!(parse(&["uuid", "--samples", "--occurrence", "2"]).is_err());
         assert!(parse(&["uuid", "--samples", "--grep", "work"]).is_err());
     }
 }
@@ -1745,9 +1773,10 @@ pub(crate) struct TestCmd {
     /// --timeout before building. Use --sweep to select a non-doc sweep.
     #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=crate::test_runner::ceilings::MAX_TEST_TIMEOUT.as_secs()))]
     pub(crate) timeout: Option<u64>,
-    /// Run only the named sweep from the resolved `default_profile`
-    /// (e.g. `--sweep all` or `--sweep consumer`), instead of every
-    /// sweep the profile lists. Errors if no sweep carries that label.
+    /// Run only the sweep with this exact label (e.g. `--sweep all` or
+    /// `--sweep serial/all`), instead of every sweep the default profile,
+    /// or the [[check]] entries without one, resolve to. An unknown label
+    /// is an error that lists the available ones.
     #[arg(long, value_name = "LABEL")]
     pub(crate) sweep: Option<String>,
     /// After the run, print every test that ran in descending order by

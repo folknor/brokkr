@@ -46,7 +46,7 @@ pub(crate) enum StdoutPolicy {
     Console,
     Reserved,
     InstallNames,
-    DepsJson,
+    DepsData,
     LockData,
 }
 
@@ -106,7 +106,7 @@ Wc => ("wc", Visibility::Any, Optional, None, true, None, &[]; Console),
 Man => ("man", Visibility::Any, None, None, true, None, &[]; Reserved),
 Crit => ("crit", Visibility::Any, Optional, None, true, Some(RunLogKind::Crit), &["cargo"]; Console, Direct),
 Bench => ("bench", Visibility::Any, Required, Blocking, true, Some(RunLogKind::ScriptBench), &["cargo"]; Console, Direct),
-Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; DepsJson),
+Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; DepsData),
 Env => ("env", Visibility::Any, Required, None, false, Some(RunLogKind::Shared), &["cargo"]; Reserved),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
@@ -160,9 +160,10 @@ impl CommandSpec {
                     Command::Install(super::InstallCmd { names: true, .. })
                 )
             }
-            StdoutPolicy::DepsJson => {
-                matches!(command, Command::Deps(super::DepsCmd { json: true, .. }))
-            }
+            StdoutPolicy::DepsData => matches!(
+                command,
+                Command::Deps(deps) if deps.json || deps.metadata
+            ),
             // The JSON object, or the output of the command `lock run` runs.
             StdoutPolicy::LockData => matches!(
                 command,
@@ -241,6 +242,9 @@ impl CommandSpec {
             super::Command::Stack(stack) => stack.reads_no_config(),
             // Listing install names has no build, post-install steps or run log.
             super::Command::Install(super::InstallCmd { names: true, .. }) => true,
+            // Without its dependencies the workspace needs no resolve, so the
+            // query neither downloads nor writes the lockfile.
+            super::Command::Deps(super::DepsCmd { metadata: true, .. }) => true,
             _ => false,
         }
     }
@@ -258,6 +262,20 @@ impl CommandSpec {
                     ..
                 })
                 | super::Command::Install(super::InstallCmd { names: true, .. })
+                | super::Command::Deps(super::DepsCmd { metadata: true, .. })
+        )
+    }
+
+    /// Whether the command reports on the checkout's files as the project has
+    /// them. It takes the hold, but dispatch neither edits the tree nor puts
+    /// project state or a run log in it: either could show in the report.
+    pub(crate) fn inspects_own_files(command: &super::Command) -> bool {
+        matches!(
+            command,
+            super::Command::Deps(super::DepsCmd {
+                package_list: true,
+                ..
+            })
         )
     }
 

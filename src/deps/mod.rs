@@ -3,6 +3,8 @@
 //! Phase-based full audit: `run()` loads one resolving Cargo snapshot and
 //! projects its graph to the host for phases that need that view. Focus mode
 //! uses the same projection and falls back to the unfiltered graph when needed.
+//! Two more modes stand in for raw cargo: the workspace metadata document and
+//! the package file listing.
 //! The renderer turns events into prefixed text or NDJSON, depending on `--json`.
 //!
 //! The phases are listed in `docs/commands/deps.md`.
@@ -23,6 +25,7 @@ mod duplicate_version;
 mod focus;
 mod git_dependency;
 mod native_code;
+mod package_list;
 mod path_dependency;
 mod phase;
 mod publish_cycle;
@@ -66,7 +69,24 @@ struct SummaryEvent {
 
 // --- Entry point ---
 
-pub struct DepsArgs {
+/// One `brokkr deps` invocation.
+pub(crate) enum DepsRequest<'a> {
+    /// Every phase, or the chains to one package.
+    Audit(DepsArgs),
+    /// `cargo metadata --no-deps`, as Cargo writes it.
+    Metadata,
+    /// The files `cargo package` would ship.
+    PackageList {
+        /// The dispatch hold. Dispatch has not edited the tree under it.
+        lock: &'a crate::lockfile::LockGuard,
+        disable_toolchain: bool,
+        /// A Cargo package spec; the default members without one.
+        spec: Option<&'a str>,
+        json: bool,
+    },
+}
+
+pub(crate) struct DepsArgs {
     pub json: bool,
     pub no_fail: bool,
     /// When `Some`, switch into chain-trace mode for the named package
@@ -77,12 +97,48 @@ pub struct DepsArgs {
     pub workspace_dep_ignore: Vec<String>,
 }
 
-pub fn run(console: &ConsoleSession, project_root: &Path, args: &DepsArgs) -> Result<(), DevError> {
-    // The CLI entry uses the compiler's host. Both report modes take their
-    // projection input through the same audit entry point. An explicit
-    // triple would be a new user-facing `deps --target` option, so the CLI
-    // stays host-only until one is approved.
-    run_for_target(console, project_root, args, None)
+pub(crate) fn run(
+    console: &ConsoleSession,
+    project_root: &Path,
+    request: &DepsRequest<'_>,
+) -> Result<(), DevError> {
+    // One guard for the whole request: its cargo calls and the ccu network
+    // client all poll the flag, so a `brokkr kill` ends the command as
+    // `Interrupted` instead of killing brokkr mid-child.
+    let _interrupts = crate::shutdown::SigtermGuard::install(console);
+    match request {
+        // The CLI entry uses the compiler's host. Both report modes take their
+        // projection input through the same audit entry point. An explicit
+        // triple would be a new user-facing `deps --target` option, so the CLI
+        // stays host-only until one is approved.
+        DepsRequest::Audit(args) => run_for_target(console, project_root, args, None),
+        DepsRequest::Metadata => print_metadata(console, project_root),
+        DepsRequest::PackageList {
+            lock,
+            disable_toolchain,
+            spec,
+            json,
+        } => package_list::run(
+            console,
+            lock,
+            project_root,
+            *disable_toolchain,
+            *spec,
+            *json,
+        ),
+    }
+}
+
+/// Print Cargo's own document. Consumers written against `cargo metadata`
+/// read fields brokkr does not model, so it is not serialized again.
+fn print_metadata(console: &ConsoleSession, project_root: &Path) -> Result<(), DevError> {
+    let metadata = metadata::load(console, project_root, Query::workspace(), &[], None)?;
+    let document = metadata
+        .raw_json()
+        .ok_or_else(|| DevError::Internal("live cargo metadata has no document".into()))?;
+    crate::shutdown::check_stop()?;
+    console.try_data_stdout(document.strip_suffix('\n').unwrap_or(document))?;
+    Ok(())
 }
 
 /// An explicit triple selects the projection. An absent triple selects the
@@ -93,10 +149,6 @@ pub(crate) fn run_for_target(
     args: &DepsArgs,
     target: Option<&str>,
 ) -> Result<(), DevError> {
-    // One guard for the whole audit: its `cargo metadata` calls and the ccu
-    // network client all poll the flag, so a `brokkr kill` ends the audit as
-    // `Interrupted` instead of killing brokkr mid-child.
-    let _interrupts = crate::shutdown::SigtermGuard::install(console);
     if let Some(spec) = args.focus.as_deref() {
         return run_focus(console, project_root, spec, target, args.json);
     }

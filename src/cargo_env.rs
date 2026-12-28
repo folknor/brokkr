@@ -30,8 +30,8 @@
 //!   build script runs is outside it, as is the `cargo --version` probe in
 //!   `env.rs`. Invocations that run no build script skip the evaluation
 //!   ([`CargoPrefix::needs_evaluation`]): `metadata`, `clean`, `tree`, ...,
-//!   cargo's own `--version`/`--help`, and help for literal built-in
-//!   subcommands.
+//!   `package --list`, cargo's own `--version`/`--help`, and help for literal
+//!   built-in subcommands.
 //! - **Where it runs.** cwd is cargo's launch directory - the worktree for a
 //!   `--commit` build, so a relative command runs that tree's own script
 //!   against that tree. The entries themselves are the live tree's, so a
@@ -592,7 +592,8 @@ impl<'a> CargoPrefix<'a> {
                         let (count, help) = builtin_arg_boundary(subcommand, tail);
                         let subcommand_end = args.len() - tail.len();
                         prefix.cargo_args = &args[..subcommand_end + count];
-                        prefix.informational |= help;
+                        prefix.informational |=
+                            help || (subcommand == "package" && lists_files(tail));
                     }
                     break;
                 }
@@ -625,6 +626,13 @@ impl<'a> CargoPrefix<'a> {
     fn needs_evaluation(&self) -> bool {
         !self.informational && !self.subcommand.is_some_and(|s| NO_BUILD.contains(&s))
     }
+}
+
+/// Whether `cargo package` only lists what it would ship, which builds
+/// nothing. Only the spellings brokkr could launch count: a cluster or a value
+/// that looks like the flag at worst evaluates or skips one entry too many.
+fn lists_files(args: &[&str]) -> bool {
+    args.iter().any(|arg| matches!(*arg, "-l" | "--list"))
 }
 
 /// Find Cargo's help flag or the end of its own arguments. Run, rustc and
@@ -948,6 +956,10 @@ mod tests {
         assert!(!needs_evaluation(&["+nightly", "-C", "dir", "--help"]));
         assert!(!needs_evaluation(&["--color", "auto", "--version"]));
         assert!(!needs_evaluation(&["--config", "file.toml", "--list"]));
+        assert!(!needs_evaluation(&["package", "--list", "-p", "x"]));
+        assert!(!needs_evaluation(&["package", "-l"]));
+        assert!(needs_evaluation(&["package", "-p", "x"]));
+        assert!(needs_evaluation(&["test", "--", "--list"]));
         assert!(needs_evaluation(&[
             "--config",
             "file.toml",

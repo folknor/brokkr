@@ -459,35 +459,125 @@ impl<'a> Timeline<'a> {
         (spans, standalone)
     }
 
-    /// Resolve `--phase`: exact event segment, then a base-name span, then a
-    /// substring event segment, the first match in time order each time. The
-    /// end is `None` when the match is a call stream's final segment.
-    pub(crate) fn resolve_phase_range(&self, phase: &str) -> Option<(i64, Option<i64>)> {
-        if let Some(index) = self.markers.iter().position(|m| m.name == phase) {
-            return Some((self.markers[index].timestamp_us, self.segment_end(index)));
+    /// Resolve `--phase` to one name and every occurrence of it: a marker
+    /// name's segments, then a base name's completed spans, then the segments
+    /// of the one marker name containing the text. Time order numbers the
+    /// occurrences of a name; it never picks between names.
+    pub(crate) fn resolve_phase(&self, phase: &str) -> PhaseLookup {
+        if let Some(found) = self.segments_named(phase) {
+            return PhaseLookup::Found(found);
         }
 
-        if let Some(span) = self
-            .durations()
-            .0
+        let (spans, unpaired) = self.durations();
+        let occurrences: Vec<_> = spans
             .into_iter()
-            .find(|span| span.name == phase)
-        {
-            return Some((span.start_us, Some(span.end_us)));
+            .filter(|span| span.name == phase)
+            .map(|span| (span.start_us, Some(span.end_us)))
+            .collect();
+        if !occurrences.is_empty() {
+            let left = |suffix: &str| {
+                unpaired
+                    .iter()
+                    .filter(|m| m.name.strip_suffix(suffix) == Some(phase))
+                    .count()
+            };
+            return PhaseLookup::Found(PhaseMatch {
+                name: phase.to_owned(),
+                kind: PhaseKind::Span,
+                occurrences,
+                unpaired_starts: left("_START"),
+                unpaired_ends: left("_END"),
+            });
         }
 
-        self.markers
-            .iter()
-            .position(|m| m.name.contains(phase))
-            .map(|index| (self.markers[index].timestamp_us, self.segment_end(index)))
+        let containing: Vec<&str> = self
+            .marker_names()
+            .into_iter()
+            .filter(|name| name.contains(phase))
+            .collect();
+        match containing[..] {
+            [] => PhaseLookup::Missing,
+            // An END bounds the asked-for work from above, so the segment
+            // after it is what the name does not mean. A START left open by a
+            // killed child still opens that work.
+            [only] if only.strip_suffix("_END") == Some(phase) => PhaseLookup::OnlyEnds,
+            [only] => self
+                .segments_named(only)
+                .map_or(PhaseLookup::Missing, PhaseLookup::Found),
+            _ => PhaseLookup::Ambiguous(containing.into_iter().map(str::to_owned).collect()),
+        }
     }
 
-    pub(crate) fn marker_names(&self) -> Vec<&str> {
+    /// Every segment a marker named exactly `name` opens.
+    fn segments_named(&self, name: &str) -> Option<PhaseMatch> {
+        let occurrences: Vec<_> = self
+            .markers
+            .iter()
+            .enumerate()
+            .filter(|(_, marker)| marker.name == name)
+            .map(|(index, marker)| (marker.timestamp_us, self.segment_end(index)))
+            .collect();
+        (!occurrences.is_empty()).then(|| PhaseMatch {
+            name: name.to_owned(),
+            kind: PhaseKind::Segment,
+            occurrences,
+            unpaired_starts: 0,
+            unpaired_ends: 0,
+        })
+    }
+
+    /// The distinct marker names, in order of first appearance.
+    pub(crate) fn marker_names(&self) -> Vec<&'a str> {
+        let mut seen = std::collections::HashSet::new();
         self.markers
             .iter()
             .map(|marker| marker.name.as_str())
+            .filter(|name| seen.insert(*name))
             .collect()
     }
+
+    /// The distinct names of completed spans, in order of first appearance.
+    pub(crate) fn span_names(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        self.durations()
+            .0
+            .into_iter()
+            .map(|span| span.name)
+            .filter(|name| seen.insert(name.clone()))
+            .collect()
+    }
+}
+
+/// What a `--phase` name means in one stream ([`Timeline::resolve_phase`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PhaseLookup {
+    Found(PhaseMatch),
+    /// The text is part of several marker names, listed.
+    Ambiguous(Vec<String>),
+    /// Only the base name's `_END` marker matches.
+    OnlyEnds,
+    Missing,
+}
+
+/// Which projection of the stream a phase's occurrences come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PhaseKind {
+    /// A marker to the next marker, as [`Timeline::segments`] has them.
+    Segment,
+    /// A completed pair, as [`Timeline::durations`] has them.
+    Span,
+}
+
+/// One name and all its occurrences.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PhaseMatch {
+    pub name: String,
+    pub kind: PhaseKind,
+    /// In start order. The end is `None` for a call stream's final segment.
+    pub occurrences: Vec<(i64, Option<i64>)>,
+    /// A span name's `_START` and `_END` markers that no pair used.
+    pub unpaired_starts: usize,
+    pub unpaired_ends: usize,
 }
 
 /// Markers in time order, arrival order breaking ties.
@@ -2740,8 +2830,18 @@ mod tests {
         assert_eq!(names, ["B", "A", "C"]);
         assert_eq!(segments[0].end_us, Some(20));
         assert_eq!(segments[2].end_us, None, "no call boundary is known");
-        assert_eq!(open.resolve_phase_range("C"), Some((30, None)));
-        assert_eq!(open.resolve_phase_range("B"), Some((10, Some(20))));
+        for (name, occurrence) in [("C", (30, None)), ("B", (10, Some(20)))] {
+            assert_eq!(
+                open.resolve_phase(name),
+                PhaseLookup::Found(PhaseMatch {
+                    name: name.to_owned(),
+                    kind: PhaseKind::Segment,
+                    occurrences: vec![occurrence],
+                    unpaired_starts: 0,
+                    unpaired_ends: 0,
+                })
+            );
+        }
     }
 
     // The clock check counts every record kind stamped before the spawn or

@@ -128,6 +128,10 @@ pub struct ScriptCheck {
     /// [`ScriptCheck::may_write`]. It never permits `cargo` or `rustc`.
     #[serde(default)]
     pub writes: bool,
+    /// Whether the command has to run under the brokkr lock. Its default
+    /// depends on the entry: see [`ScriptCheck::runs_unlocked`].
+    #[serde(default)]
+    pub needs_lock: Option<bool>,
 }
 
 impl ScriptCheck {
@@ -136,11 +140,20 @@ impl ScriptCheck {
     /// ([`crate::script_check::run_one`]). So it is the only kind that can be
     /// run without the brokkr lock: it can't change a tree another command is
     /// reading, and a cargo build in it fails before it compiles. That says
-    /// nothing about what the entry reads: one that depends on an earlier
-    /// entry's writes, a gremlin repair or a built artifact still has to wait
-    /// for them.
+    /// nothing about what the entry reads, which is what
+    /// [`Self::runs_unlocked`] answers.
     pub fn may_write(&self) -> bool {
         self.writes
+    }
+
+    /// Whether the entry's verdict, pass or fail, is valid when it runs beside
+    /// whatever holds the lock, without the entries before it, and twice. Only
+    /// the project can know, since brokkr can't see what a command reads. A
+    /// stage says where an entry belongs in a check, so on its own it promises
+    /// nothing here. The one exception is a read-only `pre-clippy` entry,
+    /// whose stage has always been documented as this promise.
+    pub fn runs_unlocked(&self) -> bool {
+        !self.writes && !self.needs_lock.unwrap_or(self.stage != Stage::PreClippy)
     }
 }
 
@@ -194,6 +207,13 @@ pub(super) fn parse(
         {
             return Err(DevError::Config(format!(
                 "[[script_check]] {:?} has a blank or multi-line `note` prefix",
+                check.name
+            )));
+        }
+        if check.writes && check.needs_lock == Some(false) {
+            return Err(DevError::Config(format!(
+                "[[script_check]] {:?} sets both `writes = true` and `needs_lock = false`. An \
+                 entry that writes files always needs the lock: remove one of the two.",
                 check.name
             )));
         }
@@ -371,6 +391,27 @@ stage = "post-test"
     fn script_check_writes_is_off_unless_set() {
         assert!(!one_check("a", "true", "").unwrap()[0].may_write());
         assert!(one_check("a", "true", "writes = true\n").unwrap()[0].may_write());
+    }
+
+    /// Without the key an entry is where it was before the key existed.
+    #[test]
+    fn script_check_runs_unlocked_by_its_key_or_as_a_read_only_pre_clippy_entry() {
+        for (rest, unlocked) in [
+            ("", true),
+            ("stage = \"pre-test\"\n", false),
+            ("stage = \"post-test\"\n", false),
+            ("stage = \"background\"\n", false),
+            ("writes = true\n", false),
+            ("needs_lock = true\n", false),
+            ("needs_lock = false\n", true),
+            ("stage = \"background\"\nneeds_lock = false\n", true),
+            ("writes = true\nneeds_lock = true\n", false),
+        ] {
+            let checks = one_check("a", "true", rest).unwrap();
+            assert_eq!(checks[0].runs_unlocked(), unlocked, "{rest}");
+        }
+        let both = one_check("a", "true", "writes = true\nneeds_lock = false\n");
+        assert!(both.unwrap_err().to_string().contains("needs_lock"));
     }
 
     #[test]

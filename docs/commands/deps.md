@@ -2,8 +2,10 @@
 
 `brokkr deps` audits `Cargo.lock`, through `cargo metadata`, for dependency
 smells. It works in any Rust and git repo, with or without a `brokkr.toml`.
-This page covers what the command is for, its usage, its output and data
-source, focus mode, and then the reference for each check.
+Two of its modes stand in for raw cargo commands: `--metadata` for `cargo
+metadata --no-deps`, and `--package-list` for `cargo package --list`. This
+page covers what the command is for, its usage, its output and data source,
+focus mode, those two modes, and then the reference for each check.
 
 The command bundles the checks you would otherwise run by hand (`cargo tree
 -d`, `cargo audit`, `cargo outdated`, reading the lockfile) into one report.
@@ -23,6 +25,9 @@ brokkr deps hashbrown@0.17.1    # focus mode pinned to one version
 brokkr deps mime                # substring fallback if no exact match
 brokkr deps --json              # NDJSON
 brokkr deps --no-fail           # exit 0 even when findings exist
+brokkr deps --metadata          # the document `cargo metadata --no-deps` prints
+brokkr deps --package-list      # files `cargo package` would ship
+brokkr deps --package-list PKG  # the same for one member
 ```
 
 A completed audit exits `1` if it has any findings and `0` otherwise.
@@ -147,6 +152,79 @@ Resolution falls back in three steps:
 
 The false-positive risk is low: blame is deterministic, and the substring
 fallback runs only when exact lookup fails.
+
+## Workspace metadata
+
+`brokkr deps --metadata` prints what `cargo metadata --no-deps
+--format-version 1` prints: one JSON document describing the workspace, its
+members, and their targets, features and declared dependencies. Point a script
+that reads cargo's output at it unchanged:
+
+```sh
+brokkr deps --metadata | jq -r '.packages[].name'
+```
+
+- **Cargo's own document.** brokkr checks that it can read the document and
+  prints it as cargo wrote it, fields brokkr doesn't use included. The output
+  is JSON with or without `--json`. Cargo's warnings aren't shown.
+- **Nothing is resolved.** The query needs no lockfile, fetches no crates and
+  doesn't write `Cargo.lock`. `resolve` is null, and `packages` holds the workspace
+  members alone. For a dependency's version and source, use focus mode.
+- **It rarely waits.** It takes the global lock only in a configured tree
+  where `disable_toolchain` or `strip_rustflags` is active, or where an
+  interrupted edit needs recovery. Otherwise it answers while another
+  command holds the lock.
+- **Worktrees.** In a checkout brokkr made for `--commit`,
+  `target_directory` and `build_directory` name the directories brokkr
+  builds that checkout in.
+
+`--metadata` takes no `PKG` and no `--no-fail`.
+
+## Package file list
+
+`brokkr deps --package-list` lists the files `cargo package` would put in a
+member's archive, so you can see what a release ships before you publish it.
+It writes no archive and builds nothing.
+
+```text
+[deps] mylib 0.3.0: 5 files
+[deps]   .cargo_vcs_info.json
+[deps]   Cargo.lock
+[deps]   Cargo.toml
+[deps]   Cargo.toml.orig
+[deps]   src/lib.rs
+```
+
+Without `PKG` it lists the packages `cargo package` would select: the
+workspace's default members, or the package in the current directory. If cargo
+is too old to report the default members, brokkr asks you to name a package.
+`PKG` is a Cargo package spec (`foo`, `foo@1.2`) or a glob over member names
+(`foo-*`). It matches workspace members only and has no substring fallback.
+An unmatched `PKG` is an error that names the members.
+
+`--json` emits one `package_list` record per package, with `name`, `version`,
+`package_id`, `manifest_path` and the `files` array.
+
+- **Paths are archive paths.** Cargo generates some files, such as
+  `Cargo.toml` and `.cargo_vcs_info.json`, and copies a readme or license
+  from outside the package to its root. Don't join a path onto the package
+  directory and expect a file.
+- **The working tree is listed.** Uncommitted and untracked files count, as
+  with `cargo package --allow-dirty`. A plain `cargo package` refuses such a
+  tree.
+- **The lockfile isn't changed.** An existing `Cargo.lock` that is out of
+  date is an error, as in the audit. A missing one is not: cargo generates
+  the archive's copy.
+- **All or nothing.** If cargo can't list one of the packages, the command
+  fails without printing any list. Cargo's warnings, such as a missing
+  description, print as brokkr warnings with the package's name.
+- **The project's own files.** `disable_toolchain` and `strip_rustflags`
+  don't change the listing (see `brokkr man config disable_toolchain`).
+- **A line feed in a file name** splits the name in two, because cargo's
+  stable output is one path per line.
+
+The command takes the global lock, since cargo resolves the workspace for it.
+`--no-fail` doesn't apply.
 
 ## Checks
 

@@ -288,7 +288,7 @@ impl LockGuard {
         policy: &crate::tree_policy::TreePolicy,
     ) -> Result<TreeEdit<'_>, DevError> {
         Ok(TreeEdit {
-            _held: crate::tree_policy::HeldTree::activate(
+            held: crate::tree_policy::HeldTree::activate(
                 console,
                 HoldAuthority::new(),
                 dir,
@@ -393,8 +393,15 @@ impl HoldAuthority {
 /// Tree edits in force under a borrowed guard; dropping it undoes them.
 #[must_use = "the edits are undone when this drops"]
 pub(crate) struct TreeEdit<'g> {
-    _held: crate::tree_policy::HeldTree,
+    held: crate::tree_policy::HeldTree,
     _hold: std::marker::PhantomData<&'g LockGuard>,
+}
+
+impl TreeEdit<'_> {
+    /// Whether this edit hides a toolchain pin.
+    pub(crate) fn moved_a_pin(&self) -> bool {
+        self.held.moved_a_pin()
+    }
 }
 
 /// Resolve the global lock file path: always `$HOME/.brokkr/brokkr.lock`.

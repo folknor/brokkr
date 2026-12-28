@@ -2519,6 +2519,7 @@ mod complete_rejection_tests {
             when,
             note: None,
             writes: false,
+            needs_lock: None,
         };
         let all = [
             entry("a", Cadence::Always),

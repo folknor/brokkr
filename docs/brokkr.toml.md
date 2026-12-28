@@ -474,7 +474,8 @@ Where one project root governs several checkouts (the one-level-up layout in
 eviction and pruning touch only records named for its own worktrees,
 `CHECKOUT_KEY/SLOT_ID`. The key is the checkout's name plus a hash of its
 canonical path. New slots use the full commit ID, and reused slots can keep
-their historical fixed-width abbreviation.
+their historical fixed-width abbreviation. A slot cut beside an interrupted
+one adds a number from 2, as in `COMMIT_ID.2`.
 
 **Reuse.** brokkr reuses a worktree only if its checkout matches its commit.
 It accepts an untracked root `Cargo.lock` and a moved toolchain pin whose
@@ -482,6 +483,26 @@ sidecar still matches the committed pin. Both reuse and eviction count
 submodule changes even when Git is configured to hide them. An edited
 worktree fails admission with its path. Save any edits you want to keep
 before clearing the slot with `brokkr clean --worktrees`.
+
+**Interrupted cuts.** If you stop a run while Git is writing the checkout, or
+Git fails there, brokkr removes the unfinished worktree before it exits. A
+second Ctrl-C cuts that removal short. If brokkr itself is killed, the
+unfinished checkout stays. The next run of the same commit cuts a fresh
+worktree beside it and warns with the old path. brokkr can't tell a
+half-written checkout from one you edited, so it leaves the old one, and any
+Git lock on it, as they are. It never reuses that checkout, and eviction
+neither counts nor removes it.
+
+Take anything you need from it, then run `brokkr clean --worktrees`, which
+removes it with the checkout's other worktrees. To remove only that one, use the
+`git worktree remove` command in the warning. The warning leaves the command
+out when Git has no matching registration. If the registration is gone,
+brokkr moves the checkout's `.git` file to `.brokkr-gitfile` in the slot, so
+that Git commands run there can't change a newer worktree.
+
+A checkout that Git finished, but that a hook or brokkr's own checks then
+refused, isn't an interrupted cut. The rules above for clean and edited
+worktrees apply to it.
 
 The worktree's target directory also holds Cargo's intermediate build
 files. brokkr uses the same directory each time it reuses the slot. If an
@@ -560,6 +581,12 @@ instead, under this key and `strip_rustflags` alike:
 - The markdown-only shortcut ignores brokkr's edits. An uncommitted change
   of yours to the pin or the Cargo config still counts as code.
 
+**Listing a package.** `brokkr deps --package-list` reports the project's own
+file names, so cargo runs with the pin in place. brokkr moves the pin aside
+only to ask rustup which toolchain it selects without it, puts it back, and
+passes that toolchain to cargo as `RUSTUP_TOOLCHAIN`. A `RUSTUP_TOOLCHAIN` you
+set yourself is kept.
+
 **A newer host toolchain.** When the host toolchain is newer than the pin,
 brokkr builds with lints the pinned toolchain doesn't have. That is often the
 point, since it lints ahead of the pin, but the failure mode presents three
@@ -604,7 +631,8 @@ refused. brokkr replaces it with a copy with the listed flags removed, and
 puts the original back before releasing the lock. The lifecycle is
 `disable_toolchain`'s exactly: the build root on every locked command, the
 checkout itself under `--commit`, restored on exit, error, interrupt or
-watchdog kill.
+watchdog kill. `brokkr deps --package-list` compiles nothing and lists the
+project's own files, so it installs no copy and cargo reads the original.
 
 **What an entry matches.** An entry is a token sequence: a string splits on
 whitespace, and an array of strings gives tokens verbatim, for an operand
@@ -719,7 +747,7 @@ The rules for entries:
   except a launch probe or the `cargo run` that follows its captured build.
   The captured build and launching `cargo run` share one evaluation. Commands that run no build script include
   `metadata`, `clean`, `tree`, `locate-project`, `pkgid`, `version`, `help`,
-  and `fmt`. brokkr skips evaluation for Cargo's own `--version` and
+  `fmt` and `package --list`. brokkr skips evaluation for Cargo's own `--version` and
   `--help`, including help for a built-in subcommand named directly, such
   as `cargo build --help`. Help passed to a program, as in
   `cargo test -- --help`, still allows a build and evaluates commands.

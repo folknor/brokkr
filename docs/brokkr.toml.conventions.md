@@ -633,6 +633,7 @@ diagnostics = "opaque"  # opaque | rustc
 when    = "always"      # off | gate | always
 note    = "notice:"     # line prefix echoed on a pass, default none
 writes  = false         # true lets the command write files
+needs_lock = false      # true keeps it under the lock, default varies
 ```
 
 The keys:
@@ -658,6 +659,9 @@ The keys:
   note section.
 - **`writes`** (default `false`): whether the command may write files; see
   the writes section.
+- **`needs_lock`** (default `false` for a read-only `pre-clippy` entry, `true`
+  for any other): whether the entry runs only under the brokkr lock; see the
+  needs_lock section.
 
 `stream = "both"` concatenates the separately captured streams: stdout, a
 newline, then stderr. It can't preserve their original write order. `exact`
@@ -675,7 +679,9 @@ nothing to act on, while the count still says which corpus passed. A stage
 with some failures prints `script-check: M of N ok` above the failure block.
 
 When the shell exits, brokkr waits for the output to settle, then kills what
-is left in the entry's process group.
+is left in the entry's process group. After an entry that ran without the lock
+it ends everything the entry started, in whatever group. If it can't, the
+entry's answer doesn't count and the run waits for the lock.
 
 ### commands
 
@@ -759,12 +765,48 @@ reading.
 
 `writes = true` doesn't allow `cargo` or `rustc`.
 
-A read-only `pre-clippy` entry can run twice in one check. When the check would
-have to wait for the brokkr lock, brokkr first runs the entry without it, and a
-failure ends the check there (`brokkr man check lock-wait`). So a read-only
-entry must be able to run beside other builds and tests, and its failure must
-mean the same then. An entry that can't promise that sets `writes = true`,
-which keeps it under the lock.
+### needs_lock
+
+The `needs_lock` key says whether an entry has to run under the brokkr lock.
+When a check would have to wait for the lock, brokkr first runs what doesn't
+need it (`brokkr man check lock-wait`):
+
+- `brokkr check --script NAME` is answered there, pass or fail, if no entry it
+  names needs the lock. That holds at every `stage`.
+- In an ordinary check, a `pre-clippy` entry that doesn't need the lock can end
+  the check there with a failure. After a pass it runs again under the lock.
+  Entries of the other stages always wait.
+
+An entry that doesn't need the lock promises that its pass or failure is valid
+under these conditions:
+
+- Other builds, tests and benchmarks run beside it, also in the same checkout.
+- The entries before it didn't run.
+- It runs more than once. brokkr can stop it after 10s and start over under the
+  lock.
+- brokkr's own `.brokkr/` directory and `BROKKR_` variables differ. The entry
+  must not depend on them.
+
+Without the key, only a read-only `pre-clippy` entry makes that promise. Set
+`needs_lock = false` on an entry of another stage that reads nothing but the
+project's own files, such as this link checker:
+
+```toml
+[[script_check]]
+name = "doc-links"
+command = "python3 scripts/check_doc_links.py"
+expect = "links ok"
+stage = "background"
+needs_lock = false
+```
+
+An entry that reads built binaries or test output needs the lock, since another
+command can be rewriting them. So does one that shares a service with the
+tests. Set `needs_lock = true` on such an entry if it is read-only and
+`pre-clippy`. At any other stage that's the default.
+
+An entry with `writes = true` always needs the lock, so brokkr refuses the
+config if it also sets `needs_lock = false`.
 
 ### when
 
@@ -837,7 +879,8 @@ If capture is incomplete, brokkr scans only complete retained lines from
 that stream and reports that some output went unscanned.
 
 Notes print as each entry finishes, so under `pre-clippy` they come before
-the conventions line. A `background` stage prints its notes when it is
+the conventions line. A `--script` run that brokkr answers without the lock
+prints them together at the end. A `background` stage prints its notes when it is
 joined, and not at all if the run was interrupted. A blank or multi-line
 prefix is a load error. The absence of a note is the script's silence, not
 proof the optional part ran.
@@ -909,9 +952,9 @@ concurrently with the other background entries, the convention scans,
 clippy, rustdoc and the prepare phase's builds. brokkr joins them after those
 builds and before anything is listed, and prints their one
 `script-check: ok (N background checks)` line or failure block then. So a
-background entry never runs beside a listing or a test, both of which run
-under wall-clock limits. A run with no listing joins them before its verdict,
-and every run joins them before it ends.
+background entry never runs beside a listing or a test of its own check, both
+of which run under wall-clock limits. A run with no listing joins them before
+its verdict, and every run joins them before it ends.
 
 brokkr starts background entries once the gremlin repair has succeeded. If a
 repair fails, brokkr starts none.

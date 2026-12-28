@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 use crate::config::{MatchMode, ScriptCheck, Stream};
 use crate::error::{DevError, Program};
 use crate::output::child::{CaptureCap, ChildLimit, ChildOptions, DrainIssue, Ending};
+use crate::process::early;
 use crate::process::read_only::ViewRefused;
 use crate::process::spawn::{self, ChildPolicy, FileAccess};
 
@@ -122,8 +123,38 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 ///
 /// When the shell exits and its output has settled, whatever it left in its
 /// group is killed. Without that, a background job of a `writes` entry could
-/// keep writing after the lock is released.
+/// keep writing after the lock is released. In the early checks nothing has a
+/// group of its own, so there everything the entry started is ended instead,
+/// also what left the group (`early::end_descendants`). An entry that can't be
+/// cleaned up after there is an `Err`.
 pub fn run_one(
+    console: &ConsoleSession,
+    check: &ScriptCheck,
+    cwd: &Path,
+    deadline: Duration,
+) -> Result<Outcome, DevError> {
+    if !early::active() {
+        return supervise_one(console, check, cwd, deadline);
+    }
+    let refused = |error: std::io::Error| {
+        if crate::shutdown::should_unwind() {
+            return DevError::Interrupted;
+        }
+        DevError::Refused(format!(
+            "script-check {:?} can't be cleaned up after: {error}",
+            check.name
+        ))
+    };
+    early::adopt_orphans().map_err(refused)?;
+    let outcome = supervise_one(console, check, cwd, deadline);
+    // Also after an error, which can come with the script still running.
+    let cleaned = early::end_descendants().map_err(refused);
+    let outcome = outcome?;
+    cleaned?;
+    Ok(outcome)
+}
+
+fn supervise_one(
     console: &ConsoleSession,
     check: &ScriptCheck,
     cwd: &Path,
@@ -406,6 +437,7 @@ mod tests {
             when: crate::config::Cadence::Always,
             note: None,
             writes: false,
+            needs_lock: None,
         };
         let started = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(300);
@@ -428,6 +460,7 @@ mod tests {
             when: crate::config::Cadence::Always,
             note: None,
             writes,
+            needs_lock: None,
         }
     }
 
@@ -607,6 +640,7 @@ mod tests {
             when: crate::config::Cadence::Always,
             note: None,
             writes: false,
+            needs_lock: None,
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
@@ -637,6 +671,7 @@ mod tests {
             when: crate::config::Cadence::Always,
             note: Some("note:".into()),
             writes: false,
+            needs_lock: None,
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
@@ -882,6 +917,7 @@ errors are bad prose
             when: crate::config::Cadence::Always,
             note: None,
             writes: false,
+            needs_lock: None,
         };
         let deadline = std::time::Duration::from_secs(10);
         let here = std::path::Path::new(".");

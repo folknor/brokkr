@@ -124,6 +124,8 @@ pub(crate) struct SidecarQuery {
     /// `--child`: the child of each selected iteration of a script-bench run.
     pub(crate) child: Option<usize>,
     pub(crate) phase: Option<String>,
+    /// `--occurrence`: one occurrence of the phase, 1-based; `None` is all.
+    pub(crate) occurrence: Option<std::num::NonZeroUsize>,
     /// Substring filter on counter names, for the `--counters` view.
     pub(crate) grep: Option<String>,
     /// One call stream; `None` is the process stream plus, where the view
@@ -181,6 +183,7 @@ impl TryFrom<SidecarCmd> for SidecarQuery {
             run: args.run,
             child: args.child,
             phase: args.phase,
+            occurrence: args.occurrence,
             grep: args.grep,
             call: args.call,
             filters,

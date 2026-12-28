@@ -20,12 +20,15 @@ trait Render {
 
 pub(super) fn render_json(console: &ConsoleSession, events: &[DepsEvent]) -> Result<(), DevError> {
     for event in events {
-        let line = serde_json::to_string(event).map_err(|error| {
-            DevError::Internal(format!("could not serialize `brokkr deps` event: {error}"))
-        })?;
-        console.try_data_stdout(&line)?;
+        console.try_data_stdout(&to_line(event)?)?;
     }
     Ok(())
+}
+
+pub(super) fn to_line(event: &impl serde::Serialize) -> Result<String, DevError> {
+    serde_json::to_string(event).map_err(|error| {
+        DevError::Internal(format!("could not serialize `brokkr deps` event: {error}"))
+    })
 }
 
 fn outdated_phase_ran(events: &[DepsEvent]) -> bool {

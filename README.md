@@ -44,7 +44,7 @@ Every project measures through script benches: `brokkr bench NAME` runs a bench 
 | `lock` | Show who holds the benchmark lock, and the live serves |
 | `serve [TARGET]` | Bare: list the live background servers. `TARGET`: build it as `run` does and serve it in the background without holding the lock; measurements refuse while it lives. `--stop [WHICH]` stops one (`brokkr man serve`) |
 
-`check` filters cargo output into one line per diagnostic. Compilation noise is stripped; each error or warning becomes `error[CODE] file:line:col message` or `warning[rule] file:line:col message`. Passing tests are aggregated (for example, `cargo test: N passed (M suites, elapsed)`), failures become `FAILED name location message`. There is no unfiltered mode - the one-line form is the whole surface - though a parse failure still falls back to dumping the raw streams, since a stream brokkr could not read is the one case where the unprocessed text is all there is. `--json` appends a single machine-readable summary line.
+`check` filters cargo output into one line per diagnostic. Compilation noise is stripped; each error or warning becomes `error[CODE] file:line:col message` or `warning[rule] file:line:col message`. Passing tests are aggregated (for example, `cargo test: N passed (M suites, elapsed)`), failures become `FAILED name location message`, and the check ends with each failed test's whole message. There is no unfiltered mode for diagnostics - the one-line form is the whole surface - though a parse failure still falls back to dumping the raw streams, since a stream brokkr could not read is the one case where the unprocessed text is all there is. `--json` appends a single machine-readable summary line.
 
 `brokkr check` rewrites banned Unicode characters that have a built-in replacement, then fails if any is left in a tracked file with a built-in source, config or docs extension, or one a `[gremlins].include` glob names (`brokkr man check gremlins` lists the extensions). Covers invisible/zero-width characters, non-breaking spaces, soft hyphen, line/paragraph separators, bidi marks/overrides/isolates, em/en dashes, typographic single and double quotes, emoji and pictographs, plus `U+0003`, `U+000B`, and `U+FFFC`. Text mode prints one line per hit (`file:line:col U+XXXX NAME`); JSON mode includes the findings in the command summary. See `src/gremlins.rs` for the full banned set.
 
@@ -138,7 +138,8 @@ brokkr sidecar <uuid> --human                      # same, as a fixed-width tabl
 brokkr sidecar <uuid> --samples                    # raw /proc samples (JSONL)
 brokkr sidecar <uuid> --samples --fields rss,anon --every 10  # project + downsample
 brokkr sidecar <uuid> --samples --where "majflt>0" --tail 20  # filter + range
-brokkr sidecar <uuid> --samples --phase STAGE2                # filter to a marker phase
+brokkr sidecar <uuid> --samples --phase STAGE2                # filter to a marker phase, every occurrence
+brokkr sidecar <uuid> --samples --phase STAGE2 --occurrence 3 # one occurrence, counted from 1
 brokkr sidecar <uuid> --samples --range 10.0..82.0            # time window filter
 brokkr sidecar <uuid> --markers                    # raw marker events (JSONL)
 brokkr sidecar <uuid> --durations                  # START/END pair timings

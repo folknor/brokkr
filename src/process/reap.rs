@@ -17,7 +17,7 @@ brokkr_policy::declare! {
         "Marker reap settle budget";
         pub(crate) const REAP_SAMPLE_LIMIT: Count(usize) = 8;
         "Reap diagnostics sample cap";
-        const POLL: Milliseconds = 5;
+        pub(super) const POLL: Milliseconds = 5;
         "Process reap settle poll";
     }
 }

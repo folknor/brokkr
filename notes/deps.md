@@ -190,8 +190,9 @@ one-pass walks over the already-loaded metadata.
 
 1 hit: `print(json.load(sys.stdin)['target_directory'])`.
 
-Niche; probably belongs in `brokkr env` if anywhere, not
-`brokkr deps`. Skip unless the pattern recurs.
+**Current coverage:** `brokkr deps --metadata` prints cargo's own `--no-deps`
+document, so a one-liner over it works unchanged. That also answers I's
+listing for workspace members, not for the resolved graph.
 
 ### K. Exploratory dump
 
@@ -234,8 +235,7 @@ small the patch is:
    and chain renderer.
 6. **Feature inspection** (D). Largest piece; defer until 1-5 land.
 
-J (build metadata) and K (exploratory dump) are excluded; not
-worth the cost.
+K (exploratory dump) is excluded; not worth the cost.
 
 ## Provenance
 

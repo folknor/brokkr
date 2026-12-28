@@ -65,7 +65,7 @@ Lines go to stdout, with these exceptions on stderr:
 - the `wc` warning about unreadable files
 - operator messages from commands that reserve stdout for data or a program,
   including `build`, `run`, `install --names`, `man`, `env`, `history`,
-  `outline`, `results`, `sidecar` and `deps --json`
+  `outline`, `results`, `sidecar`, `deps --json` and `deps --metadata`
 
 Some details, such as the reason for skipping a diagnostic with an unknown
 severity, go only to an open run log. Non-fatal bookkeeping failures are

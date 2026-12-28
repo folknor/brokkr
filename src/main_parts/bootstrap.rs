@@ -976,40 +976,46 @@ pub(super) fn run_clippy(
     )
 }
 
-/// `deps` audits the code tree's Cargo.lock / metadata (cwd). It shells out to
-/// `cargo metadata` and `ccu`/`rustc`, all rustup-mediated, so it must take the
-/// global lock like the other build paths: the lock is what activates the armed
+/// `deps` reads the code tree (cwd). The audit shells out to `cargo metadata`
+/// and `ccu`/`rustc`, all rustup-mediated, so it runs under the dispatch hold
+/// like the other build paths: the hold is what activates the armed
 /// toolchain-disable, moving a foreign checkout's uninstalled pin aside for the
-/// window these tools run in.
+/// window these tools run in. `--metadata` has a hold only when the tree needs
+/// one, and `--package-list` applies the policy itself.
 pub(super) fn run_deps(
     console: &ConsoleSession,
-    json: bool,
-    no_fail: bool,
-    focus: Option<String>,
+    command: &cli::DepsCmd,
+    lock: Option<&LockGuard>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
-    let (project_root, workspace_dep_ignore) = match detection {
-        Some(d) => (
-            d.build_root.as_path().to_path_buf(),
-            d.config
-                .deps
-                .as_ref()
+    let root = match detection {
+        Some(d) => d.build_root.as_path(),
+        None => startup::cwd()?,
+    };
+    if command.metadata {
+        return deps::run(console, root, &deps::DepsRequest::Metadata);
+    }
+    let lock =
+        lock.ok_or_else(|| DevError::Internal("deps requires the brokkr lock".to_owned()))?;
+    let request = if command.package_list {
+        deps::DepsRequest::PackageList {
+            lock,
+            disable_toolchain: detection.is_some_and(|d| d.config.disable_toolchain),
+            spec: command.focus.as_deref(),
+            json: command.json,
+        }
+    } else {
+        deps::DepsRequest::Audit(deps::DepsArgs {
+            json: command.json,
+            no_fail: command.no_fail,
+            focus: command.focus.clone(),
+            workspace_dep_ignore: detection
+                .and_then(|d| d.config.deps.as_ref())
                 .map(|c| c.workspace_dep_ignore.clone())
                 .unwrap_or_default(),
-        ),
-        None => (startup::cwd()?.to_path_buf(), Vec::new()),
+        })
     };
-    let _lock = context::reenter_command_lock(console)?;
-    deps::run(
-        console,
-        &project_root,
-        &deps::DepsArgs {
-            json,
-            no_fail,
-            focus,
-            workspace_dep_ignore,
-        },
-    )
+    deps::run(console, root, &request)
 }
 
 #[cfg(test)]
@@ -1062,6 +1068,9 @@ mod tests {
             (&["sidecar", "--compare", "abc", "def"][..], true),
             (&["deps", "--json"][..], true),
             (&["deps", "pkg", "--json"][..], true),
+            (&["deps", "--metadata"][..], true),
+            (&["deps", "--package-list"][..], false),
+            (&["deps", "--package-list", "pkg", "--json"][..], true),
             (&["deps"][..], false),
             (&["deps", "pkg"][..], false),
             (&["install", "--names"][..], true),

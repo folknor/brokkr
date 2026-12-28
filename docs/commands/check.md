@@ -21,7 +21,7 @@ The rest lives in sibling topics:
 
 - `brokkr man test-lanes`: the test phase and its lanes (serial, parallel,
   process-isolated, nextest, doctests), coverage, diagnostic continuation,
-  feature unification, member-check and dead filters
+  feature unification, member-check, dead filters and required tests
 - `brokkr man conventions fixture_lint`: the fixture-lint phase
 - `brokkr man test`: `brokkr test`
 - `brokkr man hygiene`: time ceilings and the per-test cap, strays, the rustc
@@ -93,8 +93,8 @@ When `check` would have to wait, it first runs the phases that only read, for
 at most 10s:
 
 - gremlins, header, textlint and manifest
-- the `pre-clippy` script checks that can't write, in order, up to the first
-  that can
+- the `pre-clippy` script checks that don't need the lock, in order, up to the
+  first that can write (`brokkr man conventions script_check-needs_lock`)
 - dependency rules that name no sweep, and publish cycle, if no `pre-clippy`
   or `background` script check can write
 
@@ -113,14 +113,14 @@ verdict to the locked run in these cases:
   for a pin that Git lists but that isn't there.
 - A file changed while brokkr read the tree, or Git lists files under
   `.brokkr/`.
-- A `background` script check can write, or brokkr has to edit the toolchain
-  pin or a Cargo config first. No script check runs early.
+- A `background` script check can write, or brokkr would edit the toolchain
+  pin or the Cargo config first. No script check runs early.
 - A phase can't finish, or the 10s pass. A phase that has to ask Cargo can't
   finish where brokkr would edit the toolchain pin or the Cargo config first.
 
-A `--textlint` run without `--script` can finish here, with a pass as well as a
+A `--textlint` or `--script` run can finish here, with a pass as well as a
 failure (see "Selected entries"). It says `judged without waiting for the lock`.
-A run that names a script takes the lock, and an `--audit` never needs it.
+An `--audit` never needs the lock.
 
 ### Waiting beneath a brokkr
 
@@ -179,6 +179,8 @@ rather than reading as green (see "Invocation selection" for when).
 members the two sides select, not how they are spelled. So `-p foo` reaches a
 sweep that lists `foo@1.2.3` or `fo*`.
 
+In the test phase, brokkr also skips each `doc_only` resolution that your
+`-p` leaves without a library to test (see `brokkr man test-lanes doctests`).
 A sweep that admits everything you named runs with your `-p` as you wrote it.
 When it admits only some of the members your glob selects, brokkr passes cargo
 the package ID of each one it admits. A package-mode sweep gets one cargo run
@@ -295,8 +297,11 @@ Two more warnings fire on otherwise green runs:
 
 ### Failures
 
-A failure prints what the green run left out. Each failing sweep prints its
-shape (`test threaded/default: default selection, unification workspace,
+The check ends with the whole message of every failed test (see
+`brokkr man test-lanes test-failing-tests`).
+
+A failure also prints what the green run left out. Each failing sweep prints
+its shape (`test threaded/default: default selection, unification workspace,
 parallel`) and its `failing command:` beside its diagnostics. The shape's
 package part describes the package flags for this run:
 
@@ -566,7 +571,8 @@ which packages. Script checks that edit the workspace make it decide again
 (see "Scripts that edit manifests"). Per phase a sweep is one of:
 
 - **eligible**
-- **excluded**: the `-p` set names none of its packages
+- **excluded**: the `-p` set leaves no packages in scope or no `doc_only`
+  resolution with a library to test
 - **deduped** onto an earlier sweep that compiles the same thing (clippy and
   rustdoc only; `check`'s test lanes never dedupe)
 - **not applicable**: rustdoc on a `doc_only` carrier, and clippy and rustdoc
@@ -721,11 +727,15 @@ clippy before reaching it each time. It is never a gate:
   own reports, which printed in full. An error that isn't a phase report,
   such as an IO error from the scan, is its only diagnostic and prints.
 
-When the lock is taken, a run that names only textlint rules gets up to 10s to
-finish without it, under the rules in "Failing before the wait". Its answer is
-final either way, since it only says whether the rules match the files on disk.
-It writes no run log and no `check-history` row. If it can't finish there, it
-says why and waits for the lock. A run that names a script always takes the lock.
+When the lock is taken, the run gets up to 10s to finish without it, under the
+rules in "Failing before the wait". Its answer is final either way, since it
+only says whether the entries match the files on disk. It writes no run log and
+no `check-history` row.
+
+If the run can't finish there, it says why, reports nothing it found and waits
+for the lock. That happens at once when one of the named script checks needs
+the lock (`brokkr man conventions script_check-needs_lock`), and at the end
+when a file that Git lists changed while a script check ran.
 
 It selects what runs for you, never what runs for a gate. That's also why no
 per-entry "`-p` applies to me" key exists: it would let a narrowed run skip a
@@ -962,9 +972,13 @@ brokkr checks for its backup under `~/.brokkr/repairs`:
 In the last case, reconcile the file by hand, then delete the backup.
 When the filesystem reports creation time, brokkr includes it in the backup
 name so a new file can reuse the inode number. Backups without that time
-can still cause a refusal after reuse. Only the fixer checks for backups,
-except that `strip_rustflags` recovers the Cargo config it is about to edit
-or put back (see `brokkr man config strip_rustflags`).
+can still cause a refusal after reuse.
+
+Only the fixer restores a file from its backup, except that `strip_rustflags`
+recovers the Cargo config it is about to edit or put back (see
+`brokkr man config strip_rustflags`). An unfinished repair of `brokkr.toml`, a
+file it includes or the user-wide config doesn't stop brokkr from starting.
+See "Unfinished repairs" under `brokkr man config location`.
 
 The backup starts with two little-endian 64-bit unsigned lengths, for the
 original contents and the resolved path. The path bytes follow, then the
@@ -1111,11 +1125,11 @@ directory. The shell must exit normally and the selected output must
 match `expect`. brokkr accepts any numeric exit code. If a signal kills
 the shell, the entry fails.
 
-Each entry runs in its own process group. See `brokkr man hygiene` for the
-foreground, named and background budgets. When the entry's own deadline
-fires, brokkr kills its group and fails that entry (`killed after ...`, with
-the output captured so far). A killed entry never passes, whatever it printed
-first.
+Under the lock each entry runs in its own process group. See
+`brokkr man hygiene` for the foreground, named and background budgets. When the
+entry's own deadline fires, brokkr kills its group and fails that entry
+(`killed after ...`, with the output captured so far). A killed entry never
+passes, whatever it printed first.
 
 brokkr retains at most 1 MiB per stream. For each selected stream, brokkr
 must reach end of file within the drain grace and retain the full output.

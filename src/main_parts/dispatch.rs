@@ -101,13 +101,14 @@ pub(super) fn run(
     {
         return Ok(());
     }
-    if spec.initializes_project_state(&cli.command, reads_only) {
+    let inspects = cli::CommandSpec::inspects_own_files(&cli.command);
+    if !inspects && spec.initializes_project_state(&cli.command, reads_only) {
         init_project_state(console, state_root.map(project::ProjectRoot::as_path));
     }
     let lock_policy = spec.lock_for(reads_only);
     // Dispatch owns the reservation through handler and lock cleanup. The first
     // fresh hold that carries this reservation opens and prunes the log.
-    let run_log = match spec.run_log_for(reads_only) {
+    let run_log = match spec.run_log_for(reads_only || inspects) {
         Some(kind) => {
             let Some(root) = state_root else {
                 return Err(DevError::Internal(
@@ -210,7 +211,7 @@ pub(super) fn run(
     }
     // The edit borrows the hold, so it is undone before the hold can go.
     let _tree = match (&lock, detection) {
-        (Some(lock), Some(d)) if !historical => Some(lock.edit_tree(
+        (Some(lock), Some(d)) if !historical && !inspects => Some(lock.edit_tree(
             console,
             d.build_root.as_path(),
             &crate::tree_policy::TreePolicy::of(&d.config),
@@ -434,11 +435,7 @@ pub(super) fn run(
                 invocation,
                 lock.as_ref(),
             ),
-        Command::Deps(cli::DepsCmd {
-            json,
-            no_fail,
-            focus,
-        }) => run_deps(console, *json, *no_fail, focus.clone(), detection),
+        Command::Deps(deps) => run_deps(console, deps, lock.as_ref(), detection),
         // Startup routes the audit past dispatch.
         Command::Check(check) => run_check(
             console,
@@ -497,10 +494,7 @@ fn init_project_state(console: &ConsoleSession, root: Option<&std::path::Path>) 
 
 /// Inspect the build root before a normally unlocked Cargo invocation. Only
 /// the lock's tree activation may apply policy or recover an interrupted edit.
-pub(super) fn cargo_tree_needs_lock(
-    dir: &std::path::Path,
-    policy: &crate::tree_policy::TreePolicy,
-) -> bool {
+fn cargo_tree_needs_lock(dir: &std::path::Path, policy: &crate::tree_policy::TreePolicy) -> bool {
     policy.is_active() || crate::tree_policy::edits_stand(dir)
 }
 
@@ -1098,6 +1092,7 @@ with = ["helper"]
             (cli::CommandId::Bench, &["bench"][..]),
             (cli::CommandId::Clean, &["clean", "--dry-run"][..]),
             (cli::CommandId::Install, &["install", "--names"][..]),
+            (cli::CommandId::Deps, &["deps", "--metadata"][..]),
             (cli::CommandId::Serve, &["serve"][..]),
         ] {
             let command =
@@ -1139,6 +1134,7 @@ with = ["helper"]
             (cli::CommandId::Fmt, &["fmt"][..], false),
             (cli::CommandId::Env, &["env"][..], false),
             (cli::CommandId::Install, &["install", "--names"][..], true),
+            (cli::CommandId::Deps, &["deps", "--metadata"][..], true),
         ] {
             let command =
                 Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?.command;
@@ -1165,6 +1161,20 @@ with = ["helper"]
         let reads_only = cli::CommandSpec::reads_only(&install);
         assert!(!cli::CommandSpec::uses_conditional_tree_lock(&install));
         assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
+
+        // Listing a package's files resolves, so it holds the lock, with the
+        // checkout left as the project has it.
+        for (args, inspects) in [(&["deps", "--package-list"][..], true), (&["deps"], false)] {
+            let deps = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?;
+            let reads_only = cli::CommandSpec::reads_only(&deps.command);
+            let spec = cli::CommandId::Deps.spec();
+            assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
+            assert!(!cli::CommandSpec::uses_conditional_tree_lock(&deps.command));
+            assert_eq!(
+                cli::CommandSpec::inspects_own_files(&deps.command),
+                inspects
+            );
+        }
         Ok(())
     }
 

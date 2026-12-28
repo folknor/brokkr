@@ -21,6 +21,7 @@ is in `docs/commands/deps.md`.
 - **`workspace_dep.rs`**: unused `[workspace.dependencies]` entries
 - **`native_code.rs`**: `links` and native build-dependency detection
 - **`ccu.rs`**: the `ccu --json` shell-out behind `outdated` and `stale`
+- **`package_list.rs`**: `--package-list`, the files `cargo package` ships
 
 `Command::Deps` is in `src/cli/schema.rs` and is dispatched in
 `src/main_parts/dispatch.rs` with the other shared, ungated commands.
@@ -103,6 +104,42 @@ an operation changes inputs the key misses during one invocation.
 `workspace_dep` reads manifests with the `toml_edit`-based `ManifestDeps`
 walker in `src/manifest.rs`, the same one the `[manifest]` convention checks
 use, because `cargo metadata` doesn't surface workspace inheritance.
+
+## Cargo stand-ins
+
+`--metadata` and `--package-list` are modes beside the audit, not phases: they
+have no findings and no summary. `DepsRequest` selects the mode.
+
+`--metadata` prints the `raw_json` the shared loader keeps, after the loader
+has validated it. A typed projection would drop fields and make every existing
+consumer translate. The mode is read-only to dispatch: no project state, run
+log or standard hold, and a conditional hold for the tree policy, as for
+`install --names`.
+
+`--package-list` runs `cargo package --list` once per member, because the
+stable output puts no header between packages and the JSON format is unstable.
+It runs under the command hold, since cargo resolves for it.
+
+The listing has to see the project's own files. The tree policy's edits rename
+the pin and leave a sidecar in `.cargo`. A manifest's `include` and `exclude`,
+and Git's ignore rules, match on names, so mapping the edited names back can't
+recover a file cargo left out. The mode's order is:
+
+1. Dispatch applies no tree edit and creates no project state or run log.
+2. With `disable_toolchain`, the handler hides the pin, asks `rustup show
+   active-toolchain`, and puts the pin back. It asks for the identity rather
+   than the path of `cargo`, since a toolchain without a cargo borrows
+   another's. It skips this step when `RUSTUP_TOOLCHAIN` is already set, and
+   asks nothing when no pin moved or `cargo` isn't rustup's proxy.
+3. It activates the empty tree policy. That recovers any edit still standing,
+   fails if it can't, and keeps the checkout reserved for the listing. The
+   drop in step 2 only warns about a failed restore.
+4. Cargo runs with that toolchain in `RUSTUP_TOOLCHAIN`, which outranks the
+   pin.
+
+Each call names `NAME@VERSION`, so cargo refuses a package whose version was
+edited after the metadata query. A change that only adds build metadata still
+matches. The listing isn't a snapshot: an edit while cargo runs can show in it.
 
 ## ccu shell-out
 

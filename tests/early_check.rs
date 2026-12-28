@@ -1,6 +1,5 @@
 //! `brokkr check` against a lock someone else holds: what its early pass
-//! rejects without queueing, which textlint selection it answers, and what it
-//! leaves for the locked run. Drives the real executable, since the pass is a
+//! rejects without queueing, which selection it answers, and what it leaves for the locked run. Drives the real executable, since the pass is a
 //! process of its own.
 
 #![allow(
@@ -151,6 +150,14 @@ impl Fixture {
             "{trailer}"
         );
         assert!(!self.project.join(".brokkr").exists());
+    }
+
+    fn fifo(&self, name: &str) {
+        let made = Command::new("mkfifo")
+            .arg(self.project.join(name))
+            .status()
+            .unwrap();
+        assert!(made.success());
     }
 
     fn queues(&self, args: &[&str]) -> String {
@@ -344,15 +351,202 @@ fn a_textlint_selection_is_answered_without_the_lock() {
     assert!(!failing.project.join(".brokkr").exists());
 }
 
+/// One `[[script_check]]` that passes when `command` prints "fine".
+fn script(name: &str, command: &str, rest: &str) -> String {
+    format!(
+        "[[script_check]]\nname = \"{name}\"\ncommand = '{command}'\nexpect = \"fine\"\n{rest}\n"
+    )
+}
+
 #[test]
-fn a_selection_that_names_a_script_takes_the_lock() {
-    let config = format!(
-        "{NO_TODO}[[script_check]]\nname = \"gate\"\ncommand = \"echo fine\"\nexpect = \"fine\"\n"
+fn a_selection_of_scripts_is_answered_without_the_lock() {
+    let config = [
+        NO_TODO,
+        &script("gate", "echo note: half; echo fine", "note = \"note:\""),
+        &script("broken", "echo wrong", ""),
+        &script(
+            "late",
+            "echo fine",
+            "stage = \"post-test\"\nneeds_lock = false",
+        ),
+    ]
+    .concat();
+    let fixture = Fixture::new("selection_scripts", &config, &[("a.txt", "done\n")]);
+    let (stdout, status) = fixture.check(&["--script", "gate,late"]);
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(
+        stdout.contains("script-check: gate: note: half"),
+        "{stdout}"
     );
-    let fixture = Fixture::new("selection_script", &config, &[("a.txt", "FIXME\n")]);
-    fixture.queues(&["--script", "gate"]);
-    let both = fixture.queues(&["--textlint", "no-todo", "--script", "gate"]);
-    assert!(!both.contains("finish it"), "{both}");
+    assert!(stdout.contains("script-check: ok (2 checks)"), "{stdout}");
+    assert!(stdout.contains("selection passed"), "{stdout}");
+    assert!(!stdout.contains("textlint"), "{stdout}");
+
+    let (stdout, status) = fixture.check(&["--script", "gate,broken"]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("script-check: 1 of 2 ok"), "{stdout}");
+    assert_eq!(
+        stdout.matches("broken: stdout did not").count(),
+        1,
+        "{stdout}"
+    );
+    assert!(!stdout.contains("selection passed"), "{stdout}");
+
+    // Both halves are reported, also when the first one fails.
+    fs::write(fixture.project.join("a.txt"), "FIXME\n").unwrap();
+    let both = ["--textlint", "no-todo", "--script", "broken"];
+    let (stdout, status) = fixture.check(&both);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("[no-todo] finish it"), "{stdout}");
+    assert!(stdout.contains("broken: stdout did not"), "{stdout}");
+    assert!(!fixture.project.join(".brokkr").exists());
+}
+
+/// One entry that needs the lock takes the whole selection with it.
+#[test]
+fn a_script_that_needs_the_lock_queues_its_selection() {
+    let config = [
+        NO_TODO,
+        // Would be the reason given, had it run.
+        &script("gate", "kill -TERM $$", ""),
+        &script("writer", "echo fine", "writes = true"),
+        &script("staged", "echo fine", "stage = \"background\""),
+        &script("marked", "echo fine", "needs_lock = true"),
+    ]
+    .concat();
+    let fixture = Fixture::new("selection_locked", &config, &[("a.txt", "FIXME\n")]);
+    for (name, why) in [
+        ("writer", "script-check \"writer\" can write files"),
+        ("staged", "script-check \"staged\" needs the lock"),
+        ("marked", "script-check \"marked\" needs the lock"),
+    ] {
+        let names = format!("gate,{name}");
+        let stdout = fixture.queues(&["--textlint", "no-todo", "--script", &names]);
+        assert!(stdout.contains(why), "{stdout}");
+        assert!(!stdout.contains("finish it"), "{stdout}");
+    }
+}
+
+/// Out of an ordinary early pass too, where only a writer holds back the
+/// entries after it.
+#[test]
+fn an_entry_that_needs_the_lock_is_left_out_of_an_ordinary_pass() {
+    let marked = script("marked", "echo wrong", "needs_lock = true");
+    Fixture::new("marked_script", &marked, &[]).queues(&[]);
+    let after = marked + &script("gate", "echo broken", "");
+    Fixture::new("after_marked_script", &after, &[]).rejects("script_check", "broken");
+}
+
+/// What an entry leaves running is gone before the next one starts, even if it
+/// left the process group.
+#[test]
+fn a_script_run_early_leaves_nothing_to_the_next() {
+    let config = [
+        script(
+            "first",
+            "exec 9< a.txt; flock 9; \
+             setsid sh -c \"echo > ready; exec sleep 60\" > /dev/null 2>&1 & \
+             read -r x < ready; echo fine",
+            "",
+        ),
+        script("second", "exec 9< a.txt; flock -n 9 && echo fine", ""),
+    ]
+    .concat();
+    let fixture = Fixture::new("script_leftover", &config, &[("a.txt", "done\n")]);
+    fixture.fifo("ready");
+    let (stdout, status) = fixture.check(&["--script", "first,second"]);
+    assert_eq!(status, Some(0), "{stdout}");
+    assert!(stdout.contains("script-check: ok (2 checks)"), "{stdout}");
+}
+
+/// A command that prints `says` once [`queues_after_edit`] has made its edit.
+fn edited_while_it_runs(says: &str) -> String {
+    format!("echo > started; read -r x < go; echo {says}")
+}
+
+/// Run a check that has to queue, and write `file` while its script runs.
+fn queues_after_edit(fixture: &Fixture, args: &[&str], file: &str) -> String {
+    fixture.fifo("started");
+    fixture.fifo("go");
+    let project = fixture.project.clone();
+    let edited = project.join(file);
+    let (send, done) = mpsc::channel();
+    std::thread::spawn(move || {
+        fs::read(project.join("started")).unwrap();
+        fs::write(edited, "changed\n").unwrap();
+        fs::write(project.join("go"), "\n").unwrap();
+        send.send(()).ok();
+    });
+    let stdout = fixture.queues(args);
+    // Bounded, since a script that never ran leaves the editor blocked.
+    assert!(
+        done.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "the script did not run:\n{stdout}"
+    );
+    stdout
+}
+
+/// A script's own reads can't be seen, so any file of the project counts.
+#[test]
+fn a_file_that_changes_under_a_script_defers_its_verdict() {
+    let files = [("a.txt", "done\n")];
+    let passing = script("gate", &edited_while_it_runs("fine"), "");
+    let fixture = Fixture::new("script_edit", &passing, &files);
+    let stdout = queues_after_edit(&fixture, &["--script", "gate"], "a.txt");
+    assert!(stdout.contains("a.txt changed during the run"), "{stdout}");
+
+    let failing = script("gate", &edited_while_it_runs("broken"), "");
+    let fixture = Fixture::new("script_edit_ordinary", &failing, &files);
+    let stdout = queues_after_edit(&fixture, &[], "a.txt");
+    assert!(stdout.contains("a.txt changed during the run"), "{stdout}");
+    assert!(!stdout.contains("broken"), "{stdout}");
+}
+
+/// Git doesn't list the pin, so only the policy can notice it.
+#[test]
+fn a_pin_that_appears_under_a_script_defers_its_verdict() {
+    let gate = script("gate", &edited_while_it_runs("fine"), "");
+    let config = format!("disable_toolchain = true\n{gate}");
+    let ignored = [(".gitignore", "rust-toolchain.toml\n")];
+    let fixture = Fixture::new("script_pin_appears", &config, &ignored);
+    let stdout = queues_after_edit(&fixture, &["--script", "gate"], "rust-toolchain.toml");
+    assert!(stdout.contains("disable_toolchain"), "{stdout}");
+}
+
+#[test]
+fn a_script_that_is_cut_off_leaves_the_whole_selection_to_the_lock() {
+    let config = script("broken", "echo wrong", "") + &script("cut", "kill -TERM $$", "");
+    let fixture = Fixture::new("script_cut_off", &config, &[]);
+    let stdout = fixture.queues(&["--script", "broken,cut"]);
+    assert!(stdout.contains("\"cut\" did not finish"), "{stdout}");
+    assert!(!stdout.contains("did not match"), "{stdout}");
+}
+
+/// The reader can depend on what the writer before it writes.
+#[test]
+fn a_reader_after_a_writer_waits() {
+    let config = script("writer", "echo fine", "writes = true") + &script("gate", "echo no", "");
+    Fixture::new("reader_after_writer", &config, &[]).queues(&[]);
+}
+
+/// A script would see the pin that the locked run hides.
+#[test]
+fn a_script_waits_where_the_pin_would_be_hidden() {
+    let config = format!(
+        "disable_toolchain = true\n{}",
+        script("gate", "echo fine", "")
+    );
+    let fixture = Fixture::new("script_pin", &config, &[]);
+    // The policy alone changes nothing without a pin to hide.
+    let (stdout, status) = fixture.check(&["--script", "gate"]);
+    assert_eq!(status, Some(0), "{stdout}");
+    fs::write(
+        fixture.project.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = \"stable\"\n",
+    )
+    .unwrap();
+    let stdout = fixture.queues(&["--script", "gate"]);
+    assert!(stdout.contains("disable_toolchain"), "{stdout}");
 }
 
 #[test]

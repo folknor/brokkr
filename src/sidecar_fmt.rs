@@ -2,19 +2,21 @@
 //! marker views, over [`sidecar::Timeline`]. [`Process`] decides how a
 //! stream is bounded; [`HostProjection`] places a bench child's iteration
 //! host trace on the child's clock, so the phase summary and `--compare` show
-//! each phase's host window. `compare.rs` is `--compare`.
+//! each phase's host window. `compare.rs` is `--compare`,
+//! `phase.rs` what `--phase` selects.
 
 use crate::output::ConsoleSession;
 use std::num::NonZeroU32;
 
-use crate::error::DevError;
 use crate::sidecar;
 
 mod compare;
 mod filters;
+mod phase;
 
 pub(crate) use compare::{CompareSide, SideStop, print_compare_timeline, stopped_apart};
 pub(crate) use filters::{TimelineFilters, sample_field};
+pub(crate) use phase::{PhaseQuery, PhaseSelection};
 
 /// What is known of the process a view reads, which decides how its stream
 /// is bounded and rendered (`docs/commands/measure.md`, Script-bench
@@ -145,62 +147,6 @@ fn host_human((w, capped): &HostWindow) -> String {
 // Timeline query helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve a phase name to a (start_us, end_us) range from markers.
-///
-/// Matches by:
-/// 1. Exact marker name (e.g. "STAGE2_START" → that marker to the next)
-/// 2. Base name (e.g. "STAGE2" → STAGE2_START to STAGE2_END)
-/// 3. Substring match on marker name
-///
-/// The phase resolves inside one stream of one run: the process stream, or
-/// `call`'s. A call with known boundaries (`span`, from a library harness's
-/// call document) resolves in its phases, the markers up to its return, and
-/// its last phase ends there; a marker after the return is the call's tail,
-/// not timed work, and is refused as a phase. Without boundaries a call's
-/// final marker has no known end, so a phase that resolves to it is an error
-/// rather than an interval borrowed from the process end.
-pub(crate) fn resolve_phase_range(
-    phase: &str,
-    markers: &[sidecar::Marker],
-    samples: &[sidecar::Sample],
-    call: Option<&str>,
-    span: Option<&sidecar::CallSpan>,
-    process: Process,
-) -> Result<(i64, i64), DevError> {
-    let stream = stream_markers(markers, call);
-    let (phases, tail) = split_call(&stream, span);
-    let timeline = match (call, span) {
-        (None, _) => process.timeline(&stream, samples),
-        (Some(_), Some(span)) => sidecar::Timeline::closed(&phases, span.return_us),
-        (Some(_), None) => sidecar::Timeline::open(&stream),
-    };
-    if timeline.resolve_phase_range(phase).is_none()
-        && sidecar::Timeline::open(&tail)
-            .resolve_phase_range(phase)
-            .is_some()
-    {
-        return Err(DevError::Config(format!(
-            "--phase: '{phase}' matches only markers call '{}' emitted after it returned, its \
-             tail, which is not timed call work",
-            call.unwrap_or_default()
-        )));
-    }
-    match timeline.resolve_phase_range(phase) {
-        Some((start, Some(end))) => Ok((start, end)),
-        Some((_, None)) => Err(DevError::Config(format!(
-            "--phase: '{phase}' resolves to the last marker of call '{}', which has no \
-             known end",
-            call.unwrap_or_default()
-        ))),
-        None => {
-            let available = timeline.marker_names();
-            Err(DevError::Config(format!(
-                "--phase: no marker matching '{phase}'. Available: {available:?}"
-            )))
-        }
-    }
-}
-
 /// A call stream's markers split at its return: the phases (stamped up to
 /// `return_us`) and the tail (after it). Without boundaries every marker is
 /// a phase, as before boundaries were known.
@@ -282,29 +228,42 @@ fn stream_heading(run_idx: usize, call: Option<&str>) -> String {
     }
 }
 
-/// Print min/max/avg/p50/p95 for a field across the given samples.
+/// Print min/max/avg/p50/p95 for a field across the given samples, after
+/// what the phase selected.
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
-pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Result<(), DevError> {
+pub(crate) fn print_field_stat(
+    samples: &[&sidecar::Sample],
+    field: &str,
+    phase: Option<&PhaseSelection>,
+) {
+    for line in field_stat_lines(samples, field, phase) {
+        println!("{line}");
+    }
+}
+
+/// With no samples there is a population to report and no statistic.
+fn field_stat_lines(
+    samples: &[&sidecar::Sample],
+    field: &str,
+    phase: Option<&PhaseSelection>,
+) -> Vec<String> {
     let mut values: Vec<i64> = samples
         .iter()
         .filter_map(|s| s.field_value(field))
         .collect();
-
-    if values.is_empty() {
-        return Err(DevError::Config(format!(
-            "unknown field '{field}' or no samples"
-        )));
-    }
-
     values.sort_unstable();
     let n = values.len();
 
-    let avg = field_mean(&values);
-    let min = values[0];
-    let max = values[n - 1];
+    let mut lines = vec![format!("field    {field}")];
+    if let Some(phase) = phase {
+        lines.extend(phase.stat_lines(samples.iter().map(|s| s.timestamp_us)));
+    }
+    lines.push(format!("samples  {n}"));
+    let (Some(&min), Some(&max)) = (values.first(), values.last()) else {
+        return lines;
+    };
 
-    println!("field    {field}");
-    println!("samples  {n}");
+    let avg = field_mean(&values);
     let display = |value: i64| {
         if field == "t" {
             seconds(value)
@@ -312,22 +271,18 @@ pub(crate) fn print_field_stat(samples: &[&sidecar::Sample], field: &str) -> Res
             value.to_string()
         }
     };
-    println!("min      {}", display(min));
-    println!("max      {}", display(max));
-    if field == "t" {
-        println!("avg      {:.7}", avg / 1_000_000.0);
+    lines.push(format!("min      {}", display(min)));
+    lines.push(format!("max      {}", display(max)));
+    lines.push(if field == "t" {
+        format!("avg      {:.7}", avg / 1_000_000.0)
     } else {
-        println!("avg      {avg:.1}");
+        format!("avg      {avg:.1}")
+    });
+    for p in [50, 95] {
+        let value = display(sidecar::linear_percentile(&values, p));
+        lines.push(format!("p{p}      {value}"));
     }
-    println!(
-        "p50      {}",
-        display(sidecar::linear_percentile(&values, 50))
-    );
-    println!(
-        "p95      {}",
-        display(sidecar::linear_percentile(&values, 95))
-    );
-    Ok(())
+    lines
 }
 
 // The caller supplies at least one value. Keep the sum exact before rounding.
@@ -1592,6 +1547,43 @@ mod timeline_arg_tests {
         assert_eq!(sidecar::linear_percentile(&[i64::MIN, 0], 50), i64::MIN / 2);
     }
 
+    #[test]
+    fn a_stat_says_what_it_describes_even_with_no_samples() {
+        let markers = [
+            (0, "W_START"),
+            (10, "W_END"),
+            (20, "W_START"),
+            (30, "W_END"),
+        ];
+        let phase = phase::tests::selection(&markers, "W");
+        let sample = sidecar::Sample {
+            timestamp_us: 25,
+            rss_kb: 7,
+            ..zero_sample()
+        };
+        let head = ["field    rss", "phase    W", "spans    2"];
+        let one = field_stat_lines(&[&sample], "rss", Some(&phase));
+        assert_eq!(one[..3], head);
+        assert_eq!(one[3..5], ["sampled  1", "samples  1"]);
+        assert_eq!(
+            one[5..],
+            [
+                "min      7",
+                "max      7",
+                "avg      7.0",
+                "p50      7",
+                "p95      7"
+            ]
+        );
+        let none = field_stat_lines(&[], "rss", Some(&phase));
+        assert_eq!(none[..3], head);
+        assert_eq!(none[3..], ["sampled  0", "samples  0"]);
+        assert_eq!(
+            field_stat_lines(&[], "rss", None),
+            ["field    rss", "samples  0"]
+        );
+    }
+
     // The shared field table drives both validation and value lookup.
     #[test]
     fn field_list_matches_accessor() {
@@ -1701,62 +1693,6 @@ mod stall_tests {
         // Single-thread wait reads as a clean sub-100% fraction.
         let single = wall_pct(1_800_000_000, 18_000_000).unwrap();
         assert!((single - 10.0).abs() < 0.01, "got {single}");
-    }
-
-    #[test]
-    fn a_call_with_boundaries_closes_its_last_phase_at_return_and_refuses_its_tail() {
-        let marker = |idx: i32, ts: i64, name: &str| sidecar::Marker {
-            marker_idx: idx,
-            timestamp_us: ts,
-            name: name.to_owned(),
-            run_idx: 0,
-            call: Some("a".to_owned()),
-        };
-        let markers = vec![
-            marker(0, 10, "READ"),
-            marker(1, 40, "WRITE"),
-            marker(2, 90, "CLEANUP"),
-        ];
-        let span = sidecar::CallSpan {
-            call: "a".to_owned(),
-            entry_us: 5,
-            return_us: 60,
-            seal_us: 100,
-            stream_state: "sealed".to_owned(),
-            stream_drops: 0,
-            run_idx: 0,
-        };
-        let sampled = Process::Sampled;
-        assert_eq!(
-            resolve_phase_range("WRITE", &markers, &[], Some("a"), Some(&span), sampled).unwrap(),
-            (40, 60)
-        );
-        let tail = resolve_phase_range("CLEANUP", &markers, &[], Some("a"), Some(&span), sampled)
-            .unwrap_err()
-            .to_string();
-        assert!(tail.contains("after it returned"), "{tail}");
-        // Without boundaries the last marker still has no known end.
-        assert!(resolve_phase_range("CLEANUP", &markers, &[], Some("a"), None, sampled).is_err());
-        assert_eq!(
-            resolve_phase_range("WRITE", &markers, &[], Some("a"), None, sampled).unwrap(),
-            (40, 90)
-        );
-        // A known child wall bounds no call stream: its last marker still
-        // has no known end.
-        assert!(
-            resolve_phase_range(
-                "CLEANUP",
-                &markers,
-                &[],
-                Some("a"),
-                None,
-                Process::Child {
-                    wall_us: 1_000,
-                    end: sidecar::ChildEnd::Wall(1_000),
-                }
-            )
-            .is_err()
-        );
     }
 
     #[test]

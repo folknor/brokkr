@@ -245,7 +245,7 @@ pub(super) fn show_textlint(
 }
 
 /// What a textlint scan says, ready to print in another process.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TextlintReport {
     pub(super) warnings: Vec<String>,
@@ -642,9 +642,51 @@ pub(super) fn print_script_notes(
     check: &ScriptCheck,
     outcome: &crate::script_check::Outcome,
 ) {
-    for line in &outcome.notes {
-        console.run_msg(&format!("script-check: {}: {line}", check.name));
+    for line in script_notes(check, outcome) {
+        console.run_msg(&line);
     }
+}
+
+fn script_notes<'a>(
+    check: &'a ScriptCheck,
+    outcome: &'a crate::script_check::Outcome,
+) -> impl Iterator<Item = String> + 'a {
+    outcome
+        .notes
+        .iter()
+        .map(|line| format!("script-check: {}: {line}", check.name))
+}
+
+/// What a selection's script checks say, ready to print in another process.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScriptReport {
+    /// How many entries ran to the end.
+    pub(super) total: usize,
+    pub(super) notes: Vec<String>,
+    /// Each failed entry, rendered, in config order.
+    pub(super) failures: Vec<String>,
+}
+
+impl ScriptReport {
+    pub(super) fn add(&mut self, check: &ScriptCheck, outcome: &crate::script_check::Outcome) {
+        self.total += 1;
+        self.notes.extend(script_notes(check, outcome));
+        if !outcome.passed {
+            self.failures.push(render_script_failure(check, outcome));
+        }
+    }
+}
+
+/// Print a report and return its verdict.
+pub(super) fn show_scripts(
+    console: &ConsoleSession,
+    report: &ScriptReport,
+) -> Result<(), DevError> {
+    for note in &report.notes {
+        console.run_msg(note);
+    }
+    show_script_stage(console, report.total, &report.failures, "check")
 }
 
 /// Report one script-check stage from its failures: the stage's one green
@@ -654,6 +696,19 @@ pub(super) fn report_script_stage(
     console: &ConsoleSession,
     total: usize,
     failures: &[(&ScriptCheck, crate::script_check::Outcome)],
+    noun: &str,
+) -> Result<(), DevError> {
+    let failures: Vec<String> = failures
+        .iter()
+        .map(|(check, outcome)| render_script_failure(check, outcome))
+        .collect();
+    show_script_stage(console, total, &failures, noun)
+}
+
+fn show_script_stage(
+    console: &ConsoleSession,
+    total: usize,
+    failures: &[String],
     noun: &str,
 ) -> Result<(), DevError> {
     // One line for the stage, not one per check: a passing gate's name carries
@@ -682,23 +737,25 @@ pub(super) fn report_script_stage(
         Phase::ScriptCheck,
         None,
         format_args!("{} failed", failures.len()),
-        |msg| {
-            for (check, outcome) in failures {
-                let reason = script_failure_reason(check, outcome);
-                push_finding_line(msg, format_args!("{}: {reason}", check.name));
-                append_script_failure(msg, check, outcome);
-                if !check.may_write() {
-                    // Always, since a script can word the error its own way.
-                    msg.push_str(
-                        "    (ran with a read-only file system; if it has to write, set \
-                         `writes = true` on the entry)\n",
-                    );
-                }
-            }
-        },
+        |msg| msg.extend(failures.iter().map(String::as_str)),
     );
 
     Err(DevError::ReportedDiagnostic(report))
+}
+
+fn render_script_failure(check: &ScriptCheck, outcome: &crate::script_check::Outcome) -> String {
+    let mut msg = String::new();
+    let reason = script_failure_reason(check, outcome);
+    push_finding_line(&mut msg, format_args!("{}: {reason}", check.name));
+    append_script_failure(&mut msg, check, outcome);
+    if !check.may_write() {
+        // Always, since a script can word the error its own way.
+        msg.push_str(
+            "    (ran with a read-only file system; if it has to write, set \
+             `writes = true` on the entry)\n",
+        );
+    }
+    msg
 }
 
 fn script_failure_reason(check: &ScriptCheck, outcome: &crate::script_check::Outcome) -> String {
@@ -1017,6 +1074,7 @@ mod script_failure_render_tests {
             when: crate::config::Cadence::Always,
             note: None,
             writes: false,
+            needs_lock: None,
         }
     }
 
