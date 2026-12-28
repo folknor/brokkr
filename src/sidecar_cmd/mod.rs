@@ -17,6 +17,7 @@ mod views;
 use std::sync::OnceLock;
 
 use crate::bench::results::{BenchReader, Resolved};
+use crate::bench::run_ids::RunIds;
 use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::request::{CompareOperand, SidecarQuery, SidecarView};
@@ -82,10 +83,11 @@ pub(crate) fn cmd_sidecar(
         | SidecarView::Stalls { uuid }
         | SidecarView::Stat { uuid, .. } => uuid,
     };
-    let Some(run) = resolve(console, &bench, uuid, "no sidecar data for this result")? else {
+    let Some((run, ids)) = resolve(console, &bench, uuid, "no sidecar data for this result")?
+    else {
         return Ok(());
     };
-    let run = bench::select(*run, q.run.as_deref(), q.child)?;
+    let run = bench::select(*run, &ids, q.run.as_deref(), q.child)?;
     if !run.has_child() {
         run.print_header(console);
         console.result_msg(&run.no_child_message());
@@ -111,9 +113,9 @@ fn resolve(
     bench: &BenchReader,
     prefix: &str,
     missing: &str,
-) -> Result<Option<Box<StoredRun>>, DevError> {
+) -> Result<Option<(Box<StoredRun>, RunIds)>, DevError> {
     match bench.resolve(prefix)? {
-        Resolved::One(run) => Ok(Some(run)),
+        Resolved::One(run, ids) => Ok(Some((run, ids))),
         Resolved::Ambiguous(uuids) => Err(ambiguous(prefix, &uuids)),
         Resolved::Missing { elsewhere } => {
             if elsewhere.is_empty() {
@@ -121,9 +123,8 @@ fn resolve(
             }
             for (uuid, project) in &elsewhere {
                 console.result_msg(&format!(
-                    "script-bench run {} belongs to project {project}; `brokkr sidecar` reads \
-                     the current project's runs",
-                    crate::uuid::short_uuid(uuid)
+                    "script-bench run {uuid} belongs to project {project}; `brokkr sidecar` reads \
+                     the current project's runs"
                 ));
             }
             Ok(None)
@@ -151,14 +152,15 @@ fn ambiguous(prefix: &str, uuids: &[String]) -> DevError {
 /// Resolve an operand to its run's selected child, or print why there is
 /// none: its result iteration unless `/ITER` names another, and the
 /// iteration's sole child unless `/CHILD` names one. A run without a result
-/// never compares, whatever the operand says.
+/// never compares, whatever the operand says. The runs its id was shortened
+/// among come with it.
 fn compare_side(
     console: &ConsoleSession,
     bench: &BenchReader,
     operand: &CompareOperand,
-) -> Result<Option<bench::BenchRun>, DevError> {
+) -> Result<Option<(bench::BenchRun, RunIds)>, DevError> {
     let CompareOperand { value, prefix, .. } = operand;
-    let Some(run) = resolve(
+    let Some((run, ids)) = resolve(
         console,
         bench,
         prefix,
@@ -170,18 +172,18 @@ fn compare_side(
     let Some(best) = run.best_iteration else {
         return Err(DevError::Config(format!(
             "--compare: bench run {} has no result; only a run with a result compares",
-            crate::uuid::short_uuid(&run.doc.uuid)
+            ids.short(&run.doc.uuid)
         )));
     };
     let iteration = operand.iteration.unwrap_or(best).to_string();
-    let run = bench::select(*run, Some(&iteration), operand.child)?;
+    let run = bench::select(*run, &ids, Some(&iteration), operand.child)?;
     if !run.has_child() {
         return Err(DevError::Config(format!(
             "--compare: '{value}': {}",
             run.no_child_message()
         )));
     }
-    Ok(Some(run))
+    Ok(Some((run, ids)))
 }
 
 /// One side's evidence: its samples, markers and process.
@@ -220,12 +222,14 @@ fn run_compare(
 ) -> Result<(), DevError> {
     // The request checked both operands' syntax. If A is missing, skip B's
     // lookup since there can be no timeline to compare.
-    let Some(a) = compare_side(console, bench, a)? else {
+    let Some((mut a, _)) = compare_side(console, bench, a)? else {
         return Ok(());
     };
-    let Some(b) = compare_side(console, bench, b)? else {
+    let Some((b, ids)) = compare_side(console, bench, b)? else {
         return Ok(());
     };
+    // B may have been published after A was read, sharing A's short form.
+    a.reshorten(&ids);
     for side in [&a, &b] {
         side.print_header(console);
         side.warn_capture(console);
@@ -247,6 +251,7 @@ impl SideData {
     fn side<'s>(&'s self, from: &'s bench::BenchRun) -> CompareSide<'s> {
         CompareSide {
             uuid: &self.uuid,
+            shown: from.shown(),
             child: Some((self.iteration, self.child)),
             samples: &self.samples,
             markers: &self.markers,

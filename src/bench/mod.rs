@@ -39,6 +39,7 @@ mod registry;
 pub(crate) mod remote;
 mod resources;
 pub(crate) mod results;
+pub(crate) mod run_ids;
 pub(crate) mod runner;
 pub(crate) mod script_lines;
 mod view;

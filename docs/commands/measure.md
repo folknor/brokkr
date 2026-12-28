@@ -139,7 +139,7 @@ either run. A bench side is its result's iteration and that iteration's
 only child, unless the operand names others. A run without a result never
 compares, as `brokkr results --compare` holds. `compare_summary` gains
 `a_iteration` and `a_child` (and the `b_` pair), and the table heads each
-side `uuid/ITER/CHILD`.
+side `UUID/ITER/CHILD`, the uuid shortened (`brokkr man results run-ids`).
 
 ### Host windows
 

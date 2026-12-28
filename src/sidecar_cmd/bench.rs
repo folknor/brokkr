@@ -4,6 +4,7 @@
 //! the stream's run. The whole selection is judged before anything renders.
 
 use crate::bench::evidence::{ChildEvidence, capture_loss, child_evidence};
+use crate::bench::run_ids::RunIds;
 use crate::error::DevError;
 use crate::output;
 use crate::output::ConsoleSession;
@@ -13,6 +14,8 @@ use brokkr_bench_store::{IterationOutcome, RunOutcome, StoredRun};
 /// One selected child of each selected iteration, its evidence converted.
 pub(super) struct BenchRun {
     run: StoredRun,
+    /// The run's id in its short form.
+    shown: String,
     /// `--run all`.
     all: bool,
     /// The child read in each selected iteration; `None` only when the one
@@ -22,10 +25,6 @@ pub(super) struct BenchRun {
     selected: Vec<(usize, ChildEvidence)>,
     /// The selected iterations, ascending, whatever their children.
     iterations: Vec<usize>,
-}
-
-fn short(uuid: &str) -> String {
-    crate::uuid::short_uuid(uuid)
 }
 
 fn children(n: usize) -> String {
@@ -50,7 +49,11 @@ fn outcome(outcome: &IterationOutcome) -> String {
 /// `--run`'s iterations: `all`, a number, or by default the result's
 /// iteration, else the last one stored (where a run without a result
 /// ended).
-fn iterations(run: &StoredRun, run_arg: Option<&str>) -> Result<(Vec<usize>, bool), DevError> {
+fn iterations(
+    run: &StoredRun,
+    shown: &str,
+    run_arg: Option<&str>,
+) -> Result<(Vec<usize>, bool), DevError> {
     let count = run.doc.iterations.len();
     match run_arg {
         Some("all") => Ok(((0..count).collect(), true)),
@@ -60,8 +63,7 @@ fn iterations(run: &StoredRun, run_arg: Option<&str>) -> Result<(Vec<usize>, boo
             })?;
             if idx >= count {
                 return Err(DevError::Usage(format!(
-                    "--run {idx}: bench run {} has {}",
-                    short(&run.doc.uuid),
+                    "--run {idx}: bench run {shown} has {}",
                     output::count(count, "iteration")
                 )));
             }
@@ -84,16 +86,17 @@ fn iterations(run: &StoredRun, run_arg: Option<&str>) -> Result<(Vec<usize>, boo
 /// `--child`, is an answer rather than an error.
 pub(super) fn select(
     run: StoredRun,
+    ids: &RunIds,
     run_arg: Option<&str>,
     child_arg: Option<usize>,
 ) -> Result<BenchRun, DevError> {
-    let (iterations, all) = iterations(&run, run_arg)?;
+    let shown = ids.short(&run.doc.uuid).to_owned();
+    let (iterations, all) = iterations(&run, &shown, run_arg)?;
     if let Some(c) = child_arg
         && iterations.is_empty()
     {
         return Err(DevError::Config(format!(
-            "bench run {}: --child {c} names no child: the run attempted no iteration",
-            short(&run.doc.uuid)
+            "bench run {shown}: --child {c} names no child: the run attempted no iteration"
         )));
     }
     let counts: Vec<(usize, usize)> = iterations
@@ -119,8 +122,7 @@ pub(super) fn select(
             |c| format!("--child {c} names no child of every selected iteration"),
         );
         return Err(DevError::Config(format!(
-            "bench run {}: {what}: {}",
-            short(&run.doc.uuid),
+            "bench run {shown}: {what}: {}",
             offending.join("; ")
         )));
     }
@@ -143,6 +145,7 @@ pub(super) fn select(
     };
     Ok(BenchRun {
         run,
+        shown,
         all,
         child,
         selected,
@@ -166,6 +169,17 @@ impl BenchRun {
     pub(super) fn uuid(&self) -> &str {
         &self.run.doc.uuid
     }
+
+    /// The run's id in its short form.
+    pub(super) fn shown(&self) -> &str {
+        &self.shown
+    }
+
+    /// Shorten the run's id among a later read's runs.
+    pub(super) fn reshorten(&mut self, ids: &RunIds) {
+        self.shown = ids.short(&self.run.doc.uuid).to_owned();
+    }
+
     /// Whether there is a child to show: `false` for a run that attempted no
     /// iteration and for one selected iteration that launched none.
     pub(super) fn has_child(&self) -> bool {
@@ -275,10 +289,7 @@ impl BenchRun {
     /// or its one selected iteration launched no child.
     pub(super) fn no_child_message(&self) -> String {
         match self.iterations.first() {
-            None => format!(
-                "bench run {} attempted no iteration",
-                short(&self.run.doc.uuid)
-            ),
+            None => format!("bench run {} attempted no iteration", self.shown),
             Some(i) => format!("iteration {i} launched no child"),
         }
     }
@@ -308,7 +319,7 @@ impl BenchRun {
                 continue;
             };
             let e = &child.evidence;
-            let label = format!("sidecar {} --run {i} --child {c}", self.uuid());
+            let label = format!("sidecar {} --run {i} --child {c}", self.shown);
             let mut causes = capture_loss(&e.loss).causes();
             if e.calls_overflowed {
                 causes.push("more call ids arrived than the census holds".to_owned());

@@ -10,6 +10,7 @@ use crate::output::ConsoleSession;
 use std::time::SystemTime;
 
 use super::publication::{self, Subject};
+use super::run_ids::RunIds;
 use crate::error::DevError;
 use brokkr_bench_store::{self as store, Mark, MarkRequest, Marked};
 
@@ -59,19 +60,19 @@ impl MarkAction {
     /// invalidate and revalidate alike, and whether that run may take the
     /// mark is admission's to say. Resolution is not part of the request:
     /// a run uuid never changes, so a run published after this read cannot
-    /// retarget it.
+    /// retarget it. The project's runs come back too, to shorten its id among.
     fn resolved(
         self,
         project: &str,
         server: Option<&crate::config::ResultsServer>,
-    ) -> Result<Self, DevError> {
+    ) -> Result<(Self, RunIds), DevError> {
         let mut action = self;
         if action.run_mut().is_none() {
-            return Ok(action);
+            return Ok((action, RunIds::default()));
         }
         let reader = super::results::BenchReader::open(project, server)?;
-        action.resolved_by(project, reader.as_ref())?;
-        Ok(action)
+        let ids = action.resolved_by(project, reader.as_ref())?;
+        Ok((action, ids))
     }
 
     /// [`Self::resolved`] against `reader`, `None` when there is no store.
@@ -79,20 +80,20 @@ impl MarkAction {
         &mut self,
         project: &str,
         reader: Option<&super::results::BenchReader>,
-    ) -> Result<(), DevError> {
+    ) -> Result<RunIds, DevError> {
         let Some(run) = self.run_mut() else {
-            return Ok(());
+            return Ok(RunIds::default());
         };
         let Some(reader) = reader else {
             return Err(DevError::Database(
                 "no bench store yet: nothing has been published to mark".into(),
             ));
         };
-        let mut uuids = reader.named_by(run)?;
+        let super::results::Named { mut uuids, ids } = reader.named_by(run)?;
         match uuids.len() {
             1 => {
                 *run = uuids.remove(0);
-                Ok(())
+                Ok(ids)
             }
             0 => {
                 let elsewhere = reader.elsewhere(run)?;
@@ -107,7 +108,6 @@ impl MarkAction {
                 Err(DevError::Usage(message))
             }
             n => {
-                // Full uuids: two runs may share every digit a view shows.
                 let mut message =
                     format!("{run} starts {n} runs of project {project}; give more digits:");
                 for uuid in uuids {
@@ -119,13 +119,14 @@ impl MarkAction {
         }
     }
 
-    /// What the mark does, as messages name it.
+    /// What the mark does, as the messages of its publication name it: its
+    /// run whole, since such a message can be of a mark that never landed.
     fn described(&self) -> String {
         match self {
             Self::Retire { name, .. } => format!("retire {name}"),
             Self::Unretire { name } => format!("unretire {name}"),
-            Self::Invalidate { run, .. } => format!("invalidate {}", crate::uuid::short_uuid(run)),
-            Self::Revalidate { run } => format!("revalidate {}", crate::uuid::short_uuid(run)),
+            Self::Invalidate { run, .. } => format!("invalidate {run}"),
+            Self::Revalidate { run } => format!("revalidate {run}"),
             Self::Rename { from, to } => format!("rename {from} to {to}"),
         }
     }
@@ -133,7 +134,7 @@ impl MarkAction {
     /// The line a stored mark is reported with. It says what the mark does,
     /// not what is visible now: a replay's mark may since have been undone,
     /// and an unretired bench's invalidated runs stay hidden.
-    fn done(&self) -> String {
+    fn done(&self, ids: &RunIds) -> String {
         match self {
             Self::Retire { name, .. } => format!(
                 "recorded: retire {name}, which leaves its runs, and any published under it later, out of listings and --compare (--hidden shows them, --unretire {name} undoes it)"
@@ -143,14 +144,15 @@ impl MarkAction {
                     "recorded: unretire {name}, which no longer hides its runs by retirement (invalidated runs stay hidden)"
                 )
             }
-            // The undo command names the same run even if a matching prefix
-            // is published after this mark resolves.
-            Self::Invalidate { run, .. } => format!(
-                "recorded: invalidate {run}, which leaves the run out of listings and --compare (--hidden shows it, --revalidate {run} undoes it)"
-            ),
+            Self::Invalidate { run, .. } => {
+                let run = ids.short(run);
+                format!(
+                    "recorded: invalidate {run}, which leaves the run out of listings and --compare (--hidden shows it, --revalidate {run} undoes it)"
+                )
+            }
             Self::Revalidate { run } => format!(
                 "recorded: revalidate {}, which no longer hides the run by invalidation (a retired bench's runs stay hidden)",
-                crate::uuid::short_uuid(run)
+                ids.short(run)
             ),
             // Whether this extended a chain or cancelled a path is the
             // fold's to say, and a replay may have been undone since, so the
@@ -191,13 +193,9 @@ pub(crate) fn apply(
     project: &str,
     server: Option<&crate::config::ResultsServer>,
 ) -> Result<(), DevError> {
-    let action = &action.clone().resolved(project, server)?;
+    let (action, ids) = &action.clone().resolved(project, server)?;
     let request = mint(action, project)?;
-    let named = format!(
-        "mark {} ({})",
-        crate::uuid::short_uuid(&request.uuid),
-        action.described()
-    );
+    let named = format!("mark {} ({})", request.uuid, action.described());
     // A fresh command is a new request, never a replay of this one, so an
     // unknown outcome is answered by looking, not by repeating.
     let hint = "inspect the current state with `brokkr results --hidden`, which cannot say whether that attempt may still land; running the command again makes a new request, not a retry";
@@ -209,7 +207,7 @@ pub(crate) fn apply(
         Some(server) => super::remote::Client::new(server)?.mark(console, &request, &subject)?,
         None => local(console, &super::evidence::store_path()?, &request, &subject)?,
     };
-    console.result_msg(&action.done());
+    console.result_msg(&action.done(ids));
     if marked == Marked::AlreadyApplied {
         console.result_msg(&format!(
             "{named} had already landed on an earlier attempt; a later mark may have changed its effect since"

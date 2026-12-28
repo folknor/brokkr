@@ -123,6 +123,7 @@ fn show_table(
         console.try_data_stdout(&crate::bench::results::format_table(
             &listing.runs,
             &listing.marks,
+            &listing.ids,
         ))?;
     }
     if listing.omitted > 0 {
@@ -145,12 +146,17 @@ fn show_uuid(console: &ConsoleSession, lookup: &Lookup, top: usize) -> Result<()
             console.try_data_stdout(&crate::bench::results::format_single(
                 run,
                 &lookup.marks,
+                &lookup.ids,
                 top,
             ))?;
             true
         }
         Found::Listed(runs) if !runs.is_empty() => {
-            console.try_data_stdout(&crate::bench::results::format_table(runs, &lookup.marks))?;
+            console.try_data_stdout(&crate::bench::results::format_table(
+                runs,
+                &lookup.marks,
+                &lookup.ids,
+            ))?;
             true
         }
         Found::Listed(_) => false,
@@ -168,8 +174,7 @@ fn show_uuid(console: &ConsoleSession, lookup: &Lookup, top: usize) -> Result<()
     }
     for (uuid, project) in &lookup.elsewhere {
         console.result_msg(&format!(
-            "script-bench run {} belongs to project {project}; `brokkr results` shows the current project's runs",
-            crate::uuid::short_uuid(uuid)
+            "script-bench run {uuid} belongs to project {project}; `brokkr results` shows the current project's runs"
         ));
     }
     Ok(())

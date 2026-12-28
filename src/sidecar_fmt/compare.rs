@@ -29,6 +29,8 @@ use crate::sidecar;
 pub(crate) struct CompareSide<'a> {
     /// The run's full uuid.
     pub(crate) uuid: &'a str,
+    /// Its short form.
+    pub(crate) shown: &'a str,
     /// For a script-bench side, the iteration and the child compared.
     pub(crate) child: Option<(usize, usize)>,
     pub(crate) samples: &'a [sidecar::Sample],
@@ -86,10 +88,9 @@ impl CompareSide<'_> {
     /// The side as the table heads it: the short uuid, and for a bench child
     /// its iteration and child, `uuid/ITER/CHILD` as an operand names it.
     fn label(&self) -> String {
-        let short = crate::uuid::short_uuid(self.uuid);
         match self.child {
-            Some((iteration, child)) => format!("{short}/{iteration}/{child}"),
-            None => short,
+            Some((iteration, child)) => format!("{}/{iteration}/{child}", self.shown),
+            None => self.shown.to_owned(),
         }
     }
 }
@@ -440,6 +441,7 @@ mod tests {
         ];
         let source = CompareSide {
             uuid: "run",
+            shown: "run",
             child: None,
             samples: &samples,
             markers: &[],
@@ -477,6 +479,7 @@ mod tests {
         };
         let source = |cpu_tick_hz| CompareSide {
             uuid: "bench",
+            shown: "bench",
             child: Some((0, 0)),
             samples: &[],
             markers: &[],
@@ -519,6 +522,7 @@ mod tests {
         ];
         let side = |markers, stop: Option<(&'static str, bool)>| CompareSide {
             uuid: "bench",
+            shown: "bench",
             child: Some((0, 0)),
             samples: &[],
             markers,

@@ -821,8 +821,8 @@ blocked, never run and never stored, and the rest still run. A failed cell
 doesn't stop the rest either. The command fails once everything ran, naming
 the failed builds and cells. A stop, or a run that can't be stored, ends the
 invocation after the run in flight is stored, naming how many cells were
-left. The last line gives the full invocation ID for `brokkr results
---invocation ID`.
+left. The last line gives the invocation's ID for `brokkr results
+--invocation ID`, shortened as run IDs are (`brokkr man results run-ids`).
 
 `--dry-run` prints the plan and stops as for arms (see Dry run). The plan
 shows each competitor, each workload, with its builds when they differ by
@@ -1562,9 +1562,11 @@ A `--commit` worktree counts as clean.
 
 brokkr prints the run's uuid whatever `--verbose` says, since it is the one
 handle `brokkr results UUID` finds the run by, with where the run went. A
-run that can't be stored fails the command naming its uuid. One whose
-storing may or may not have succeeded says so, naming the latest attempt
-whose outcome is unknown, the final failure when a later attempt made it,
+stored run's uuid is shortened (`brokkr man results run-ids`), among the
+project's runs as they were before the first build and those this command
+stored. A run that can't be stored fails the command naming its uuid whole.
+One whose storing may or may not have succeeded says so, naming the latest
+attempt whose outcome is unknown, the final failure when a later attempt made it,
 and why the retries ended. It points at `brokkr results UUID` with the full
 uuid, run from the same project while the same store is configured. A hit
 means the store holds a committed run under that uuid; a miss settles

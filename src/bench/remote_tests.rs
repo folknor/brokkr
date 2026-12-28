@@ -650,6 +650,9 @@ fn an_invocation_reads_its_cells_together_and_its_plan_once() {
         wire::Request::Summaries { uuids: all, .. },
         wire::Request::Summaries { uuids: rest, .. },
         wire::Request::Plan { .. },
+        // What the ids it prints are shortened among.
+        wire::Request::Select { .. },
+        wire::Request::Select { .. },
     ] = asked.as_slice()
     else {
         panic!("{asked:?}");

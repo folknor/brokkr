@@ -763,6 +763,7 @@ fn publish_arm(
     took: Duration,
 ) -> Result<(), DevError> {
     // Report the cause once, even if publishing later fails or has to wait.
+    // The run is not stored yet, so its id is whole.
     if let store::RunOutcome::Failed { reason } = &document.outcome {
         console.error(&format!(
             "bench {shown} failed: {reason} (run {})",
@@ -772,7 +773,15 @@ fn publish_arm(
     destination.target.publish(console, document)?;
     // Even an interrupted or over-budget run can now be retrieved.
     destination.published = true;
-    report(console, document, shown, &destination.target.shown(), took);
+    destination.ids.stored(&document.uuid);
+    report(
+        console,
+        document,
+        destination.ids.short(&document.uuid),
+        shown,
+        &destination.target.shown(),
+        took,
+    );
     if matches!(document.outcome, store::RunOutcome::Interrupted) {
         return Err(DevError::Interrupted);
     }
@@ -1255,10 +1264,7 @@ fn prepare(
     needed: &BTreeSet<(usize, usize)>,
     trims: &[bool],
 ) -> Result<(Destination, Prepared), DevError> {
-    let destination = Destination {
-        target: StoreTarget::open(console, &detection.config)?,
-        published: false,
-    };
+    let destination = Destination::open(console, detection)?;
     let union = params::union_inputs(entries.iter().flat_map(|entry| &entry.arms));
     let inputs_held = if union.is_empty() {
         None
@@ -2548,6 +2554,46 @@ fn reason_of(error: &DevError) -> String {
 struct Destination {
     target: StoreTarget,
     published: bool,
+    /// The project's runs before this invocation, and those it published. A
+    /// run another client published meanwhile is not among them, so a short
+    /// id can already be ambiguous when it is printed, but names no other
+    /// run. Asking again after each run would put that exchange between
+    /// measured cells.
+    ids: super::run_ids::RunIds,
+}
+
+impl Destination {
+    fn open(console: &ConsoleSession, detection: &Detection) -> Result<Self, DevError> {
+        let target = StoreTarget::open(console, &detection.config)?;
+        let project = detection.project.name();
+        // Only how ids print rests on this read, so its failure stops nothing.
+        let ids = target
+            .select(store::RunFilter {
+                project: project.to_owned(),
+                hidden: true,
+                ..store::RunFilter::default()
+            })
+            .map(|uuids| super::run_ids::RunIds::new(project, &uuids))
+            .unwrap_or_default();
+        Ok(Self {
+            target,
+            published: false,
+            ids,
+        })
+    }
+
+    /// The short form of a new invocation's id, read before it has any run.
+    fn short_invocation(&self, project: &str, id: &str) -> String {
+        super::run_ids::short_invocation(id, &[], |prefix| {
+            self.target.select(store::RunFilter {
+                project: project.to_owned(),
+                hidden: true,
+                invocation_prefix: Some(prefix.to_owned()),
+                ..store::RunFilter::default()
+            })
+        })
+        .unwrap_or_else(|| id.to_owned())
+    }
 }
 
 enum StoreTarget {
@@ -2578,6 +2624,20 @@ impl StoreTarget {
             store: super::evidence::open_store(&path)?,
             path,
         })
+    }
+
+    /// The runs `filter` selects now, `None` when the store cannot say.
+    fn select(&self, filter: store::RunFilter) -> Option<Vec<String>> {
+        match self {
+            Self::Local { store, .. } => Some(store.select(&filter, None).ok()?.uuids),
+            Self::Remote { client, .. } => {
+                let request = store::wire::Request::Select { filter, at: None };
+                match client.request(&request).ok()? {
+                    store::wire::Answer::Selected(selection) => Some(selection.uuids),
+                    _ => None,
+                }
+            }
+        }
     }
 
     fn shown(&self) -> String {
@@ -2624,6 +2684,7 @@ impl StoreTarget {
 fn report(
     console: &ConsoleSession,
     document: &store::RunDocument,
+    id: &str,
     shown: &str,
     place: &str,
     took: Duration,
@@ -2650,12 +2711,10 @@ fn report(
         store::RunOutcome::Interrupted => "interrupted".to_owned(),
     };
     console.result_msg(&format!(
-        "bench {shown}: run {} {outcome}{} in {} ({}); `brokkr results {}` shows it",
-        document.uuid,
+        "bench {shown}: run {id} {outcome}{} in {} ({}); `brokkr results {id}` shows it",
         if document.dirty { ", dirty tree" } else { "" },
         output::format_duration(took),
         place,
-        document.uuid,
     ));
 }
 

@@ -38,6 +38,7 @@ pub(crate) use table::format_table;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::run_ids::{RunIds, short_invocation};
 use crate::error::DevError;
 use crate::request::require_prefix;
 use brokkr_bench_store::{self as store, RunFilter, RunSummary, StoredRun, wire};
@@ -66,6 +67,7 @@ pub(crate) struct BenchFilter {
 pub(crate) struct Listing {
     pub(crate) runs: Vec<RunSummary>,
     pub(crate) marks: store::MarkView,
+    pub(crate) ids: RunIds,
     /// Matching runs past `--limit`.
     pub(crate) omitted: usize,
 }
@@ -75,6 +77,9 @@ pub(crate) struct Listing {
 pub(crate) struct Invocations {
     runs: Vec<RunSummary>,
     marks: store::MarkView,
+    ids: RunIds,
+    /// The short form of the one invocation matched.
+    shown: Option<String>,
     metric: Option<String>,
     /// Read only when one invocation matched, since several are only listed.
     plans: Option<Plans>,
@@ -95,6 +100,7 @@ pub(crate) struct Comparison {
     pub(crate) a: Vec<StoredRun>,
     pub(crate) b: Vec<StoredRun>,
     pub(crate) marks: store::MarkView,
+    ids: RunIds,
     rows: Vec<selection::Row>,
     total: usize,
 }
@@ -126,6 +132,7 @@ pub(crate) struct Lookup {
     pub(crate) elsewhere: Vec<(String, String)>,
     /// The marks the runs were selected under, which say which are hidden.
     pub(crate) marks: store::MarkView,
+    pub(crate) ids: RunIds,
 }
 
 pub(crate) enum Found {
@@ -136,10 +143,17 @@ pub(crate) enum Found {
     Listed(Vec<RunSummary>),
 }
 
+/// The runs a uuid prefix names, newest first, among all of the project's.
+pub(crate) struct Named {
+    pub(crate) uuids: Vec<String>,
+    pub(crate) ids: RunIds,
+}
+
 /// What a uuid prefix names among the project's runs ([`BenchReader::resolve`]).
 pub(crate) enum Resolved {
-    /// Exactly one run, whole.
-    One(Box<StoredRun>),
+    /// Exactly one run, whole, and the project's runs its id is shortened
+    /// among.
+    One(Box<StoredRun>, RunIds),
     /// Several runs' uuids, in the store's order.
     Ambiguous(Vec<String>),
     /// None of this project's; other projects' runs it names, as
@@ -344,11 +358,6 @@ impl BenchReader {
         }
     }
 
-    /// The uuids `filter` selects now.
-    fn select(&self, filter: &RunFilter) -> Result<Vec<String>, DevError> {
-        Ok(self.select_at(filter, None)?.uuids)
-    }
-
     /// Select at the first answer's revision and verify its marks, or
     /// start a new read at the current revision.
     fn select_at(
@@ -392,6 +401,63 @@ impl BenchReader {
                 }
             }
         }
+    }
+
+    /// Every run of the project, hidden or not, newest first.
+    fn every(&self, pin: Option<&store::Selection>) -> Result<store::Selection, DevError> {
+        let all = RunFilter {
+            project: self.project.clone(),
+            hidden: true,
+            ..RunFilter::default()
+        };
+        let every = self.select_at(&all, pin)?;
+        if matches!(self.backend, Backend::Remote(_))
+            && let Some(uuid) = every.uuids.iter().find(|uuid| !store::valid_uuid(uuid))
+        {
+            return Err(DevError::Database(format!(
+                "{}: select returned an invalid run UUID {uuid:?}",
+                self.shown()
+            )));
+        }
+        Ok(every)
+    }
+
+    /// What a view at `pin` shortens its runs' ids among. The view has its
+    /// answer already, so a read that fails here only leaves its ids whole.
+    fn ids_at(&self, pin: &store::Selection) -> RunIds {
+        self.every(Some(pin))
+            .map(|every| RunIds::new(&self.project, &every.uuids))
+            .unwrap_or_default()
+    }
+
+    /// The runs at `pin` of the invocations whose id starts with `prefix`.
+    fn invocation_runs(
+        &self,
+        prefix: &str,
+        pin: Option<&store::Selection>,
+    ) -> Result<store::Selection, DevError> {
+        self.select_at(
+            &RunFilter {
+                project: self.project.clone(),
+                invocation_prefix: Some(prefix.to_owned()),
+                hidden: true,
+                ..RunFilter::default()
+            },
+            pin,
+        )
+    }
+
+    /// The short form at `pin` of invocation `id`, whose runs are `runs`.
+    /// `None` when a read fails.
+    fn short_invocation(
+        &self,
+        id: &str,
+        runs: &[String],
+        pin: &store::Selection,
+    ) -> Option<String> {
+        short_invocation(id, runs, |prefix| {
+            Some(self.invocation_runs(prefix, Some(pin)).ok()?.uuids)
+        })
     }
 
     /// One run whole, checked before rendering evidence.
@@ -570,8 +636,14 @@ impl BenchReader {
         let mut selection = self.select_at(&self.filter(filter), None)?;
         let omitted = selection.uuids.len().saturating_sub(filter.limit);
         selection.uuids.truncate(filter.limit);
+        let runs = self.summarized(&selection.uuids, None)?;
         Ok(Listing {
-            runs: self.summarized(&selection.uuids, None)?,
+            ids: if runs.is_empty() {
+                RunIds::default()
+            } else {
+                self.ids_at(&selection)
+            },
+            runs,
             marks: selection.marks,
             omitted,
         })
@@ -592,23 +664,23 @@ impl BenchReader {
         metric: Option<&str>,
     ) -> Result<Invocations, DevError> {
         require_prefix(prefix, "invocation")?;
-        let selection = self.select_at(
-            &RunFilter {
-                project: self.project.clone(),
-                invocation_prefix: Some(prefix.to_owned()),
-                hidden: true,
-                ..RunFilter::default()
-            },
-            None,
-        )?;
+        let selection = self.invocation_runs(prefix, None)?;
         let runs = self.summarized(&selection.uuids, metric)?;
         check_invocation(prefix, &runs)
             .map_err(|why| DevError::Database(format!("{}: {why}", self.shown())))?;
         let id = |run: &RunSummary| run.scheduled.as_ref().map(|s| s.invocation.clone());
         let one = runs.windows(2).all(|pair| id(&pair[0]) == id(&pair[1]));
+        let plans = if one { self.plans(&runs)? } else { None };
+        let (mut ids, mut shown) = (RunIds::default(), None);
+        if one && let Some(id) = runs.first().and_then(id) {
+            ids = self.ids_at(&selection);
+            shown = self.short_invocation(&id, &selection.uuids, &selection);
+        }
         Ok(Invocations {
-            plans: if one { self.plans(&runs)? } else { None },
+            plans,
             runs,
+            ids,
+            shown,
             marks: selection.marks,
             metric: metric.map(str::to_owned),
         })
@@ -617,17 +689,11 @@ impl BenchReader {
     /// The runs whose uuid starts with `prefix`, filtered and capped.
     pub(crate) fn lookup(&self, prefix: &str, filter: &BenchFilter) -> Result<Lookup, DevError> {
         require_prefix(prefix, "uuid")?;
-        // A uuid names a run whatever marks hide it.
-        let unfiltered = RunFilter {
-            project: self.project.clone(),
-            uuid_prefix: Some(prefix.to_owned()),
-            hidden: true,
-            ..RunFilter::default()
-        };
-        // The filtered selection is pinned to the candidates' revision, so a
-        // run published between the two is in neither.
-        let unfiltered = self.select_at(&unfiltered, None)?;
-        let candidates = unfiltered.uuids.len();
+        // A uuid names a run whatever marks hide it. The filtered selection
+        // is pinned to the candidates' revision, so a run published between
+        // the two is in neither.
+        let every = self.every(None)?;
+        let candidates = starting(&every.uuids, prefix).count();
         let mut uuids = self
             .select_at(
                 &RunFilter {
@@ -635,7 +701,7 @@ impl BenchReader {
                     hidden: true,
                     ..self.filter(filter)
                 },
-                Some(&unfiltered),
+                Some(&every),
             )?
             .uuids;
         let omitted = uuids.len().saturating_sub(filter.limit);
@@ -654,20 +720,20 @@ impl BenchReader {
             omitted,
             candidates,
             elsewhere,
-            marks: unfiltered.marks,
+            ids: RunIds::new(&self.project, &every.uuids),
+            marks: every.marks,
         })
     }
 
     /// Every run of the project whose uuid starts with `prefix`, hidden or
     /// not, in the store's order: the identity a uuid prefix names, read
     /// from the selection alone, no run loaded.
-    pub(crate) fn named_by(&self, prefix: &str) -> Result<Vec<String>, DevError> {
+    pub(crate) fn named_by(&self, prefix: &str) -> Result<Named, DevError> {
         require_prefix(prefix, "uuid")?;
-        self.select(&RunFilter {
-            project: self.project.clone(),
-            uuid_prefix: Some(prefix.to_owned()),
-            hidden: true,
-            ..RunFilter::default()
+        let every = self.every(None)?.uuids;
+        Ok(Named {
+            uuids: starting(&every, prefix).cloned().collect(),
+            ids: RunIds::new(&self.project, &every),
         })
     }
 
@@ -676,12 +742,12 @@ impl BenchReader {
     /// it names exactly one, the candidates when several, and otherwise the
     /// other projects' runs it names. Only one run is ever read whole.
     pub(crate) fn resolve(&self, prefix: &str) -> Result<Resolved, DevError> {
-        let mut uuids = self.named_by(prefix)?;
+        let Named { mut uuids, ids } = self.named_by(prefix)?;
         match uuids.len() {
             0 => Ok(Resolved::Missing {
                 elsewhere: self.elsewhere(prefix)?,
             }),
-            1 => Ok(Resolved::One(Box::new(self.whole(&uuids.remove(0))?))),
+            1 => Ok(Resolved::One(Box::new(self.whole(&uuids.remove(0))?), ids)),
             _ => Ok(Resolved::Ambiguous(uuids)),
         }
     }
@@ -712,8 +778,27 @@ impl BenchReader {
         };
         let first = side(commit_a, None)?;
         let second = side(commit_b, Some(&first))?;
-        selection::select(self, first, second.uuids, filter.limit)
+        let pin = store::Selection {
+            uuids: Vec::new(),
+            revision: first.revision,
+            marks: first.marks.clone(),
+        };
+        let mut comparison = selection::select(self, first, second.uuids, filter.limit)?;
+        if !comparison.rows.is_empty() {
+            comparison.ids = self.ids_at(&pin);
+            selection::shorten_invocations(self, &pin, &mut comparison.rows);
+        }
+        Ok(comparison)
     }
+}
+
+/// The uuids that start with `prefix`, ASCII case ignored, as the store's own
+/// prefix filter matches them.
+fn starting<'u>(uuids: &'u [String], prefix: &str) -> impl Iterator<Item = &'u String> {
+    let needle = prefix.to_ascii_lowercase();
+    uuids
+        .iter()
+        .filter(move |uuid| uuid.starts_with(needle.as_str()))
 }
 
 /// Why `marks` hide a run, each mark with what it came from: `retired` and

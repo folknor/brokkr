@@ -1,5 +1,6 @@
 //! Run, request and invocation ids: a UUIDv4 spelled as 32 lowercase hex
-//! digits, and its eight-character short form for display.
+//! digits, and its fixed eight-character form for a label no command takes. An
+//! id a user may type back is shortened by `crate::bench::run_ids`.
 
 use crate::error::DevError;
 
@@ -16,9 +17,12 @@ fn uuid_v4(mut bytes: [u8; 16]) -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
+/// The shortest an id is cut to.
+pub(crate) const SHORT_LEN: usize = 8;
+
 /// The first eight characters of an id, whatever its spelling.
 pub(crate) fn short_uuid(uuid: &str) -> String {
-    uuid.chars().take(8).collect()
+    uuid.chars().take(SHORT_LEN).collect()
 }
 
 #[cfg(test)]

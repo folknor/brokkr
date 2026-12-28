@@ -1,6 +1,7 @@
 //! The script-bench table: one line per run, newest first.
 
 use super::{display_bench, hidden_by, ms, params_summary, summary_commit, timestamp, verdict};
+use crate::bench::run_ids::RunIds;
 use brokkr_bench_store::{MarkView, RunOutcome, RunSummary};
 
 brokkr_policy::declare! {
@@ -43,7 +44,7 @@ fn env_cell(run: &RunSummary) -> String {
 /// they were selected under. The verdict, env and hidden columns appear only
 /// when some row has a verdict other than nil, a captured variable, or a
 /// mark hiding it.
-pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView) -> String {
+pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView, ids: &RunIds) -> String {
     let hidden = |run: &RunSummary| {
         hidden_by(marks, &run.uuid, &run.bench)
             .iter()
@@ -69,7 +70,7 @@ pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView) -> String {
     let mut rows: Vec<Vec<String>> = vec![header.iter().map(|h| (*h).to_owned()).collect()];
     for run in runs {
         let mut row = vec![
-            run.uuid.chars().take(8).collect(),
+            ids.short(&run.uuid).to_owned(),
             timestamp(run.started_unix_ms),
             summary_commit(run),
             display_bench(marks, &run.bench),

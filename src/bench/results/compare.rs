@@ -17,8 +17,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config_snapshot::{Snapshot, Table};
+use super::super::run_ids::RunIds;
 use super::changes::{Policy, Summary, between};
-use super::selection::Runs;
+use super::selection::{Row, Runs};
 use super::{
     config_diff, imported_record, ms, params_summary, result_record, result_verdict, result_wall,
     stored_as, verdict,
@@ -26,10 +27,6 @@ use super::{
 use brokkr_bench_store::{
     Build, CaptureOutcome, ChildEnding, MarkView, RunSummary, StoredRun, imported,
 };
-
-fn short(run: &StoredRun) -> String {
-    run.doc.uuid.chars().take(8).collect()
-}
 
 fn change(a: Option<i64>, b: Option<i64>) -> String {
     match (a, b) {
@@ -61,13 +58,13 @@ fn opt(value: Option<&String>) -> &str {
 /// lossy label (see `worktree_lfs::Pointer::path`), so the preview may show a
 /// replacement character where the file name had invalid UTF-8; the line
 /// never compares paths across sides.
-fn lfs_line(run: &StoredRun, side: &str) -> Option<String> {
+fn lfs_line(run: &StoredRun, side: &str, ids: &RunIds) -> Option<String> {
     let pointers = run.doc.build.lfs_pointers.as_ref()?;
     let first = pointers.first()?;
     let rest = pointers.len() - 1;
     Some(format!(
         "  lfs pointers on {side}, {}: {}{}",
-        short(run),
+        ids.short(&run.doc.uuid),
         crate::worktree_lfs::pointer_path_preview(&first.path),
         if rest == 0 {
             String::new()
@@ -176,7 +173,7 @@ fn build_line(a: &Build, b: &Build) -> Option<String> {
     (!parts.is_empty()).then(|| format!("  build differs: {}", parts.join(", ")))
 }
 
-fn host_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
+fn host_line(a: &StoredRun, b: &StoredRun, ids: &RunIds) -> Option<String> {
     let (ca, cb) = (&a.doc.conditions, &b.doc.conditions);
     let mut parts = Vec::new();
     if a.doc.hostname != b.doc.hostname {
@@ -219,7 +216,7 @@ fn host_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
         b.best_iteration.and_then(|i| b.doc.iterations.get(i)),
     );
     if let (Some(ia), Some(ib)) = (ra, rb) {
-        parts.extend(super::host::compare_parts(ia, ib));
+        parts.extend(super::host::compare_parts(ia, ib, ids));
     }
     (!parts.is_empty()).then(|| format!("  host: {}", parts.join(", ")))
 }
@@ -565,10 +562,11 @@ fn record_line(a: &StoredRun, b: &StoredRun) -> Option<Summary> {
 /// Names the pair when a line above shows only part of what differs. A run
 /// published later can take a side's place under the same prefixes, so the
 /// comparison itself says which runs it read.
-fn partial_line(a: &StoredRun, b: &StoredRun) -> String {
+fn partial_line(a: &StoredRun, b: &StoredRun, ids: &RunIds) -> String {
     format!(
         "  shown in part, whole under brokkr results UUID --json: A {}, B {}",
-        a.doc.uuid, b.doc.uuid
+        ids.short(&a.doc.uuid),
+        ids.short(&b.doc.uuid)
     )
 }
 
@@ -583,14 +581,18 @@ fn by_side(runs: &[Runs; 2], say: impl Fn(&Runs) -> String) -> String {
         .join(", ")
 }
 
-/// The `--rounds` invocations named under a row before the rest are counted.
-const INVOCATIONS_SHOWN: usize = 6;
-
 /// That a wall above is one run's, when its side has more under the key, and
 /// where medians of them may be. No median is pooled here: runs of several
 /// invocations, hosts or configs can share a key, and a median across them
 /// can show a change that no round of any of them measured.
-fn single_run_lines(runs: &[Runs; 2], invocations: &[String]) -> Vec<String> {
+fn single_run_lines(
+    Row {
+        runs,
+        invocations,
+        more_invocations: more,
+        ..
+    }: &Row,
+) -> Vec<String> {
     if runs.iter().all(|side| side.total < 2) {
         return Vec::new();
     }
@@ -599,14 +601,9 @@ fn single_run_lines(runs: &[Runs; 2], invocations: &[String]) -> Vec<String> {
         by_side(runs, |side| format!("1 of {}", side.total))
     )];
     if !invocations.is_empty() {
-        let mut shown: Vec<String> = invocations
-            .iter()
-            .take(INVOCATIONS_SHOWN)
-            .map(|id| crate::uuid::short_uuid(id))
-            .collect();
-        let rest = invocations.len() - shown.len();
-        if rest > 0 {
-            shown.push(format!("+{rest} more"));
+        let mut shown = invocations.clone();
+        if *more > 0 {
+            shown.push(format!("+{more} more"));
         }
         lines.push(format!(
             "  recent --rounds invocations with results on both sides (brokkr results \
@@ -620,12 +617,12 @@ fn single_run_lines(runs: &[Runs; 2], invocations: &[String]) -> Vec<String> {
 /// Runs under the key other than the shown one whose captured environment,
 /// requested build or origin (imported or a script bench's) differ from it:
 /// arms the row collapsed.
-fn collapsed_line(runs: &[Runs; 2]) -> Option<String> {
+fn collapsed_line(runs: &[Runs; 2], ids: &RunIds) -> Option<String> {
     if runs.iter().all(|side| side.other == 0) {
         return None;
     }
     let shown = by_side(runs, |side| match &side.newest_other {
-        Some(uuid) => format!("{} (newest {})", side.other, crate::uuid::short_uuid(uuid)),
+        Some(uuid) => format!("{} (newest {})", side.other, ids.short(uuid)),
         None => "0".to_owned(),
     });
     Some(format!(
@@ -638,7 +635,7 @@ fn collapsed_line(runs: &[Runs; 2]) -> Option<String> {
 /// in all three, with its own walls and remaining differences. Its origin is
 /// named when it is imported or a shown run is. A pointer, never substituted
 /// for the shown pair.
-fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> String {
+fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2], ids: &RunIds) -> String {
     let origin = if imported(&x.doc.brokkr_version) {
         ", both imported"
     } else if shown.iter().any(|run| imported(&run.doc.brokkr_version)) {
@@ -648,19 +645,19 @@ fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> Stri
     };
     let mut line = format!(
         "  older pair with equal captured env and requested build{origin}: {} vs {} ({} -> {}, {})",
-        short(x),
-        short(y),
+        ids.short(&x.doc.uuid),
+        ids.short(&y.doc.uuid),
         wall(Some(x)),
         wall(Some(y)),
         change(result_wall(x), result_wall(y))
     );
     let differences = [
-        unresolved_line(Some(x), "A"),
-        unresolved_line(Some(y), "B"),
+        unresolved_line(Some(x), "A", ids),
+        unresolved_line(Some(y), "B", ids),
         brokkr_line(x, y),
         build_line(&x.doc.build, &y.doc.build),
         rustflags_line(x, y),
-        host_line(x, y),
+        host_line(x, y, ids),
     ];
     for difference in differences.into_iter().flatten() {
         line.push_str(&format!("; {}", difference.trim_start()));
@@ -676,6 +673,7 @@ fn unpaired_line(
     marks: &MarkView,
     pair: Option<&(RunSummary, RunSummary)>,
     other_side: &str,
+    ids: &RunIds,
 ) -> Option<String> {
     let (run, latest) = pair?;
     let name = marks.name(&run.bench);
@@ -758,7 +756,7 @@ fn unpaired_line(
     };
     Some(format!(
         "  latest {alike}{name} run on {other_side}, {}{stored}: {}",
-        crate::uuid::short_uuid(&latest.uuid),
+        ids.short(&latest.uuid),
         parts.join("; ")
     ))
 }
@@ -781,14 +779,19 @@ fn stored_line(marks: &MarkView, a: Option<&StoredRun>, b: Option<&StoredRun>) -
 
 /// What hides the compared run on one side, one line per mark: only under
 /// `--hidden` does a selection hold such a run.
-fn hidden_lines(marks: &MarkView, run: Option<&StoredRun>, side: &str) -> Vec<String> {
+fn hidden_lines(
+    marks: &MarkView,
+    run: Option<&StoredRun>,
+    side: &str,
+    ids: &RunIds,
+) -> Vec<String> {
     run.map(|run| {
         super::hidden_by(marks, &run.doc.uuid, &run.doc.bench)
             .into_iter()
             .map(|(kind, origin)| {
                 format!(
                     "  hidden on {side}, {}: {}",
-                    short(run),
+                    ids.short(&run.doc.uuid),
                     super::hidden_detail(kind, origin)
                 )
             })
@@ -799,12 +802,12 @@ fn hidden_lines(marks: &MarkView, run: Option<&StoredRun>, side: &str) -> Vec<St
 
 /// A compared run that a side's prefix matched on an imported commit no
 /// repository resolved, so nothing confirms it is the commit asked for.
-fn unresolved_line(run: Option<&StoredRun>, side: &str) -> Option<String> {
+fn unresolved_line(run: Option<&StoredRun>, side: &str, ids: &RunIds) -> Option<String> {
     let run = run?;
     (!super::build_evidence(&run.doc).commit_resolved).then(|| {
         format!(
             "  imported commit on {side}, {}: {}",
-            short(run),
+            ids.short(&run.doc.uuid),
             super::short_commit(run)
         )
     })
@@ -818,7 +821,7 @@ pub(crate) fn format_compare(
     comparison: &super::Comparison,
     top: usize,
 ) -> String {
-    let marks = &comparison.marks;
+    let (marks, ids) = (&comparison.marks, &comparison.ids);
     let total = comparison.total;
     if total == 0 {
         return "(no results)".to_owned();
@@ -881,12 +884,12 @@ pub(crate) fn format_compare(
     for (i, (row, x, y)) in rows.enumerate() {
         out.push_str(render(&table[i + 1]).trim_end());
         out.push('\n');
-        let mut lines = single_run_lines(&row.runs, &row.invocations);
-        lines.extend(hidden_lines(marks, x, "A"));
-        lines.extend(hidden_lines(marks, y, "B"));
+        let mut lines = single_run_lines(row);
+        lines.extend(hidden_lines(marks, x, "A", ids));
+        lines.extend(hidden_lines(marks, y, "B", ids));
         lines.extend(stored_line(marks, x, y));
-        lines.extend(unresolved_line(x, "A"));
-        lines.extend(unresolved_line(y, "B"));
+        lines.extend(unresolved_line(x, "A", ids));
+        lines.extend(unresolved_line(y, "B", ids));
         match (x, y) {
             (Some(x), Some(y)) => {
                 // Ahead of the config line, which is long for an imported run.
@@ -906,23 +909,23 @@ pub(crate) fn format_compare(
                     (&y.doc.bench, &b),
                 ));
                 lines.extend(build_line(&x.doc.build, &y.doc.build));
-                lines.extend(lfs_line(x, "A"));
-                lines.extend(lfs_line(y, "B"));
+                lines.extend(lfs_line(x, "A", ids));
+                lines.extend(lfs_line(y, "B", ids));
                 lines.extend(lockfile_line(x, y));
                 lines.extend(rustflags_line(x, y));
                 lines.extend(executables_line(x, y));
                 lines.extend(preparations_line(x, y));
                 lines.extend(stops_line(x, y));
-                lines.extend(host_line(x, y));
+                lines.extend(host_line(x, y, ids));
                 lines.extend(env_line(
                     &x.doc.conditions.captured_env,
                     &y.doc.conditions.captured_env,
                 ));
                 lines.extend(verdict_line(x, y));
                 lines.extend(record.map(|line| line.text));
-                lines.extend(partial.then(|| partial_line(x, y)));
-                lines.extend(collapsed_line(&row.runs));
-                lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y])));
+                lines.extend(partial.then(|| partial_line(x, y, ids)));
+                lines.extend(collapsed_line(&row.runs, ids));
+                lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y], ids)));
                 let heading = format!(
                     "{} {} - {commit_a} vs {commit_b}",
                     table[i + 1][0],
@@ -931,12 +934,12 @@ pub(crate) fn format_compare(
                 hotpath_diffs(x, y, &heading, top, &mut lines, &mut diffs);
             }
             (Some(_), None) => {
-                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B"));
-                lines.extend(collapsed_line(&row.runs));
+                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B", ids));
+                lines.extend(collapsed_line(&row.runs, ids));
             }
             (None, Some(_)) => {
-                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A"));
-                lines.extend(collapsed_line(&row.runs));
+                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A", ids));
+                lines.extend(collapsed_line(&row.runs, ids));
             }
             (None, None) => {}
         }

@@ -507,6 +507,8 @@ fn execute(
         &needed,
         &trims,
     )?;
+    let id = crate::uuid::generate_uuid()?;
+    let shown = destination.short_invocation(detection.project.name(), &id);
     // Worktree setup, builds, validation, iterations and publication: a stop
     // is recorded, so the run in flight is still published.
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
@@ -527,7 +529,7 @@ fn execute(
             deadline: planned.deadline,
             prepared,
         },
-        invocation: crate::uuid::generate_uuid()?,
+        invocation: id,
     };
     let phase = build_all(console, &run);
     if phase.ended.is_none() {
@@ -548,9 +550,8 @@ fn execute(
     }
     let result = finish(console, &run, phase, &mut destination);
     if destination.published {
-        let id = &run.invocation;
         console.bench_msg(&format!(
-            "invocation {id}: `brokkr results --invocation {id}` summarizes it"
+            "invocation {shown}: `brokkr results --invocation {shown}` summarizes it"
         ));
     }
     result

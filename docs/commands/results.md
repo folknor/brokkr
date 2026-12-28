@@ -136,6 +136,27 @@ so the order is total whatever order runs were stored in, and shows at most
 Every attempted run is listed, failed and interrupted ones included, unless
 a mark hides it. With no match it reports `no matching results`.
 
+## Run IDs
+
+brokkr prints a run's uuid as its first eight characters, or as many more as
+it takes for no other run of the project to start with them, hidden runs
+included. The id of a `--rounds` invocation is shortened the same way, among
+the project's invocations. Any command that takes a uuid prefix takes what is
+printed.
+
+Runs are never deleted, so a short id never comes to name another run of the
+store it was read from. A run published later can share it, and a prefix that
+names several runs is refused or lists them.
+
+These print whole ids:
+
+- a list of the runs or invocations an ambiguous prefix names, except the
+  table, which gives each as many characters as it needs
+- a run not known to be stored, or another project's
+- `--json`
+
+If brokkr can't read the other runs' ids, a view prints whole ones too.
+
 ## Lookup
 
 A uuid prefix matching exactly one run prints that run as a labelled block.
@@ -371,16 +392,16 @@ rather than splitting it:
   differ and where its gap from the cell before it differs: the
   predecessor, the elapsed time, and what the device wrote and discarded in
   the gap. The comparison shows differing gauges in KiB and elapsed times
-  in microseconds. It prints the full predecessor UUID and marks a missing
-  trace on either side.
+  in microseconds. It prints a predecessor whole unless it is a stored run
+  of this project (see Run IDs), and marks a missing trace on either side.
 - **`verdict:`**: the results' verdicts differ, nil against `""` included:
   the sides measured different answers.
 - **`record:`**: what differs between the result records, by dotted path, at
   most 40 entries, the record's own `hotpath` aside. See the shown values
   paragraphs after this list, and Legacy history for an imported run's
   record.
-- **`shown in part, whole under brokkr results UUID --json:`**: the full
-  UUIDs of the compared runs, when the `config differs:` or `record:` line
+- **`shown in part, whole under brokkr results UUID --json:`**: the ids of
+  the compared runs, when the `config differs:` or `record:` line
   leaves out part of what differs.
 - **`hotpath captures unpaired:`**: a stage and occurrence one result
   iteration captured and the other didn't.
@@ -590,7 +611,9 @@ it is given to. A prefix naming several is refused with every full uuid it
 names, and one naming none says so. brokkr fixes the run the prefix names
 before it mints the request, and the stored mark has its full uuid, so a run
 published later never changes what the request names. The recorded
-invalidation prints the full UUID in its `--revalidate` hint.
+invalidation prints the run's short id in its `--revalidate` hint. A mark
+that failed, or may not have been stored, is named with its own uuid and
+its run's, both whole.
 
 ## Legacy history
 

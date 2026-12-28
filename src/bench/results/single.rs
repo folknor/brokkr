@@ -9,6 +9,7 @@ use super::super::evidence::{STDERR_DISPLAY_CHARS, stderr_diagnostic_line};
 use super::{
     hidden_by, hidden_detail, hotpath_report, ms, short_commit, stored_as, timestamp, verdict,
 };
+use crate::bench::run_ids::RunIds;
 use brokkr_bench_store::{
     CaptureOutcome, Child, ChildEnding, ExecutableIdentity, IterationOutcome, MarkView,
     Measurement, RunDocument, RunOutcome, StderrCapture, StderrTail, StoredRun,
@@ -87,9 +88,9 @@ fn params(out: &mut String, doc: &RunDocument) {
 
 /// Uuid, start, commit, bench, what hides it, params, outcome, the result's
 /// wall and verdict.
-fn identity(out: &mut String, run: &StoredRun, marks: &MarkView) {
+fn identity(out: &mut String, run: &StoredRun, marks: &MarkView, ids: &RunIds) {
     let doc = &run.doc;
-    field(out, "uuid", &doc.uuid.chars().take(8).collect::<String>());
+    field(out, "uuid", ids.short(&doc.uuid));
     field(out, "started", &timestamp(doc.started_unix_ms));
     let commit = match &doc.subject {
         Some(subject) => format!("{} ({subject})", short_commit(run)),
@@ -175,7 +176,7 @@ fn identity(out: &mut String, run: &StoredRun, marks: &MarkView) {
 }
 
 /// Host, conditions, captured env, build, config and brokkr's invocation.
-fn context(out: &mut String, run: &StoredRun) {
+fn context(out: &mut String, run: &StoredRun, ids: &RunIds) {
     let doc = &run.doc;
     let unknown = |v: Option<&String>| v.map_or("(unknown)", String::as_str).to_owned();
     field(out, "host", &doc.hostname);
@@ -262,15 +263,13 @@ fn context(out: &mut String, run: &StoredRun) {
         "brokkr",
         &format!("{} {}", doc.brokkr_version, doc.argv.join(" ")),
     );
-    // `sidecar` takes a uuid prefix, and a short one can name several runs of
-    // the project, now or after another publication. The full uuid names one.
     if doc.iterations.iter().any(|i| !i.children.is_empty()) {
         field(
             out,
             "sidecar",
             &format!(
                 "brokkr sidecar {} [--run ITER] [--child N] ({})",
-                doc.uuid,
+                ids.short(&doc.uuid),
                 crate::sidecar_cmd::view_selector_hint()
             ),
         );
@@ -461,7 +460,7 @@ fn captures(out: &mut Vec<String>, run: &StoredRun, iterations: &[usize], top: u
     }
 }
 
-fn iterations(out: &mut String, run: &StoredRun) {
+fn iterations(out: &mut String, run: &StoredRun, ids: &RunIds) {
     for (idx, iteration) in run.doc.iterations.iter().enumerate() {
         let result = if run.best_iteration == Some(idx) {
             " (result)"
@@ -482,7 +481,7 @@ fn iterations(out: &mut String, run: &StoredRun) {
                 iteration_outcome(&iteration.outcome)
             ),
         );
-        for line in super::host::iteration_lines(iteration) {
+        for line in super::host::iteration_lines(iteration, ids) {
             putln(out, format_args!("  {line}"));
         }
         for (c, each) in iteration.children.iter().enumerate() {
@@ -518,14 +517,14 @@ fn record(out: &mut String, label: &str, record: &Record, top: usize, reports: &
 
 /// Render one run in full, resolved against `marks`, the marks it was
 /// selected under.
-pub(crate) fn format_single(run: &StoredRun, marks: &MarkView, top: usize) -> String {
+pub(crate) fn format_single(run: &StoredRun, marks: &MarkView, ids: &RunIds, top: usize) -> String {
     let doc = &run.doc;
     let mut out = String::new();
-    identity(&mut out, run, marks);
+    identity(&mut out, run, marks, ids);
     out.push('\n');
-    context(&mut out, run);
+    context(&mut out, run, ids);
     out.push('\n');
-    iterations(&mut out, run);
+    iterations(&mut out, run, ids);
 
     // The result's record, or for a run without one each record extracted.
     let records: Vec<(String, &Record)> = match run.best_iteration {

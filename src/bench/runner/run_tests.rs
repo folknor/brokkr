@@ -640,6 +640,8 @@ struct Loopback {
     address: SocketAddr,
     store: PathBuf,
     publishes: Arc<AtomicUsize>,
+    /// Reads made once a run had been sent.
+    late_reads: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -652,8 +654,10 @@ impl Loopback {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let publishes = Arc::new(AtomicUsize::new(0));
+        let late_reads = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
+            let late = Arc::clone(&late_reads);
             let (store, publishes, stop) =
                 (store.clone(), Arc::clone(&publishes), Arc::clone(&stop));
             std::thread::spawn(move || {
@@ -671,6 +675,14 @@ impl Loopback {
                     };
                     let (status, body) = if request.method == "GET" {
                         (200, identity_body(wire::PROTOCOL_VERSION))
+                    } else if !matches!(
+                        serde_json::from_slice(&request.body),
+                        Ok(wire::Request::Publish { .. })
+                    ) {
+                        if publishes.load(Ordering::SeqCst) > 0 {
+                            late.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (200, wire::serve(&mut served, &request.body).body)
                     } else {
                         let nth = publishes.fetch_add(1, Ordering::SeqCst) + 1;
                         match on_publish {
@@ -697,6 +709,7 @@ impl Loopback {
             address,
             store,
             publishes,
+            late_reads,
             stop,
             thread: Some(thread),
         }
@@ -912,7 +925,10 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
         [(0, "a"), (0, "b"), (1, "b"), (1, "a"), (2, "a"), (2, "b")]
     );
     let invocation = &runs[0].schedule.as_ref().unwrap().invocation;
-    ran.says(&format!("brokkr results --invocation {invocation}"));
+    ran.says(&format!(
+        "`brokkr results --invocation {}`",
+        &invocation[..8]
+    ));
     for run in &runs {
         let schedule = run.schedule.as_ref().unwrap();
         assert_eq!(&schedule.invocation, invocation);
@@ -1670,7 +1686,7 @@ fn interrupted_rounds_report_the_invocation_even_on_the_first_publication() {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].outcome, store::RunOutcome::Interrupted);
         let id = &runs[0].schedule.as_ref().unwrap().invocation;
-        ran.says(&format!("brokkr results --invocation {id}"));
+        ran.says(&format!("`brokkr results --invocation {}`", &id[..8]));
         assert_eq!(
             ran.console.matches("brokkr results --invocation").count(),
             1
@@ -1723,10 +1739,12 @@ fn a_run_that_cannot_be_stored_ends_the_invocation() {
         &["--mode", "a,b"],
     );
     assert!(ran.error().contains("was not stored"));
+    // Nothing is asked of the server between cells or after its refusal.
+    assert_eq!(partial.late_reads.load(Ordering::SeqCst), 0);
     let runs = partial.stored(fixture.detection.project.name());
     assert_eq!(runs.len(), 1);
     let id = &runs[0].schedule.as_ref().unwrap().invocation;
-    ran.says(&format!("brokkr results --invocation {id}"));
+    ran.says(&format!("`brokkr results --invocation {}`", &id[..8]));
 }
 
 /// Set in the child process of the committed-stop test below: the stop is

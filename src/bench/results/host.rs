@@ -2,6 +2,7 @@
 //! cell before it, and what differs between two result iterations.
 
 use crate::bench::host_trace::{self, Gap, Window};
+use crate::bench::run_ids::RunIds;
 use brokkr_bench_store::{Conditions, HostTrace, Iteration, Reading};
 
 fn mb(kb: i64) -> String {
@@ -46,23 +47,21 @@ fn device_part(w: &Window, exact: bool) -> Option<String> {
     Some(text)
 }
 
-fn cell_name(cell: &brokkr_bench_store::Cell, exact: bool) -> String {
+/// The cell a host cursor recorded. It may be another project's, or one that
+/// was never stored, and only a stored run of this project gets a short id.
+fn cell_name(cell: &brokkr_bench_store::Cell, ids: &RunIds) -> String {
     format!(
         "{} {} iteration {} ({})",
         cell.project,
         cell.bench,
         cell.iteration,
-        if exact {
-            cell.run.as_str()
-        } else {
-            cell.run.get(..8).unwrap_or(&cell.run)
-        }
+        ids.short_in(&cell.project, &cell.run)
     )
 }
 
 /// The gap from the last recorded cell end, as a line.
-pub(crate) fn gap_line(trace: &HostTrace) -> String {
-    render_gap(gap_details(trace), false)
+pub(crate) fn gap_line(trace: &HostTrace, ids: &RunIds) -> String {
+    render_gap(gap_details(trace), ids, false)
 }
 
 #[derive(PartialEq)]
@@ -74,20 +73,20 @@ enum MissingDelta {
 
 type GapDetails = (Gap, Option<MissingDelta>);
 
-fn render_gap((gap, reason): GapDetails, exact: bool) -> String {
+fn render_gap((gap, reason): GapDetails, ids: &RunIds, exact: bool) -> String {
     match gap {
         Gap::None => "no earlier cell recorded on this host".to_owned(),
         Gap::Unended { cell } => format!(
             "after {}, which never recorded its end: the gap and what it did are unknown",
-            cell_name(&cell, exact)
+            cell_name(&cell, ids)
         ),
         Gap::OtherBoot { cell } => format!(
             "after {}, in another boot or not shown to precede this one: no gap applies",
-            cell_name(&cell, exact)
+            cell_name(&cell, ids)
         ),
         Gap::NoStart { cell } => format!(
             "after the end of {}; this iteration's start reading is missing, so the gap is unknown",
-            cell_name(&cell, exact)
+            cell_name(&cell, ids)
         ),
         Gap::Ended {
             cell,
@@ -102,7 +101,7 @@ fn render_gap((gap, reason): GapDetails, exact: bool) -> String {
                 } else {
                     seconds(elapsed_us)
                 },
-                cell_name(&cell, exact)
+                cell_name(&cell, ids)
             );
             if !release_completed {
                 text.push_str(" (its release was deferred, cleanup may have followed)");
@@ -162,7 +161,7 @@ pub(crate) fn reset_line(reset: &brokkr_bench_store::Reset) -> String {
 }
 
 /// An iteration's host lines, for `brokkr results UUID`.
-pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
+pub(crate) fn iteration_lines(iteration: &Iteration, ids: &RunIds) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(reset) = &iteration.reset {
         lines.push(reset_line(reset));
@@ -185,7 +184,7 @@ pub(crate) fn iteration_lines(iteration: &Iteration) -> Vec<String> {
         },
     );
     lines.push(format!("host      {device}"));
-    lines.push(format!("  before  {}", gap_line(trace)));
+    lines.push(format!("  before  {}", gap_line(trace, ids)));
     if let Some(start) = &trace.start {
         lines.push(format!("  start   {}", gauges(start)));
     }
@@ -296,7 +295,7 @@ fn gap_details(trace: &HostTrace) -> GapDetails {
 
 /// What differs between two result iterations' host state, for the
 /// `host:` line of `brokkr results --compare`.
-pub(crate) fn compare_parts(a: &Iteration, b: &Iteration) -> Vec<String> {
+pub(crate) fn compare_parts(a: &Iteration, b: &Iteration, ids: &RunIds) -> Vec<String> {
     let (ta, tb) = (a.host.as_ref(), b.host.as_ref());
     let mut parts = Vec::new();
     let gauge = |trace: &HostTrace| trace.start.as_ref().map(|r| (r.dirty_kb, r.writeback_kb));
@@ -318,7 +317,7 @@ pub(crate) fn compare_parts(a: &Iteration, b: &Iteration) -> Vec<String> {
     let (ga, gb) = (ta.map(gap_details), tb.map(gap_details));
     if ga != gb {
         let show = |gap: Option<GapDetails>| {
-            gap.map_or_else(|| "(no trace)".to_owned(), |g| render_gap(g, true))
+            gap.map_or_else(|| "(no trace)".to_owned(), |g| render_gap(g, ids, true))
         };
         parts.push(format!("before {} vs {}", show(ga), show(gb)));
     }
@@ -330,6 +329,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use brokkr_bench_store::{Cell, Cursor, Device, DeviceCounters, DeviceLayer};
+
+    fn gap_line(trace: &HostTrace) -> String {
+        super::gap_line(trace, &RunIds::default())
+    }
 
     fn counters(written: i64, writes: i64, ticks: i64, discarded: i64) -> DeviceCounters {
         DeviceCounters {
@@ -402,7 +405,7 @@ mod tests {
             host: Some(host),
             reset: None,
         };
-        let lines = iteration_lines(&iteration);
+        let lines = iteration_lines(&iteration, &RunIds::default());
         assert!(
             lines
                 .iter()
@@ -420,7 +423,7 @@ mod tests {
     }
 
     #[test]
-    fn comparison_keeps_small_changes_and_full_predecessors() {
+    fn comparison_keeps_small_changes_and_tells_predecessors_apart() {
         let mut previous = ended(Some(7));
         let mut a = trace(Some(previous.clone()), Some(7));
         if let Cursor::Ended { cell, reading, .. } = &mut previous {
@@ -446,14 +449,24 @@ mod tests {
         let right_trace = right.host.as_mut().unwrap();
         let original = right_trace.previous.take();
         right_trace.previous = left.host.as_ref().unwrap().previous.clone();
-        assert_eq!(compare_parts(&left, &right).len(), 1);
+        let none = &RunIds::default();
+        assert_eq!(compare_parts(&left, &right, none).len(), 1);
         right.host.as_mut().unwrap().previous = original;
-        let parts = compare_parts(&left, &right);
+        let parts = compare_parts(&left, &right, none);
         assert!(parts[0].contains("1024 KiB") && parts[0].contains("1028 KiB"));
         assert!(parts[1].contains("10000 us") && parts[1].contains("40000 us"));
         assert!(parts[1].contains(&"a".repeat(32)));
         assert!(parts[1].contains(&format!("{}b", "a".repeat(31))));
-        assert!(compare_parts(&left, &iteration(None))[0].contains("no trace"));
+        assert!(compare_parts(&left, &iteration(None), none)[0].contains("no trace"));
+
+        // One predecessor is stored: it alone is short, and only for its own
+        // project's runs.
+        let stored = ["a".repeat(32)];
+        let known = compare_parts(&left, &right, &RunIds::new("pbfhogg", &stored));
+        assert!(known[1].contains("(aaaaaaaa)"), "{}", known[1]);
+        assert!(known[1].contains(&format!("({}b)", "a".repeat(31))));
+        let other = compare_parts(&left, &right, &RunIds::new("other", &stored));
+        assert_eq!(other, parts);
     }
 
     #[test]

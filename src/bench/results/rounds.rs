@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use super::{Invocations, Plans, ms, summary_commit, timestamp};
+use crate::bench::run_ids::RunIds;
 use brokkr_bench_store::{self as store, RunSummary};
 
 fn benches(runs: &[&RunSummary], marks: &store::MarkView) -> String {
@@ -49,18 +50,22 @@ pub(crate) fn format_rounds(prefix: &str, listing: &Invocations) -> String {
     }
     match by_invocation.into_iter().next() {
         None => format!("no --rounds invocation of this project starts with {prefix}"),
-        Some((id, runs)) => match Cells::of(id, listing.plans.as_ref(), &runs) {
-            Ok(cells) => cells
-                .render(id, &runs, &listing.marks, listing.metric.as_deref())
-                .join("\n"),
-            Err(why) => format!("invocation {id}: {why}"),
-        },
+        Some((id, runs)) => {
+            let id = listing.shown.as_deref().unwrap_or(id);
+            match Cells::of(id, listing.plans.as_ref(), &runs, &listing.ids) {
+                Ok(cells) => cells
+                    .render(id, &runs, &listing.marks, listing.metric.as_deref())
+                    .join("\n"),
+                Err(why) => format!("invocation {id}: {why}"),
+            }
+        }
     }
 }
 
 /// One invocation's stored runs by slot, and its failed builds.
 struct Cells<'r> {
     plan: &'r store::Plan,
+    ids: &'r RunIds,
     /// By (workload, round, competitor).
     measured: BTreeMap<(u32, u32, u32), &'r RunSummary>,
     failed_builds: BTreeMap<u32, &'r RunSummary>,
@@ -91,12 +96,18 @@ fn run_order(slot: store::Slot) -> Order {
 impl<'r> Cells<'r> {
     /// The runs laid out on their plan: refused when they disagree on it or
     /// two claim one slot, since they are then not one invocation's.
-    fn of(id: &str, plans: Option<&'r Plans>, runs: &[&'r RunSummary]) -> Result<Self, String> {
+    fn of(
+        id: &str,
+        plans: Option<&'r Plans>,
+        runs: &[&'r RunSummary],
+        ids: &'r RunIds,
+    ) -> Result<Self, String> {
         let Some(Plans { shown: plan, other }) = plans else {
             return Err(format!("no run of {id} holds a schedule"));
         };
         let mut cells = Self {
             plan,
+            ids,
             measured: BTreeMap::new(),
             failed_builds: BTreeMap::new(),
             stopped: None,
@@ -109,13 +120,13 @@ impl<'r> Cells<'r> {
                 return Err(format!(
                     "its runs disagree on the plan (run {} against run {}), so no summary can \
                      trust either",
-                    crate::uuid::short_uuid(&run.uuid),
-                    crate::uuid::short_uuid(&runs[0].uuid)
+                    ids.short(&run.uuid),
+                    ids.short(&runs[0].uuid)
                 ));
             }
             let slot = schedule.slot;
             plan.admits(slot, schedule.phase)
-                .map_err(|why| format!("run {}: {why}", crate::uuid::short_uuid(&run.uuid)))?;
+                .map_err(|why| format!("run {}: {why}", ids.short(&run.uuid)))?;
             let twice = match schedule.phase {
                 store::Phase::Build { build } => cells.failed_builds.insert(build, run).is_some(),
                 store::Phase::Measure => cells
@@ -126,7 +137,7 @@ impl<'r> Cells<'r> {
             if twice {
                 return Err(format!(
                     "one slot is stored twice (run {}), so the runs are not one invocation's",
-                    crate::uuid::short_uuid(&run.uuid)
+                    ids.short(&run.uuid)
                 ));
             }
             if run.outcome == store::RunOutcome::Interrupted {
@@ -155,8 +166,8 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot after the stop run {} records, so the runs are not one \
                  invocation's",
-                crate::uuid::short_uuid(&run.uuid),
-                crate::uuid::short_uuid(&stop.uuid)
+                ids.short(&run.uuid),
+                ids.short(&stop.uuid)
             ));
         }
         cells.check_builds()?;
@@ -173,7 +184,7 @@ impl<'r> Cells<'r> {
             return Err(format!(
                 "run {} measured a slot whose build is stored as failed, so the runs are not one \
                  invocation's",
-                crate::uuid::short_uuid(&run.uuid)
+                self.ids.short(&run.uuid)
             ));
         }
         let mut by_build: BTreeMap<u32, &RunSummary> = BTreeMap::new();
@@ -182,7 +193,7 @@ impl<'r> Cells<'r> {
                 return Err(format!(
                     "run {} sits outside its plan's builds, so the runs are not one \
                      invocation's",
-                    crate::uuid::short_uuid(&run.uuid)
+                    self.ids.short(&run.uuid)
                 ));
             };
             if let Some(first) = by_build.get(&build) {
@@ -194,8 +205,8 @@ impl<'r> Cells<'r> {
                     return Err(format!(
                         "runs {} and {} both ran build {} but record different builds, so the \
                          runs are not one invocation's",
-                        crate::uuid::short_uuid(&first.uuid),
-                        crate::uuid::short_uuid(&run.uuid),
+                        self.ids.short(&first.uuid),
+                        self.ids.short(&run.uuid),
                         build + 1
                     ));
                 }
@@ -407,7 +418,7 @@ impl<'r> Cells<'r> {
             lines.push(format!(
                 "  build {} {why} (run {})",
                 build + 1,
-                crate::uuid::short_uuid(&run.uuid)
+                self.ids.short(&run.uuid)
             ));
         }
         lines.push(
@@ -483,7 +494,7 @@ impl<'r> Cells<'r> {
                             gaps.push(format!(
                                 "{competitor} round {}: {why} (run {})",
                                 round + 1,
-                                crate::uuid::short_uuid(&run.uuid)
+                                self.ids.short(&run.uuid)
                             ));
                             None
                         }
@@ -500,7 +511,7 @@ impl<'r> Cells<'r> {
                         gaps.push(format!(
                             "{competitor} round {}: not run, the invocation stopped (run {})",
                             round + 1,
-                            crate::uuid::short_uuid(&run.uuid)
+                            self.ids.short(&run.uuid)
                         ));
                         None
                     }

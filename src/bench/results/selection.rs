@@ -23,6 +23,9 @@ struct Context {
     additions: Vec<String>,
 }
 
+/// The `--rounds` invocations named under a row before the rest are counted.
+const INVOCATIONS_SHOWN: usize = 6;
+
 type Id = (i64, String);
 type Side = BTreeMap<Context, Arm>;
 
@@ -53,12 +56,26 @@ pub(super) struct Row {
     pub a: Option<usize>,
     pub b: Option<usize>,
     pub runs: [Runs; 2],
-    /// The `--rounds` invocations with results on both sides, newest first.
+    /// The newest `--rounds` invocations with results on both sides, newest
+    /// first and in their short form, for a row that names them.
     pub invocations: Vec<String>,
+    /// Those past `INVOCATIONS_SHOWN`.
+    pub more_invocations: usize,
     pub pointer: Option<(StoredRun, StoredRun)>,
     /// A one-sided run, then the other side's latest whose key differs only
     /// in how a stopped wall was ended, else its latest of the bench.
     pub opposite: Option<(RunSummary, RunSummary)>,
+}
+
+impl Row {
+    fn name_invocations(&mut self, a: &Cells, b: &Cells) {
+        // With one run a side, the walls shown are all there is to look at.
+        if self.runs.iter().any(|side| side.total > 1) {
+            self.invocations = invocations(a, b);
+            self.more_invocations = self.invocations.len().saturating_sub(INVOCATIONS_SHOWN);
+            self.invocations.truncate(INVOCATIONS_SHOWN);
+        }
+    }
 }
 
 fn newest(side: &Side) -> Option<(&Context, &Arm)> {
@@ -98,6 +115,31 @@ fn invocations(a: &Cells, b: &Cells) -> Vec<String> {
     let mut found: Vec<_> = found.into_iter().map(|(id, at)| (at, id)).collect();
     found.sort_unstable_by(|x, y| y.cmp(x));
     found.into_iter().map(|(_, id)| id.to_owned()).collect()
+}
+
+/// Replace each invocation the rows name by its short form at `pin`. After a
+/// read that fails, the rest stay whole.
+pub(super) fn shorten_invocations(reader: &BenchReader, pin: &Selection, rows: &mut [Row]) {
+    let named: BTreeSet<String> = rows
+        .iter()
+        .flat_map(|row| row.invocations.iter().cloned())
+        .collect();
+    let mut short = BTreeMap::new();
+    for id in named {
+        let Some(shown) = reader
+            .invocation_runs(&id, Some(pin))
+            .ok()
+            .and_then(|runs| reader.short_invocation(&id, &runs.uuids, pin))
+        else {
+            break;
+        };
+        short.insert(id, shown);
+    }
+    for id in rows.iter_mut().flat_map(|row| &mut row.invocations) {
+        if let Some(shown) = short.get(id) {
+            id.clone_from(shown);
+        }
+    }
 }
 
 // For a fixed context replacing either member by a newer one can only
@@ -193,7 +235,7 @@ pub(super) fn select(
             result.b.push(reader.whole(&arm.newest.1)?);
         }
         if let (Some((x, own)), Some((y, others))) = (left, right) {
-            row.invocations = invocations(&own.cells, &others.cells);
+            row.name_invocations(&own.cells, &others.cells);
             if x != y
                 && let Some((u, v)) = pointer(&a, &b)
             {

@@ -81,6 +81,12 @@ fn iteration(wall_us: i64, verdict: Option<&str>, record: &serde_json::Value) ->
     }
 }
 
+/// The uuid [`run`] gives a run. Two differ only at the end, so between them
+/// their short form is the whole uuid.
+fn tailed(uuid_tail: u8) -> String {
+    format!("{:032x}", u128::from(uuid_tail) | (0xabcd << 64))
+}
+
 /// A completed run of `bench` at `commit`, started at `started`.
 pub(crate) fn run(
     uuid_tail: u8,
@@ -91,7 +97,7 @@ pub(crate) fn run(
 ) -> RunDocument {
     RunDocument {
         format: DOCUMENT_FORMAT,
-        uuid: format!("{:032x}", u128::from(uuid_tail) | (0xabcd << 64)),
+        uuid: tailed(uuid_tail),
         project: "pbfhogg".into(),
         bench: bench.into(),
         checkout: "/src/pbfhogg".into(),
@@ -164,7 +170,7 @@ fn single(reader: &BenchReader, uuid: &str) -> String {
     let Found::One(run) = &lookup.found else {
         panic!("{uuid} names no one run");
     };
-    format_single(run, &lookup.marks, 10)
+    format_single(run, &lookup.marks, &lookup.ids, 10)
 }
 
 fn compare(c: &super::Comparison, a: &str, b: &str) -> String {
@@ -266,7 +272,7 @@ fn the_table_shows_the_wall_used_to_pick_the_result() {
     publish(&path, &[measured, plain]);
 
     let listing = reader(&path).table(&filter()).unwrap();
-    let rendered = format_table(&listing.runs, &listing.marks);
+    let rendered = format_table(&listing.runs, &listing.marks, &listing.ids);
     assert!(rendered.contains("0.250 ms"), "{rendered}");
     assert!(rendered.contains("4.000 ms"), "{rendered}");
     assert!(!rendered.contains("5.000 ms"), "{rendered}");
@@ -392,7 +398,14 @@ fn a_remote_selection_must_honor_the_literal_uuid_prefix() {
             serde_json::from_slice::<wire::Request>(&seen.body).unwrap()
         });
 
-        let found = BenchReader::remote(Client::new(&server).unwrap(), "pbfhogg").named_by(prefix);
+        let filter = brokkr_bench_store::RunFilter {
+            project: "pbfhogg".into(),
+            uuid_prefix: Some(prefix.into()),
+            ..Default::default()
+        };
+        let found = BenchReader::remote(Client::new(&server).unwrap(), "pbfhogg")
+            .select_at(&filter, None)
+            .map(|selection| selection.uuids);
         if let Some(uuid) = outside {
             let error = found.unwrap_err().to_string();
             assert!(error.contains(&server.shown), "{error}");
@@ -580,6 +593,88 @@ fn a_uuid_prefix_counts_its_candidates_and_names_another_projects_run() {
     assert!(reader.lookup("", &filter()).is_err());
 }
 
+/// Every view prints a run by the shortest prefix that names it among all the
+/// project's runs, those it hides, filters out or cuts off included.
+#[test]
+fn views_shorten_a_run_among_every_run_of_the_project() {
+    use brokkr_bench_store::{Mark, MarkRequest};
+    let path = scratch("short_ids");
+    let named = |head: &str, bench: &str, commit: char, started: i64| {
+        let mut doc = run(1, bench, commit, started, 100);
+        doc.uuid = format!("{head}{}", "0".repeat(32 - head.len()));
+        doc
+    };
+    let mut foreign = named("eeeeeeee1", "cat", 'a', 500);
+    foreign.project = "dellingr".into();
+    let a = named("aaaaaaaa1", "cat", 'a', 5_000);
+    publish(
+        &path,
+        &[
+            a.clone(),
+            // Retired below, then one past the limit, then one of another
+            // project, which shares nothing with this one's lookups.
+            named("aaaaaaaa2", "old", 'c', 1_000),
+            named("bbbbbbbbbb1", "cat", 'b', 4_000),
+            named("bbbbbbbbbb2", "cat", 'c', 2_000),
+            named("eeeeeeee2", "cat", 'c', 3_000),
+            foreign,
+        ],
+    );
+    evidence::open_store(&path)
+        .unwrap()
+        .mark(&MarkRequest {
+            uuid: "d".repeat(32),
+            project: "pbfhogg".into(),
+            at_unix_ms: 1,
+            hostname: "bygg".into(),
+            mark: Mark::Retire {
+                name: "old".into(),
+                reason: "gone".into(),
+            },
+        })
+        .unwrap();
+    let reader = reader(&path);
+    let listing = reader
+        .table(&BenchFilter {
+            limit: 3,
+            ..filter()
+        })
+        .unwrap();
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
+    let shown: Vec<&str> = table
+        .lines()
+        .skip(1)
+        .map(|line| line.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(shown, ["aaaaaaaa1", "bbbbbbbbbb1", "eeeeeeee"], "{table}");
+    for (id, listed) in shown.iter().zip(&listing.runs) {
+        let Found::One(found) = reader
+            .lookup(&id.to_ascii_uppercase(), &filter())
+            .unwrap()
+            .found
+        else {
+            panic!("{id} names no one run");
+        };
+        assert_eq!(found.doc.uuid, listed.uuid);
+    }
+
+    let block = single(&reader, &a.uuid);
+    assert!(block.contains("uuid        aaaaaaaa1\n"), "{block}");
+    assert!(block.contains("brokkr sidecar aaaaaaaa1 ["), "{block}");
+    assert!(!block.contains(&a.uuid), "{block}");
+
+    // The listing of an ambiguous prefix tells its candidates apart.
+    let several = reader.lookup("bbbbbbbb", &filter()).unwrap();
+    let Found::Listed(runs) = &several.found else {
+        panic!("two runs share it");
+    };
+    let table = format_table(runs, &several.marks, &several.ids);
+    assert!(
+        table.contains("bbbbbbbbbb1 ") && table.contains("bbbbbbbbbb2 "),
+        "{table}"
+    );
+}
+
 #[test]
 fn the_single_view_shows_verdicts_children_records_and_the_hotpath_report() {
     let path = scratch("single");
@@ -637,7 +732,7 @@ fn the_single_view_shows_verdicts_children_records_and_the_hotpath_report() {
     );
 
     let listing = reader.table(&filter()).unwrap();
-    let table = format_table(&listing.runs, &listing.marks);
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
     assert!(table.contains("failed"), "{table}");
     assert!(!table.contains("hidden"), "{table}");
     assert!(table.contains("2.000 ms"), "{table}");
@@ -657,7 +752,7 @@ fn param_keys_stay_on_one_line_in_all_views() {
     publish(&path, &[a, b]);
     let listing = reader(&path).table(&filter()).unwrap();
     assert_eq!(listing.runs[0].params["env"].values[0].key, key);
-    let table = format_table(&listing.runs, &listing.marks);
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
     let (out, _) = compared(&path);
     let escaped = r"env=A=1\nB=2\t\r";
     assert_eq!(table.matches(escaped).count(), 2, "{table}");
@@ -680,7 +775,7 @@ fn captured_env_stays_on_one_line_in_all_views() {
 
     let reader = reader(&path);
     let listing = reader.table(&filter()).unwrap();
-    let table = format_table(&listing.runs, &listing.marks);
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
     assert_eq!(table.lines().count(), 3, "{table}");
     for (run, raw, escaped) in [
         (&listing.runs[0], r"a\nb", r"BUILD\tLABEL=a\\nb"),
@@ -757,11 +852,17 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
     assert!(out.contains("verdict: nil -> \"\""), "{out}");
     assert!(out.contains("record: nodes 10 -> 9"), "{out}");
     assert!(
-        out.contains("latest inspect run on B, 00000000: dataset collection vs scalar"),
+        out.contains(&format!(
+            "latest inspect run on B, {}: dataset collection vs scalar",
+            tailed(7)
+        )),
         "{out}"
     );
     assert!(
-        out.contains("latest inspect run on A, 00000000: dataset scalar vs collection"),
+        out.contains(&format!(
+            "latest inspect run on A, {}: dataset scalar vs collection",
+            tailed(6)
+        )),
         "{out}"
     );
 
@@ -823,13 +924,22 @@ fn compare_refuses_to_pair_two_ways_of_ending_a_stopped_wall() {
     let out = compare(&sides, "a", "b");
     assert!(!out.contains('%'), "{out}");
     for line in [
-        "latest otherwise equal cat run on B, 00000000: the walls do not compare: the measured \
-         call was stopped an older brokkr's way, or not at all here",
-        "latest otherwise equal cat run on A, 00000000: the walls do not compare: the measured \
-         call was stopped as brokkr recognizes the marker (stop-marker-v1) here",
-        "latest cat run on A, 00000000: the walls do not compare",
+        format!(
+            "latest otherwise equal cat run on B, {}: the walls do not compare: the measured \
+             call was stopped an older brokkr's way, or not at all here",
+            tailed(2)
+        ),
+        format!(
+            "latest otherwise equal cat run on A, {}: the walls do not compare: the measured \
+             call was stopped as brokkr recognizes the marker (stop-marker-v1) here",
+            tailed(1)
+        ),
+        format!(
+            "latest cat run on A, {}: the walls do not compare",
+            tailed(1)
+        ),
     ] {
-        assert!(out.contains(line), "{line}\n{out}");
+        assert!(out.contains(&line), "{line}\n{out}");
     }
 
     let shown = single(&reader(&path), &uuid);
@@ -1068,13 +1178,11 @@ fn a_collapsed_arm_is_disclosed_and_an_equal_context_pair_pointed_at() {
     );
     // The pair whose older run is newest among equal-context pairs: A run 1
     // (1000) with B run 4 (2500) against A run 2 (2000) with B run 3 (1500).
-    let a2 = format!("{:032x}", 2u128 | (0xabcd << 64));
-    let b3 = format!("{:032x}", 3u128 | (0xabcd << 64));
     assert!(
         out.contains(&format!(
             "older pair with equal captured env and requested build: {} vs {}",
-            &a2[..8],
-            &b3[..8]
+            tailed(2),
+            tailed(3)
         )),
         "{out}"
     );
@@ -1329,7 +1437,7 @@ fn a_renamed_bench_lists_filters_and_pairs_as_its_new_name() {
         })
         .unwrap();
     assert_eq!(listing.runs.len(), 2);
-    let table = format_table(&listing.runs, &listing.marks);
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
     assert!(table.contains("concat (as cat)"), "{table}");
 
     let shown = single(&reader, &old.uuid);
@@ -1390,7 +1498,7 @@ fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
     assert_eq!(benches(&listing.runs), vec![("cat".into(), 3_000)]);
     let listing = reader.table(&hidden).unwrap();
     assert_eq!(listing.runs.len(), 3);
-    let table = format_table(&listing.runs, &listing.marks);
+    let table = format_table(&listing.runs, &listing.marks, &listing.ids);
     assert!(table.lines().next().unwrap().ends_with("hidden"), "{table}");
     assert!(table.contains("retired"), "{table}");
 
@@ -1398,7 +1506,10 @@ fn a_retired_bench_is_hidden_until_asked_for_and_marked_when_shown() {
     assert!(c.a.iter().chain(&c.b).all(|r| r.doc.bench == "cat"));
     let out = compare(&reader.compare_sides("a", "b", &hidden).unwrap(), "a", "b");
     assert!(
-        out.contains("hidden on A, 00000000: retired at 2025-11-01 12:26:40 on bygg: replaced by cat (mark eeeeeeee)"),
+        out.contains(&format!(
+            "hidden on A, {}: retired at 2025-11-01 12:26:40 on bygg: replaced by cat (mark eeeeeeee)",
+            tailed(1)
+        )),
         "{out}"
     );
     assert!(out.contains("hidden on B"), "{out}");
@@ -1579,6 +1690,7 @@ fn compare_says_its_walls_are_single_runs_and_names_the_invocations_behind_them(
     // What the line names is a summary with the medians.
     let listing = reader(&path).invocation("cccccccc", None).unwrap();
     let summary = super::format_rounds("cccccccc", &listing);
+    assert!(summary.starts_with("invocation cccccccc: "), "{summary}");
     for median in ["left: median 1.000 ms of 1", "right: median 3.000 ms of 1"] {
         assert!(summary.contains(median), "{summary}");
     }
@@ -1632,6 +1744,42 @@ fn compare_says_its_walls_are_single_runs_and_names_the_invocations_behind_them(
         line.ends_with("ID): 00000000, 11111111, 22222222, 33333333, 44444444, 55555555, +2 more"),
         "{line}"
     );
+}
+
+/// An invocation's short form is lengthened past another invocation's id,
+/// and not past its own cells.
+#[test]
+fn an_invocation_is_shortened_among_the_projects_invocations() {
+    let path = scratch("short_invocations");
+    let long = "c".repeat(32);
+    let near = format!("{}{}", "c".repeat(9), "0".repeat(23));
+    let mut docs = Vec::new();
+    for (tail, id, competitor, round) in [
+        (1, &long, 0, 0),
+        (2, &long, 1, 0),
+        (3, &long, 0, 1),
+        (4, &near, 0, 0),
+    ] {
+        docs.push(rounds_cell(tail, id, competitor, round, 1_000));
+    }
+    docs[1].commit = "b".repeat(40);
+    docs[3].commit = "e".repeat(40);
+    publish(&path, &docs[..3]);
+    let shown = || {
+        let (out, _) = compared(&path);
+        let line = out.lines().find(|l| l.contains("--invocation")).unwrap();
+        let named = line.rsplit(' ').next().unwrap().to_owned();
+        let listing = reader(&path).invocation(&long, None).unwrap();
+        let summary = super::format_rounds(&long, &listing);
+        assert!(
+            summary.starts_with(&format!("invocation {named}: ")),
+            "{summary}"
+        );
+        named
+    };
+    assert_eq!(shown(), "cccccccc");
+    publish(&path, &docs[3..]);
+    assert_eq!(shown(), "cccccccccc");
 }
 
 /// A `--rounds` invocation's summary: each competitor's median, the

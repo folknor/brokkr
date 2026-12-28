@@ -5,6 +5,7 @@
 use super::super::results::tests::run;
 use super::{MarkAction, Subject, local, mint};
 use crate::bench::results::BenchReader;
+use crate::bench::run_ids::RunIds;
 use crate::output::ConsoleSession;
 use brokkr_bench_store::{Mark, Marked, Store};
 
@@ -147,6 +148,18 @@ fn a_run_prefix_resolves_to_one_full_uuid_or_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("already invalidated"), "{error}");
+
+    // The recorded mark is reported by the run's short form, its publication
+    // by the whole uuid.
+    let ids = invalidate.resolved_by("pbfhogg", reader.as_ref()).unwrap();
+    assert!(
+        invalidate
+            .done(&ids)
+            .contains(&format!("--revalidate {prefix} "))
+    );
+    let alone = RunIds::new("pbfhogg", std::slice::from_ref(&one.uuid));
+    assert!(invalidate.done(&alone).contains("--revalidate 00000000 "));
+    assert_eq!(invalidate.described(), format!("invalidate {}", one.uuid));
 
     let mut revalidate = MarkAction::Revalidate { run: prefix.into() };
     revalidate.resolved_by("pbfhogg", reader.as_ref()).unwrap();
