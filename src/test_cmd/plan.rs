@@ -27,20 +27,23 @@ use super::verdict::{Outcome, RunReport};
 /// sweep whose `packages` list leaves the package out, one that excludes it by
 /// `test_exclude_packages`, one requiring the profile the invocation's flag
 /// did not ask for, and one that would run exactly what an earlier sweep runs.
+/// `unselected` is [`project_targets`]'s answer per sweep.
 pub(super) fn sweep_plan_line(
     sweeps: &[PlannedSweep],
     selection: &check_cmd::PhaseSelection,
+    unselected: &[Option<Unselected>],
     pkg: &str,
 ) -> String {
     let mut eligible: Vec<&str> = Vec::new();
     let mut not_listed: Vec<&str> = Vec::new();
     let mut excluded: Vec<&str> = Vec::new();
     let mut untargeted: Vec<&str> = Vec::new();
+    let mut libless: Vec<&str> = Vec::new();
     // By required profile; one invocation asks for one profile, so in
     // practice a single group.
     let mut requiring: Vec<(SweepProfile, Vec<&str>)> = Vec::new();
     let mut deduped: Vec<String> = Vec::new();
-    for (s, entry) in sweeps.iter().zip(selection.entries().iter()) {
+    for (i, (s, entry)) in sweeps.iter().zip(selection.entries().iter()).enumerate() {
         match entry {
             LaneEntry::Attempt(_) => eligible.push(&s.label),
             LaneEntry::Excluded(e) => match e.cause() {
@@ -52,7 +55,12 @@ pub(super) fn sweep_plan_line(
                 }
                 check_cmd::ExclusionCause::Packages => match exclusion_rule(e.package_notes()) {
                     Some(check_cmd::AdmissionRule::TestExcluded) => excluded.push(&s.label),
-                    Some(check_cmd::AdmissionRule::NoSelectedTarget) => untargeted.push(&s.label),
+                    Some(check_cmd::AdmissionRule::NoSelectedTarget) => {
+                        match unselected.get(i).copied().flatten() {
+                            Some(Unselected::DocLibrary) => libless.push(&s.label),
+                            _ => untargeted.push(&s.label),
+                        }
+                    }
                     _ => not_listed.push(&s.label),
                 },
             },
@@ -84,6 +92,12 @@ pub(super) fn sweep_plan_line(
             untargeted.join(", ")
         ));
     }
+    if !libless.is_empty() {
+        out.push(format!(
+            "no library to doctest here: {}",
+            libless.join(", ")
+        ));
+    }
     for (profile, labels) in &requiring {
         out.push(format!(
             "requires {}: {}",
@@ -108,14 +122,23 @@ pub(super) fn exclusion_rule(
     notes.first().map(|n| n.rule)
 }
 
-/// The lone-sweep SKIP line's wording for an exclusion.
-pub(super) fn exclusion_describe(excluded: &check_cmd::Excluded) -> String {
+/// The lone-sweep SKIP line's wording for an exclusion. `unselected` is the
+/// sweep's [`project_targets`] answer.
+pub(super) fn exclusion_describe(
+    excluded: &check_cmd::Excluded,
+    unselected: Option<Unselected>,
+) -> String {
     if let check_cmd::ExclusionCause::Profile(conflict) = excluded.cause() {
         return conflict.to_string();
     }
     match exclusion_rule(excluded.package_notes()) {
         Some(check_cmd::AdmissionRule::TestExcluded) => {
             "package excluded from this sweep (test_exclude_packages)"
+        }
+        Some(check_cmd::AdmissionRule::NoSelectedTarget)
+            if unselected == Some(Unselected::DocLibrary) =>
+        {
+            "package has no library that `cargo test --doc` can test"
         }
         Some(check_cmd::AdmissionRule::NoSelectedTarget) => {
             "package has none of the test targets this sweep selects (tests, lib_tests)"
@@ -1304,6 +1327,18 @@ pub(super) fn decide_sweeps(
         .collect()
 }
 
+/// Why a sweep has nothing to search in the run's package. The run's selection
+/// excludes such a sweep and stays the authority on what is excluded and by
+/// which rule; this only refines its [`check_cmd::AdmissionRule::NoSelectedTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Unselected {
+    /// The package has none of the targets the sweep's selectors name.
+    TestTargets,
+    /// The sweep is doc-only and the package has no library rustdoc can test.
+    /// Cargo fails `--doc` over such a package instead of running nothing.
+    DocLibrary,
+}
+
 /// Project each sweep's target selection onto the one package the run tests.
 ///
 /// A selector is first held to the sweep's own configured domain - its
@@ -1312,20 +1347,27 @@ pub(super) fn decide_sweeps(
 /// as cargo makes it under `check`. Only then is the selection narrowed to the
 /// run's package: a selector naming another package's target drops out, since
 /// cargo refuses `-p PKG --test NAME` for a target PKG lacks. The second value
-/// marks the sweeps left with no selector at all: their lane has nothing to
-/// search in this package and is excluded, never widened to every harness.
+/// says which sweeps are left with nothing to search in this package, and why:
+/// those lanes are excluded, never widened to every harness.
+///
+/// A doc-only sweep selects the package's library, so it is left with nothing
+/// in a package that has none ([`crate::cargo::metadata::CargoPackage::doctestable_library`]).
+/// That is asked last, of a sweep the selector rules above kept: a profile's
+/// selectors reach a doc-only sweep too. A package that is no workspace member
+/// is left for cargo to judge.
 pub(super) fn project_targets(
     console: &ConsoleSession,
     sweeps: Vec<PlannedSweep>,
     pkg: &str,
     project_root: &Path,
-) -> Result<(Vec<PlannedSweep>, Vec<bool>), DevError> {
-    if sweeps
-        .iter()
-        .all(|s| s.lane_filters().targets.is_empty() && s.lane_filters().exclude.is_empty())
-    {
+) -> Result<(Vec<PlannedSweep>, Vec<Option<Unselected>>), DevError> {
+    if sweeps.iter().all(|s| {
+        s.lane_filters().targets.is_empty()
+            && s.lane_filters().exclude.is_empty()
+            && !s.lane_exec().is_doc_only()
+    }) {
         let n = sweeps.len();
-        return Ok((sweeps, vec![false; n]));
+        return Ok((sweeps, vec![None; n]));
     }
     let metadata = crate::cargo::metadata::load(
         console,
@@ -1342,17 +1384,21 @@ pub(super) fn project_targets_with(
     sweeps: Vec<PlannedSweep>,
     pkg: &str,
     metadata: &crate::cargo::metadata::CargoMetadata,
-) -> Result<(Vec<PlannedSweep>, Vec<bool>), DevError> {
+) -> Result<(Vec<PlannedSweep>, Vec<Option<Unselected>>), DevError> {
     let members = WorkspaceMembers::of(metadata);
     let run = PackageSelection::Packages(vec![pkg.to_owned()]);
     let packages = members.selected(&run).packages(metadata);
+    let libless =
+        !packages.is_empty() && packages.iter().all(|p| p.doctestable_library().is_none());
     let mut out = Vec::with_capacity(sweeps.len());
-    let mut emptied = Vec::with_capacity(sweeps.len());
+    let mut unselected = Vec::with_capacity(sweeps.len());
     for sweep in sweeps {
+        let no_library =
+            (libless && sweep.lane_exec().is_doc_only()).then_some(Unselected::DocLibrary);
         let filters = sweep.lane_filters();
         if filters.targets.is_empty() && filters.exclude.is_empty() {
             out.push(sweep);
-            emptied.push(false);
+            unselected.push(no_library);
             continue;
         }
         let domain = check_cmd::configured_domain(&sweep, metadata);
@@ -1376,7 +1422,7 @@ pub(super) fn project_targets_with(
         }
         if filters.targets.is_empty() {
             out.push(sweep);
-            emptied.push(false);
+            unselected.push(no_library);
             continue;
         }
         check_cmd::require_targets(&sweep, filters.targets.iter().map(Into::into), &domain)?;
@@ -1386,10 +1432,14 @@ pub(super) fn project_targets_with(
             .filter(|selector| packages.iter().any(|p| selector.selects_in(p)))
             .cloned()
             .collect();
-        emptied.push(kept.is_empty());
+        unselected.push(if kept.is_empty() {
+            Some(Unselected::TestTargets)
+        } else {
+            no_library
+        });
         out.push(sweep.with_targets(kept));
     }
-    Ok((out, emptied))
+    Ok((out, unselected))
 }
 
 /// Narrow the resolved sweep set to a single `--sweep <label>`. Passing
@@ -1408,7 +1458,7 @@ pub(super) fn select_sweep(
         return Ok(vec![sweeps.swap_remove(pos)]);
     }
     Err(DevError::Config(format!(
-        "--sweep {label} matches no sweep in the resolved profile; available: {}",
+        "--sweep {label} matches no sweep in this run; available: {}",
         available.join(", ")
     )))
 }

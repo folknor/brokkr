@@ -1229,6 +1229,24 @@ pub(crate) struct CargoPackage {
     pub(crate) rust_version: Option<String>,
 }
 
+impl CargoPackage {
+    /// The library an explicit `cargo test --doc` tests, if the package has
+    /// one: cargo refuses `--doc` where no selected package does.
+    ///
+    /// Read from `kind`, which for a library lists its crate types. An example
+    /// can have a library crate type too, but its kind is `example`. The
+    /// target's `doctest` flag is not consulted, since an explicit `--doc`
+    /// tests the library whatever it says.
+    pub(crate) fn doctestable_library(&self) -> Option<&CargoTarget> {
+        self.targets.iter().find(|target| {
+            target
+                .kind
+                .iter()
+                .any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "proc-macro"))
+        })
+    }
+}
+
 // Cargo's non-null source IDs are nonempty. Keep an omitted field separate
 // from the null it writes for local packages without widening CargoPackage.
 fn missing_source() -> Option<String> {

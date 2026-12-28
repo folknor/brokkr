@@ -17,9 +17,9 @@ use crate::test_runner;
 use super::display::{RepeatState, lone_test_tag, show_failed_invocation, show_reproduction};
 use super::plan::{
     BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepOutcome,
-    direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags, prebuild_targets,
-    prepare_sweep, project_targets, resolve_eligible, resolve_package, resolve_sweeps,
-    run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
+    Unselected, direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags,
+    prebuild_targets, prepare_sweep, project_targets, resolve_eligible, resolve_package,
+    resolve_sweeps, run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
 };
 use super::verdict::{
     OneRun, Outcome, RunReport, SweepReport, aggregate_exit, ceilings_for, format_repeat_summary,
@@ -124,7 +124,11 @@ pub(super) fn run_sweeps(
     )?;
 
     let (pkg, source) = resolve_package(package, dev_config, &project)?;
-    let (sweeps, selection) = select_for_package(
+    let PackageSweeps {
+        sweeps,
+        unselected,
+        selection,
+    } = select_for_package(
         console,
         sweeps,
         &pkg,
@@ -173,7 +177,7 @@ pub(super) fn run_sweeps(
     let mut reports: Vec<SweepReport<'_>> = Vec::new();
 
     if multi {
-        console.test_msg(&sweep_plan_line(&sweeps, &selection, &pkg));
+        console.test_msg(&sweep_plan_line(&sweeps, &selection, &unselected, &pkg));
     }
     // No per-sweep header lines: every line that belongs to one sweep says
     // which (the build line, the PASS/FAIL tags), when several run.
@@ -212,7 +216,8 @@ pub(super) fn run_sweeps(
             // so it says so here.
             LaneEntry::Excluded(e) => {
                 if !multi {
-                    console.test_msg(&format!("SKIP {pkg}::{name} - {}", exclusion_describe(e)));
+                    let why = exclusion_describe(e, unselected.get(ordinal).copied().flatten());
+                    console.test_msg(&format!("SKIP {pkg}::{name} - {why}"));
                 }
                 reports.push(sweep_report(
                     ordinal,
@@ -282,10 +287,18 @@ pub(super) fn run_sweeps(
     aggregate_exit(&outcomes, &pkg, name, &searched.describe())
 }
 
+/// The run's sweeps as [`select_for_package`] leaves them, index for index.
+struct PackageSweeps {
+    sweeps: Vec<PlannedSweep>,
+    unselected: Vec<Option<Unselected>>,
+    selection: check_cmd::PhaseSelection,
+}
+
 /// Which sweeps the run is eligible to attempt for `pkg`, and how.
 ///
 /// Each sweep's target selection is first narrowed to the package; a sweep
-/// left selecting nothing there is excluded rather than widened. Then the
+/// left selecting nothing there, a doc-only sweep over a package without a
+/// library included, is excluded rather than widened. Then the
 /// resolved package always overrides each sweep's own selection, sweeps whose
 /// rules leave it out are excluded, so is a sweep whose required profile
 /// (`profile_required`) the `--debug`/`--release` flag contradicts, and sweeps
@@ -303,8 +316,9 @@ fn select_for_package(
     dev_config: &DevConfig,
     profile_override: Option<bool>,
     project_root: &Path,
-) -> Result<(Vec<PlannedSweep>, check_cmd::PhaseSelection), DevError> {
-    let (sweeps, untargeted) = project_targets(console, sweeps, pkg, project_root)?;
+) -> Result<PackageSweeps, DevError> {
+    let (sweeps, unselected) = project_targets(console, sweeps, pkg, project_root)?;
+    let untargeted: Vec<bool> = unselected.iter().map(Option::is_some).collect();
     let test_cfg = dev_config.test.as_ref();
     let profile_of = |s: &PlannedSweep| resolve_eligible(profile_override, test_cfg, s);
     let oracle = check_cmd::FeatureOracle::at(project_root);
@@ -324,7 +338,11 @@ fn select_for_package(
         selection.entries().iter(),
         |message| console.run_msg(message),
     );
-    Ok((sweeps, selection))
+    Ok(PackageSweeps {
+        sweeps,
+        unselected,
+        selection,
+    })
 }
 
 /// `report` tagged with its sweep: `ordinal` among the planned sweeps, and the

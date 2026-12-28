@@ -101,10 +101,11 @@ the rest but left out of the search. Then:
 2. **Matching.** brokkr applies libtest's own rule to the discovered names:
    the full name contains `NAME`, or equals it under `--exact`.
 3. **Execution.** Only the harnesses that hold a match run, each as its own
-   process: `BINARY NAME --include-ignored --nocapture --test-threads=1 -Z
-   unstable-options --format json`. Each runs under cargo's reconstructed
-   launch envelope ("Parallel test binaries" in `brokkr man test-lanes`):
-   the package-root working directory, `CARGO_PKG_*`, `CARGO_MANIFEST_*`,
+   process and one test at a time: `BINARY NAME --include-ignored --nocapture
+   --test-threads=1 -Z unstable-options --format json`. Under `--timeout`
+   each matched test is a process of its own instead (see Per-test timeout).
+   Each runs under cargo's reconstructed launch envelope ("Parallel test
+   binaries" in `brokkr man test-lanes`): the package-root working directory, `CARGO_PKG_*`, `CARGO_MANIFEST_*`,
    build-script `rustc-env`, runtime `CARGO_BIN_EXE_*`, `[env]` config and
    cargo's loader path. A configured target runner or build target refuses the run, since
    direct execution would bypass the one and misread the other. A harness
@@ -137,10 +138,13 @@ flags and a final `--` in both launch modes. Cargo also gets its own `--`
 before those flags. Ordinary discovery can't see doctests, and a named
 `cargo test` runs none otherwise.
 
-brokkr always adds `--include-ignored --nocapture --test-threads=1`, plus
-`-Z unstable-options --format json` to drive libtest's event stream
-(`brokkr man hygiene time-ceilings-per-test-cap`). `brokkr
-test` therefore needs nightly, as parallel sweeps do.
+To run tests, brokkr passes libtest `--include-ignored --nocapture
+--test-threads=1`, both to a harness it launches and through cargo for a
+`doc_only` sweep. So matching tests never run concurrently, and a profile's
+`test_threads` doesn't apply. brokkr adds `-Z unstable-options --format json`
+to drive libtest's event stream (`brokkr man hygiene
+time-ceilings-per-test-cap`). `brokkr test` therefore needs nightly, as
+parallel sweeps do. Discovery is a separate listing invocation.
 
 `--nocapture` is a libtest flag, and for a `doc_only` sweep it doesn't give
 live output. Rustdoc captures each doctest subprocess itself, through its
@@ -191,6 +195,12 @@ selecting nothing is out of scope (`none of their test targets here:` on
 the plan line), never widened to every harness. Sweeps that select
 different targets never dedupe onto each other, since they search different
 tests.
+
+A `doc_only` sweep selects the package's library. In a package without one it
+has nothing to run, and cargo would fail `--doc` there, so the sweep is out of
+scope (`no library to doctest here:` on the plan line). A library counts when
+its crate type is `lib`, `rlib` or `proc-macro`, whatever its manifest's
+`doctest` says, since an explicit `--doc` tests it anyway.
 
 Before the test phase, brokkr rebuilds each sweep's `build_packages` with
 the matching feature flags, so `tests/cli_*.rs` invocations get a CLI
@@ -244,7 +254,8 @@ selection ("Invocation selection" in `brokkr man check`). It names:
 - the sweeps the run is eligible to go through
 - the sweeps out of the package's scope, with their reason: `not this
   package:` for a `packages` list the target isn't in, `excluded by
-  test_exclude_packages:`, `none of their test targets here:`
+  test_exclude_packages:`, `none of their test targets here:`, `no library
+  to doctest here:` for a `doc_only` sweep
 - the sweeps whose required profile the flag contradicts (`requires dev:`)
 - the sweeps deduped onto an earlier sweep that would execute the same
   thing (`deduped: serial/all (as tier1/all)`)
@@ -353,6 +364,16 @@ or Ctrl-C exits 130 (`brokkr man hygiene`).
 
 `brokkr test` takes these flags:
 
+- **`-p PKG`**, **`--package PKG`**: the one package to test (see Packages and
+  sweeps).
+- **`--sweep LABEL`**: run one sweep, by its exact resolved label, instead of
+  every sweep the run resolves to. Labels come from the default profile, else
+  the `[[check]]` entries, else the fallback `all-features` sweep. A profile
+  with `lanes` qualifies them (`serial/all`), and a repeated label gets a
+  numbered suffix, as in `--sweep 'all (2)'` (`brokkr man sweeps test-lanes`).
+  brokkr picks the sweep before it applies package scope and dedupes, so a
+  sweep that would fold onto an earlier one can still be named. An unknown
+  label is an error that lists the available ones.
 - **`-N COUNT`**: repeat the test, per sweep, to hunt a flaky test. The
   sweep builds and discovers once; each iteration re-runs every matching
   harness. The build and match lines print for run 1 only. Within a sweep,

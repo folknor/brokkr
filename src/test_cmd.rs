@@ -28,6 +28,8 @@
 //! accepted. Target selection (`tests`, `lib_tests`, `exclude_tests`) is
 //! kept and projected onto the run's package: a sweep selecting no target
 //! there is excluded, and one selecting some builds and searches only those.
+//! A doc-only sweep selects the package's library, so it is excluded where
+//! there is none.
 //! Profile-declared `env` vars *are* propagated, so a profile that gates
 //! platform tests behind `BROKKR_TEST_PLATFORM=1` still works under
 //! `brokkr test`. A sweep's configured features are
@@ -517,8 +519,8 @@ mod tests {
             ),
             selecting("cli-only", &["a", "b"], vec![test_target("cli")]),
         ];
-        let (projected, untargeted) = project_targets_with(sweeps, "a", &meta).unwrap();
-        assert_eq!(untargeted, [false, false, true]);
+        let (projected, unselected) = project_targets_with(sweeps, "a", &meta).unwrap();
+        assert_eq!(unselected, [None, None, Some(Unselected::TestTargets)]);
         // `cli` is b's: it drops out for a run of `a`, `native_*` stays.
         assert_eq!(
             projected[1].lane_filters().targets,
@@ -529,8 +531,8 @@ mod tests {
         // The sweep's operands and the run's can be specs, and the sweep's globs.
         for operand in ["a@0.1.0", "a*"] {
             let sweeps = vec![selecting("s", &[operand], vec![test_target("native_*")])];
-            let (projected, untargeted) = project_targets_with(sweeps, "a@0.1", &meta).unwrap();
-            assert_eq!(untargeted, [false], "{operand}");
+            let (projected, unselected) = project_targets_with(sweeps, "a@0.1", &meta).unwrap();
+            assert_eq!(unselected, [None], "{operand}");
             assert_eq!(projected[0].lane_filters().targets.len(), 1, "{operand}");
         }
     }
@@ -573,8 +575,8 @@ mod tests {
             })
         };
         assert!(project_targets_with(vec![excluding("nope")], "a", &meta).is_err());
-        let (_, untargeted) = project_targets_with(vec![excluding("cli")], "a", &meta).unwrap();
-        assert_eq!(untargeted, [false]);
+        let (_, unselected) = project_targets_with(vec![excluding("cli")], "a", &meta).unwrap();
+        assert_eq!(unselected, [None]);
     }
 
     /// A sweep whose projection selects nothing is excluded before the dedupe,
@@ -603,7 +605,126 @@ mod tests {
         assert!(entries[1].attempt().is_some());
         assert!(matches!(entries[2], LaneEntry::Excluded(_)));
         assert!(
-            sweep_plan_line(&sweeps, &sel, "pkg").contains("none of their test targets here: none")
+            sweep_plan_line(&sweeps, &sel, &[], "pkg")
+                .contains("none of their test targets here: none")
+        );
+    }
+
+    /// `lib` has a library with `doctest = false`, `tool` only a bin and an
+    /// rlib example, `cdy` a cdylib library.
+    fn doc_metadata() -> crate::cargo::metadata::CargoMetadata {
+        let package = |name: &str, targets: serde_json::Value| {
+            serde_json::json!({
+                "name": name, "version": "0.1.0", "id": format!("path+file:///w/{name}#0.1.0"),
+                "manifest_path": format!("/w/{name}/Cargo.toml"), "targets": targets,
+            })
+        };
+        let target = |name: &str, kind: &str, crate_type: &str| {
+            serde_json::json!({
+                "name": name, "kind": [kind], "crate_types": [crate_type], "doctest": false,
+            })
+        };
+        let ids = ["lib", "tool", "cdy"].map(|name| format!("path+file:///w/{name}#0.1.0"));
+        serde_json::from_value(serde_json::json!({
+            "packages": [
+                package("lib", serde_json::json!([target("lib", "lib", "lib")])),
+                package("tool", serde_json::json!([
+                    target("tool", "bin", "bin"),
+                    target("cli", "test", "bin"),
+                    target("plugin", "example", "rlib"),
+                ])),
+                package("cdy", serde_json::json!([target("cdy", "cdylib", "cdylib")])),
+            ],
+            "workspace_members": ids,
+        }))
+        .unwrap()
+    }
+
+    fn doc_sweep(decl: crate::profile::SweepDecl) -> PlannedSweep {
+        crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            lane_exec: crate::profile::LaneExec::doc_only(),
+            ..decl
+        })
+    }
+
+    /// Cargo fails `--doc` over a package with no library of a kind rustdoc
+    /// tests. A manifest's `doctest = false` does not stop an explicit
+    /// `--doc`, and a package outside the workspace is cargo's to judge.
+    #[test]
+    fn a_doc_only_sweep_selects_nothing_in_a_package_without_a_library() {
+        let meta = doc_metadata();
+        for (pkg, expected) in [
+            ("lib", None),
+            ("tool", Some(Unselected::DocLibrary)),
+            ("tool@0.1", Some(Unselected::DocLibrary)),
+            ("cdy", Some(Unselected::DocLibrary)),
+            ("elsewhere", None),
+        ] {
+            let sweeps = vec![
+                selecting("full", &[], Vec::new()),
+                doc_sweep(crate::profile::SweepDecl::default()),
+            ];
+            let (_, unselected) = project_targets_with(sweeps, pkg, &meta).unwrap();
+            assert_eq!(unselected, [None, expected], "{pkg}");
+        }
+    }
+
+    /// The package rules outrank a missing library, a profile's selectors
+    /// that reach nothing outrank it too, and it outranks a profile pin.
+    #[test]
+    fn a_missing_doc_library_is_named_after_the_package_rules() {
+        let console = &crate::output::ConsoleSession::new();
+        let meta = doc_metadata();
+        let labelled = |label: &str| crate::profile::SweepDecl {
+            label: label.into(),
+            ..crate::profile::SweepDecl::default()
+        };
+        let inheriting = |label: &str, targets| {
+            doc_sweep(crate::profile::SweepDecl {
+                packages: vec!["lib".into(), "tool".into()],
+                filters: crate::profile::LaneFilters {
+                    targets,
+                    ..Default::default()
+                },
+                ..labelled(label)
+            })
+        };
+        let sweeps = vec![
+            crate::profile::PlannedSweep::from(labelled("full")),
+            doc_sweep(crate::profile::SweepDecl {
+                test_exclude_packages: vec!["tool".into()],
+                ..labelled("carved")
+            }),
+            inheriting("lib-only", vec![crate::profile::TargetSelector::Lib]),
+            inheriting("cli-only", vec![test_target("cli")]),
+            doc_sweep(crate::profile::SweepDecl {
+                profile_pin: crate::config::ProfilePin::Required(SweepProfile::Dev),
+                ..labelled("pinned")
+            }),
+        ];
+        let (sweeps, unselected) = project_targets_with(sweeps, "tool", &meta).unwrap();
+        let untargeted: Vec<bool> = unselected.iter().map(Option::is_some).collect();
+        let sel = check_cmd::PhaseSelection::for_brokkr_test(
+            console,
+            &sweeps,
+            "tool",
+            check_cmd::TestPackageSource::Cli,
+            &untargeted,
+            &|s| resolve_eligible(Some(false), None, s),
+            &check_cmd::FeatureOracle::empty(),
+        )
+        .unwrap();
+        assert_eq!(
+            sweep_plan_line(&sweeps, &sel, &unselected, "tool"),
+            "1 sweep for tool: full (excluded by test_exclude_packages: carved; none of their \
+             test targets here: lib-only; no library to doctest here: cli-only, pinned)"
+        );
+        let Some(LaneEntry::Excluded(e)) = sel.entry(crate::check_cmd::LaneIdx::new(4)) else {
+            panic!("not excluded");
+        };
+        assert_eq!(
+            exclusion_describe(e, unselected[4]),
+            "package has no library that `cargo test --doc` can test"
         );
     }
 
@@ -1009,7 +1130,7 @@ lanes = ["tier1", "serial"]
             matches!(sel.entry(crate::check_cmd::LaneIdx::new(1)), Some(LaneEntry::Deduped(d)) if d.onto() == crate::check_cmd::LaneIdx::new(0))
         );
         assert_eq!(
-            sweep_plan_line(&sweeps, &sel, "pkg"),
+            sweep_plan_line(&sweeps, &sel, &[], "pkg"),
             "1 sweep for pkg: tier1/all (deduped: serial/all (as tier1/all))"
         );
     }
@@ -2041,7 +2162,7 @@ END
             }),
         ];
         assert_eq!(
-            sweep_plan_line(&sweeps, &selection_for(console, &sweeps, "pkg"), "pkg"),
+            sweep_plan_line(&sweeps, &selection_for(console, &sweeps, "pkg"), &[], "pkg"),
             "1 sweep for pkg: default (not this package: vm; excluded by \
              test_exclude_packages: ffi)"
         );
@@ -2064,7 +2185,7 @@ END
             panic!("not excluded");
         };
         assert_eq!(
-            exclusion_describe(e),
+            exclusion_describe(e, None),
             "package excluded from this sweep (test_exclude_packages)"
         );
     }
@@ -2090,7 +2211,7 @@ END
         ];
         let sel = selection_under(console, &sweeps, "pkg", Some(false));
         assert_eq!(
-            sweep_plan_line(&sweeps, &sel, "pkg"),
+            sweep_plan_line(&sweeps, &sel, &[], "pkg"),
             "1 sweep for pkg: default (requires dev: faults; deduped: stack (as default))"
         );
         // No flag, or the agreeing one: it runs (with no `[test]` section the
@@ -2110,7 +2231,10 @@ END
         let Some(LaneEntry::Excluded(e)) = sel.entry(crate::check_cmd::LaneIdx::new(0)) else {
             panic!("not excluded");
         };
-        assert_eq!(exclusion_describe(e), "requires dev; requested release");
+        assert_eq!(
+            exclusion_describe(e, None),
+            "requires dev; requested release"
+        );
         assert!(e.package_notes().is_empty());
     }
 }
