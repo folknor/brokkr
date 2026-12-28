@@ -320,7 +320,8 @@ fn require_fresh(stdout: &[u8]) -> Result<(), DevError> {
             artifact = true;
             if record["fresh"].as_bool() != Some(true) {
                 return Err(DevError::Refused(format!(
-                    "cargo launch probe did not report a fresh artifact for {}",
+                    "Cargo rebuilt {} during the launch probe after the build finished, \
+                     probably because its sources changed in the meantime. Rerun the command.",
                     record["target"]["name"]
                         .as_str()
                         .unwrap_or("an unnamed target")

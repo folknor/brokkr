@@ -30,6 +30,7 @@ default_package = "brokkr"
 [[check]]
 name = "default"
 harness = "nextest"
+fail_fast = false
 
 # Every workspace member inherits the root's lint policy. The phase parses
 # every selected manifest, but the inheritance rule applies only to one with
