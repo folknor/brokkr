@@ -81,7 +81,8 @@ fn sweep(
         }
         // Removing these paths after the hold drops would permit another
         // writer to reuse a name. Moving deletion outside the hold needs a
-        // separate disposal namespace. Skip a second walk for byte accounting.
+        // separate disposal namespace. The remover counts what it frees, so
+        // no second walk measures it.
         match remove(path, kind) {
             Ok(()) => match candidate {
                 Candidate::Leftover => removed += 1,

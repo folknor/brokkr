@@ -36,6 +36,7 @@ use crate::pending_lock::{
     LockAccess::{ReadOnly, ReadWrite, ReadWriteCreate},
     PENDING_EXT, open_lock, try_exclusive,
 };
+use crate::removal::{self, Tally};
 
 use super::paths::{Identity, Spelled};
 
@@ -759,7 +760,7 @@ impl Transaction<'_> {
                     id: &claim.id,
                     resources: &claim.recorded.resources,
                 };
-                if let Err(e) = reclamation.finish(store, &pinned, Kind::Durable) {
+                if let Err(e) = reclamation.finish(console, store, &pinned, Kind::Durable) {
                     failures.insert(claim.id, e.to_string());
                 } else {
                     reclaimed += 1;
@@ -1400,7 +1401,7 @@ impl Lease {
                         id: &self.id,
                         resources: &self.resources,
                     }
-                    .finish(&self.store, &pinned, kind);
+                    .finish(console, &self.store, &pinned, kind);
                 }
                 Release::Held if Instant::now() >= deadline => {
                     let kept = if self
@@ -1500,12 +1501,20 @@ struct Reclamation<'a> {
 }
 
 impl Reclamation<'_> {
-    fn finish(self, store: &Store, pinned: &Path, kind: Kind) -> io::Result<()> {
-        self.remove_private()?;
+    fn finish(
+        self,
+        console: &ConsoleSession,
+        store: &Store,
+        pinned: &Path,
+        kind: Kind,
+    ) -> io::Result<()> {
+        self.remove_private(console.reclaimed())?;
         store.transaction()?.forget(pinned, self.id, kind)
     }
 
-    fn remove_private(&self) -> io::Result<()> {
+    /// Only the private resources are counted. The lease's own files are
+    /// bookkeeping every mutation makes and drops.
+    fn remove_private(&self, tally: &Tally) -> io::Result<()> {
         for resource in self
             .resources
             .iter()
@@ -1514,12 +1523,12 @@ impl Reclamation<'_> {
             match resource.directory {
                 Some(DirectoryState::Proposed) => {}
                 Some(DirectoryState::Created { parent }) => {
-                    reclaim_directory(self.id, resource, parent, false)?;
+                    reclaim_directory(tally, self.id, resource, parent, false)?;
                 }
                 Some(DirectoryState::Reclaimable { parent }) => {
-                    reclaim_directory(self.id, resource, parent, true)?;
+                    reclaim_directory(tally, self.id, resource, parent, true)?;
                 }
-                None => remove_legacy_private(resource)?,
+                None => remove_legacy_private(tally, resource)?,
             }
         }
         Ok(())
@@ -1584,6 +1593,7 @@ fn directory_matches(path: &Path, identity: (u64, u64)) -> io::Result<Option<boo
 }
 
 fn reclaim_directory(
+    tally: &Tally,
     id: &str,
     resource: &Resource,
     parent_id: (u64, u64),
@@ -1655,10 +1665,12 @@ fn reclaim_directory(
             parent.sync_all()?;
         }
     }
-    super::private_cleanup::remove_tree(
+    removal::remove_tree(
+        tally,
         &parent,
         std::ffi::OsStr::new(&staged_name),
-        identity,
+        removal::Accept::Directory,
+        Some(identity),
         &path.with_file_name(&staged_name),
     )?;
     parent.sync_all()
@@ -1694,7 +1706,7 @@ fn remove_synced(path: &Path, dir: &Path) -> io::Result<()> {
 /// Older launches used that format for disposable files and directories
 /// whose creation was interrupted. Preserve their original reclamation
 /// contract. A record in that format cannot prove ownership by itself.
-fn remove_legacy_private(resource: &Resource) -> io::Result<()> {
+fn remove_legacy_private(tally: &Tally, resource: &Resource) -> io::Result<()> {
     let path = &resource.resolved;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -1711,9 +1723,16 @@ fn remove_legacy_private(resource: &Resource) -> io::Result<()> {
                 let name = path
                     .file_name()
                     .ok_or_else(|| io::Error::other("a private directory has no name"))?;
-                super::private_cleanup::remove_tree(&parent, name, identity_of(&meta), path)?;
+                removal::remove_tree(
+                    tally,
+                    &parent,
+                    name,
+                    removal::Accept::Directory,
+                    Some(identity_of(&meta)),
+                    path,
+                )?;
             } else if meta.is_file() {
-                std::fs::remove_file(path)?;
+                removal::unlink(tally, path)?;
             } else {
                 return Err(io::Error::other(format!(
                     "{} is neither a directory nor a file",

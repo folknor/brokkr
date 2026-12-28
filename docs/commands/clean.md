@@ -2,9 +2,9 @@
 
 `brokkr clean` removes the scratch and temporary files a brokkr project
 accumulates. Run it from a project with `brokkr.toml`. What it finds depends
-on the project. This page states the ownership rule, then what clean
-never removes, what it leaves alone, what a routine clean removes, and the
-`--cargo`, `--worktrees`, `--all` and `--dry-run` flags.
+on the project. This page states the ownership rule, how the freed space is
+reported, what clean never removes, what it leaves alone, what a routine clean
+removes, and the `--cargo`, `--worktrees`, `--all` and `--dry-run` flags.
 
 The command takes these flags:
 
@@ -80,6 +80,52 @@ ownership rules and are not checked against inputs.
 Each step runs on its own. A path clean fails to remove is named and the
 rest of the clean goes on; the command then exits with an error counting
 the failures. An interrupt stops it before the next removal.
+
+When brokkr removes a directory tree it doesn't cross a mount. A directory
+that is itself a mount point is kept and named. One with a mount point inside
+is kept too, though the rest of its contents can already be gone. Removing a
+directory tree needs Linux 5.6 or later. Git and Cargo follow their own rules
+for what they remove.
+
+## Space freed
+
+A clean that removed something ends by saying how much space that freed, a
+clean with failures included:
+
+```text
+[run]     freed about 6.7G
+```
+
+The figure covers the whole command: store maintenance, lease reclamation,
+the routine clean and the `--worktrees` purge. It counts the disk blocks of
+each removed file and directory, with these limits:
+
+- **Hard links**: a file counts once, when its last link goes. A build
+  snapshot that a running serve or a stack still links to frees nothing yet
+  and isn't counted.
+- **Files in use**: a removed file that a process still runs or has open is
+  counted, but its blocks stay allocated until the last use ends. Blocks
+  shared by a reflink or a filesystem snapshot are counted too. `df` can show
+  less than clean reports for either reason.
+- **Bookkeeping**: brokkr's own lease records, unpublished serve files and
+  Git's worktree registrations are left out.
+- **Worktrees**: Git removes a registered worktree's checkout, so clean
+  measures the checkout before and after. If either reading is incomplete, the
+  line adds `(some worktree removals could not be measured)`.
+
+With `--cargo`, Cargo's figure follows separately, since Cargo adds up file
+lengths and not disk blocks:
+
+```text
+[run]     freed about 6.7G, plus 1.3G by Cargo's count
+```
+
+It is the sum of the rounded size each pass printed; a pass that printed only
+a file count freed nothing. `(incomplete)` follows when a pass failed or its
+summary was missing or unreadable, and the line says
+`Cargo removal size unknown` when no pass did.
+
+An interrupted clean and `--dry-run` print no figure.
 
 ## Kept stores
 
@@ -273,7 +319,8 @@ their logs. Starting a new serve sweeps retired generations of that name.
 If persistent worktrees exist, a routine clean names them and points at
 `--worktrees` rather than removing them. A routine clean that finds nothing
 prints `nothing to clean` after complete scans and when neither maintenance
-nor a cargo sweep has reported removals.
+nor a cargo sweep has reported removals. It doesn't print that when it
+retired another project's ended serve or reclaimed a lease along the way.
 
 An incomplete maintenance scan reports the number of directory and entry
 failures, with the operation, path and cause of the first failure.

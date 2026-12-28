@@ -1762,6 +1762,10 @@ fn remove_checkout(
         }
         return Ok(None);
     }
+    // Git does the unlinking, so what it frees is measured around it. The
+    // walk comes before the name check, which must stay next to the call.
+    let tally = console.reclaimed();
+    let before = tally.inventory(path);
     claim.check_name(path)?;
     let git = crate::git::run_reserved_mutation(
         console,
@@ -1779,6 +1783,8 @@ fn remove_checkout(
     if matches!(git, Err(DevError::Interrupted)) {
         return Err(DevError::Interrupted);
     }
+    // A refusing Git can have removed a part; the fallback counts the rest.
+    tally.settle(before, path);
     let Err(git_error) = git else {
         return Ok(None);
     };

@@ -49,6 +49,8 @@ pub(crate) struct ConsoleSession {
 struct ConsoleState {
     renderer: Mutex<Renderer>,
     log: Mutex<Option<LiveRunLog>>,
+    /// Carried here because every removal path already has the session.
+    reclaimed: crate::removal::Tally,
 }
 
 impl std::fmt::Debug for ConsoleSession {
@@ -412,6 +414,11 @@ impl ConsoleSession {
         Self {
             state: Arc::default(),
         }
+    }
+
+    /// What this invocation's removals freed.
+    pub(crate) fn reclaimed(&self) -> &crate::removal::Tally {
+        &self.state.reclaimed
     }
 
     fn write_data_record(&self, bytes: &[u8]) -> io::Result<()> {
@@ -996,8 +1003,48 @@ pub fn format_bytes(b: u64) -> String {
     }
 }
 
+/// [`format_bytes`] rounded to the nearest figure, with one decimal below ten
+/// units, for a total where `1G` for 1.9 GiB would mislead.
+#[allow(clippy::cast_precision_loss)] // a display figure
+pub(crate) fn format_bytes_rounded(b: u64) -> String {
+    if b < 1024 {
+        return format!("{b}B");
+    }
+    let mut value = b as f64 / 1024.0;
+    let mut units = ["K", "M", "G", "T"].into_iter();
+    let mut unit = units.next().unwrap_or_default();
+    while value.round() >= 1024.0
+        && let Some(next) = units.next()
+    {
+        value /= 1024.0;
+        unit = next;
+    }
+    if value < 9.95 {
+        format!("{value:.1}{unit}")
+    } else {
+        format!("{value:.0}{unit}")
+    }
+}
+
 #[cfg(test)]
 mod count_tests {
+    #[test]
+    fn rounded_bytes_keep_a_decimal_below_ten_and_promote_at_a_boundary() {
+        const GIB: u64 = 1 << 30;
+        for (bytes, shown) in [
+            (0, "0B"),
+            (1023, "1023B"),
+            (1024, "1.0K"),
+            (GIB * 19 / 10, "1.9G"),
+            (GIB * 10 - 1, "10G"),
+            (GIB * 146 / 10, "15G"),
+            (GIB - 1, "1.0G"),
+            (GIB * 2048 * 1024, "2048T"),
+        ] {
+            assert_eq!(super::format_bytes_rounded(bytes), shown);
+        }
+    }
+
     // The whole point is the `1` case: `1 rules` (and the old `1 rule(s)`
     // hedge) is what the helper exists to remove.
     #[test]

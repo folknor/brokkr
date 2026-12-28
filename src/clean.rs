@@ -315,7 +315,29 @@ fn clean_project_state(
     Ok(())
 }
 
+/// Run the clean and end with what the whole command freed: maintenance and
+/// the cargo sweep ran before this and are in the tally. A failed clean says
+/// so too; an interrupted one stops without a summary.
 pub(crate) fn cmd_clean(
+    console: &ConsoleSession,
+    dev_config: &config::DevConfig,
+    project: &Project,
+    project_root: &crate::project::ProjectRoot,
+    build_root: &crate::project::BuildRoot,
+    opts: CleanOpts<'_>,
+) -> Result<(), DevError> {
+    let result = clean_steps(console, dev_config, project, project_root, build_root, opts);
+    if !opts.dry_run
+        && !matches!(result, Err(DevError::Interrupted))
+        && !crate::shutdown::should_unwind()
+        && let Some(freed) = console.reclaimed().summary()
+    {
+        console.run_msg(&freed);
+    }
+    result
+}
+
+fn clean_steps(
     console: &ConsoleSession,
     dev_config: &config::DevConfig,
     project: &Project,
@@ -421,6 +443,9 @@ pub(crate) fn cmd_clean(
         && !worktrees
         && !dry_run
         && c.hits.get() == 0
+        // Reconciling serves and claiming a removal can reclaim other
+        // projects' leftovers, which are no hit of this clean.
+        && !console.reclaimed().removed_anything()
         && !scans.incomplete()
         && c.failures.get() == 0
         && !c.partial.get()
@@ -472,6 +497,7 @@ fn purge_worktrees(
     let hold = hold.ok_or_else(|| {
         DevError::Internal("clean --worktrees reached removal without the hold".into())
     })?;
+    console.reclaimed().measure_children();
     let mut removed = 0usize;
     c.absorb(
         console,
@@ -826,11 +852,15 @@ pub(crate) fn cargo_clean_package(
         if let Some(build) = build {
             command.env("CARGO_BUILD_BUILD_DIR", build);
         }
-        match run_pass(console, command, &claim, pass) {
-            Ok(()) => {}
+        let size = match run_pass(console, command, &claim, pass) {
+            Ok(size) => size,
             Err(DevError::Interrupted) => return Err(DevError::Interrupted),
-            Err(error) => fail(&pass.describe(), &error),
-        }
+            Err(error) => {
+                fail(&pass.describe(), &error);
+                None
+            }
+        };
+        console.reclaimed().cargo_pass(size);
     }
     if failures > 0 {
         return Err(DevError::Build(format!(
@@ -843,19 +873,44 @@ pub(crate) fn cargo_clean_package(
 }
 
 /// Run one pass under the sweep's claim and print Cargo's removal summary.
+/// Returns the size it reported, if that could be read.
 fn run_pass(
     console: &ConsoleSession,
     command: crate::process::spawn::PreparedCommand,
     claim: &crate::reservations::Mutation,
     pass: &CleanPass,
-) -> Result<(), DevError> {
+) -> Result<Option<u64>, DevError> {
     let captured = output::child::capture_reserved_cargo_clean(console, command, claim)?;
     captured.check_success("cargo clean")?;
     let stderr = String::from_utf8_lossy(&captured.stderr);
-    if let Some(summary) = cargo_clean_summary(&stderr) {
-        console.run_msg(&format!("{}: {summary}", pass.describe()));
-    }
-    Ok(())
+    let Some(summary) = cargo_clean_summary(&stderr) else {
+        return Ok(None);
+    };
+    console.run_msg(&format!("{}: {summary}", pass.describe()));
+    Ok(cargo_clean_size(summary))
+}
+
+/// The bytes a [`cargo_clean_summary`] line reports, as rounded there. Cargo
+/// leaves the size out exactly when it is zero.
+fn cargo_clean_size(summary: &str) -> Option<u64> {
+    let Some((_, size)) = summary.split_once(", ") else {
+        return Some(0);
+    };
+    let size = size.strip_suffix(" total")?.trim();
+    let unit_at = size.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+    let (figure, unit) = size.split_at(unit_at);
+    let scale = match unit.trim() {
+        "B" => 0,
+        "KiB" => 1,
+        "MiB" => 2,
+        "GiB" => 3,
+        "TiB" => 4,
+        _ => return None,
+    };
+    let bytes = figure.parse::<f64>().ok()? * 1024_f64.powi(scale);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    // unsigned digits by construction, and the cast saturates
+    Some(bytes as u64)
 }
 
 /// Cargo prints the removal status on stderr alongside diagnostics.
@@ -1194,6 +1249,44 @@ mod tests {
         assert!(!state.root().join(".sidecar.lock").exists());
     }
 
+    /// Cargo cannot read this tree, so the clean fails and still counts what
+    /// its other steps removed.
+    #[test]
+    fn a_failed_clean_counts_what_it_removed() {
+        let _process = crate::test_scratch::process_global_lock();
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("clean", "counted");
+        std::fs::write(root.join("brokkr.toml"), "project = \"counted\"\n").unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[invalid toml\n").unwrap();
+        let detected =
+            crate::project::Detection::load(console, root.clone(), root.clone()).unwrap();
+        let state = layout::ProjectState::new(&root);
+        std::fs::create_dir_all(state.artifacts_dir()).unwrap();
+        let snapshot = std::fs::File::create(state.artifacts_dir().join("tool")).unwrap();
+        std::io::Write::write_all(&mut &snapshot, &vec![7; 3 << 20]).unwrap();
+        snapshot.sync_all().unwrap();
+
+        let result = cmd_clean(
+            console,
+            &detected.config,
+            &detected.project,
+            &detected.project_root,
+            &detected.build_root,
+            CleanOpts {
+                hold: None,
+                cargo_swept: false,
+                maintenance: crate::maintenance::Outcome::default(),
+                worktrees: false,
+                dry_run: false,
+            },
+        );
+
+        assert!(matches!(result, Err(crate::error::DevError::Refused(_))));
+        assert!(!state.artifacts_dir().exists());
+        let summary = console.reclaimed().summary().unwrap();
+        assert!(summary.starts_with("freed about 3."), "{summary}");
+    }
+
     #[test]
     fn finds_the_removal_status_among_diagnostics() {
         let stderr = "warning: first\n     Removed 12 files, 2.0 MiB total\nwarning: last\n";
@@ -1201,6 +1294,21 @@ mod tests {
             cargo_clean_summary(stderr),
             Some("Removed 12 files, 2.0 MiB total")
         );
+    }
+
+    #[test]
+    fn cargos_reported_size_is_read_or_unknown_never_guessed() {
+        for (summary, size) in [
+            ("Removed 0 files", Some(0)),
+            ("Removed 2 directories", Some(0)),
+            ("Removed 1 file, 34B total", Some(34)),
+            ("Removed 12 files, 2.0 MiB total", Some(2 << 20)),
+            ("Removed 12 files, 1.5GiB total", Some(3 << 29)),
+            ("Removed 12 files, 2.0 parsecs total", None),
+            ("Removed 12 files, 2.0 total", None),
+        ] {
+            assert_eq!(super::cargo_clean_size(summary), size, "{summary}");
+        }
     }
 
     #[test]

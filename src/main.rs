@@ -71,6 +71,7 @@ mod preflight;
 mod process;
 mod profile;
 mod project;
+mod removal;
 mod request;
 mod reservations;
 mod results_cmd;

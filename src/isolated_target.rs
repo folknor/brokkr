@@ -41,6 +41,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
+use crate::removal::{self, Tally};
 
 /// The directory under Cargo's target base holding every isolated cache.
 pub(crate) const CONTAINER: &str = ".brokkr-targets";
@@ -201,10 +202,10 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
             return out;
         }
     };
-    sweep_claimed(&container, &container_path, out)
+    sweep_claimed(console.reclaimed(), &container, &container_path, out)
 }
 
-fn sweep_claimed(container: &File, container_path: &Path, mut out: Swept) -> Swept {
+fn sweep_claimed(tally: &Tally, container: &File, container_path: &Path, mut out: Swept) -> Swept {
     let entries = match std::fs::read_dir(fd_path(container)) {
         Ok(entries) => entries,
         Err(e) => {
@@ -238,9 +239,9 @@ fn sweep_claimed(container: &File, container_path: &Path, mut out: Swept) -> Swe
             continue;
         }
         if private {
-            // An empty staging or retired directory holds no bytes and is
+            // An empty staging or retired directory holds no data and is
             // never a destination anything is handed, so it simply goes.
-            match unlinkat(container, &name, libc::AT_REMOVEDIR) {
+            match removal::remove_at(tally, container, &name, libc::AT_REMOVEDIR) {
                 Ok(()) => {
                     out.removed += 1;
                     continue;
@@ -260,7 +261,7 @@ fn sweep_claimed(container: &File, container_path: &Path, mut out: Swept) -> Swe
                 }
             }
         }
-        match remove_marked(container, &name) {
+        match remove_marked(tally, container, &name, &shown) {
             Ok(None) => out.removed += 1,
             Ok(Some(why)) => out.kept.push((shown, why)),
             Err(e) => out.failures.push(format!(
@@ -274,7 +275,12 @@ fn sweep_claimed(container: &File, container_path: &Path, mut out: Swept) -> Swe
 
 /// Retire a marked leaf to a private name, then remove its payload, its
 /// marker and itself. `Ok(Some(why))` when it is not brokkr's to remove.
-fn remove_marked(container: &File, name: &OsStr) -> io::Result<Option<&'static str>> {
+fn remove_marked(
+    tally: &Tally,
+    container: &File,
+    name: &OsStr,
+    shown: &Path,
+) -> io::Result<Option<&'static str>> {
     let child = match open_dir_at(container, name) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some("gone meanwhile")),
@@ -293,7 +299,9 @@ fn remove_marked(container: &File, name: &OsStr) -> io::Result<Option<&'static s
         renameat2(container, name, container, &retired, libc::RENAME_NOREPLACE)?;
         retired
     };
-    let leaf = open_dir_at(container, &retired)?;
+    // A leaf already retired skipped the rename, which a mount refuses, so
+    // this open refuses one before the payload is touched.
+    let leaf = removal::open_dir(container, &retired)?;
     if id(&leaf)? != identity {
         // Something replaced the name between the check and the rename.
         if retired != name {
@@ -308,21 +316,9 @@ fn remove_marked(container: &File, name: &OsStr) -> io::Result<Option<&'static s
         }
         return Ok(Some("replaced during clean"));
     }
-    let root = fd_path(&leaf);
-    for entry in std::fs::read_dir(&root)? {
-        let entry = entry?;
-        if entry.file_name() == MARKER {
-            continue;
-        }
-        let path = root.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
-        }
-    }
-    unlinkat(&leaf, OsStr::new(MARKER), 0)?;
-    unlinkat(container, &retired, libc::AT_REMOVEDIR)?;
+    removal::clear_dir(tally, &leaf, OsStr::new(MARKER), shown)?;
+    removal::remove_at(tally, &leaf, OsStr::new(MARKER), 0)?;
+    removal::remove_at(tally, container, &retired, libc::AT_REMOVEDIR)?;
     Ok(None)
 }
 
@@ -460,12 +456,6 @@ fn create_file_at(parent: &File, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
     // SAFETY: `fd` is a fresh descriptor this call owns.
     let mut file = unsafe { File::from_raw_fd(fd) };
     file.write_all(bytes)
-}
-
-fn unlinkat(parent: &File, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
-    let name = cstr(name)?;
-    // SAFETY: a valid directory descriptor and a NUL-terminated name.
-    check(unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), flags) }).map(drop)
 }
 
 fn renameat2(

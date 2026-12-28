@@ -10,6 +10,7 @@
 //! asking Git to remove them under the same claim.
 
 use crate::output::ConsoleSession;
+use crate::removal;
 use std::fs::{File, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt as _;
@@ -27,7 +28,10 @@ pub(crate) fn remove_file(console: &ConsoleSession, path: &Path) -> io::Result<(
 
 pub(crate) fn remove_dir(console: &ConsoleSession, path: &Path) -> io::Result<()> {
     let mutation = Mutation::claim(console, &[path], &[])?;
-    std::fs::remove_dir(mutation.target(path)?.checked_entry()?)
+    removal::remove_dir(
+        console.reclaimed(),
+        &mutation.target(path)?.checked_entry()?,
+    )
 }
 
 pub(crate) fn remove_dir_all(console: &ConsoleSession, path: &Path) -> io::Result<()> {
@@ -138,12 +142,25 @@ impl Mutation {
         }
     }
 
+    /// Remove a directory tree, or a symlink as the link.
     pub(crate) fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_dir_all(self.target(path)?.checked_entry()?)
+        let operand = self.target(path)?;
+        operand.checked_entry()?;
+        removal::remove_tree(
+            self.console.reclaimed(),
+            operand.parent()?,
+            operand.absolute.file_name().ok_or_else(no_name)?,
+            removal::Accept::DirectoryOrLink,
+            Some(identity_of(&operand.entry_meta()?)),
+            path,
+        )
     }
 
     pub(crate) fn remove_file(&self, path: &Path) -> io::Result<()> {
-        std::fs::remove_file(self.target(path)?.checked_entry()?)
+        removal::unlink(
+            self.console.reclaimed(),
+            &self.target(path)?.checked_entry()?,
+        )
     }
 
     /// Check that a caller's pinned inventory and the claim name one entry.

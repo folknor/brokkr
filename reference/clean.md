@@ -1,9 +1,9 @@
 # Clean internals
 
 This page records the rules `brokkr clean` is built on and the code that
-enforces them: ownership by construction, where results live, the disk gate,
-store maintenance and the worktree purge. What clean removes is in
-`docs/commands/clean.md`.
+enforces them: ownership by construction, how removals are counted, where
+results live, the disk gate, store maintenance and the worktree purge. What
+clean removes is in `docs/commands/clean.md`.
 
 ## Ownership by construction
 
@@ -29,13 +29,15 @@ Clean removes only marked leaves. It pins the leaf, renames it to a private
 `.retire-*` name, checks that the renamed directory is the one it inspected,
 deletes the payload, and removes the marker last, so an interrupted removal
 keeps its marker and the next clean resumes it. Empty `.claim-*` and
-`.retire-*` directories go by `rmdir`, which removes no bytes; anything
+`.retire-*` directories go by `rmdir`, which removes no data; anything
 unmarked, a link, or a name brokkr does not allocate is kept and named. The
 marker proves who allocated a leaf, not who wrote into it later: a build
 pointed inside a marked leaf goes with it. The guarantee covers process
 interruption, not power loss; a lost marker leaves a named directory, never
 a wrong deletion. Clean and every claimant run under the global lock, which
-already assumes one lock per Cargo target root.
+already assumes one lock per Cargo target root. A process outside that lock
+that writes into a retired leaf while clean empties it can leave the leaf
+nonempty without its marker, which later cleans keep and name.
 
 Flat `rustflags-*`, `unify-*` and `fixture-*` directories at the target
 root, where older brokkrs put these caches, carry no record. Clean names the
@@ -83,6 +85,53 @@ fixed entry or time limit could strand a candidate on every invocation.
 Target and library scans retain matching directories, and clean lists one
 library scenario's runs at a time. Partial listings record failure counts
 and the first path while preserving the candidates already found.
+
+## Counting what went
+
+`src/removal.rs` removes files and trees and counts what each unlink freed. The
+invocation's `ConsoleSession` hands every removal path the same `Tally`, and
+`cmd_clean` prints it last, whether or not a step failed. The figure is an
+estimate of attributable allocation:
+
+- An entry's `st_blocks` are credited after its unlink succeeds, and only
+  when the unlink took the inode's last link. A snapshot linked into an ended
+  serve generation is thus credited once, to whichever step removes the last
+  link, and one a live serve or stack links to is not.
+- A partial removal is credited for what went, with no byte count in any
+  error.
+- Free space read before and after would charge concurrent writers to the
+  clean. Measuring trees before removing them would walk each one twice.
+- Mutation claims create and drop lease records, so the lease store's own
+  files are not counted. Counting them would give a clean that found nothing
+  a figure to report.
+
+`remove_tree` is the one recursive remover of the reservation gate, lease
+reclamation, the isolated target sweep and serve retirement. Its contract:
+
+- `NotFound` means a missing operand and nothing else. Clean, maintenance and
+  serve retirement read it as already gone, and retirement then drops the
+  registry entry. An entry that vanishes inside the tree is skipped.
+- It crosses no mount at or below the operand (`openat2`). A caller that
+  opens the directory itself uses `open_dir`, since a descriptor doesn't show
+  whether opening it crossed one.
+- Each directory is listed once, before anything in it changes, and each
+  subdirectory must still be the one listed when the walk enters it.
+- The number of open descriptors doesn't grow with the tree's depth or width.
+
+`git worktree remove` stays Git's, for its lock check. Clean inventories the
+checkout by inode before and after, only when the tally will be printed, so
+retention eviction pays for no walk. The inventory uses the remover's walk and
+is incomplete where that refuses to go. If Git refuses, the inodes that
+vanished are credited and the filesystem fallback counts the rest. Two
+inventories are compared only when both are complete, because what the second
+walk missed would count twice. Once the checkout is certainly gone, an
+incomplete first inventory is credited for what it saw. Either way the figure
+is marked as partly unmeasured.
+
+Cargo's figure is the sum of the rounded apparent sizes its passes print. It
+is reported beside the block count and never added to it. Cargo prints a count
+without a size when the size is zero. A pass that failed, or printed no summary
+or a size brokkr can't read, marks the figure incomplete.
 
 ## Results are not artifacts
 

@@ -34,6 +34,7 @@ use crate::lockfile::schema::{Fields, ProcessScope, Scope as ProjectScope, decod
 use crate::lockfile::unescape_value;
 use crate::pending_lock::PENDING_EXT;
 use crate::process::{HostScope, Pid, ProcIdentity, StartTicks};
+use crate::removal;
 use brokkr_lock::RunToken;
 
 use super::Deadline;
@@ -469,7 +470,11 @@ fn invalid(reason: &str) -> io::Error {
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
+    ignore_absent(fs::remove_file(path))
+}
+
+fn ignore_absent(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -750,6 +755,7 @@ pub(super) fn retire(
     intent: &Intent,
     deadline: Option<Deadline>,
 ) -> io::Result<()> {
+    let tally = console.reclaimed();
     let path = lock_path(dir, &intent.token);
     let Some(file) = open_record(&path)? else {
         return Ok(());
@@ -779,9 +785,17 @@ pub(super) fn retire(
     // project is moved after the open. Leave the log and exit record.
     if let Some(generation) = &generation {
         let pinned = pinned_dir(generation);
-        remove_file(&pinned.join(super::LAUNCH_ENV_FILE))?;
+        ignore_absent(removal::unlink(tally, &pinned.join(super::LAUNCH_ENV_FILE)))?;
         for slot in [super::PROGRAM_SLOT, super::WITH_SLOT] {
-            match fs::remove_dir_all(pinned.join(slot)) {
+            // The slots can hold the last links to a cleaned snapshot.
+            match removal::remove_tree(
+                tally,
+                generation,
+                std::ffi::OsStr::new(slot),
+                removal::Accept::DirectoryOrLink,
+                None,
+                &intent.generation().join(slot),
+            ) {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
@@ -794,8 +808,8 @@ pub(super) fn retire(
     if let Err(e) = remove_file(&state.with_extension("state.tmp")) {
         console.warn(&format!("cannot remove retired serve state stage: {e}"));
     }
-    remove_file(&state)?;
-    remove_file(&path)
+    ignore_absent(removal::unlink(tally, &state))?;
+    ignore_absent(removal::unlink(tally, &path))
 }
 
 fn clear_stages(console: &ConsoleSession, path: &Path) {
