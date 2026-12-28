@@ -350,6 +350,19 @@ impl BenchRun {
         self.child_of(run)?.evidence.cpu_tick_hz
     }
 
+    /// The stop marker that ended iteration `run`'s selected child.
+    pub(super) fn stop(&self, run: usize) -> Option<crate::sidecar_fmt::SideStop<'_>> {
+        match &self.child_of(run)?.ending {
+            brokkr_bench_store::ChildEnding::StopMarker { marker, stop } => {
+                Some(crate::sidecar_fmt::SideStop {
+                    marker,
+                    timed: stop.is_some(),
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Iteration `run`'s host trace as its selected child sees it; `None`
     /// for an iteration stored without one, or whose `bench()` never ran.
     pub(super) fn host(&self, run: usize) -> Option<crate::sidecar_fmt::HostProjection<'_>> {

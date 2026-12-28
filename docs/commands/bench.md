@@ -1079,11 +1079,15 @@ exits.
 
 A script that wants no stop passes no `stop_at`. Runs pair on params, never
 call options, so a stopped run and a full one are different arms only when
-the stop is a bound param.
+the stop is a bound param. The one exception is how a stop was timed: a run
+whose result holds a stopped call never pairs with one an older brokkr
+stopped (`brokkr man results compare`).
 
-brokkr reads the FIFO on the supervisor's ticks and when the child exits, so
-it stops the child once it recognizes the marker, with no bound on how long
-after. A retained marker's stamp gives the phase end in `brokkr sidecar`.
+Writing the marker wakes brokkr, which stops the child once it recognizes the
+marker, with no bound on how long after. The child's wall to the marker ends
+at that recognition, or at its exit if brokkr observed that first
+(`brokkr man measure run-lifecycle-stop-markers`). The block's wall also
+includes ending the child, up to the grace below. A retained marker's stamp gives the phase end in `brokkr sidecar`.
 The stop can still fire once the run's retention budget is spent
 (`brokkr man measure capture-limits`). Beside `hotpath`, brokkr sends the
 process group of a child still running one SIGTERM and waits up to 30
@@ -1114,8 +1118,9 @@ Comparing against a reference implementation is the use case:
 `binary_with({program = "lua5.4"}, script)` beside `binary(script)`.
 
 **`measured`** is a boolean; `true` makes this child's wall the iteration's
-result (see Iteration). A second marked call in one iteration fails it
-before launching, and brokkr stores the child with the mark.
+result (see Iteration). For a call stopped at its `stop_at` marker, that is
+the wall to the marker, not the child's lifetime. A second marked call in one
+iteration fails it before launching, and brokkr stores the child with the mark.
 
 **`cold`, `warm`** are lists of input handles that brokkr advises out of the
 page cache, or reads through into it, after admitting the call and before
@@ -1264,14 +1269,24 @@ These rules apply to `cold` and `warm`:
   else fails the iteration before the child launches, naming what was seen
   and what can cause it. A sparse file or a memory limit gets no allowance.
   brokkr checks for a stop between windows and again before the launch.
-- The kernel reports residency truthfully only to a process that owns the
-  file, is capable over it, or may write it, and reports every page
-  resident to anyone else. brokkr asks the one condition it can establish on
-  the descriptor: that its effective credentials may write the file. An
-  owner of a read-only file is refused though the kernel would answer it;
-  the fix is to make the file writable by brokkr's user. brokkr asks before
-  and after the scan, and assumes the permissions stay as they are in
-  between.
+- The kernel discloses a file's residency only to a process that owns the
+  file, is capable over it, or may write it. To anyone else it reports every
+  page resident. brokkr doesn't work out which of these holds. It maps a page
+  of the same open file far beyond ordinary inputs, never touches it, and
+  asks `mincore` about it. "Not resident" is an answer the kernel gives only
+  when it discloses residency, so brokkr accepts that answer alone. A
+  read-only mount or a read-only mode doesn't by itself stop brokkr from
+  observing an input you own. An input whose residency is withheld is
+  refused, also in a user namespace where its owner merely compares equal to
+  brokkr's user.
+- brokkr asks before the preparation and after the scan. It assumes that the
+  kernel's decision, and the file the descriptor maps on a stacked
+  filesystem, stay the same in between. A scan can't show a decision that
+  failed for a moment, since the kernel hides that error as it hides a
+  refusal.
+- An empty file has no residency to disclose, so brokkr accepts it without
+  asking. A nonempty file directly on hugetlbfs is refused, since `mincore`
+  answers there from the mapping's huge pages, not from what the file holds.
 - The preparation runs after the call's admission and before its launch, so
   it is inside the block's wall and outside the child's: with `measured =
   true` it is outside the result.
@@ -1293,12 +1308,12 @@ What this establishes is narrow:
 
 `page_cache(path, mode)`, inside `preflight()` alone, checks what brokkr can
 detect beforehand of a bound input. `path` is the string `params` gives; any
-other path is a script error. It opens the file as an iteration would,
-checks observability, and maps and queries a page when the file has data to
-map. Preparation checks the requested state at call time. It returns nil when
-the conditions hold and the reason otherwise, for the script to `fail()`
-with. It prepares and reads nothing, and passing it isn't support: the call
-establishes and checks everything again.
+other path is a script error. It opens the file as an iteration would, and
+when the file has data, checks observability and maps and queries its first
+page. Preparation checks the requested state at call time. It returns nil
+when the conditions hold and the reason otherwise, for the script to
+`fail()` with. It prepares and reads nothing, and passing it isn't support:
+the call establishes and checks everything again.
 
 ```lua
 function preflight(params)
@@ -1431,7 +1446,8 @@ Runs pair in classes that never pair with each other: timing, `--hotpath`,
 `--alloc`, and incidental. An incidental run is a timing run any of whose
 children captured a report, since its build was instrumented by other
 means. A run whose iterations trimmed (see Trimming scratch) pairs only
-with runs trimmed the same way.
+with runs trimmed the same way. A run whose result holds a stopped call also
+has how the stop was timed in its key.
 
 A run of a dirty tree, dirty just before its build or after it (see
 Build), is stored and marked dirty. `brokkr results` lists it with `-dirty`

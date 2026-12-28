@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::{BenchReader, Comparison, StoredRun};
 use crate::error::DevError;
-use brokkr_bench_store::{RunSummary, Selection};
+use brokkr_bench_store::{RunSummary, Selection, without_stop_procedure};
 
 /// What makes two runs under one key like for like. The brokkr version is
 /// not part of it, or a version bump would make every older run another
@@ -31,7 +31,8 @@ pub(super) struct Row {
     pub b: Option<usize>,
     pub collapsed: Option<String>,
     pub pointer: Option<(StoredRun, StoredRun)>,
-    /// A one-sided run, then the other side's latest of its bench.
+    /// A one-sided run, then the other side's latest whose key differs only
+    /// in how a stopped wall was ended, else its latest of the bench.
     pub opposite: Option<(RunSummary, RunSummary)>,
 }
 
@@ -74,6 +75,8 @@ pub(super) fn select(
     };
     let mut groups: BTreeMap<(String, String), [Side; 2]> = BTreeMap::new();
     let mut latest: [BTreeMap<String, Id>; 2] = Default::default();
+    // By name and the key without its stop procedure.
+    let mut alike: [BTreeMap<(String, String), Id>; 2] = Default::default();
     for (side, ids) in [first.uuids, second].into_iter().enumerate() {
         reader.summaries(&ids, None, |run| {
             let name = result.marks.name(&run.bench).to_owned();
@@ -81,6 +84,12 @@ pub(super) fn select(
             let id = (run.started_unix_ms, run.uuid);
             let best = latest[side]
                 .entry(name.clone())
+                .or_insert_with(|| id.clone());
+            if id > *best {
+                *best = id.clone();
+            }
+            let best = alike[side]
+                .entry((name.clone(), without_stop_procedure(&key)))
                 .or_insert_with(|| id.clone());
             if id > *best {
                 *best = id.clone();
@@ -107,7 +116,7 @@ pub(super) fn select(
         })?;
     }
     result.total = groups.len();
-    for ((name, _), [a, b]) in groups.into_iter().take(limit) {
+    for ((name, key), [a, b]) in groups.into_iter().take(limit) {
         let mut row = Row::default();
         let left = newest(&a);
         let right = newest(&b);
@@ -126,14 +135,18 @@ pub(super) fn select(
             {
                 row.pointer = Some((reader.whole(&u.1)?, reader.whole(&v.1)?));
             }
-        } else if let (Some((_, own)), Some(id)) = (
-            left.or(right),
-            latest[usize::from(left.is_some())].get(&name),
-        ) {
-            let mut pair = reader
-                .summarized(&[own.1.clone(), id.1.clone()], None)?
-                .into_iter();
-            row.opposite = pair.next().zip(pair.next());
+        } else if let Some((_, own)) = left.or(right) {
+            let other = usize::from(left.is_some());
+            let bare = without_stop_procedure(&key);
+            let nearest = alike[other]
+                .get(&(name.clone(), bare))
+                .or_else(|| latest[other].get(&name));
+            if let Some(id) = nearest {
+                let mut pair = reader
+                    .summarized(&[own.1.clone(), id.1.clone()], None)?
+                    .into_iter();
+                row.opposite = pair.next().zip(pair.next());
+            }
         }
         result.rows.push(row);
     }

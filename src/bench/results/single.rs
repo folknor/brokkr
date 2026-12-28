@@ -36,7 +36,12 @@ pub(crate) fn ending(ending: &ChildEnding) -> String {
     match ending {
         ChildEnding::Exited { code } => format!("exit {code}"),
         ChildEnding::Signalled { signal } => format!("signal {signal}"),
-        ChildEnding::StopMarker { marker } => format!("stopped at marker {marker}"),
+        ChildEnding::StopMarker { marker, stop } => {
+            let wall = stop
+                .as_ref()
+                .map_or_else(String::new, |stop| format!(", {} to it", ms(stop.wall_us)));
+            format!("stopped at marker {marker}{wall}")
+        }
         ChildEnding::Deadline { secs, nanos } => format!("deadline {secs}.{nanos:09} s"),
         ChildEnding::Interrupted => "interrupted".to_owned(),
         ChildEnding::WaitFailed { reason } => format!("wait failed: {reason}"),
@@ -463,7 +468,9 @@ fn iterations(out: &mut String, run: &StoredRun) {
         let wall = match (iteration.wall_us, iteration.measured_child()) {
             (None, _) => "no wall".to_owned(),
             (Some(block), None) => ms(block),
-            (Some(block), Some(child)) => format!("{} (block {})", ms(child.wall_us), ms(block)),
+            (Some(block), Some(child)) => {
+                format!("{} (block {})", ms(child.result_wall_us()), ms(block))
+            }
         };
         putln(
             out,

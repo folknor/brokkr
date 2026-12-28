@@ -57,8 +57,8 @@ pub struct RunSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunResult {
-    /// The measured child's wall when the iteration marked one, else the
-    /// block's.
+    /// The measured child's result wall when the iteration marked one, up to
+    /// its stop marker if it recorded that, else the block's.
     pub wall_us: i64,
     pub verdict: Option<String>,
     /// The `record.kv` entry the read asked for; `None` when it asked for
@@ -96,6 +96,14 @@ impl RunSummary {
 
     pub fn pairing_class(&self) -> Option<(PairingClass, bool)> {
         pairing::Key::decode(&self.pairing_key).class()
+    }
+
+    /// How the stopped walls in the run's result were ended, when its key
+    /// records it.
+    pub fn stop_procedure(&self) -> Option<String> {
+        pairing::Key::decode(&self.pairing_key)
+            .stop()
+            .map(str::to_owned)
     }
 
     pub fn pairing_description(&self) -> String {
@@ -155,7 +163,7 @@ fn load(
                 r.started_unix_ms, r.brokkr_version, r.captured_env, r.outcome, r.failure,
                 r.pairing_key, r.best_iteration IS NOT NULL, r.schedule, r.plan,
                 best.idx IS NOT NULL, best.verdict,
-                COALESCE((SELECT c.wall_us FROM children c
+                COALESCE((SELECT COALESCE(c.stop_wall_us, c.wall_us) FROM children c
                           WHERE c.run_id = r.id AND c.iteration = r.best_iteration
                                 AND c.measured = 1
                           ORDER BY c.idx LIMIT 1), best.wall_us),

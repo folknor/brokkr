@@ -126,17 +126,37 @@ fn a_capture_converts_without_loss() {
 
     let deadline = std::time::Duration::from_nanos(1_500_000_001);
     assert_eq!(
-        evidence::child_ending(&crate::output::Ending::Deadline(deadline)),
+        evidence::child_ending(&crate::output::Ending::Deadline(deadline), None),
         ChildEnding::Deadline {
             secs: 1,
             nanos: 500_000_001
         }
     );
     assert_eq!(
-        evidence::child_ending(&crate::output::Ending::Deadline(std::time::Duration::MAX)),
+        evidence::child_ending(
+            &crate::output::Ending::Deadline(std::time::Duration::MAX),
+            None
+        ),
         ChildEnding::Deadline {
             secs: u64::MAX,
             nanos: 999_999_999
+        }
+    );
+    assert_eq!(
+        evidence::child_ending(
+            &crate::output::Ending::StopMarker("M".into()),
+            Some(crate::sidecar::StopSpan {
+                elapsed: std::time::Duration::from_nanos(1_234_567),
+                boot: None,
+            }),
+        ),
+        ChildEnding::StopMarker {
+            marker: "M".into(),
+            stop: Some(brokkr_bench_store::StopWall {
+                procedure: brokkr_bench_store::STOP_MARKER_V1.into(),
+                wall_us: 1_234,
+                boot_us: None,
+            }),
         }
     );
     let env = evidence::redacted_env(&BTreeMap::from([

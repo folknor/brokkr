@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
 use crate::output::Ending;
-use crate::sidecar::{Record, SidecarData};
+use crate::sidecar::{Record, SidecarData, StopSpan};
 use brokkr_bench_store as store;
 use brokkr_marker_fifo::SinkEnd;
 
@@ -97,13 +97,24 @@ pub(crate) fn redacted_env(env: &BTreeMap<String, String>) -> BTreeMap<String, S
         .collect()
 }
 
-/// A supervisor's ending, without loss.
-pub(crate) fn child_ending(ending: &Ending) -> store::ChildEnding {
+/// A span in the store's microseconds.
+fn span_us(span: std::time::Duration) -> i64 {
+    i64::try_from(span.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// A supervisor's ending, without loss, with the measurement `stop` that a
+/// stop marker ended.
+pub(crate) fn child_ending(ending: &Ending, stop: Option<StopSpan>) -> store::ChildEnding {
     match ending {
         Ending::Exited(code) => store::ChildEnding::Exited { code: *code },
         Ending::Signalled(signal) => store::ChildEnding::Signalled { signal: *signal },
         Ending::StopMarker(marker) => store::ChildEnding::StopMarker {
             marker: marker.clone(),
+            stop: stop.map(|stop| store::StopWall {
+                procedure: store::STOP_MARKER_V1.to_owned(),
+                wall_us: span_us(stop.elapsed),
+                boot_us: stop.boot.map(crate::boot_clock::BootElapsed::as_us),
+            }),
         },
         Ending::Deadline(limit) => store::ChildEnding::Deadline {
             secs: limit.as_secs(),

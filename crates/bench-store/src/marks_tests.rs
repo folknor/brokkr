@@ -278,6 +278,14 @@ fn a_comparison_key_resolves_the_bench_and_keeps_the_algorithm() {
         view.comparison_key(&v4),
         serde_json::json!(["bench-pair-v4", "trim-v1", resolved]).to_string()
     );
+    // So does a stop, around a reset too.
+    let v5 = serde_json::json!(["bench-pair-v5", "stop-marker-v1", v4]).to_string();
+    let inner = serde_json::json!(["bench-pair-v4", "trim-v1", resolved]).to_string();
+    let wrapped = serde_json::json!(["bench-pair-v5", "stop-marker-v1", inner]).to_string();
+    assert_eq!(view.comparison_key(&v5), wrapped);
+    assert_eq!(crate::without_stop_procedure(&wrapped), inner);
+    assert_eq!(crate::without_stop_procedure(&inner), inner);
+    assert_eq!(crate::without_stop_procedure("not json"), "not json");
     assert_eq!(
         view.comparison_key("[\"future\",\"cat\"]"),
         "[\"future\",\"cat\"]"

@@ -13,8 +13,8 @@ use crate::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child, ChildEnding,
     Clock, Conditions, DOCUMENT_FORMAT, Evidence, Executable, ExecutableIdentity, HotpathCapture,
     Iteration, IterationOutcome, Loss, Measurement, ParamValue, Published, Record, ResolvedBuild,
-    RunDocument, RunOutcome, STDERR_RUN_BYTES, STDERR_TAIL_BYTES, Sample, SinkEnd, StderrCapture,
-    StderrTail, Store, StoreError,
+    RunDocument, RunOutcome, STDERR_RUN_BYTES, STDERR_TAIL_BYTES, STOP_MARKER_V1, Sample, SinkEnd,
+    StderrCapture, StderrTail, StopWall, Store, StoreError,
 };
 
 /// The whole stored document under `uuid`, as published.
@@ -629,6 +629,9 @@ fn a_version_sixteen_store_moves_each_plan_out_of_its_runs() {
         conn.execute_batch(
             "ALTER TABLE runs DROP COLUMN plan;
              DROP TABLE plans;
+             ALTER TABLE children DROP COLUMN stop_boot_us;
+             ALTER TABLE children DROP COLUMN stop_wall_us;
+             ALTER TABLE children DROP COLUMN stop_procedure;
              PRAGMA user_version = 16;",
         )
         .unwrap();
@@ -1307,6 +1310,153 @@ fn a_measured_child_must_be_one_and_agreed_on() {
     partial.validate().unwrap();
 }
 
+/// A child stopped at `DONE`, its stop's walls when it recorded them.
+fn stopped(wall_us: i64, stop: Option<(i64, Option<i64>)>) -> Child {
+    let mut child = child(
+        900,
+        ChildEnding::StopMarker {
+            marker: "DONE".into(),
+            stop: stop.map(|(wall_us, boot_us)| StopWall {
+                procedure: STOP_MARKER_V1.to_owned(),
+                wall_us,
+                boot_us,
+            }),
+        },
+    );
+    child.wall_us = wall_us;
+    child
+}
+
+/// `document` whose second child of each iteration stopped at a marker.
+fn stopped_run(uuid: &str, children: [Child; 3], measured: bool) -> RunDocument {
+    let mut doc = document(uuid);
+    for (iteration, mut child) in doc.iterations.iter_mut().zip(children) {
+        child.measured = measured;
+        iteration.children[1] = child;
+    }
+    doc
+}
+
+/// A measured child that stopped at its marker ranks on the wall to the
+/// marker, whatever its lifetime, in the document and in the summary's SQL;
+/// one stored without that wall ranks on its lifetime, as it always did.
+#[test]
+fn a_stopped_child_ranks_on_its_marker_and_an_older_one_on_its_lifetime() {
+    let mut store = store("stop_wall");
+    let current = stopped_run(
+        "0000000000000000000000000000003a",
+        [
+            stopped(500, Some((450, None))),
+            stopped(900, Some((300, Some(310)))),
+            stopped(400, Some((400, Some(400)))),
+        ],
+        true,
+    );
+    let older = stopped_run(
+        "0000000000000000000000000000003b",
+        [stopped(500, None), stopped(900, None), stopped(400, None)],
+        true,
+    );
+    for (doc, best, wall) in [(&current, 1, 300), (&older, 2, 400)] {
+        assert_eq!(doc.best_iteration(), Some(best));
+        assert_eq!(doc.result_wall_us(), Some(wall));
+        assert_eq!(store.publish(doc).unwrap(), Published::Stored);
+        assert_eq!(store.load(&doc.uuid).unwrap().as_ref(), Some(doc));
+        let summary = store
+            .summaries(std::slice::from_ref(&doc.uuid), None)
+            .unwrap()
+            .remove(0);
+        assert_eq!(summary.result.as_ref().unwrap().wall_us, wall);
+        assert_eq!(
+            summary.stop_procedure().as_deref(),
+            doc.stop_procedure(),
+            "the key says what the document does"
+        );
+    }
+    assert_eq!(current.stop_procedure(), Some(STOP_MARKER_V1));
+    assert_eq!(older.stop_procedure(), None);
+}
+
+/// A stopped wall in a run's result parts the run from one timed the older
+/// way, and from nothing else: the key inside is the older run's own. A stop
+/// the result does not hold leaves the key alone.
+#[test]
+fn a_stop_procedure_wraps_the_key_only_when_the_result_holds_the_stop() {
+    let stops = |wall| std::array::from_fn(|_| stopped(500, wall));
+    let uuid = "0000000000000000000000000000003c";
+    for measured in [true, false] {
+        let older = stopped_run(uuid, stops(None), measured).pairing_key();
+        let key = stopped_run(uuid, stops(Some((450, None))), measured).pairing_key();
+        assert!(
+            key.starts_with("[\"bench-pair-v5\",\"stop-marker-v1\","),
+            "{key}"
+        );
+        assert_eq!(crate::without_stop_procedure(&key), older);
+    }
+
+    let mut reset = stopped_run(uuid, stops(Some((450, None))), true);
+    for iteration in &mut reset.iterations {
+        iteration.reset = Some(trimmed_reset());
+    }
+    let inner = crate::without_stop_procedure(&reset.pairing_key());
+    assert!(inner.starts_with("[\"bench-pair-v4\","), "{inner}");
+
+    // The other child is the result: the stopped one only surrounds it.
+    let mut around = stopped_run(uuid, stops(Some((450, None))), false);
+    for iteration in &mut around.iterations {
+        iteration.children[0].measured = true;
+    }
+    assert!(around.pairing_key().starts_with("[\"bench-pair-v3\","));
+
+    // Stopped in one iteration alone, and not the fastest: it took part.
+    let mut once = stopped_run(uuid, stops(Some((450, None))), true);
+    for at in [0, 1] {
+        once.iterations[at].children[1].ending = ChildEnding::Exited { code: 0 };
+        once.iterations[at].children[1].wall_us = 100;
+    }
+    assert_eq!(once.best_iteration(), Some(0));
+    assert!(once.pairing_key().starts_with("[\"bench-pair-v5\","));
+}
+
+/// What a stop may not claim: a procedure the store does not know, an end
+/// past the child's own on either clock, a boot span without a boot launch,
+/// and stops of one run timed two ways.
+#[test]
+fn a_stop_must_be_known_end_by_the_exit_and_agree() {
+    let uuid = "0000000000000000000000000000003d";
+    let run = |wall_us, stop| {
+        let one = stopped(wall_us, stop);
+        stopped_run(uuid, [one.clone(), one.clone(), one], false)
+    };
+    run(500, Some((500, Some(1_200)))).validate().unwrap();
+    refused(&run(500, Some((501, None))), "after the child's end");
+    refused(&run(500, Some((-1, None))), "negative stop wall");
+    refused(&run(500, Some((1, Some(-1)))), "negative stop wall");
+    refused(
+        &run(500, Some((1, Some(1_201)))),
+        "after the child's end on the boot clock",
+    );
+
+    let mut unlaunched = run(500, Some((1, Some(1))));
+    unlaunched.iterations[0].children[1].boot = None;
+    refused(&unlaunched, "without a boot launch");
+
+    let mut unknown = run(500, Some((1, None)));
+    if let ChildEnding::StopMarker {
+        stop: Some(stop), ..
+    } = &mut unknown.iterations[0].children[1].ending
+    {
+        stop.procedure = "stop-marker-v9".into();
+    }
+    refused(&unknown, "unknown stop procedure");
+
+    let mut mixed = run(500, Some((1, None)));
+    mixed.iterations[2].children[1] = stopped(500, None);
+    refused(&mixed, "timed differently");
+    mixed.outcome = RunOutcome::Failed { reason: "x".into() };
+    refused(&mixed, "timed differently");
+}
+
 /// A completed `trim-v1` reset as the runner records one.
 fn trimmed_reset() -> crate::Reset {
     crate::Reset {
@@ -1486,6 +1636,9 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
             .execute_batch(
                 "ALTER TABLE runs DROP COLUMN plan;
                  DROP TABLE plans;
+                 ALTER TABLE children DROP COLUMN stop_boot_us;
+                 ALTER TABLE children DROP COLUMN stop_wall_us;
+                 ALTER TABLE children DROP COLUMN stop_procedure;
                  ALTER TABLE iterations DROP COLUMN reset;
                  ALTER TABLE children DROP COLUMN cpu_tick_hz;
                  ALTER TABLE children DROP COLUMN boot_interval_us;
@@ -1518,7 +1671,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
     let version: i64 = sql(&path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 17);
+    assert_eq!(version, 18);
     assert!(store.marks(&doc.project).unwrap().is_empty());
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc));
 }

@@ -15,6 +15,7 @@ use super::document::{
 };
 use super::list::StoredRun;
 use super::schedule::Plan;
+use super::sql_codec::StopFields;
 
 pub(super) fn unreadable(what: &str) -> StoreError {
     StoreError::Failed(format!("stored {what} does not read back"))
@@ -390,6 +391,7 @@ struct ChildRow {
     measured: bool,
     boot: (Option<i64>, Option<i64>),
     cpu_tick_hz: Option<NonZeroU32>,
+    stop: StopFields<String>,
 }
 
 /// A non-negative count column; a negative one does not read back.
@@ -427,6 +429,7 @@ fn child_row(row: &Row<'_>) -> rusqlite::Result<ChildRow> {
         measured: row.get(20)?,
         boot: (row.get(21)?, row.get(22)?),
         cpu_tick_hz: row.get(23)?,
+        stop: (row.get(24)?, row.get(25)?, row.get(26)?),
     })
 }
 
@@ -436,7 +439,7 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
                 ending_value, ending_text, rejected_lines, fifo_unread, records_capped,
                 samples_capped, output_truncated, clock_outliers, clock_outlier_min_us,
                 calls_seen, calls_overflowed, measured, boot_launch_us, boot_interval_us,
-                cpu_tick_hz
+                cpu_tick_hz, stop_procedure, stop_wall_us, stop_boot_us
          FROM children WHERE run_id = ?1 AND iteration = ?2 ORDER BY idx",
     )?;
     let rows = stmt
@@ -454,7 +457,7 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
             pid: row.pid,
             origin_offset_us: row.origin_offset_us,
             wall_us: row.wall_us,
-            ending: ChildEnding::from_columns(row.ending)
+            ending: ChildEnding::from_columns(row.ending, row.stop)
                 .ok_or_else(|| unreadable("child ending"))?,
             evidence: Evidence {
                 samples: load_samples(conn, row.id)?,

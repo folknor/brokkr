@@ -876,6 +876,21 @@ impl IterationHost {
             Some(program) => LaunchTarget::External(program),
             None => LaunchTarget::Snapshot(&self.program),
         };
+        // A marked call stopped at a marker is asked to stop, so an
+        // instrumented build unwinds and writes its report.
+        let grace = call.hotpath.is_some().then_some(STOP_REPORT_GRACE);
+        let watch = call
+            .stop_at
+            .as_deref()
+            .map(|marker| fifo.watch_for(marker, grace))
+            .transpose();
+        let stop = match watch {
+            Ok(stop) => stop,
+            Err(error) => {
+                release_unspawned(console, admitted.finish(console));
+                return Err(failed("cannot watch the marker FIFO", &error));
+            }
+        };
         let env = CallEnvironment::new(&call.env, &fifo_path, report_str);
         // Both clocks, just before the spawn: the wall's start and the child
         // clock's zero. An unreadable boot clock refuses the launch rather
@@ -941,10 +956,7 @@ impl IterationHost {
                     fifo,
                     self.children.len(),
                     start,
-                    call.stop_at.as_deref(),
-                    // A marked call stopped at a marker is asked to stop, so an
-                    // instrumented build unwinds and writes its report.
-                    call.hotpath.is_some().then_some(STOP_REPORT_GRACE),
+                    stop,
                     // A ceiling on the child's lifetime from `start`, the stop's
                     // grace included.
                     lifetime,
@@ -1110,7 +1122,7 @@ impl IterationHost {
             pid: Some(pid),
             origin_offset_us: origin,
             wall_us: i64::try_from(run.elapsed.as_micros()).unwrap_or(i64::MAX),
-            ending: evidence::child_ending(&run.data.ending),
+            ending: evidence::child_ending(&run.data.ending, run.stop),
             evidence,
             hotpath: None,
             executable,

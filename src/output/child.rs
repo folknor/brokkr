@@ -9,6 +9,8 @@
 //! a stop may take and which ending that makes. An exit found while the
 //! ending is still open is observed once as `Wake::Exit` before anything is
 //! decided about it, so a stop marker the observer finds there still wins.
+//! A measured child's observer can also be woken by its input, between ticks
+//! (`InputWake`), so what ends a measurement is not found on the tick grid.
 //! Every spawn
 //! names its `SpawnProfile`: the plain runners use
 //! `Plain`, `run_cargo` and the profile-taking passthrough, idle and sidecar
@@ -19,6 +21,7 @@
 
 use crate::output::ConsoleSession;
 use std::ffi::OsStr;
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
@@ -962,10 +965,221 @@ pub(crate) enum Wake {
     /// The exit was observed, but the kernel holds the status back, as it
     /// does while a tracer has it.
     Withheld,
+    /// Between ticks, because the watched input has something to read or the
+    /// last look left some of it unread. Only [`supervise_measured`] gives
+    /// it, and only with an [`InputWake`].
+    Input,
+    /// The child is being stopped and winds down. Its input is read so that
+    /// it can't block on a full pipe, and the answer can't stop it again.
+    /// Given only as [`Wake::Input`] is.
+    Grace,
+}
+
+/// What an observer of a measured child answers a [`Wake`] with.
+pub(crate) enum Observed {
+    Nothing,
+    /// Input is left that no further wake announces. Look again at once,
+    /// after the checks every round makes.
+    More,
+    /// End the child at this marker.
+    Stop(String),
+    /// What the measurement ends on can't be read any more.
+    Failed(std::io::Error),
+}
+
+/// Wakes a supervisor when a measured child's input can be read, or when the
+/// child exits, without waiting for its next tick.
+///
+/// Both are edge-triggered. A FIFO whose writers have all closed stays
+/// readable for good, and would otherwise wake its reader without end. So a
+/// reader that leaves input unread, or holds some in a buffer of its own,
+/// has to say so ([`Observed::More`]).
+pub(crate) struct InputWake {
+    epoll: OwnedFd,
+    /// The child's pidfd. Closing it would end its registration.
+    _exit: Option<OwnedFd>,
+    exited: bool,
+}
+
+impl InputWake {
+    const INPUT: u64 = 0;
+    const EXIT: u64 = 1;
+
+    /// Watch `input`, which must stay open. Made before the spawn, so that a
+    /// refusal costs no child.
+    pub(crate) fn watch(input: BorrowedFd<'_>) -> std::io::Result<Self> {
+        // SAFETY: a plain syscall with no pointer arguments.
+        let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let wake = Self {
+            // SAFETY: a successful epoll_create1 returns a fresh fd we own.
+            epoll: unsafe { OwnedFd::from_raw_fd(fd) },
+            _exit: None,
+            exited: false,
+        };
+        wake.register(input.as_raw_fd(), Self::INPUT)?;
+        Ok(wake)
+    }
+
+    /// Watch for the child's exit too. Without a pidfd the exit is found on
+    /// a tick, as it is by a supervisor with no input to watch.
+    fn watch_exit(&mut self, console: &ConsoleSession, owned: &OwnedChild, label: &str) {
+        let watched = crate::process::pidfd::open_own(owned.id()).and_then(|exit| {
+            self.register(exit.as_raw_fd(), Self::EXIT)?;
+            Ok(exit)
+        });
+        match watched {
+            Ok(exit) => self._exit = Some(exit),
+            Err(error) => console.detail(&format!(
+                "{label}: cannot wake at the exit of PID {}: {error}",
+                owned.id()
+            )),
+        }
+    }
+
+    fn register(&self, fd: RawFd, token: u64) -> std::io::Result<()> {
+        let mut event = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLET).cast_unsigned(),
+            u64: token,
+        };
+        // SAFETY: `event` is valid for the call, which copies it.
+        let ret = unsafe {
+            libc::epoll_ctl(
+                self.epoll.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                fd,
+                &raw mut event,
+            )
+        };
+        if ret != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Wait up to `wait` for input or the exit, which `owned` then observes.
+    /// `false` when a signal cut the wait short. Once the exit was seen this
+    /// is the owner's own wait. The timeout is `ppoll`'s, at full precision:
+    /// `epoll_wait` rounds it to milliseconds.
+    fn wait(&mut self, owned: &mut OwnedChild, wait: Duration) -> std::io::Result<bool> {
+        if self.exited {
+            return Ok(owned.wait(wait));
+        }
+        let mut ready = libc::pollfd {
+            fd: self.epoll.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout = libc::timespec {
+            tv_sec: libc::time_t::try_from(wait.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_nsec: libc::c_long::from(wait.subsec_nanos().cast_signed()),
+        };
+        // SAFETY: one valid pollfd and a valid timespec; no signal mask change.
+        let polled =
+            unsafe { libc::ppoll(&raw mut ready, 1, &raw const timeout, std::ptr::null()) };
+        let failed = || {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        };
+        if polled < 0 {
+            return failed();
+        }
+        if polled == 0 {
+            return Ok(true);
+        }
+        if ready.revents & libc::POLLIN == 0 {
+            return Err(std::io::Error::other(format!(
+                "epoll poll returned events {:#x} without POLLIN",
+                ready.revents
+            )));
+        }
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
+        // SAFETY: `events` holds the two entries the call may write. It takes
+        // what is ready and never sleeps.
+        let taken = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), events.as_mut_ptr(), 2, 0) };
+        let Ok(taken) = usize::try_from(taken) else {
+            return failed();
+        };
+        let exited = events.iter().take(taken).any(|event| {
+            // The event is packed on some targets: copy, never borrow.
+            let token = event.u64;
+            token == Self::EXIT
+        });
+        if exited {
+            self.exited = true;
+            owned.wait(Duration::ZERO);
+        }
+        Ok(true)
+    }
+}
+
+/// What a stop reads and obeys while the child winds down.
+struct WindDown<'a> {
+    options: &'a ChildOptions,
+    /// `None` for a caller with nothing to read, which only waits.
+    input: Option<&'a mut InputWake>,
+    observe: &'a mut dyn FnMut(Wake) -> Observed,
+}
+
+impl WindDown<'_> {
+    /// Read what the child has written, if anything here reads it, and
+    /// answer whether more is left.
+    fn read(&mut self) -> bool {
+        self.input.is_some() && matches!((self.observe)(Wake::Grace), Observed::More)
+    }
+
+    /// Wait for the next thing to read, the exit, or a poll interval, and
+    /// never longer than `left`. The measurement is over, so a failed wait
+    /// only falls back to a timed one.
+    fn wait(&mut self, owned: &mut OwnedChild, left: Duration) {
+        let wait = self.options.poll_interval.min(left);
+        let woken = self
+            .input
+            .as_mut()
+            .is_some_and(|input| input.wait(owned, wait).is_ok());
+        if !woken {
+            owned.wait(wait);
+        }
+    }
+}
+
+/// The first tick after `now` on the grid `tick` is on. Ticks a long round
+/// ran across are dropped, never made up for in a burst.
+fn next_tick_after(tick: Instant, interval: Duration, now: Instant) -> Instant {
+    let interval = interval.as_nanos().max(1);
+    let into = now.saturating_duration_since(tick).as_nanos() % interval;
+    now + Duration::from_nanos(u64::try_from(interval - into).unwrap_or(u64::MAX))
+}
+
+/// Supervise a measured child, as [`supervise_child`] does. With `input` the
+/// observer is also woken as soon as there is something to read
+/// ([`Wake::Input`]) and while the child winds down ([`Wake::Grace`]). Input
+/// that can't be waited for ends the child as [`Ending::WaitFailed`]: ticks
+/// alone would find its marker late and pass the wall off as exact.
+#[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
+pub(crate) fn supervise_measured(
+    console: &ConsoleSession,
+    child: std::process::Child,
+    label: &str,
+    start: Instant,
+    limit: ChildLimit,
+    isolation: ChildIsolation<'_>,
+    options: ChildOptions,
+    input: Option<InputWake>,
+    observe: impl FnMut(Wake) -> Observed,
+) -> SupervisedChild {
+    supervise(
+        console, child, label, start, limit, isolation, options, input, observe, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
-#[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
 pub(crate) fn supervise_child_with_stdout(
     console: &ConsoleSession,
     child: std::process::Child,
@@ -975,6 +1189,35 @@ pub(crate) fn supervise_child_with_stdout(
     isolation: ChildIsolation<'_>,
     options: ChildOptions,
     mut observe: impl FnMut(Wake) -> Option<String>,
+    stdout_sink: Option<StdoutSink>,
+) -> SupervisedChild {
+    supervise(
+        console,
+        child,
+        label,
+        start,
+        limit,
+        isolation,
+        options,
+        None,
+        |wake| observe(wake).map_or(Observed::Nothing, Observed::Stop),
+        stdout_sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // the supervisor's whole contract, one call
+#[allow(clippy::too_many_lines)] // one tick loop; its endings share the loop's locals
+#[allow(clippy::cognitive_complexity)] // the same loop
+fn supervise(
+    console: &ConsoleSession,
+    child: std::process::Child,
+    label: &str,
+    start: Instant,
+    limit: ChildLimit,
+    isolation: ChildIsolation<'_>,
+    options: ChildOptions,
+    mut input: Option<InputWake>,
+    mut observe: impl FnMut(Wake) -> Observed,
     stdout_sink: Option<StdoutSink>,
 ) -> SupervisedChild {
     use std::sync::Arc;
@@ -1016,6 +1259,9 @@ pub(crate) fn supervise_child_with_stdout(
         stdout_sink,
         &mut drains,
     );
+    if let Some(input) = &mut input {
+        input.watch_exit(console, &owned, label);
+    }
 
     let mut own_exit = None;
     let mut exit_observed = false;
@@ -1025,47 +1271,66 @@ pub(crate) fn supervise_child_with_stdout(
     let mut seen = None;
     let ending = loop {
         if let Err(error) = setup {
-            let failure = child_wait::wait_error("start pipe reader", owned.id(), error);
-            break Some(Ending::WaitFailed(
-                owned.kill_and_reap().err().unwrap_or(failure),
-            ));
+            break Some(kill_for("start pipe reader", &mut owned, error));
         }
         let phase = match seen.take().map_or_else(|| owned.poll(), Ok) {
             Ok(phase) => phase,
             Err(failure) => break Some(Ending::WaitFailed(failure)),
         };
+        // Once the exit is seen, however it was, only the owner waits. The
+        // input is no longer read between ticks, so it must not wake.
+        if phase != Phase::Running
+            && let Some(input) = &mut input
+        {
+            input.exited = true;
+        }
+        // Decided before the observer runs: a round that began between ticks
+        // and ran past one leaves that tick due.
+        let between_ticks = input.is_some() && Instant::now() < next_tick;
         let wake = match phase {
+            Phase::Running if between_ticks => Wake::Input,
             Phase::Running => Wake::Tick,
             Phase::Exited | Phase::Ended if exit_observed => Wake::Withheld,
             Phase::Exited | Phase::Ended => Wake::Exit,
         };
         exit_observed |= wake == Wake::Exit;
-        if let Some(marker) = observe(wake) {
-            let wall = wall_deadline.zip(match limit {
-                ChildLimit::Wall(duration) => Some(duration),
-                ChildLimit::None | ChildLimit::Idle(_) => None,
-            });
-            let (ending, exit) = stop_at_marker(
-                console,
-                &mut owned,
-                phase,
-                &options,
-                wall,
-                expired(),
-                marker,
-            );
-            own_exit = exit;
-            break Some(ending);
-        }
+        let more = match observe(wake) {
+            Observed::Nothing => false,
+            Observed::More => true,
+            Observed::Stop(marker) => {
+                let wall = wall_deadline.zip(match limit {
+                    ChildLimit::Wall(duration) => Some(duration),
+                    ChildLimit::None | ChildLimit::Idle(_) => None,
+                });
+                let late = expired();
+                let winding = WindDown {
+                    options: &options,
+                    input: input.as_mut(),
+                    observe: &mut observe,
+                };
+                let (ending, exit) =
+                    stop_at_marker(console, &mut owned, phase, winding, wall, late, marker);
+                own_exit = exit;
+                break Some(ending);
+            }
+            Observed::Failed(error) => {
+                break Some(kill_for("read child input", &mut owned, error));
+            }
+        };
 
         if crate::shutdown::should_unwind() {
             if !options.stop_waits {
+                let winding = WindDown {
+                    options: &options,
+                    input: input.as_mut(),
+                    observe: &mut observe,
+                };
                 break Some(terminate_and_wait(
                     console,
                     &mut owned,
                     phase,
                     wall_deadline,
-                    &options,
+                    winding,
                     Ending::Interrupted,
                 ));
             }
@@ -1114,12 +1379,30 @@ pub(crate) fn supervise_child_with_stdout(
             (Phase::Running | Phase::Exited, None) => {}
         }
 
-        if Instant::now() >= next_tick {
-            next_tick += options.poll_interval;
+        let now = Instant::now();
+        if !between_ticks && now >= next_tick {
+            next_tick = next_tick_after(next_tick, options.poll_interval, now);
+        }
+        if more {
+            continue;
         }
         let wake_at = limit_deadline().map_or(next_tick, |limit| next_tick.min(limit));
         // A signal cuts the wait short, but the tick keeps its cadence.
-        while !owned.wait(wake_at.saturating_duration_since(Instant::now())) {}
+        let waited = loop {
+            let left = wake_at.saturating_duration_since(Instant::now());
+            let whole = match &mut input {
+                Some(input) => input.wait(&mut owned, left),
+                None => Ok(owned.wait(left)),
+            };
+            match whole {
+                Ok(false) => {}
+                Ok(true) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        if let Err(error) = waited {
+            break Some(kill_for("wait for child input", &mut owned, error));
+        }
     };
 
     let drain_grace = if matches!(ending, Some(Ending::WaitFailed(_))) {
@@ -1155,6 +1438,13 @@ fn own_ending(status: Result<ExitStatus, WaitFailure>) -> Ending {
         Ok(status) => Ending::from_exit_status(&status),
         Err(failure) => Ending::WaitFailed(failure),
     }
+}
+
+/// Kill a child whose supervision can't go on. The failed operation is the
+/// ending, unless the child could not be reaped either.
+fn kill_for(operation: &'static str, owned: &mut OwnedChild, error: std::io::Error) -> Ending {
+    let failure = child_wait::wait_error(operation, owned.id(), error);
+    Ending::WaitFailed(owned.kill_and_reap().err().unwrap_or(failure))
 }
 
 /// The ending the supervisor chose, unless the child could not be reaped.
@@ -1373,7 +1663,7 @@ fn stop_at_marker(
     console: &ConsoleSession,
     owned: &mut OwnedChild,
     phase: Phase,
-    options: &ChildOptions,
+    winding: WindDown<'_>,
     wall: Option<(Instant, Duration)>,
     late: Option<Duration>,
     marker: String,
@@ -1388,13 +1678,12 @@ fn stop_at_marker(
             Err(failure) => (Ending::WaitFailed(failure), None),
         };
     }
-    let ending = match (late, options.stop_grace) {
+    let ending = match (late, winding.options.stop_grace) {
         (Some(duration), _) => Ending::Deadline(duration),
         (None, None) => Ending::StopMarker(marker),
         (None, Some(grace)) => {
             let ceiling = wall.map(|(deadline, _)| deadline);
-            let ended =
-                forward_sigterm(console, owned, false, grace, options.poll_interval, ceiling);
+            let ended = forward_sigterm(console, owned, false, grace, ceiling, winding);
             match (ended, wall) {
                 (Grace::WaitFailed(failure), _) => return (Ending::WaitFailed(failure), None),
                 (Grace::Ceiling, Some((_, duration))) => Ending::Deadline(duration),
@@ -1422,7 +1711,7 @@ fn terminate_and_wait(
     owned: &mut OwnedChild,
     phase: Phase,
     ceiling: Option<Instant>,
-    options: &ChildOptions,
+    winding: WindDown<'_>,
     ending: Ending,
 ) -> Ending {
     let phase = match look_again(owned, phase) {
@@ -1433,10 +1722,10 @@ fn terminate_and_wait(
         && let Grace::WaitFailed(failure) = forward_sigterm(
             console,
             owned,
-            options.sigterm_leader_only,
-            options.sigterm_grace,
-            options.poll_interval,
+            winding.options.sigterm_leader_only,
+            winding.options.sigterm_grace,
             ceiling,
+            winding,
         )
     {
         return Ending::WaitFailed(failure);
@@ -1449,13 +1738,17 @@ fn terminate_and_wait(
 /// signalled afterwards. A wall deadline shortens the allowance.
 /// `leader_only` sends it to the leader alone even when it leads a group; the
 /// caller's SIGKILL after still takes the group.
+///
+/// Watched input is read throughout. A child that writes more than a pipe
+/// holds while it unwinds would otherwise block and lose its whole grace.
+/// One that never stops writing still ends when the allowance does.
 fn forward_sigterm(
     console: &ConsoleSession,
     owned: &mut OwnedChild,
     leader_only: bool,
     grace: Duration,
-    poll_interval: Duration,
     ceiling: Option<Instant>,
+    mut winding: WindDown<'_>,
 ) -> Grace {
     let term_at = Instant::now();
     owned.handle().send(console, libc::SIGTERM, leader_only);
@@ -1468,15 +1761,19 @@ fn forward_sigterm(
             Ok(Phase::Exited | Phase::Ended) => return Grace::Exited,
             Err(failure) => return Grace::WaitFailed(failure),
         }
-        let left = grace.min(room).saturating_sub(term_at.elapsed());
-        if left.is_zero() {
+        // Straight after the look at the child, never after a read, so that a
+        // child that exited while its input was read is not called overdue.
+        let left = || grace.min(room).saturating_sub(term_at.elapsed());
+        if left().is_zero() {
             return if room <= grace {
                 Grace::Ceiling
             } else {
                 Grace::Elapsed
             };
         }
-        owned.wait(poll_interval.min(left));
+        if !winding.read() {
+            winding.wait(owned, left());
+        }
     }
 }
 
@@ -2541,9 +2838,13 @@ mod tests {
             &mut child,
             Phase::Running,
             None,
-            &ChildOptions {
-                sigterm_grace: Duration::from_secs(20),
-                ..ChildOptions::DEFAULT
+            WindDown {
+                options: &ChildOptions {
+                    sigterm_grace: Duration::from_secs(20),
+                    ..ChildOptions::DEFAULT
+                },
+                input: None,
+                observe: &mut |_| Observed::Nothing,
             },
             Ending::Interrupted,
         );
@@ -2609,10 +2910,14 @@ mod tests {
                 &mut child,
                 Phase::Running,
                 None,
-                &ChildOptions {
-                    sigterm_grace: Duration::from_secs(20),
-                    sigterm_leader_only: leader_only,
-                    ..ChildOptions::DEFAULT
+                WindDown {
+                    options: &ChildOptions {
+                        sigterm_grace: Duration::from_secs(20),
+                        sigterm_leader_only: leader_only,
+                        ..ChildOptions::DEFAULT
+                    },
+                    input: None,
+                    observe: &mut |_| Observed::Nothing,
                 },
                 Ending::Interrupted,
             );
@@ -2803,6 +3108,399 @@ mod tests {
         assert!(run.elapsed < Duration::from_secs(10), "{:?}", run.elapsed);
         assert_eq!(wakes.last(), Some(&Wake::Exit));
         assert_eq!(wakes.iter().filter(|w| **w == Wake::Exit).count(), 1);
+    }
+
+    /// A pipe's read end that never blocks, with what waits on it. The read
+    /// end closes last, so a writer never meets a pipe without a reader.
+    fn watched_pipe() -> (std::fs::File, std::io::PipeWriter, InputWake) {
+        use std::os::fd::AsFd as _;
+
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let reader = std::fs::File::from(OwnedFd::from(reader));
+        // SAFETY: a flag change on a descriptor this test owns.
+        let set = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+        assert_eq!(set, 0);
+        let input = InputWake::watch(reader.as_fd()).expect("watch the pipe");
+        (reader, writer, input)
+    }
+
+    /// The most [`read_some`] takes: a writer that never stops must not hold
+    /// the observer.
+    const READ_CAP: usize = 64 * 1024;
+
+    /// What the pipe holds, up to [`READ_CAP`].
+    fn read_some(mut pipe: &std::fs::File) -> Vec<u8> {
+        use std::io::Read as _;
+
+        let mut read = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while read.len() < READ_CAP
+            && let Ok(n @ 1..) = pipe.read(&mut chunk)
+        {
+            read.extend_from_slice(&chunk[..n]);
+        }
+        read
+    }
+
+    /// `script` in a group of its own, its stdout the pipe.
+    fn piped_shell(
+        console: &ConsoleSession,
+        isolation: ChildIsolation<'_>,
+        script: &str,
+        stdout: std::io::PipeWriter,
+    ) -> std::process::Child {
+        let mut command = crate::process::spawn::ChildPolicy::plain()
+            .command(console, "/bin/sh", &["-c", script], None, &[], isolation)
+            .expect("command");
+        command.stdout(stdout);
+        crate::process::spawn::spawn(console, command, None).expect("spawn sh")
+    }
+
+    /// Input wakes a supervisor whose next tick is a minute away, and the
+    /// exit does too when nothing claims the input. Ticks come on the grid
+    /// alone, so the input adds none.
+    #[test]
+    fn input_and_exit_wake_a_supervisor_between_ticks() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let dir = crate::test_scratch::SCRATCH.dir("child", "between_ticks");
+        for stops in [true, false] {
+            let (reader, writer, input) = watched_pipe();
+            let start = Instant::now();
+            // Written only once the first tick is over.
+            let go = dir.join(format!("go-{stops}"));
+            let after = if stops { "30" } else { "0.1" };
+            let script = format!(
+                "while [ ! -e '{}' ]; do sleep 0.01; done; echo M; exec sleep {after}",
+                go.display()
+            );
+            let child = piped_shell(console, isolation, &script, writer);
+            let mut wakes = Vec::new();
+            let run = supervise_measured(
+                console,
+                child,
+                "sh",
+                start,
+                ChildLimit::None,
+                isolation,
+                ChildOptions {
+                    poll_interval: Duration::from_secs(60),
+                    ..ChildOptions::DEFAULT
+                },
+                Some(input),
+                |wake| {
+                    wakes.push(wake);
+                    if wake == Wake::Tick {
+                        std::fs::write(&go, "").expect("release the child");
+                    } else if stops && read_some(&reader).ends_with(b"M\n") {
+                        return Observed::Stop("M".into());
+                    }
+                    Observed::Nothing
+                },
+            );
+            assert!(start.elapsed() < Duration::from_secs(20), "{wakes:?}");
+            let ticks = wakes.iter().filter(|w| **w == Wake::Tick).count();
+            assert_eq!(ticks, 1, "{wakes:?}");
+            if stops {
+                assert!(matches!(run.ending, Ending::StopMarker(_)));
+                assert_eq!(wakes.last(), Some(&Wake::Input));
+            } else {
+                assert!(matches!(run.ending, Ending::Exited(0)));
+                assert_eq!(wakes.last(), Some(&Wake::Exit));
+                // Unread input wakes once, not over and over.
+                assert!(wakes.len() < 10, "{wakes:?}");
+            }
+        }
+    }
+
+    /// A writer that opened, wrote and closed leaves the pipe readable for
+    /// good. Nothing more happens, so nothing more wakes.
+    #[test]
+    fn a_closed_writer_does_not_wake_again() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let (reader, writer, input) = watched_pipe();
+        let child = piped_shell(
+            console,
+            isolation,
+            "echo A; exec >/dev/null; exec sleep 0.3",
+            writer,
+        );
+        let mut wakes = 0;
+        let run = supervise_measured(
+            console,
+            child,
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            isolation,
+            ChildOptions {
+                poll_interval: Duration::from_secs(60),
+                ..ChildOptions::DEFAULT
+            },
+            Some(input),
+            |_| {
+                read_some(&reader);
+                wakes += 1;
+                Observed::Nothing
+            },
+        );
+        assert!(matches!(run.ending, Ending::Exited(0)));
+        assert!(wakes < 10, "{wakes} wakes");
+    }
+
+    /// An observer that says more is left looks again at once, though no
+    /// wake is due, and neither a due tick nor the limit waits for it.
+    #[test]
+    fn unread_input_is_looked_at_again_without_holding_off_ticks_or_the_limit() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let limit = Duration::from_millis(300);
+        for endless in [false, true] {
+            let (_reader, writer, input) = watched_pipe();
+            let start = Instant::now();
+            let child = piped_shell(console, isolation, "exec sleep 30", writer);
+            let mut wakes = Vec::new();
+            let run = supervise_measured(
+                console,
+                child,
+                "sh",
+                start,
+                ChildLimit::Wall(limit),
+                isolation,
+                ChildOptions {
+                    poll_interval: Duration::from_millis(20),
+                    ..ChildOptions::DEFAULT
+                },
+                Some(input),
+                |wake| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    wakes.push(wake);
+                    if !endless && wakes.len() == 5 {
+                        return Observed::Stop("M".into());
+                    }
+                    Observed::More
+                },
+            );
+            assert!(wakes.contains(&Wake::Input), "{wakes:?}");
+            if endless {
+                assert!(matches!(run.ending, Ending::Deadline(_)));
+                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(wakes.iter().filter(|w| **w == Wake::Tick).count() > 1);
+            } else {
+                assert!(matches!(run.ending, Ending::StopMarker(_)));
+            }
+        }
+    }
+
+    /// Input that can't be read ends the measurement: ticks would find its
+    /// marker late.
+    #[test]
+    fn unreadable_input_fails_the_measurement_and_reaps_the_child() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let (_reader, writer, input) = watched_pipe();
+        let child = piped_shell(console, isolation, "exec sleep 30", writer);
+        let pid = child.id();
+        let run = supervise_measured(
+            console,
+            child,
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            isolation,
+            ChildOptions::DEFAULT,
+            Some(input),
+            |_| Observed::Failed(std::io::Error::from_raw_os_error(libc::EIO)),
+        );
+        assert!(matches!(
+            run.ending,
+            Ending::WaitFailed(WaitFailure::Syscall {
+                operation: "read child input",
+                ..
+            })
+        ));
+        assert!(child_wait::leader_exited(pid).is_err(), "it was reaped");
+    }
+
+    /// A child that writes several pipes' worth as it unwinds is read while
+    /// it does, so it finishes inside its grace. One that never stops
+    /// writing is killed when the grace is over.
+    #[test]
+    fn a_stopped_child_is_read_while_it_winds_down() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let dir = crate::test_scratch::SCRATCH.dir("child", "wind_down");
+        for endless in [false, true] {
+            let done = dir.join(format!("done-{endless}"));
+            let write = if endless {
+                "while :; do echo xxxxxxxxxxxxxxxx; done".to_owned()
+            } else {
+                format!(
+                    "head -c 1000000 /dev/zero; : > '{}'; exit 0",
+                    done.display()
+                )
+            };
+            let script = format!("trap \"{write}\" TERM; echo M; while :; do sleep 0.01; done");
+            let grace = if endless {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(20)
+            };
+            let (reader, writer, input) = watched_pipe();
+            let start = Instant::now();
+            let child = piped_shell(console, isolation, &script, writer);
+            let mut stopped = None;
+            let mut unwound = 0;
+            let run = supervise_measured(
+                console,
+                child,
+                "sh",
+                start,
+                ChildLimit::None,
+                isolation,
+                ChildOptions {
+                    poll_interval: Duration::from_secs(60),
+                    stop_grace: Some(grace),
+                    ..ChildOptions::DEFAULT
+                },
+                Some(input),
+                |wake| {
+                    let read = read_some(&reader);
+                    assert_eq!(wake == Wake::Grace, stopped.is_some());
+                    if stopped.is_some() {
+                        unwound += read.len();
+                        return if read.len() < READ_CAP {
+                            Observed::Nothing
+                        } else {
+                            Observed::More
+                        };
+                    }
+                    if !read.ends_with(b"M\n") {
+                        return Observed::Nothing;
+                    }
+                    stopped = Some(Instant::now());
+                    Observed::Stop("M".into())
+                },
+            );
+            assert!(matches!(run.ending, Ending::StopMarker(_)));
+            assert!(unwound > 0, "it was read while it unwound");
+            assert_eq!(done.exists(), !endless);
+            assert!(start.elapsed() < Duration::from_secs(15));
+            if endless {
+                assert!(stopped.expect("a stop").elapsed() >= grace);
+            }
+        }
+    }
+
+    /// The leader exits while its input is read, and the read outlasts the
+    /// limit. The child is looked at again before anything calls it overdue.
+    #[test]
+    fn an_exit_during_a_read_that_outlasts_the_limit_is_not_overdue() {
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let (reader, writer, input) = watched_pipe();
+        let limit = Duration::from_secs(2);
+        let start = Instant::now();
+        let child = piped_shell(
+            console,
+            isolation,
+            "trap 'exit 0' TERM; echo M; while :; do sleep 0.01; done",
+            writer,
+        );
+        let pid = child.id();
+        let run = supervise_measured(
+            console,
+            child,
+            "sh",
+            start,
+            ChildLimit::Wall(limit),
+            isolation,
+            ChildOptions {
+                stop_grace: Some(Duration::from_secs(20)),
+                ..ChildOptions::DEFAULT
+            },
+            Some(input),
+            |wake| {
+                if wake == Wake::Grace {
+                    await_zombie(pid);
+                    std::thread::sleep((start + limit).saturating_duration_since(Instant::now()));
+                } else if read_some(&reader).ends_with(b"M\n") {
+                    return Observed::Stop("M".into());
+                }
+                Observed::Nothing
+            },
+        );
+        assert!(
+            matches!(run.ending, Ending::StopMarker(_)),
+            "{:?}",
+            run.ending
+        );
+    }
+
+    /// The owner saw the exit and the status is held back. Something still
+    /// writes, and only the ticks wake the supervisor.
+    #[test]
+    fn input_after_the_exit_wakes_nothing() {
+        use std::io::Write as _;
+
+        let console = &ConsoleSession::new();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let isolation = ChildIsolation::ProcessGroup(&guard);
+        let (_reader, writer, input) = watched_pipe();
+        let mut late = writer.try_clone().expect("a second writer");
+        fault::WITHHOLD.set(true);
+        let _reset = fault::Reset;
+        let child = piped_shell(console, isolation, "exit 0", writer);
+        let interval = Duration::from_millis(20);
+        let mut first = None;
+        let mut withheld = 0;
+        let run = supervise_measured(
+            console,
+            child,
+            "sh",
+            Instant::now(),
+            ChildLimit::None,
+            isolation,
+            ChildOptions {
+                poll_interval: interval,
+                ..ChildOptions::DEFAULT
+            },
+            Some(input),
+            |wake| {
+                if wake == Wake::Withheld {
+                    late.write_all(b"x").expect("write on");
+                    first.get_or_insert_with(Instant::now);
+                    withheld += 1;
+                    if withheld == 6 {
+                        fault::WITHHOLD.set(false);
+                    }
+                }
+                Observed::Nothing
+            },
+        );
+        assert!(matches!(run.ending, Ending::Exited(0)));
+        let waited = first.expect("a withheld status").elapsed();
+        assert!(waited >= interval * 4, "{withheld} looks in {waited:?}");
+    }
+
+    #[test]
+    fn a_late_round_drops_the_ticks_it_ran_across() {
+        let tick = Instant::now();
+        let interval = Duration::from_millis(100);
+        for (late, next) in [(0, 100), (1, 100), (99, 100), (100, 200), (350, 400)] {
+            assert_eq!(
+                next_tick_after(tick, interval, tick + Duration::from_millis(late)),
+                tick + Duration::from_millis(next),
+                "{late} ms late"
+            );
+        }
     }
 
     #[test]

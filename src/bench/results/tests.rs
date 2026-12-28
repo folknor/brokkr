@@ -11,7 +11,7 @@ use super::{BenchFilter, BenchReader, Found, format_compare, format_single, form
 use brokkr_bench_store::{
     BoundParam, Build, CaptureOutcome, Child, ChildEnding, Clock, Conditions, DOCUMENT_FORMAT,
     Evidence, HotpathCapture, Iteration, IterationOutcome, Loss, Measurement, ParamValue,
-    ResolvedBuild, RunDocument, RunOutcome, Store,
+    ResolvedBuild, RunDocument, RunOutcome, STOP_MARKER_V1, StopWall, Store,
 };
 
 fn scratch(name: &str) -> PathBuf {
@@ -773,6 +773,90 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
         "{capped}"
     );
     assert!(reader.compare_sides("", "bbbb", &filter()).is_err());
+}
+
+/// `child` ended at the marker `M`, timed to it when `stop` is given and as
+/// an older brokkr stored it when not.
+fn stopped(mut child: Child, stop: Option<i64>) -> Child {
+    child.ending = ChildEnding::StopMarker {
+        marker: "M".into(),
+        stop: stop.map(|wall_us| StopWall {
+            procedure: STOP_MARKER_V1.into(),
+            wall_us,
+            boot_us: None,
+        }),
+    };
+    child
+}
+
+/// Walls to a stop marker that two brokkrs ended differently never pair, so
+/// no change is shown between them, and each names the other whatever else
+/// ran since.
+#[test]
+fn compare_refuses_to_pair_two_ways_of_ending_a_stopped_wall() {
+    let path = scratch("stopped_apart");
+    let measured = |id, commit, started, stop| {
+        let mut doc = run(id, "cat", commit, started, 1_000);
+        let child = &mut doc.iterations[0].children[0];
+        child.measured = true;
+        *child = stopped(child.clone(), stop);
+        doc
+    };
+    let older = measured(1, 'a', 1_000, None);
+    let newer = measured(2, 'b', 2_000, Some(900));
+    let mut unrelated = measured(3, 'b', 3_000, Some(900));
+    unrelated.params = BTreeMap::from([("dataset".into(), param(false, &[("planet", None)]))]);
+    let uuid = newer.uuid.clone();
+    publish(&path, &[older, newer, unrelated]);
+    let sides = reader(&path).compare_sides("a", "b", &filter()).unwrap();
+    assert_eq!(sides.rows.len(), 3);
+    let out = compare(&sides, "a", "b");
+    assert!(!out.contains('%'), "{out}");
+    for line in [
+        "latest otherwise equal cat run on B, 00000000: the walls do not compare: the measured \
+         call was stopped an older brokkr's way, or not at all here",
+        "latest otherwise equal cat run on A, 00000000: the walls do not compare: the measured \
+         call was stopped as brokkr recognizes the marker (stop-marker-v1) here",
+        "latest cat run on A, 00000000: the walls do not compare",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+
+    let shown = single(&reader(&path), &uuid);
+    assert!(shown.contains("elapsed     0.900 ms"), "{shown}");
+    assert!(
+        shown.contains("0.980 ms  stopped at marker M, 0.900 ms to it"),
+        "{shown}"
+    );
+}
+
+/// A stopped call around the measured one is not in the result, so its
+/// timing only gets a line under the pair.
+#[test]
+fn compare_names_unmeasured_calls_stopped_differently() {
+    let path = scratch("stopped_around");
+    let around = |id, commit, started, stop| {
+        let mut doc = run(id, "cat", commit, started, 1_000);
+        let children = &mut doc.iterations[0].children;
+        children.push(stopped(children[0].clone(), stop));
+        children[0].measured = true;
+        doc
+    };
+    publish(
+        &path,
+        &[
+            around(1, 'a', 1_000, None),
+            around(2, 'b', 2_000, Some(900)),
+        ],
+    );
+    let (out, _) = compared(&path);
+    assert!(out.contains("+0.0%"), "{out}");
+    assert!(
+        out.contains(
+            "unmeasured calls stopped differently: A an older brokkr's way -> B stop-marker-v1"
+        ),
+        "{out}"
+    );
 }
 
 /// `run` as a `--hotpath` run whose one child captured `decode` with one

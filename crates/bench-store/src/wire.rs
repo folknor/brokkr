@@ -23,7 +23,7 @@ mod server;
 pub use server::{MAX_REQUEST_BYTES, PATH, Reply, WIRE_SERVER_POLICIES, serve};
 
 /// The protocol both sides speak. A request naming another is refused.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// The header carrying [`PROTOCOL_VERSION`], on every request and on every
 /// answer the server itself writes.
@@ -450,4 +450,5 @@ pub(crate) const SHIPPED_PROTOCOLS: &[&str] = &[
     // Protocol 17 tightens decoding alone.
     "1cc1d83077df7b214cacff9ce8f63be3",
     "abc1ffa5a30d80f954bc2dc73d61a958",
+    "723d07cb5e4aac3311c87db1e9e73a22",
 ];

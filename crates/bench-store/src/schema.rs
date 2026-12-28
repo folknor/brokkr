@@ -425,9 +425,23 @@ UPDATE runs SET
     WHERE json_type(schedule, '$.plan') = 'object';
 ";
 
+/// Version 18: a stopped child's measurement up to its marker, beside its
+/// lifetime in `wall_us`: the procedure that took it, the wall, and the same
+/// span on the boot clock when that was read. NULL for every other ending
+/// and for every earlier stop, whose lifetime is the only wall it has.
+const V18: &str = "
+ALTER TABLE children ADD COLUMN stop_procedure TEXT
+    CHECK (stop_procedure IS NULL OR (ending_kind = 'stop_marker' AND stop_procedure <> ''));
+ALTER TABLE children ADD COLUMN stop_wall_us INTEGER
+    CHECK ((stop_wall_us IS NULL) = (stop_procedure IS NULL)
+           AND (stop_wall_us IS NULL OR stop_wall_us >= 0));
+ALTER TABLE children ADD COLUMN stop_boot_us INTEGER
+    CHECK (stop_boot_us IS NULL OR (stop_procedure IS NOT NULL AND stop_boot_us >= 0));
+";
+
 /// The chain. Shipped steps are frozen; append only.
 pub(super) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
 ];
 
 fn schema() -> Schema {

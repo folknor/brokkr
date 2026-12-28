@@ -26,6 +26,7 @@ mod marks;
 #[cfg(test)]
 mod marks_tests;
 mod pairing;
+pub use pairing::without_stop_procedure;
 mod read;
 mod schedule;
 pub use schedule::SCHEDULE_POLICIES;
@@ -53,7 +54,8 @@ pub use document::{
     HotpathCapture, Iteration, IterationOutcome, LfsPointer, LockSource, Lockfile, Loss,
     Measurement, PairingClass, ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading,
     Record, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags, STDERR_RUN_BYTES,
-    STDERR_TAIL_BYTES, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail, imported,
+    STDERR_TAIL_BYTES, STOP_MARKER_V1, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail,
+    StopWall, imported,
 };
 pub use error::StoreError;
 pub use list::{ParamMatch, RunFilter, Selection, StoredRun};
@@ -236,6 +238,7 @@ const SHIPPED_STEPS: &[&str] = &[
     "fc9de35ad223c3a7f68578f09b9d62e3",
     "e11af4a924d7d0f41078d09ec1d86cd5",
     "40092c04ebfea96475b332656b3a5676",
+    "b83e5499a8d326189eb9fbec43e9b72c",
 ];
 
 #[cfg(test)]

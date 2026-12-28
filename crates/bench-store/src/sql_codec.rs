@@ -2,8 +2,13 @@
 //! each projection beside its inverse so an admitted shape reads back.
 
 use super::StoreError;
-use super::document::{CaptureOutcome, CaptureStatus, ChildEnding, IterationOutcome, RunOutcome};
+use super::document::{
+    CaptureOutcome, CaptureStatus, ChildEnding, IterationOutcome, RunOutcome, StopWall,
+};
 use super::marks::Mark;
+
+/// A stop's procedure, wall and boot interval.
+pub(super) type StopFields<T> = (Option<T>, Option<i64>, Option<i64>);
 
 macro_rules! tags {
     ($name:ident { $($variant:ident = $text:literal),+ $(,)? }) => {
@@ -91,7 +96,9 @@ impl ChildEnding {
             Self::Signalled { signal } => {
                 (Ending::Signalled.name(), Some(i64::from(*signal)), None)
             }
-            Self::StopMarker { marker } => (Ending::StopMarker.name(), None, Some(marker.clone())),
+            Self::StopMarker { marker, .. } => {
+                (Ending::StopMarker.name(), None, Some(marker.clone()))
+            }
             Self::Deadline { secs, nanos } => (
                 Ending::Deadline.name(),
                 Some(i64::from(*nanos)),
@@ -102,17 +109,38 @@ impl ChildEnding {
         }
     }
 
+    /// A stop's own columns, procedure, wall and boot interval: all NULL
+    /// for every other ending, and for a stop stored before they existed.
+    pub(super) fn stop_columns(&self) -> StopFields<&str> {
+        self.stop().map_or((None, None, None), |stop| {
+            (Some(&stop.procedure), Some(stop.wall_us), stop.boot_us)
+        })
+    }
+
     pub(super) fn from_columns(
         (kind, value, text): (String, Option<i64>, Option<String>),
+        stop: StopFields<String>,
     ) -> Option<Self> {
-        let ending = match (Ending::parse(&kind)?, value, text) {
+        let kind = Ending::parse(&kind)?;
+        let stop = match stop {
+            (None, None, None) => None,
+            (Some(procedure), Some(wall_us), boot_us) if matches!(kind, Ending::StopMarker) => {
+                Some(StopWall {
+                    procedure,
+                    wall_us,
+                    boot_us,
+                })
+            }
+            _ => return None,
+        };
+        let ending = match (kind, value, text) {
             (Ending::Exited, Some(code), None) => Self::Exited {
                 code: code.try_into().ok()?,
             },
             (Ending::Signalled, Some(signal), None) => Self::Signalled {
                 signal: signal.try_into().ok()?,
             },
-            (Ending::StopMarker, None, Some(marker)) => Self::StopMarker { marker },
+            (Ending::StopMarker, None, Some(marker)) => Self::StopMarker { marker, stop },
             (Ending::Deadline, Some(nanos), Some(secs)) => Self::Deadline {
                 secs: secs.parse().ok()?,
                 nanos: nanos.try_into().ok()?,
@@ -128,6 +156,12 @@ impl ChildEnding {
     pub(super) fn validate(&self) -> Result<(), String> {
         if matches!(self, Self::Deadline { nanos, .. } if *nanos >= 1_000_000_000) {
             return Err("deadline nanoseconds past a second".to_owned());
+        }
+        if self
+            .stop()
+            .is_some_and(|stop| stop.wall_us < 0 || stop.boot_us.is_some_and(|us| us < 0))
+        {
+            return Err("negative stop wall or boot interval".to_owned());
         }
         Ok(())
     }

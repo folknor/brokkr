@@ -189,8 +189,10 @@ window uses the boot clock at both ends, which includes host suspend time.
 
 Each child of an iteration shows:
 
-- its start offset, wall, ending and argv, and what its capture kept and
-  lost
+- its start offset, lifetime, ending and argv, and what its capture kept and
+  lost. For a child stopped at a marker, the ending adds its wall to that
+  marker (`brokkr man measure run-lifecycle-stop-markers`), which a run stored
+  by an older brokkr doesn't have.
 - for a `program` call, the executable it ran and that file's digest, or why
   it wasn't read
 - for a call marked `hotpath`, its stage, occurrence and capture status
@@ -240,7 +242,10 @@ Top-level fields:
 Each child has `index`, `program`, `argv`, `measured`, `wall_us`, `ending`,
 `exit_code` (`null` unless it exited), `samples` (the sidecar sample count),
 and `peak_rss_kb` and `peak_vm_hwm_kb`, the largest `rss_kb` and `vm_hwm_kb`
-over its samples, `null` with none.
+over its samples, `null` with none. Its `wall_us` is its lifetime. A child
+stopped at a marker has the wall to it in `ending.stop_marker.stop.wall_us`,
+and `stop` is absent in a run stored by an older brokkr. The iteration's
+`result_wall_us` is the one a measured child is ranked on.
 
 ## Hotpath reports
 
@@ -273,6 +278,15 @@ was measured:
 - whether the result is a marked `measured` call's wall or the block's
 - the procedure of a managed reset (`brokkr man bench`, Trimming scratch), if
   the run recorded one
+- how a stop marker's wall was ended, if the result holds one: the measured
+  call was stopped at a marker, or any call was when none is measured
+
+An older brokkr looked for a stop marker on its 100 ms ticks and at the
+child's exit, and kept only the child's lifetime. Its walls can therefore
+include a wait for the tick, and include the time to end the child. When the
+result holds a stopped call, such a run pairs with other runs of its kind and
+never with a new one. Both keep their numbers. To compare across that point, run the older commit again
+(`brokkr man bench`, `--commit`).
 
 Across a rename (see Marks), runs pair under the name the chain resolves
 to: brokkr compares the stored key with its bench replaced by that name.
@@ -324,6 +338,9 @@ rather than splitting it:
   measured mark and each prepared file's mode and paths, or `none`; each
   side shows its distinct sequences. Resident counts and scan times are
   observations and never compared.
+- **`unmeasured calls stopped differently:`**: both sides stopped calls at a
+  marker around the measured one, and an older brokkr stopped one side's. The
+  results still compare, but not those calls' own walls.
 - **`host:`** and **`env:`**: hostname, memory, governor and kernel, and the
   captured variables. The same numbers mean something different across a
   governor change, and a comparison that hides that is worse than none. A
@@ -412,11 +429,12 @@ different path.
 
 A run on one side only gets a row. If the other side has a run of the same
 resolved bench, a line names its latest such run and any differing stored
-name.
+name. A run that differs in nothing but how a stop marker's wall was ended is
+named first, as the `latest otherwise equal` one.
 The line lists every identity difference from that run: a param bound on one
 side only, a collection against a scalar, values differing in key, order or
-digest, a different measurement class, or keys of different pairing
-algorithms. It is a candidate for why the run has no partner, not proof.
+digest, a different measurement class, walls to a stop marker ended
+differently, or keys of different pairing algorithms. It is a candidate for why the run has no partner, not proof.
 
 Under `--hidden`, a hidden run takes part as any other. brokkr compares the
 newest run per key whether hidden or not, so a hidden run can stand in for

@@ -13,7 +13,7 @@ use crate::sidecar;
 mod compare;
 mod filters;
 
-pub(crate) use compare::{CompareSide, print_compare_timeline};
+pub(crate) use compare::{CompareSide, SideStop, print_compare_timeline, stopped_apart};
 pub(crate) use filters::{TimelineFilters, sample_field};
 
 /// What is known of the process a view reads, which decides how its stream

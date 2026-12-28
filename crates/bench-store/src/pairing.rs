@@ -31,6 +31,7 @@ tag!(V1, "bench-pair-v1");
 tag!(V2, "bench-pair-v2");
 tag!(V3, "bench-pair-v3");
 tag!(V4, "bench-pair-v4");
+tag!(V5, "bench-pair-v5");
 #[derive(Serialize, Deserialize)]
 enum Measured {
     #[serde(rename = "measured-child")]
@@ -46,10 +47,11 @@ enum Layout {
     Profile(V2, PairingClass, String, String, Params),
     Child(V3, PairingClass, Measured, String, String, Params),
     Reset(V4, String, String),
+    Stop(V5, String, String),
 }
 
-/// Unrecognized historical keys retain their exact identity. A reset can
-/// still name its procedure when it wraps an opaque inner key.
+/// Unrecognized historical keys retain their exact identity. A reset or a
+/// stop can still name its procedure when it wraps an opaque inner key.
 pub(super) enum Key<'a> {
     Known(Known),
     Opaque(&'a str),
@@ -71,8 +73,17 @@ impl<'a> Key<'a> {
             Self::Known(Known(Layout::Profile(..))) => V2::NAME,
             Self::Known(Known(Layout::Child(..))) => V3::NAME,
             Self::Known(Known(Layout::Reset(..))) => V4::NAME,
+            Self::Known(Known(Layout::Stop(..))) => V5::NAME,
             Self::Opaque(_) => return None,
         })
+    }
+
+    /// The procedure of a stop wrapper, which is always the outermost.
+    pub(super) fn stop(&self) -> Option<&str> {
+        match self {
+            Self::Known(Known(Layout::Stop(_, procedure, _))) => Some(procedure),
+            _ => None,
+        }
     }
 
     pub(super) fn rename(self, resolve: &impl Fn(&str) -> String) -> String {
@@ -82,7 +93,7 @@ impl<'a> Key<'a> {
                     Layout::Timing(_, _, bench, _)
                     | Layout::Profile(_, _, _, bench, _)
                     | Layout::Child(_, _, _, _, bench, _) => *bench = resolve(bench),
-                    Layout::Reset(_, _, inner) => {
+                    Layout::Reset(_, _, inner) | Layout::Stop(_, _, inner) => {
                         *inner = Key::decode(inner).rename(resolve);
                     }
                 }
@@ -98,7 +109,7 @@ impl<'a> Key<'a> {
             Self::Known(Known(Layout::Timing(..))) => (PairingClass::Timing, false),
             Self::Known(Known(Layout::Profile(_, class, ..))) => (*class, false),
             Self::Known(Known(Layout::Child(_, class, ..))) => (*class, true),
-            Self::Known(Known(Layout::Reset(_, _, inner))) => {
+            Self::Known(Known(Layout::Reset(_, _, inner) | Layout::Stop(_, _, inner))) => {
                 // The quoted JSON grows with each wrapper, including the
                 // escaped delimiters of all nested keys.
                 return Key::decode(inner).class();
@@ -110,6 +121,10 @@ impl<'a> Key<'a> {
     pub(super) fn describe(&self) -> String {
         if let Self::Known(Known(Layout::Reset(_, procedure, inner))) = self {
             return format!("{}, reset {procedure}", Key::decode(inner).describe());
+        }
+        // What was measured, not how a stop was timed: `stop` says that.
+        if let Self::Known(Known(Layout::Stop(_, _, inner))) = self {
+            return Key::decode(inner).describe();
         }
         match self.class() {
             Some((class, true)) => format!("{} on a measured child", class.name()),
@@ -147,9 +162,22 @@ pub(super) fn for_run(run: &RunDocument) -> String {
     } else {
         Layout::Profile(V2::Tag, class, project, bench, params)
     };
-    let inner = encode(&layout);
-    match run.reset_procedure() {
-        None => inner,
-        Some(procedure) => encode(&Layout::Reset(V4::Tag, procedure.to_owned(), inner)),
+    let mut key = encode(&layout);
+    if let Some(procedure) = run.reset_procedure() {
+        key = encode(&Layout::Reset(V4::Tag, procedure.to_owned(), key));
+    }
+    if let Some(procedure) = run.stop_procedure() {
+        key = encode(&Layout::Stop(V5::Tag, procedure.to_owned(), key));
+    }
+    key
+}
+
+/// `key` without its stop wrapper: what it would be had its stops recorded
+/// no procedure. Two keys equal this way differ in nothing but how their
+/// stopped walls were ended.
+pub fn without_stop_procedure(key: &str) -> String {
+    match Key::decode(key) {
+        Key::Known(Known(Layout::Stop(_, _, inner))) => inner,
+        Key::Known(_) | Key::Opaque(_) => key.to_owned(),
     }
 }

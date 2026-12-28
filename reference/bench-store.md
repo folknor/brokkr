@@ -404,10 +404,11 @@ A child holds:
 
 - its program, argv and environment additions, and pid
 - its origin, offset from the start of its iteration's block on the
-  monotonic clock, and its wall
+  monotonic clock, and its wall: its lifetime, up to its observed exit
 - its ending: exited, signal, stop marker, deadline (a whole `Duration` in
   seconds and nanoseconds), interrupted, or wait failed. The ending is
-  evidence only, since the script decides what an exit means.
+  evidence only, since the script decides what an exit means. A stop marker
+  ending also has its stop (Stop, below).
 - its evidence: the `/proc` samples, every FIFO record in one arrival order
   (markers, counters, sealing emissions and terminal records, with their
   call stream), the capture loss by cause, the clock check, and the
@@ -430,6 +431,31 @@ of documents already published.
 
 The fields below are each omitted when absent, so a child without one
 encodes as a child stored before the field existed.
+
+### Stop
+
+A stop marker ending holds a `StopWall`: the child's measurement up to the
+marker, beside its lifetime. It has:
+
+- `procedure`, `stop-marker-v1`: the wall ends as brokkr recognizes the
+  marker, woken by the write, or at the child's exit when brokkr observed that
+  first
+- `wall_us`, from the child's launch on the monotonic clock
+- `boot_us`, the same end on the boot clock, absent when that clock couldn't
+  be read there
+
+A child stored without a stop was stopped by a brokkr that looked for the
+marker on its 100 ms ticks and at the exit, and kept only the lifetime. Its
+true wall to the marker isn't known: the excess can include a wait for the
+tick, the drain and the kill or grace. So stored walls are never corrected, and the pairing key
+keeps the two kinds apart instead (Derived, not submitted).
+
+Publication refuses an unknown procedure, a negative span, a stop after the
+child's end on either clock, a `boot_us` without a boot launch, and a run whose
+stop marker endings don't all agree on the procedure or its absence. Schema
+step 18 keeps the stop as the `children` columns `stop_procedure`,
+`stop_wall_us` and `stop_boot_us`, all NULL for every other child. Protocol 19
+added it to the ending.
 
 ### Capture
 
@@ -593,7 +619,8 @@ and a replayed document compares equal to the stored one. It derives:
 
 - **The result.** A run has one exactly when its outcome is `completed`.
   The result is the first iteration with the smallest result wall: its
-  measured child's wall when it marked one, else its block wall.
+  measured child's wall when it marked one, else its block wall. A measured
+  child with a stop counts the stop's wall, any other its lifetime.
   Publication refuses a `completed` run unless it holds every requested
   iteration, each completed with a wall and an extracted record, all with
   one verdict, and a built artifact. A `failed` run may hold only completed
@@ -627,6 +654,16 @@ tagged by what the run measured:
   give it, so a trimmed run pairs only with runs trimmed the same way. A
   run that recorded none keeps that key unchanged: no recorded reset is not
   evidence of an untrimmed device, but it never pairs with a trimmed run.
+- A run whose result can hold a stopped child's wall is keyed `bench-pair-v5`
+  with the stop's procedure around the key all the rules above give it. That's
+  a run whose measured child has a stop in any iteration, or any child when
+  none is measured. A run of stops without one keeps the inner key, so it
+  still pairs with its own history and never with a `bench-pair-v5` run.
+
+The last rule parts such a bench's history at the upgrade on purpose. The
+older walls can hold a wait for a tick and the child's teardown, and a pair
+would show their absence as an improvement no commit made. `without_stop_procedure` gives the inner key, so
+a comparison can name the run it would otherwise have paired with.
 
 Collection order, a digest change, whether a param is bound, and the class
 all split the key. The commit, the config text, the build, the record and
@@ -735,8 +772,8 @@ literal name and its contract (Derived, not submitted).
 `MarkView::comparison_key` is a separate, view-dependent projection: the
 stored key with its bench element replaced by the resolved name, its tag
 and class kept, so two algorithms' keys still never meet. A
-`bench-pair-v4` key has its inner key projected and its reset procedure
-kept. The versioned codec preserves opaque historical keys as exact text.
+`bench-pair-v4` or `bench-pair-v5` key has its inner key projected and its
+reset or stop procedure kept. The versioned codec preserves opaque historical keys as exact text.
 A key with an opaque class cannot establish the wall kind for a summary or
 the measurement class for rounds. `brokkr results --compare` groups a side's
 runs by resolved name and comparison key under its selection's one view.
@@ -876,7 +913,7 @@ build phase. It encodes each `RunFilter.params` entry as a pair of a name and
 either a JSON string for a scalar or an ordered array of strings for a
 collection. A scalar and a one-key collection are distinct filters.
 Protocol 18 adds `summaries` and `plan`, and `run` no longer reads a run
-without its children.
+without its children. Protocol 19 adds the `stop` of a stop marker ending.
 
 The server answers a successful publication with
 `{"published":{"uuid":UUID,"outcome":"stored"}}`, or `already_stored` on

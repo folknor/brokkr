@@ -12,8 +12,8 @@ use crate::{
     Clock, Conditions, DOCUMENT_FORMAT, Evidence, Executable, ExecutableIdentity, HotpathCapture,
     Iteration, IterationOutcome, Loss, Mark, MarkOrigin, MarkRequest, MarkView, Marked,
     Measurement, ParamValue, Published, Record, ResolvedBuild, Revision, RunDocument, RunFilter,
-    RunOutcome, Sample, Selection, SinkEnd, StderrCapture, StderrTail, Store, StoreError,
-    StoredRun,
+    RunOutcome, STOP_MARKER_V1, Sample, Selection, SinkEnd, StderrCapture, StderrTail, StopWall,
+    Store, StoreError, StoredRun,
 };
 
 /// The fixture child's one sample, every field distinct.
@@ -170,6 +170,24 @@ fn frozen_stderr_captures() -> Vec<StderrCapture> {
             tail: StderrTail::OverBudget,
         },
     ]
+}
+
+/// Every shape of a stop marker ending, frozen with the protocol: as stored
+/// before the stop's own wall was kept, and with it, without and with its
+/// boot span.
+fn frozen_stops() -> Vec<ChildEnding> {
+    let wall = |boot_us| StopWall {
+        procedure: STOP_MARKER_V1.to_owned(),
+        wall_us: 1_200,
+        boot_us,
+    };
+    [None, Some(wall(None)), Some(wall(Some(1_300)))]
+        .into_iter()
+        .map(|stop| ChildEnding::StopMarker {
+            marker: "DONE".into(),
+            stop,
+        })
+        .collect()
 }
 
 /// Every executable identity but the fixture child's, frozen with the
@@ -606,6 +624,7 @@ fn frozen_encoding() -> String {
     lines.push(serde_json::to_string(&frozen_capture_outcomes()).unwrap());
     lines.push(serde_json::to_string(&frozen_executable_identities()).unwrap());
     lines.push(serde_json::to_string(&frozen_stderr_captures()).unwrap());
+    lines.push(serde_json::to_string(&frozen_stops()).unwrap());
     lines.push(
         serde_json::to_string(&[
             Measurement::Timing,
@@ -674,6 +693,28 @@ fn refuses<T: serde::de::DeserializeOwned>(json: &str) {
         serde_json::from_str::<T>(json).is_err(),
         "decoded what the protocol refuses: {json}"
     );
+}
+
+/// Both shapes of a stop decode, and an extended or partial one does not.
+#[test]
+fn a_stop_decodes_strictly() {
+    for (stop, reads) in [
+        (r#"{"marker": "M"}"#, true),
+        (
+            r#"{"marker": "M", "stop": {"procedure": "p", "wall_us": 1}}"#,
+            true,
+        ),
+        (r#"{"marker": "M", "novel": 1}"#, false),
+        (
+            r#"{"marker": "M", "stop": {"procedure": "p", "wall_us": 1, "novel": 1}}"#,
+            false,
+        ),
+        (r#"{"marker": "M", "stop": {"procedure": "p"}}"#, false),
+    ] {
+        let ending = format!(r#"{{"stop_marker": {stop}}}"#);
+        let decoded = serde_json::from_str::<ChildEnding>(&ending);
+        assert_eq!(decoded.is_ok(), reads, "{stop}");
+    }
 }
 
 /// What strictness promises, which an encoding fingerprint cannot see.

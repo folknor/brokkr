@@ -557,7 +557,14 @@ first if there's none, in B order within that slot. So when pairs cross, the
 B-only rows need not read in B's order.
 
 `delta_pct` is B's duration against A's, from microseconds. It's `null`
-(table `-`) unless both are positive. When any name repeats, the table adds a
+(table `-`) unless both are positive.
+
+When an older brokkr stopped one of two stopped children, that child may have
+run on past its stop marker. brokkr says so once on stderr. A phase then has a
+`delta_pct` only if the markers at both its ends arrived no later than the
+stop marker, on both sides. Arrival order decides, not the stamps.
+
+When any name repeats, the table adds a
 `#` column with the ordinal, blank for a name that occurs once on each side
 that has it.
 
@@ -578,11 +585,12 @@ be killed or interrupted. Each case behaves as follows.
 Sampling cadence defaults to 100 ms and is injectable per sidecar run. The
 shared supervisor schedules each tick against monotonic time, so the roughly
 30 us of `/proc` read overhead doesn't accumulate drift. Each tick reads
-`/proc/PID/stat`, `/proc/PID/io` and `/proc/PID/status`.
+`/proc/PID/stat`, `/proc/PID/io` and `/proc/PID/status`. A tick that brokkr
+was too busy for is skipped, not made up for later.
 
-The wall is the exit, not a tick. Between ticks the supervisor waits on the
-child's pidfd, so a natural exit wakes it at once and the wall is taken
-there. A short run's wall isn't rounded up to the next multiple of the sample
+The child's wall is its lifetime, and that ends at the exit, not at a tick.
+Between ticks the supervisor waits on the child's pidfd, so a natural exit
+wakes it at once and the wall is taken there. A short run's wall isn't rounded up to the next multiple of the sample
 interval. Where a pidfd can't be opened, the exit is found on the next tick.
 
 The first time brokkr observes the exit, it fixes the wall and takes no more
@@ -595,6 +603,33 @@ A stop marker sends SIGKILL to the child's process group. Brokkr waits
 for the leader's reap and records the marker as the ending, so you can
 bench one phase in isolation. A script bench asks for one per call
 (`brokkr man bench`).
+
+A stopped child has two walls:
+
+- **The wall to the marker** ends when brokkr recognizes the marker. brokkr
+  waits on the FIFO as well as the ticks, so writing the marker wakes it. If
+  brokkr observed the child's exit before it recognized the marker, the wall
+  ends at that exit.
+- **The child's lifetime** ends at its observed exit, so it includes the kill,
+  or the grace a child gets to unwind.
+
+A call marked `measured` is ranked on the wall to the marker. Phases, samples
+and the clock check use the lifetime.
+
+Both ends are brokkr's own clock readings, never the marker's stamp. A stamp
+is the writer's claim, its origin can be late (see "The clock"), and a
+writer that reads its age from procfs has a coarser clock than the wake has
+delay. The time brokkr takes to wake and read the marker is inside the wall.
+
+Waiting on the FIFO means every record a call with a stop marker writes can
+wake brokkr. A call without one causes no extra wakeups. While brokkr still
+looks for the marker, the call fails if brokkr can't wait on the FIFO or read
+it, since ticks alone would find the marker late. After that, a failed read
+only marks the capture incomplete.
+
+An older brokkr looked for the marker on its 100 ms ticks and at the exit, and
+stored only the child's lifetime. The two kinds of wall don't pair
+(`brokkr man results compare`).
 
 A marker counts when its whole line, newline included, reached the FIFO in
 time. For a child that exits by itself, the cutoff is the moment brokkr has
@@ -625,7 +660,8 @@ up to 2s to reap the leader. If the kernel still hasn't returned the
 leader's exit, brokkr reports the incomplete reap and the child's process
 ID. Capturing the last output has a separate grace period.
 
-The wall deadline also ends a stop marker's SIGTERM grace. A queued stop
+The wall deadline also ends a stop marker's SIGTERM grace. A call that ends at
+its deadline has no wall to its marker. A queued stop
 marker still yields a deadline failure if the leader is running when the
 deadline arrives. Paths with no deadline run until the child exits or you
 run `brokkr kill`.
@@ -741,10 +777,12 @@ honors a stop marker after the retention limit. Once the samples are used up,
 it stops reading `/proc` altogether. It discards an overlong
 FIFO record through its newline without growing the line buffer.
 
-Reading the FIFO is bounded too. Each supervisor tick consumes at most 4 MiB
-of it, discarded bytes included, so a child writing without pause can't hold
+Reading the FIFO is bounded too. brokkr consumes at most 4 MiB of it at a
+time, discarded bytes included, so a child writing without pause can't hold
 off its deadline or a stop. A record the budget cuts resumes on the next
-tick. When brokkr observes the exit, it reads whatever the FIFO holds at
+tick, or at once for a call with a stop marker. A stopped child with such a
+call is still read while it unwinds, so it can't lose its grace to a full
+pipe. When brokkr observes the exit, it reads whatever the FIFO holds at
 that moment. After the child ends, one last drain reads at most 16 MiB. A child's
 descendant still writing past that leaves records possibly unread, which
 counts as an omission like the limits above.

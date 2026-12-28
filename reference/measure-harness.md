@@ -73,8 +73,39 @@ observer with what it saw, a `Wake`:
 - `Withheld`: the exit was observed and the kernel still holds the status
   back, as it does while a tracer has it.
 
-The sidecar measures on the first two only. A stack's once step watches for a
-cancel on all three.
+`supervise_measured`, the entry the sidecar uses, can also be given an
+`InputWake`, and then has two more:
+
+- `Input`: between ticks, the watched FIFO has something to read, or the last
+  look left some of it unread.
+- `Grace`: the child is being stopped. The observer reads on, and its answer
+  can't stop the child again.
+
+The sidecar measures on `Tick`, `Input` and `Exit`. A stack's once step
+watches for a cancel on the first three.
+
+An `InputWake` is an epoll instance with the FIFO's read end and a second
+pidfd of the child, both edge-triggered. Level triggering would spin: a FIFO
+whose writers have all closed stays readable. An edge announces new input
+only, and never what a drain left behind, in the pipe or in the reader's own
+buffer. So an observer that leaves input unread answers `Observed::More` and
+is asked again without a wait. Every such round still makes the exit, stop and
+deadline checks. The FIFO is registered before the spawn and never again,
+since a new registration of a FIFO without a writer reports a hangup at once.
+The wait is a `ppoll` on the epoll descriptor, because `epoll_wait` rounds its
+timeout to milliseconds.
+
+A round is a `Tick` if the tick was due when it began, and only such a round
+moves the next tick on. Input that keeps arriving therefore can't hold off a
+sample. Ticks a long round ran across are dropped.
+
+Input that can't be waited for or read ends the child as `WaitFailed`. Reading
+it on the ticks instead would give a wall of the old kind under the new
+procedure's name. That includes a failed read in the exit's last look, but not
+a FIFO whose bytes can't be counted there, which matches nothing. During a
+grace the measurement is over: a failed wait falls back to timed ones, which
+lose no record, and a failed read marks the capture incomplete. Once the owner
+has seen the exit, only its own wait is used, so input wakes nothing.
 
 After the observer the supervisor weighs, in this order: a stop marker, a
 stop request, the child's own exit, the deadline. A marker or a deadline is
@@ -118,6 +149,21 @@ chosen. The sidecar announces a marker ending after supervision returns. A
 leader that had already exited when its marker was taken is reported beside
 that ending (`SupervisedChild::own_exit`). The store keeps the marker alone.
 
+A stopped child also has a measurement of its own, `StopSpan`. The drain that
+matches the marker reads both clocks before it does anything else with the
+record. `OpenCapture::finish` turns that into the span, or takes the exit's
+pair whole when the exit was observed first, so both clocks end at one event.
+It exists only when the final ending is the marker. The two boot reads fail
+independently: neither loses the other's span or a wall. The marker's stamp is
+not used, and could not be corrected into one. Producers' clocks are coarser
+than the wake is late, a late origin can't be detected, and one stamp on the
+boot clock can't be placed on the monotonic clock across a suspend.
+
+A stop's grace reads the FIFO too. An instrumented child can write more than a
+pipe holds while it unwinds, and would block until the SIGKILL. The grace is
+checked between drains, so a child that never stops writing still ends on
+time.
+
 The sidecar supplies only the per-tick `/proc` sampler and the FIFO observer.
 The sampler pins the unreaped child's procfs directory once, after checking
 that procfs shows brokkr's own PID namespace. The sampler reads each tick
@@ -134,8 +180,9 @@ The capture reads its CPU tick rate through `process::clock_ticks_per_second`.
 The bench store saves it once per child with the raw ticks.
 
 A tick whose clock or metrics cannot be read is skipped, and the run log
-counts the skipped samples. A stop marker SIGKILLs the child's process
-group.
+counts the skipped samples. A tick drains the FIFO before it samples, so a
+marker already waiting ends the child without a thread walk in its wall. A
+stop marker SIGKILLs the child's process group.
 
 ## Child ownership
 
@@ -201,8 +248,11 @@ bytes; the codec's `LINE_MAX`, newline included, is the producer contract.
 `drain_after_exit` and `drain_final` run the post-exit drains under their
 byte budgets.
 
-Only two drains can match a stop marker: a tick's, and `drain_at_exit` on the
-one `Exit` wake. The latter is limited to the bytes `held` counted as the
+Only two drains can match a stop marker: the one a tick or an input wake
+makes, and `drain_at_exit` on the one `Exit` wake. A match ends the drain, and
+later ones read on. `SidecarFifo::watch_for` arms the `InputWake` before the
+spawn and refuses the launch where it can't. A call without a stop marker has
+none, so its records cost no wakeups. `drain_at_exit` is limited to the bytes `held` counted as the
 supervisor turned to the exit: those queued in the pipe and those in the
 reader's own buffer. The kernel gives no order between a leader's exit and a
 descendant's write, and a record names no writer. So this count is the

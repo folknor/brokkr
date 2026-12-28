@@ -42,14 +42,20 @@
 //!
 //! # Timing
 //!
-//! `Instant::now()` provides sample timestamps and drift-free tick scheduling
-//! through the shared child supervisor. The supervisor waits on the child's
-//! pidfd between ticks, so a natural exit is stamped when the pidfd reports
-//! it, not on the next tick, and the wall is not quantized to the sample
-//! interval; the exit wake drains the FIFO for a stop marker but takes no
-//! sample, so every sample precedes the wall. Without a pidfd the exit is
-//! found on a tick, as are the stop-marker, deadline and interrupt endings,
-//! whose wall is taken after the kill and wait.
+//! The shared child supervisor schedules the ticks. It waits on the child's
+//! pidfd between them, so an exit is stamped when the pidfd reports it, not
+//! on the next tick, and the wall is not quantized to the sample interval.
+//! The exit wake drains the FIFO for a stop marker but takes no sample, so
+//! every sample precedes the wall. Without a pidfd the exit is found on a
+//! tick.
+//!
+//! A child stopped at a marker has two spans. Its lifetime ends at its
+//! observed exit, after the kill or the grace. Its measurement
+//! ([`StopSpan`]) ends as brokkr recognizes the marker, which wakes the
+//! supervisor as it is written ([`StopWatch`]), or at the exit when that was
+//! observed first. Both ends are brokkr's own clock readings. The marker's
+//! stamp is the child's word on a clock of its own choosing, some producers'
+//! coarser than the wake is late, so no wall is taken from it.
 
 use crate::output::{ConsoleSession, format_duration};
 use std::fs::{self, File};
@@ -58,7 +64,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Child;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) mod namespace;
 mod switches;
@@ -645,7 +651,7 @@ brokkr_policy::declare! {
         /// kernel's default and changes nothing else.
         const FIFO_PIPE_BYTES: Bytes(libc::c_int) = 1024 * 1024;
         "Sidecar requested FIFO pipe size";
-        /// Bytes one supervisor tick may consume from the FIFO.
+        /// Bytes one look at a live child may consume from the FIFO.
         const TICK_DRAIN_BUDGET: Bytes(usize) = 4 * 1024 * 1024;
         "Sidecar tick drain cap";
         /// Bytes the drain after the child ended may consume. A descendant still
@@ -802,10 +808,22 @@ pub(crate) enum SinkEndKind {
 
 /// Result of a sidecar-monitored child process run.
 pub struct SidecarRunResult {
+    /// The child's lifetime, up to its observed exit.
     pub elapsed: Duration,
     /// The child's capture interval on its own (boot) clock.
     pub boot: ChildBoot,
+    /// The span to its stop marker, for a child that ended there.
+    pub stop: Option<StopSpan>,
     pub data: SidecarData,
+}
+
+/// A stopped child's measurement: from its launch to the moment brokkr
+/// recognized its stop marker, or to its exit when that was observed first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StopSpan {
+    pub(crate) elapsed: Duration,
+    /// The same end on the boot clock, `None` when it could not be read.
+    pub(crate) boot: Option<BootElapsed>,
 }
 
 /// A child's capture interval on the boot clock: its zero, read just before
@@ -1082,6 +1100,26 @@ struct FifoCapture {
     // could delay a stop marker or deadline and extend the child's wall.
     first_read_error: Option<std::io::Error>,
     calls_seen: CallCensus,
+    /// When the stop marker was recognized, read before anything else is
+    /// done with it.
+    matched: Option<StopSeen>,
+}
+
+/// The stop marker's end on brokkr's own two clocks. The boot read's error is
+/// kept, so that losing it never loses the wall.
+struct StopSeen {
+    at: Instant,
+    boot: Result<BootInstant, DevError>,
+}
+
+impl StopSeen {
+    fn now() -> Self {
+        let at = Instant::now();
+        Self {
+            at,
+            boot: BootInstant::now(),
+        }
+    }
 }
 
 impl FifoCapture {
@@ -1229,8 +1267,10 @@ impl SidecarFifo {
     /// it is empty, closed, or `budget` bytes were consumed (discarded bytes
     /// of an overlong line included), so a child writing without pause cannot
     /// keep the supervisor from its shutdown and deadline checks. A line cut
-    /// by the budget resumes on the next drain. Returns whether a process
-    /// marker named exactly `stop_at` was read, and why draining stopped.
+    /// by the budget resumes on the next drain. A process marker named
+    /// exactly `stop_at` ends the drain at once, kept like any other and its
+    /// time in `capture.matched`; what follows it is for a later drain.
+    /// Returns why draining stopped.
     ///
     /// Non-blocking: returns immediately if no data is available.
     ///
@@ -1245,10 +1285,9 @@ impl SidecarFifo {
         capture: &mut FifoCapture,
         stop_at: Option<&str>,
         budget: usize,
-    ) -> (bool, DrainStop) {
+    ) -> DrainStop {
         let mut rejected_lines = 0usize;
         let mut last_name: Option<String> = None;
-        let mut stopped = false;
         let mut budget = budget;
         let stop = loop {
             match self.read_bounded_line(self.tunables.max_fifo_line_bytes, &mut budget) {
@@ -1266,16 +1305,23 @@ impl SidecarFifo {
                         }
                         wire::Decoded::Record(record) => record,
                     };
+                    // A stop is scoped to the process stream: a library
+                    // call's marker never ends the child. The clocks come
+                    // first, so nothing done with the record is in the wall.
+                    let matched = matches!(
+                        &record,
+                        wire::Record::Marker { call: None, name, .. } if stop_at == Some(*name)
+                    );
+                    if matched {
+                        capture.matched = Some(StopSeen::now());
+                    }
                     // Every call id a tagged record names is counted before
                     // any budget can drop the record.
                     if let Some(call) = record.call() {
                         capture.calls_seen.note(call, self.census_limit);
                     }
-                    if let wire::Record::Marker { call, name, .. } = &record {
+                    if let wire::Record::Marker { name, .. } = &record {
                         last_name = Some((*name).to_owned());
-                        // A stop is scoped to the process stream: a
-                        // library call's marker never ends the child.
-                        stopped |= call.is_none() && stop_at == Some(*name);
                     }
                     let marker_idx = capture.next_marker_idx;
                     let owned = owned_record(record, marker_idx);
@@ -1283,6 +1329,9 @@ impl SidecarFifo {
                         capture.next_marker_idx = marker_idx.saturating_add(1);
                     }
                     self.keep(capture, owned);
+                    if matched {
+                        break DrainStop::Matched;
+                    }
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     break DrainStop::Drained;
@@ -1299,7 +1348,7 @@ impl SidecarFifo {
         if let Some(name) = last_name {
             self.activity.note(&name);
         }
-        (stopped, stop)
+        stop
     }
 
     /// How many bytes this FIFO holds unread, in the pipe and in the reader's
@@ -1328,24 +1377,24 @@ impl SidecarFifo {
     /// descendant can go on writing. So only a line complete within the
     /// `held` bytes, taken as brokkr turned to the exit, can stop the child.
     /// They are read whole: no more than a full pipe, and nothing waits for
-    /// the next tick any more. If they can't be counted, nothing is matched:
-    /// a line nobody can place must not end a run.
+    /// the next tick any more. If they can't be counted, nothing is matched
+    /// and the answer is `None`: a line nobody can place must not end a run.
     fn drain_at_exit(
         &mut self,
         console: &ConsoleSession,
         capture: &mut FifoCapture,
         stop_at: Option<&str>,
         held: std::io::Result<usize>,
-    ) -> bool {
+    ) -> Option<DrainStop> {
         match held {
-            Ok(held) => self.drain(capture, stop_at, held).0,
+            Ok(held) => Some(self.drain(capture, stop_at, held)),
             Err(error) => {
                 capture.loss.fifo_unread = true;
                 console.warn(&format!(
                     "cannot tell what the sidecar FIFO held at the child's exit: {error}; no stop \
                      marker was looked for"
                 ));
-                false
+                None
             }
         }
     }
@@ -1360,7 +1409,7 @@ impl SidecarFifo {
 
     /// [`drain_after_exit`](Self::drain_after_exit) under `budget`.
     fn drain_final(&mut self, capture: &mut FifoCapture, budget: usize) {
-        let (_, stop) = self.drain(capture, None, budget);
+        let stop = self.drain(capture, None, budget);
         // A line still pending (a writer holds the FIFO open mid-line) is
         // never read: the reader is dropped or reopened next.
         let pending = !self.pending_line.is_empty() || self.pending_line_too_long;
@@ -1461,6 +1510,23 @@ impl SidecarFifo {
         }
     }
 
+    /// Watch for the process marker `marker`, before the child is spawned. A
+    /// host that can't is refused: a marker looked for on ticks alone is
+    /// found up to a sample interval late.
+    pub(crate) fn watch_for<'a>(
+        &self,
+        marker: &'a str,
+        grace: Option<Duration>,
+    ) -> std::io::Result<StopWatch<'a>> {
+        use std::os::fd::AsFd as _;
+
+        Ok(StopWatch {
+            marker,
+            grace,
+            input: child::InputWake::watch(self.reader.get_ref().as_fd())?,
+        })
+    }
+
     const fn samples_full(&self) -> bool {
         self.samples_remaining == 0
     }
@@ -1497,6 +1563,17 @@ enum DrainStop {
     Budget,
     /// A read failed; the capture is marked incomplete.
     Failed,
+    /// The stop marker was read; records may remain unread.
+    Matched,
+}
+
+/// A call's `stop_at`: the marker, how its stop ends the child, and what
+/// wakes the supervisor as soon as the marker is there to read.
+pub(crate) struct StopWatch<'a> {
+    marker: &'a str,
+    /// `child::ChildOptions::stop_grace`.
+    grace: Option<Duration>,
+    input: child::InputWake,
 }
 
 #[cfg(test)]
@@ -1621,6 +1698,42 @@ fn warn_if_suspended(console: &ConsoleSession, label: &str, wall: Duration, inte
     }
 }
 
+/// The measurement up to a stop marker, on both clocks. `lifetime` and
+/// `interval` are the child's own. An exit observed before the marker was
+/// recognized is the earlier end and is taken whole, so the two clocks never
+/// end at different events.
+fn stop_span(
+    console: &ConsoleSession,
+    label: &str,
+    start: RunStart,
+    seen: StopSeen,
+    lifetime: Duration,
+    interval: Option<BootElapsed>,
+) -> StopSpan {
+    let elapsed = seen.at.saturating_duration_since(start.at);
+    if lifetime <= elapsed {
+        // The lifetime's own notices speak for this span too.
+        return StopSpan {
+            elapsed: lifetime,
+            boot: interval,
+        };
+    }
+    let boot = match seen.boot {
+        Ok(at) => {
+            let span = at.since(start.boot);
+            warn_if_suspended(console, &format!("{label}, to its stop"), elapsed, span);
+            Some(span)
+        }
+        Err(error) => {
+            console.warn(&format!(
+                "{label}: the boot clock could not be read at the stop marker ({error})"
+            ));
+            None
+        }
+    };
+    StopSpan { elapsed, boot }
+}
+
 /// A sidecar-observed child whose supervision is over but whose FIFO capture
 /// is still open: the child has ended and its wall, ending and `/proc` samples
 /// are fixed, while records a surviving descendant writes may
@@ -1630,8 +1743,9 @@ fn warn_if_suspended(console: &ConsoleSession, label: &str, wall: Duration, inte
 pub(crate) struct OpenCapture {
     run: child::SupervisedChild,
     fifo: SidecarFifo,
-    /// The child clock's zero, read just before the spawn.
-    boot_origin: BootInstant,
+    /// The wall's start and the child clock's zero, read just before the
+    /// spawn.
+    start: RunStart,
     samples: Vec<Sample>,
     cpu_tick_hz: Option<std::num::NonZeroU32>,
     capture: FifoCapture,
@@ -1669,7 +1783,7 @@ impl OpenCapture {
                 crate::output::count(self.skipped_samples, "sample")
             ));
         }
-        let boot_origin = self.boot_origin;
+        let boot_origin = self.start.boot;
         let interval = run.ended_boot.map(|end| end.since(boot_origin));
         let clock = match &interval {
             Ok(span) => {
@@ -1690,6 +1804,21 @@ impl OpenCapture {
             launch: boot_origin,
             interval: interval.ok(),
         };
+        // A limit or a failed wait can still take the ending from a marker
+        // that was seen, and then nothing was measured up to it.
+        let stop = capture
+            .matched
+            .filter(|_| matches!(run.ending, Ending::StopMarker(_)))
+            .map(|seen| {
+                stop_span(
+                    console,
+                    &label,
+                    self.start,
+                    seen,
+                    run.elapsed,
+                    boot.interval,
+                )
+            });
         if let Some(message) = clock.message(&label) {
             console.warn(&message);
         }
@@ -1703,6 +1832,7 @@ impl OpenCapture {
         SidecarRunResult {
             elapsed: run.elapsed,
             boot,
+            stop,
             data: SidecarData {
                 samples,
                 cpu_tick_hz: self.cpu_tick_hz,
@@ -1718,10 +1848,33 @@ impl OpenCapture {
     }
 }
 
+/// What a drain that looked for `stop_at` tells the supervisor. Without a
+/// marker to look for that is nothing, whatever it left: the next tick reads
+/// on. With one, a cut drain is taken up at once, since the marker may be
+/// among what is left and nothing else would announce it, and a failed read
+/// ends the measurement.
+fn looked(stop: DrainStop, capture: &FifoCapture, stop_at: Option<&str>) -> child::Observed {
+    use child::Observed;
+
+    let Some(marker) = stop_at else {
+        return Observed::Nothing;
+    };
+    match stop {
+        DrainStop::Matched => Observed::Stop(marker.to_owned()),
+        DrainStop::Budget => Observed::More,
+        DrainStop::Failed => Observed::Failed(capture.first_read_error.as_ref().map_or_else(
+            || std::io::Error::other("the marker FIFO could not be read"),
+            |error| std::io::Error::new(error.kind(), error.to_string()),
+        )),
+        DrainStop::Drained | DrainStop::Closed => Observed::Nothing,
+    }
+}
+
 /// The supervision half of a sidecar run: sample and drain until the child
-/// ends, and hand back the open capture. The first process marker named
-/// exactly `stop_at`, a span end or a point marker alike, ends the child, and
-/// `stop_grace` says how (`child::ChildOptions::stop_grace`).
+/// ends, and hand back the open capture. With `stop`, the first process
+/// marker of its exact name, a span end or a point marker alike, ends the
+/// child, and the FIFO is read as it is written. Without one nothing waits
+/// for a record, so the ticks read them and cost the child no extra wakeups.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn supervise_sidecar(
     console: &ConsoleSession,
@@ -1729,8 +1882,7 @@ pub(crate) fn supervise_sidecar(
     mut fifo: SidecarFifo,
     run_idx: usize,
     start: RunStart,
-    stop_at: Option<&str>,
-    stop_grace: Option<Duration>,
+    stop: Option<StopWatch<'_>>,
     deadline: Option<Duration>,
     mut sampler: impl SidecarSampler,
 ) -> OpenCapture {
@@ -1754,12 +1906,16 @@ pub(crate) fn supervise_sidecar(
 
     let limit = deadline.map_or(ChildLimit::None, ChildLimit::Wall);
     let label = format!("sidecar run {}", run_idx + 1);
+    let (stop_at, stop_grace, input) = match stop {
+        Some(stop) => (Some(stop.marker), stop.grace, Some(stop.input)),
+        None => (None, None, None),
+    };
     let options = child::ChildOptions {
         poll_interval: fifo.tunables.sample_interval,
         stop_grace,
         ..child::ChildOptions::MEASUREMENT
     };
-    let run = child::supervise_child(
+    let run = child::supervise_measured(
         console,
         child_process,
         &label,
@@ -1767,23 +1923,45 @@ pub(crate) fn supervise_sidecar(
         limit,
         crate::shutdown::ChildIsolation::ProcessGroup(&shutdown_guard),
         options,
+        input,
         |wake| {
-            use child::Wake;
-            let stopped = match wake {
+            use child::{Observed, Wake};
+            match wake {
                 // The measurement ended at the exit. What still arrives is
                 // evidence, drained while the borrow is released.
-                Wake::Withheld => false,
+                Wake::Withheld => Observed::Nothing,
                 // A sample here would read a zombie off cadence and postdate
                 // the wall.
                 Wake::Exit => {
                     let held = fifo.held();
-                    fifo.drain_at_exit(console, &mut capture, stop_at, held)
+                    match fifo.drain_at_exit(console, &mut capture, stop_at, held) {
+                        // The whole eligible prefix was read, or none was.
+                        None | Some(DrainStop::Budget) => Observed::Nothing,
+                        Some(stop) => looked(stop, &capture, stop_at),
+                    }
                 }
-                // A sample is stamped on the child's boot clock, the markers'
-                // own. Once retention is spent no sample is kept, so none is
-                // read: a thread walk per tick would cost the child for
-                // nothing.
+                // The end is settled, so a read that fails now only marks
+                // the capture.
+                Wake::Grace => match fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET) {
+                    DrainStop::Budget => Observed::More,
+                    _ => Observed::Nothing,
+                },
+                Wake::Input => {
+                    let stop = fifo.drain(&mut capture, stop_at, TICK_DRAIN_BUDGET);
+                    looked(stop, &capture, stop_at)
+                }
+                // The FIFO first: a marker already waiting ends the child
+                // without a sample's thread walk in its wall, and a stopped
+                // child gets no sample. A sample is stamped on the child's
+                // boot clock, the markers' own. Once retention is spent no
+                // sample is kept, so none is read: a thread walk per tick
+                // would cost the child for nothing.
                 Wake::Tick => {
+                    let stop = fifo.drain(&mut capture, stop_at, TICK_DRAIN_BUDGET);
+                    let answer = looked(stop, &capture, stop_at);
+                    if matches!(answer, Observed::Stop(_) | Observed::Failed(_)) {
+                        return answer;
+                    }
                     if fifo.samples_full() {
                         capture.loss.samples_capped = true;
                     } else {
@@ -1800,10 +1978,9 @@ pub(crate) fn supervise_sidecar(
                             None => skipped_samples = skipped_samples.saturating_add(1),
                         }
                     }
-                    fifo.drain(&mut capture, stop_at, TICK_DRAIN_BUDGET).0
+                    answer
                 }
-            };
-            stop_at.filter(|_| stopped).map(str::to_owned)
+            }
         },
     );
 
@@ -1814,7 +1991,7 @@ pub(crate) fn supervise_sidecar(
     OpenCapture {
         run,
         fifo,
-        boot_origin: start.boot,
+        start,
         samples,
         cpu_tick_hz,
         capture,
@@ -1979,11 +2156,16 @@ mod tests {
         drop(writer);
 
         let mut capture = FifoCapture::default();
-        let (stopped, _) = fifo.drain(&mut capture, Some("PASS1_END"), TICK_DRAIN_BUDGET);
-        assert!(
-            stopped,
-            "malformed lines in the same drain do not mask a stop"
-        );
+        let before = Instant::now();
+        let stop = fifo.drain(&mut capture, Some("PASS1_END"), TICK_DRAIN_BUDGET);
+        assert_eq!(stop, DrainStop::Matched);
+        assert_eq!(capture.records.len(), 1, "a stop ends the drain, kept");
+        let seen = capture.matched.as_ref().unwrap().at;
+        assert!(before <= seen && seen <= Instant::now());
+        // What followed is read later, and matches nothing.
+        let stop = fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        assert_eq!(stop, DrainStop::Closed);
+        assert_eq!(capture.matched.as_ref().unwrap().at, seen);
 
         let [Record::Marker(marker), Record::Counter(counter)] = capture.records.as_slice() else {
             panic!("{:?}", capture.records);
@@ -2078,8 +2260,15 @@ mod tests {
         // Reading a directory fails with EISDIR.
         fifo.reader = BufReader::new(File::open(&dir).unwrap());
         let mut capture = FifoCapture::default();
-        let (_, stop) = fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
+        let stop = fifo.drain(&mut capture, None, TICK_DRAIN_BUDGET);
         assert_eq!(stop, DrainStop::Failed);
+        // Fatal only to a call that waits for a marker, at the exit too.
+        let answer = looked(stop, &capture, None);
+        assert!(matches!(answer, child::Observed::Nothing));
+        let last = fifo.drain_at_exit(console, &mut capture, Some("M"), Ok(8));
+        assert_eq!(last, Some(DrainStop::Failed));
+        let answer = looked(DrainStop::Failed, &capture, Some("M"));
+        assert!(matches!(answer, child::Observed::Failed(_)));
         assert_eq!(
             capture.first_read_error.unwrap().raw_os_error(),
             Some(libc::EISDIR)
@@ -2152,7 +2341,8 @@ mod tests {
             writer.write_all(after.as_bytes()).unwrap();
             let case = format!("{before:?} then {after:?}");
             assert_eq!(
-                fifo.drain_at_exit(console, &mut capture, Some("M"), held),
+                fifo.drain_at_exit(console, &mut capture, Some("M"), held)
+                    == Some(DrainStop::Matched),
                 stops,
                 "{case}"
             );
@@ -2179,7 +2369,8 @@ mod tests {
         writer.write_all(b"1 M\n").unwrap();
         let mut capture = FifoCapture::default();
         let held = Err(std::io::Error::from_raw_os_error(libc::ENOTTY));
-        assert!(!fifo.drain_at_exit(console, &mut capture, Some("M"), held));
+        let last = fifo.drain_at_exit(console, &mut capture, Some("M"), held);
+        assert_eq!(last, None);
         assert!(capture.loss.fifo_unread);
     }
 
@@ -2196,6 +2387,155 @@ mod tests {
             stop_marker_message("M", Some(status(libc::SIGSEGV))),
             "stop marker \"M\" received, the child had already been killed by signal 11"
         );
+    }
+
+    fn no_samples() -> impl SidecarSampler {
+        struct NoSamples;
+        impl SidecarSampler for NoSamples {
+            fn stamp(&mut self, _: BootInstant) -> Option<ChildUs> {
+                None
+            }
+            fn sample(&mut self, _: i32, _: ChildUs) -> Option<Sample> {
+                None
+            }
+        }
+        NoSamples
+    }
+
+    /// `script`, given its FIFO's path as `$1`, stopped at `M`, sampled once
+    /// a minute so that a tick can't be what found the marker.
+    fn stopped_run(name: &str, script: &str, grace: Option<Duration>) -> SidecarRunResult {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", name);
+        let tunables = MeasurementTunables {
+            sample_interval: Duration::from_secs(60),
+            ..DEFAULT_MEASUREMENT_TUNABLES
+        };
+        let fifo = SidecarFifo::create(console, &dir, tunables, SidecarCounts::RUN).unwrap();
+        let stop = fifo.watch_for("M", grace).unwrap();
+        let guard = crate::shutdown::SigtermGuard::install(console);
+        let path = fifo.path().to_str().unwrap().to_owned();
+        let command = crate::process::spawn::ChildPolicy::plain()
+            .command(
+                console,
+                "/bin/sh",
+                &["-c", script, "sh", &path],
+                None,
+                &[],
+                crate::shutdown::ChildIsolation::ProcessGroup(&guard),
+            )
+            .unwrap();
+        let start = RunStart::now().unwrap();
+        let child = crate::process::spawn::spawn(console, command, None).unwrap();
+        supervise_sidecar(
+            console,
+            child,
+            fifo,
+            0,
+            start,
+            Some(stop),
+            Some(Duration::from_secs(30)),
+            no_samples(),
+        )
+        .finish(console, true)
+    }
+
+    /// The wall ends as the marker is recognized, between ticks, and the
+    /// child's lifetime goes on through its grace.
+    #[test]
+    fn a_stop_is_measured_to_its_marker_and_the_lifetime_to_the_exit() {
+        let run = stopped_run(
+            "stop_wall",
+            "trap 'sleep 0.5; exit 0' TERM; sleep 0.1; echo '1 M' > \"$1\"; \
+             while :; do sleep 0.01; done",
+            Some(Duration::from_secs(20)),
+        );
+        assert!(matches!(&run.data.ending, Ending::StopMarker(m) if m == "M"));
+        let stop = run.stop.expect("a stop measurement");
+        assert!(stop.elapsed >= Duration::from_millis(100), "{stop:?}");
+        assert!(
+            run.elapsed >= stop.elapsed + Duration::from_millis(400),
+            "{stop:?} of {:?}",
+            run.elapsed
+        );
+        assert!(run.elapsed < Duration::from_secs(20), "no tick was needed");
+        let (span, interval) = (stop.boot.unwrap(), run.boot.interval.unwrap());
+        assert!(span < interval, "{span:?} of {interval:?}");
+        assert_eq!(run.data.records.len(), 1);
+    }
+
+    /// The marker a cut drain leaves in the reader's own buffer, the pipe
+    /// already empty: the answer asks for another look, which finds it.
+    #[test]
+    fn a_marker_stranded_in_the_readers_buffer_is_asked_for_again() {
+        use std::io::Write;
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_stranded");
+        let mut fifo = SidecarFifo::create(
+            console,
+            &dir,
+            DEFAULT_MEASUREMENT_TUNABLES,
+            SidecarCounts::RUN,
+        )
+        .unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
+        writer.write_all(b"1 A\n2 M\n").unwrap();
+        let mut capture = FifoCapture::default();
+        let stop = fifo.drain(&mut capture, Some("M"), 4);
+        let answer = looked(stop, &capture, Some("M"));
+        assert!(matches!(answer, child::Observed::More));
+        assert_eq!(fifo.held().unwrap(), fifo.reader.buffer().len());
+        let stop = fifo.drain(&mut capture, Some("M"), 4);
+        let answer = looked(stop, &capture, Some("M"));
+        assert!(matches!(answer, child::Observed::Stop(m) if m == "M"));
+    }
+
+    /// More than one drain's budget ahead of the marker, and then silence
+    /// from a writer that stays open: what a cut drain left is read on.
+    #[test]
+    fn a_marker_past_a_drains_budget_is_found_without_a_tick() {
+        let bytes = TICK_DRAIN_BUDGET + 4_096;
+        let run = stopped_run(
+            "stop_after_budget",
+            &format!(
+                "exec 3> \"$1\"; {{ head -c {bytes} /dev/zero | tr '\\0' x; echo; echo '2 M'; }} >&3; \
+                 exec sleep 25"
+            ),
+            None,
+        );
+        assert!(matches!(run.data.ending, Ending::StopMarker(_)));
+        assert!(run.elapsed < Duration::from_secs(20), "{:?}", run.elapsed);
+        assert!(run.stop.is_some());
+    }
+
+    /// The earlier end wins, both clocks from the one event, and either
+    /// clock's failed read costs only its own span.
+    #[test]
+    fn a_stop_span_ends_at_the_earlier_of_marker_and_exit() {
+        let console = &crate::output::ConsoleSession::new();
+        let start = RunStart {
+            at: Instant::now(),
+            boot: BootInstant::decoded(1_000),
+        };
+        let seen = |ms: u64, boot| StopSeen {
+            at: start.at + Duration::from_millis(ms),
+            boot,
+        };
+        let boot = |us| Ok(BootInstant::decoded(us));
+        let unread = || Err(DevError::Config("unread".into()));
+        let lifetime = Duration::from_millis(50);
+        let interval = BootElapsed::try_decoded_us(50_000);
+        for (seen, interval, elapsed, span) in [
+            (seen(20, boot(21_000)), interval, 20, Some(20_000)),
+            (seen(20, unread()), interval, 20, None),
+            (seen(20, boot(21_000)), None, 20, Some(20_000)),
+            (seen(60, boot(61_000)), interval, 50, Some(50_000)),
+            (seen(60, boot(61_000)), None, 50, None),
+        ] {
+            let stop = stop_span(console, "run", start, seen, lifetime, interval);
+            assert_eq!(stop.elapsed, Duration::from_millis(elapsed));
+            assert_eq!(stop.boot.map(BootElapsed::as_us), span);
+        }
     }
 
     fn marker_names(capture: FifoCapture) -> Vec<String> {
@@ -2218,7 +2558,7 @@ mod tests {
     ) -> (Vec<String>, DrainStop, bool) {
         let mut capture = FifoCapture::default();
         fifo.tunables.max_fifo_line_bytes = max_line;
-        let (_, stop) = fifo.drain(&mut capture, None, budget);
+        let stop = fifo.drain(&mut capture, None, budget);
         let lost = capture.loss.stream_lost();
         (marker_names(capture), stop, lost)
     }

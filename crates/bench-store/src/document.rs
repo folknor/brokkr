@@ -708,6 +708,8 @@ pub struct Child {
     /// When the child started, from the start of its iteration's block. The
     /// child's own stamps stay on its own clock and are never rebased.
     pub origin_offset_us: i64,
+    /// The child's lifetime, from its launch to its observed exit. What it
+    /// is ranked on is [`Child::result_wall_us`].
     pub wall_us: i64,
     pub ending: ChildEnding,
     pub evidence: Evidence,
@@ -1024,12 +1026,49 @@ impl<T> CaptureOutcome<T> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub enum ChildEnding {
-    Exited { code: i32 },
-    Signalled { signal: i32 },
-    StopMarker { marker: String },
-    Deadline { secs: u64, nanos: u32 },
+    Exited {
+        code: i32,
+    },
+    Signalled {
+        signal: i32,
+    },
+    /// Ended by its call's `stop_at` marker. `stop` is the measurement up to
+    /// that marker, apart from the child's lifetime ([`Child::wall_us`]).
+    /// Absent for a child stored by a brokkr that looked for the marker on
+    /// its sampling ticks and at the exit, and kept only the lifetime.
+    /// Omitted when absent, so such a document encodes as it did.
+    StopMarker {
+        marker: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<StopWall>,
+    },
+    Deadline {
+        secs: u64,
+        nanos: u32,
+    },
     Interrupted,
-    WaitFailed { reason: String },
+    WaitFailed {
+        reason: String,
+    },
+}
+
+/// The procedure a [`StopWall`] was taken by: brokkr wakes when the marker
+/// FIFO is written, and the wall ends as it recognizes the marker, or at the
+/// child's exit when it observed that first. Both on brokkr's own clocks;
+/// the marker's stamp is never used.
+pub const STOP_MARKER_V1: &str = "stop-marker-v1";
+
+/// A stopped child's measurement, from its launch to its stop marker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopWall {
+    /// [`STOP_MARKER_V1`].
+    pub procedure: String,
+    pub wall_us: i64,
+    /// The same end on the boot clock, from the child's boot launch; absent
+    /// when that clock could not be read there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_us: Option<i64>,
 }
 
 /// Everything the sidecar captured for one child.
@@ -1313,6 +1352,7 @@ impl RunDocument {
                 .validate()
                 .map_err(|e| refuse(format!("iteration {idx}: {e}")))?;
         }
+        self.validate_stops()?;
         let tails: u64 = self
             .iterations
             .iter()
@@ -1554,7 +1594,9 @@ impl RunDocument {
     /// its class, so it never pairs with one ranked on the block's wall.
     /// A run whose iterations ran a managed reset is `bench-pair-v4` with
     /// the procedure around that key, so it pairs only with runs reset the
-    /// same way.
+    /// same way. A run whose result holds a stopped child's wall is
+    /// `bench-pair-v5` with the stop's procedure around all of that, so it
+    /// never pairs with one whose stops were timed another way.
     pub fn pairing_key(&self) -> String {
         super::pairing::for_run(self)
     }
@@ -1567,6 +1609,35 @@ impl RunDocument {
             .find_map(|i| i.reset.as_ref())
             .map(|r| r.procedure.as_str())
     }
+
+    /// The procedure that ended a stopped wall the run's result may hold.
+    /// Every iteration counts, since each took part in choosing the fastest,
+    /// and all its stops agree (`validate`). `None` when no such child
+    /// stopped at a marker, or one did under a brokkr that recorded no
+    /// procedure.
+    pub fn stop_procedure(&self) -> Option<&str> {
+        self.iterations
+            .iter()
+            .flat_map(Iteration::ranked_children)
+            .find_map(|child| child.ending.stop())
+            .map(|stop| stop.procedure.as_str())
+    }
+
+    /// Every child that ended at a stop marker was timed the same way: the
+    /// pairing key names one procedure for the run.
+    fn validate_stops(&self) -> Result<(), StoreError> {
+        let mut procedures = self
+            .iterations
+            .iter()
+            .flat_map(|i| &i.children)
+            .filter(|c| matches!(c.ending, ChildEnding::StopMarker { .. }))
+            .map(|c| c.ending.stop().map(|stop| stop.procedure.as_str()));
+        let first = procedures.next();
+        if procedures.any(|procedure| Some(procedure) != first) {
+            return Err(refuse("a run whose stop markers were timed differently"));
+        }
+        Ok(())
+    }
 }
 
 impl Iteration {
@@ -1575,13 +1646,23 @@ impl Iteration {
         self.children.iter().find(|c| c.measured)
     }
 
-    /// What the iteration is ranked on: its measured child's wall when it
-    /// marked one, else the block's wall. A summary carries its result's.
+    /// What the iteration is ranked on: its measured child's result wall
+    /// when it marked one, else the block's wall. A summary carries its
+    /// result's.
     pub fn result_wall_us(&self) -> Option<i64> {
         match self.measured_child() {
-            Some(child) => Some(child.wall_us),
+            Some(child) => Some(child.result_wall_us()),
             None => self.wall_us,
         }
+    }
+
+    /// The children whose own walls the iteration's result holds: the
+    /// measured one, else every child of the block.
+    fn ranked_children(&self) -> impl Iterator<Item = &Child> {
+        let measured = self.measured_child().is_some();
+        self.children
+            .iter()
+            .filter(move |c| c.measured || !measured)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -1699,7 +1780,47 @@ impl HotpathCapture {
     }
 }
 
+impl ChildEnding {
+    /// The measurement a stop marker ended, when one was recorded.
+    pub fn stop(&self) -> Option<&StopWall> {
+        match self {
+            Self::StopMarker { stop, .. } => stop.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 impl Child {
+    /// What this child is ranked on when its call was marked `measured`: the
+    /// wall to its stop marker when it recorded one, else its lifetime.
+    pub fn result_wall_us(&self) -> i64 {
+        self.ending.stop().map_or(self.wall_us, |stop| stop.wall_us)
+    }
+
+    /// What publication refuses of a stop: a procedure this store does not
+    /// know, and an end after the child's own, which was observed no earlier
+    /// on either clock.
+    fn validate_stop(&self) -> Result<(), String> {
+        let Some(stop) = self.ending.stop() else {
+            return Ok(());
+        };
+        if stop.procedure != STOP_MARKER_V1 {
+            return Err(format!("unknown stop procedure {:?}", stop.procedure));
+        }
+        if stop.wall_us > self.wall_us {
+            return Err("a stop marker after the child's end".to_owned());
+        }
+        if let Some(stop_us) = stop.boot_us {
+            let Some(boot) = self.boot else {
+                return Err("a stop's boot interval without a boot launch".to_owned());
+            };
+            if boot.interval_us.is_some_and(|end| stop_us > end) {
+                return Err("a stop marker after the child's end on the boot clock".to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), String> {
         if self.program.is_empty() {
             return Err("empty program".to_owned());
@@ -1716,6 +1837,7 @@ impl Child {
             return Err("negative boot launch or interval".to_owned());
         }
         self.ending.validate()?;
+        self.validate_stop()?;
         let evidence = &self.evidence;
         if (evidence.clock.outliers == 0) != evidence.clock.min_us.is_none() {
             return Err("clock outlier count and smallest stamp disagree".to_owned());

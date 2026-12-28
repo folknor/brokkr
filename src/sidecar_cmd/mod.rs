@@ -20,7 +20,7 @@ use crate::bench::results::{BenchReader, Resolved};
 use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::request::{CompareOperand, SidecarQuery, SidecarView};
-use crate::sidecar_fmt::{CompareSide, print_compare_timeline};
+use crate::sidecar_fmt::{CompareSide, print_compare_timeline, stopped_apart};
 use brokkr_bench_store::StoredRun;
 use source::Source;
 
@@ -232,7 +232,14 @@ fn run_compare(
     }
     let data_a = side_data(console, &a)?;
     let data_b = side_data(console, &b)?;
-    print_compare_timeline(&data_a.side(&a), &data_b.side(&b), human);
+    let (side_a, side_b) = (data_a.side(&a), data_b.side(&b));
+    if stopped_apart(&side_a, &side_b) {
+        console.query_warn(
+            "an older brokkr stopped one of the two children and may have let it run on past its \
+             stop marker: only phases whose markers arrived by the stop get a delta",
+        );
+    }
+    print_compare_timeline(&side_a, &side_b, human);
     Ok(())
 }
 
@@ -246,6 +253,7 @@ impl SideData {
             process: self.process,
             host: from.host(self.iteration),
             cpu_tick_hz: from.cpu_tick_hz(self.iteration),
+            stop: from.stop(self.iteration),
         }
     }
 }

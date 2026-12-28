@@ -37,6 +37,49 @@ pub(crate) struct CompareSide<'a> {
     pub(crate) cpu_tick_hz: Option<NonZeroU32>,
     /// A script-bench child's iteration host trace, when it has one.
     pub(crate) host: Option<HostProjection<'a>>,
+    /// The stop marker that ended the child, if one did.
+    pub(crate) stop: Option<SideStop<'a>>,
+}
+
+/// A side's stop marker, and whether its stop was timed. A brokkr that didn't
+/// time it looked for the marker on its sampling ticks and at the exit, so
+/// the child could run on past it.
+#[derive(Clone, Copy)]
+pub(crate) struct SideStop<'a> {
+    pub(crate) marker: &'a str,
+    pub(crate) timed: bool,
+}
+
+/// Both children were stopped, and only one stop was timed. How long each
+/// ran past its marker is then brokkr's doing, not the program's.
+pub(crate) fn stopped_apart(a: &CompareSide<'_>, b: &CompareSide<'_>) -> bool {
+    matches!((a.stop, b.stop), (Some(a), Some(b)) if a.timed != b.timed)
+}
+
+/// Whether each segment of the side's process stream ended by its stop
+/// marker, in the order the FIFO delivered the records: what the child wrote
+/// before it. Arrival decides, since a stamp may be off the contract clock.
+/// With no stop, or a stop marker that was not kept, every marker counts.
+fn within_stop(side: &CompareSide<'_>) -> Vec<bool> {
+    let mut stream: Vec<&sidecar::Marker> =
+        side.markers.iter().filter(|m| m.call.is_none()).collect();
+    let last = side.stop.and_then(|stop| {
+        stream
+            .iter()
+            .filter(|m| m.name == stop.marker)
+            .map(|m| m.marker_idx)
+            .min()
+    });
+    // The order of `sidecar::Timeline`, whose segments these are.
+    stream.sort_by_key(|m| (m.timestamp_us, m.marker_idx));
+    let before = |m: &sidecar::Marker| last.is_none_or(|last| m.marker_idx <= last);
+    (0..stream.len().max(1))
+        .map(|i| match (stream.get(i), stream.get(i + 1)) {
+            (Some(start), Some(end)) => before(start) && before(end),
+            // The process's own end closes it.
+            _ => false,
+        })
+        .collect()
 }
 
 impl CompareSide<'_> {
@@ -175,12 +218,18 @@ pub(crate) fn print_compare_timeline(a: &CompareSide<'_>, b: &CompareSide<'_>, h
     let pairs = pair_by_ordinal(&names_a, &names_b);
     let sides_a = sides(&phases_a, a);
     let sides_b = sides(&phases_b, b);
+    let apart = stopped_apart(a, b);
+    let (within_a, within_b) = (within_stop(a), within_stop(b));
+    let within = |segments: &[bool], i: Option<usize>| {
+        !apart || i.is_some_and(|i| segments.get(i) == Some(&true))
+    };
     let rows: Vec<CompareRow> = pairs
         .iter()
         .map(|pair| CompareRow {
             pair,
             a: pair.a.map(|i| sides_a[i]),
             b: pair.b.map(|i| sides_b[i]),
+            comparable: within(&within_a, pair.a) && within(&within_b, pair.b),
         })
         .collect();
 
@@ -195,6 +244,8 @@ struct CompareRow<'a> {
     pair: &'a PairRow,
     a: Option<Side<'a>>,
     b: Option<Side<'a>>,
+    /// Whether the two durations mean the same thing ([`stopped_apart`]).
+    comparable: bool,
 }
 
 impl CompareRow<'_> {
@@ -203,6 +254,9 @@ impl CompareRow<'_> {
     }
 
     fn delta_pct(&self) -> Option<f64> {
+        if !self.comparable {
+            return None;
+        }
         delta_pct(self.a.as_ref()?.duration_us, self.b.as_ref()?.duration_us)
     }
 }
@@ -392,6 +446,7 @@ mod tests {
             process: Process::Sampled,
             cpu_tick_hz: None,
             host: None,
+            stop: None,
         };
         let phases = [("work".to_owned(), 0, 100_001)];
         let captured = sides(&phases, &source).pop();
@@ -431,6 +486,7 @@ mod tests {
             },
             cpu_tick_hz,
             host: None,
+            stop: None,
         };
         let first = side_json(Some(&captured), &source(NonZeroU32::new(100)));
         let second = side_json(Some(&captured), &source(NonZeroU32::new(250)));
@@ -438,6 +494,58 @@ mod tests {
         assert_eq!(first["avg_cores"], serde_json::json!(1.0));
         assert_eq!(second["avg_cores"], serde_json::json!(0.4));
         assert!(unknown["avg_cores"].is_null());
+    }
+
+    /// A segment compares across two ways of stopping only when both its
+    /// markers arrived by the stop: not the stop's own segment, though a
+    /// marker written in the grace closes it, and not one stamped earlier
+    /// but delivered later.
+    #[test]
+    fn only_segments_closed_by_the_stop_marker_compare_across_two_ways_of_stopping() {
+        let marker = |idx: i32, ts: i64, name: &str, call: Option<&str>| sidecar::Marker {
+            marker_idx: idx,
+            timestamp_us: ts,
+            name: name.to_owned(),
+            run_idx: 0,
+            call: call.map(str::to_owned),
+        };
+        let markers = [
+            marker(0, 10, "A", None),
+            marker(1, 20, "STOP", Some("c1")),
+            marker(2, 30, "B", None),
+            marker(3, 40, "STOP", None),
+            marker(4, 35, "LATE", None),
+            marker(5, 50, "UNWIND", None),
+        ];
+        let side = |markers, stop: Option<(&'static str, bool)>| CompareSide {
+            uuid: "bench",
+            child: Some((0, 0)),
+            samples: &[],
+            markers,
+            process: Process::Child {
+                wall_us: 100,
+                end: sidecar::ChildEnd::Wall(100),
+            },
+            cpu_tick_hz: None,
+            host: None,
+            stop: stop.map(|(marker, timed)| SideStop { marker, timed }),
+        };
+        // In stamp order: A, B, LATE, STOP, UNWIND.
+        assert_eq!(
+            within_stop(&side(&markers, Some(("STOP", true)))),
+            [true, false, false, false, false]
+        );
+        // The stop marker was not kept: only the process's end is in doubt.
+        assert_eq!(
+            within_stop(&side(&markers[..3], Some(("STOP", false)))),
+            [true, false]
+        );
+        assert_eq!(within_stop(&side(&[], Some(("STOP", true)))), [false]);
+
+        let stop = |timed| side(&markers, Some(("STOP", timed)));
+        assert!(stopped_apart(&stop(true), &stop(false)));
+        assert!(!stopped_apart(&stop(true), &stop(true)));
+        assert!(!stopped_apart(&stop(true), &side(&markers, None)));
     }
 
     fn row(occurrence: usize, repeated: bool, a: Option<usize>, b: Option<usize>) -> PairRow {

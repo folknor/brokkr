@@ -22,7 +22,9 @@ use super::{
     config_diff, imported_record, ms, params_summary, result_record, result_verdict, result_wall,
     stored_as, verdict,
 };
-use brokkr_bench_store::{Build, CaptureOutcome, MarkView, RunSummary, StoredRun, imported};
+use brokkr_bench_store::{
+    Build, CaptureOutcome, ChildEnding, MarkView, RunSummary, StoredRun, imported,
+};
 
 fn short(run: &StoredRun) -> String {
     run.doc.uuid.chars().take(8).collect()
@@ -485,6 +487,39 @@ fn preparations_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
     ))
 }
 
+/// How each of a run's stopped calls was timed; `None` for one an older
+/// brokkr stopped.
+fn stop_procedures(run: &StoredRun) -> BTreeSet<Option<&str>> {
+    run.doc
+        .iterations
+        .iter()
+        .flat_map(|i| &i.children)
+        .filter(|c| matches!(c.ending, ChildEnding::StopMarker { .. }))
+        .map(|c| c.ending.stop().map(|stop| stop.procedure.as_str()))
+        .collect()
+}
+
+/// Both sides stopped calls, and by different procedures. In a pair these
+/// can only be calls around the measured one, or the key would differ.
+fn stops_line(a: &StoredRun, b: &StoredRun) -> Option<String> {
+    let (x, y) = (stop_procedures(a), stop_procedures(b));
+    if x.is_empty() || y.is_empty() || x == y {
+        return None;
+    }
+    let shown = |procedures: &BTreeSet<Option<&str>>| {
+        procedures
+            .iter()
+            .map(|p| p.unwrap_or("an older brokkr's way"))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    };
+    Some(format!(
+        "  unmeasured calls stopped differently: A {} -> B {}",
+        shown(&x),
+        shown(&y)
+    ))
+}
+
 /// The `record:` entries shown before the rest are counted. A script's record
 /// commonly holds a few dozen measurements, and timings among them always
 /// move.
@@ -593,9 +628,9 @@ fn pointer_line((x, y): &(StoredRun, StoredRun), shown: [&StoredRun; 2]) -> Stri
 }
 
 /// Why a one-sided run may have no partner: every identity difference from
-/// the other side's latest run of the same bench, resolved through `marks`
-/// whatever name either was stored under. That run is a candidate, not
-/// proof of the cause.
+/// the run of the other side it was set against (`selection::Row::opposite`),
+/// resolved through `marks` whatever name either was stored under. That run
+/// is a candidate, not proof of the cause.
 fn unpaired_line(
     marks: &MarkView,
     pair: Option<&(RunSummary, RunSummary)>,
@@ -608,7 +643,27 @@ fn unpaired_line(
     let (class, other_class) = (run.pairing_description(), latest.pairing_description());
     if class != other_class {
         parts.push(format!("measured {class} vs {other_class}"));
-    } else if tag != other_tag {
+    }
+    let (stop, other_stop) = (run.stop_procedure(), latest.stop_procedure());
+    if stop != other_stop {
+        let how = |stop: Option<&str>| {
+            stop.map_or_else(
+                || "an older brokkr's way, or not at all".to_owned(),
+                |procedure| format!("as brokkr recognizes the marker ({procedure})"),
+            )
+        };
+        // The stop ends a measured call's wall, and only adds to a block's.
+        let what = if run.pairing_class().is_some_and(|(_, child)| child) {
+            "the measured call"
+        } else {
+            "a call in the block"
+        };
+        parts.push(format!(
+            "the walls do not compare: {what} was stopped {} here, {} there",
+            how(stop.as_deref()),
+            how(other_stop.as_deref())
+        ));
+    } else if class == other_class && tag != other_tag {
         parts.push(format!(
             "pairing algorithm {} vs {}",
             tag.unwrap_or("(opaque historical key)"),
@@ -654,8 +709,14 @@ fn unpaired_line(
     }
     let stored =
         stored_as(marks, &latest.bench).map_or_else(String::new, |s| format!(" (stored as {s})"));
+    // The one difference a run is looked up across (`selection::select`).
+    let alike = if stop != other_stop && parts.len() == 1 {
+        "otherwise equal "
+    } else {
+        ""
+    };
     Some(format!(
-        "  latest {name} run on {other_side}, {}{stored}: {}",
+        "  latest {alike}{name} run on {other_side}, {}{stored}: {}",
         crate::uuid::short_uuid(&latest.uuid),
         parts.join("; ")
     ))
@@ -809,6 +870,7 @@ pub(crate) fn format_compare(
                 lines.extend(rustflags_line(x, y));
                 lines.extend(executables_line(x, y));
                 lines.extend(preparations_line(x, y));
+                lines.extend(stops_line(x, y));
                 lines.extend(host_line(x, y));
                 lines.extend(env_line(
                     &x.doc.conditions.captured_env,

@@ -496,12 +496,18 @@ fn a_stop_marker_ends_the_child_and_is_its_ending() {
     assert_eq!(shown["at"], "SETUP_END");
     assert_eq!(shown["exited"], false);
     assert_eq!(shown["point"], "LOADED", "a point marker, matched verbatim");
-    assert_eq!(
-        iteration.children[0].ending,
-        store::ChildEnding::StopMarker {
-            marker: "SETUP_END".into()
-        }
-    );
+    let child = &iteration.children[0];
+    let store::ChildEnding::StopMarker {
+        marker,
+        stop: Some(stop),
+    } = &child.ending
+    else {
+        panic!("expected a timed stop, got {:?}", child.ending);
+    };
+    assert_eq!(marker, "SETUP_END");
+    assert_eq!(stop.procedure, store::STOP_MARKER_V1);
+    assert!(stop.wall_us <= child.wall_us, "{stop:?}");
+    assert_eq!(child.result_wall_us(), stop.wall_us);
 }
 
 /// A `stop_at` call whose child ends before the stop fires fails the
@@ -814,11 +820,10 @@ fn a_marked_call_stopped_at_a_marker_writes_its_report() {
     let shown = record(&iteration);
     assert_eq!(shown["at"], "SETUP_END");
     assert_eq!(shown["status"], "captured");
-    assert_eq!(
-        iteration.children[0].ending,
-        store::ChildEnding::StopMarker {
-            marker: "SETUP_END".into()
-        }
+    let ending = &iteration.children[0].ending;
+    assert!(
+        matches!(ending, store::ChildEnding::StopMarker { marker, stop: Some(_) } if marker == "SETUP_END"),
+        "{ending:?}"
     );
 }
 
