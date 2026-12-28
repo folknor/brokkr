@@ -122,6 +122,12 @@ fn a_capture_converts_without_loss() {
         ]
     );
     assert_eq!(converted.loss.rejected_lines, 4);
+    assert_eq!(converted.delivery, Some(data.summary.delivery.clone()));
+    assert_eq!(
+        brokkr_marker_report::CLOCKS_MAX,
+        brokkr_bench_store::PRODUCER_CLOCKS_MAX,
+        "a full report is one the store takes"
+    );
     assert_eq!(converted.calls_seen, BTreeSet::from(["k".to_owned()]));
 
     let deadline = std::time::Duration::from_nanos(1_500_000_001);

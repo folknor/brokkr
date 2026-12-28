@@ -390,9 +390,10 @@ fn insert_child(
             ending_kind, ending_value, ending_text, rejected_lines, fifo_unread,
             records_capped, samples_capped, output_truncated, clock_outliers,
             clock_outlier_min_us, calls_seen, calls_overflowed, measured, boot_launch_us,
-            boot_interval_us, cpu_tick_hz, stop_procedure, stop_wall_us, stop_boot_us
+            boot_interval_us, cpu_tick_hz, stop_procedure, stop_wall_us, stop_boot_us,
+            delivery
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)",
+                   ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
         params![
             run_id,
             int(iteration),
@@ -422,6 +423,11 @@ fn insert_child(
             stop_procedure,
             stop_wall_us,
             stop_boot_us,
+            evidence
+                .delivery
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
         ],
     )?;
     Ok(tx.last_insert_rowid())

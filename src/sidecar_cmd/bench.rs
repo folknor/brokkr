@@ -150,6 +150,18 @@ pub(super) fn select(
     })
 }
 
+/// The interval a child's declared clocks are judged against, when its boot
+/// launch was stored. A negative span is no interval.
+fn lifetime(child: &brokkr_bench_store::Child) -> Option<crate::sidecar::delivery::Lifetime> {
+    let boot = child.boot?;
+    let span = |us: i64| u64::try_from(us).ok().map(std::time::Duration::from_micros);
+    Some(crate::sidecar::delivery::Lifetime {
+        launch_us: boot.launch_us,
+        wall: span(child.wall_us)?,
+        boot: boot.interval_us.and_then(span),
+    })
+}
+
 impl BenchRun {
     pub(super) fn uuid(&self) -> &str {
         &self.run.doc.uuid
@@ -241,6 +253,12 @@ impl BenchRun {
         if let Some(message) = self.ending_message(i) {
             console.sidecar_error(&message);
         }
+        if let Some(delivery) = &child.evidence.delivery {
+            console.sidecar_msg(&crate::sidecar::delivery::describe(delivery));
+            if let Some(clocks) = crate::sidecar::delivery::describe_clocks(delivery) {
+                console.sidecar_msg(&clocks);
+            }
+        }
     }
 
     fn ending_message(&self, i: usize) -> Option<String> {
@@ -307,6 +325,9 @@ impl BenchRun {
             };
             if let Some(message) = clock.message(&label) {
                 console.warn(&message);
+            }
+            if let Some(delivery) = &e.delivery {
+                crate::sidecar::delivery::report(console, &label, delivery, lifetime(child));
             }
         }
     }

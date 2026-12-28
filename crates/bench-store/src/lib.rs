@@ -49,13 +49,14 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 pub use document::{
     BoundParam, Build, CACHE_PROCEDURE, CacheFile, CacheMode, CachePreparation, CaptureOutcome,
-    Cell, Child, ChildBootInterval, ChildEnding, Clock, Conditions, Cursor, DOCUMENT_FORMAT,
-    Device, DeviceCounters, DeviceLayer, Evidence, Executable, ExecutableIdentity, HostTrace,
-    HotpathCapture, Iteration, IterationOutcome, LfsPointer, LockSource, Lockfile, Loss,
-    Measurement, PairingClass, ParamValue, Placement, PreviousCommand, RESET_TRIM_V1, Reading,
-    Record, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags, STDERR_RUN_BYTES,
-    STDERR_TAIL_BYTES, STOP_MARKER_V1, Sample, SidecarCounts, SinkEnd, StderrCapture, StderrTail,
-    StopWall, imported,
+    Cell, Child, ChildBootInterval, ChildEnding, Clock, ClockCalibration, ClockKind, Conditions,
+    Cursor, DOCUMENT_FORMAT, Delivery, Device, DeviceCounters, DeviceLayer, Evidence, Executable,
+    ExecutableIdentity, HostTrace, HotpathCapture, Iteration, IterationOutcome, LfsPointer,
+    LockSource, Lockfile, Loss, Measurement, PRODUCER_CLOCKS_MAX, PairingClass, ParamValue,
+    Placement, PreviousCommand, ProducerClock, ProducerReport, RESET_TRIM_V1, Reading, Record,
+    ReportUnknown, Reset, ResetStage, ResolvedBuild, RunDocument, RunOutcome, Rustflags,
+    STDERR_RUN_BYTES, STDERR_TAIL_BYTES, STOP_MARKER_V1, Sample, SidecarCounts, SinkEnd,
+    StderrCapture, StderrTail, StopWall, imported,
 };
 pub use error::StoreError;
 pub use list::{ParamMatch, RunFilter, Selection, StoredRun};
@@ -239,6 +240,7 @@ const SHIPPED_STEPS: &[&str] = &[
     "e11af4a924d7d0f41078d09ec1d86cd5",
     "40092c04ebfea96475b332656b3a5676",
     "b83e5499a8d326189eb9fbec43e9b72c",
+    "9a2d8058a5435f41f75a6942df0da443",
 ];
 
 #[cfg(test)]

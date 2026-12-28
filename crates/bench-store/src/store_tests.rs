@@ -155,6 +155,7 @@ fn child(offset: i64, ending: ChildEnding) -> Child {
             },
             calls_seen: BTreeSet::from(["c1".to_owned(), "c2".to_owned()]),
             calls_overflowed: true,
+            delivery: None,
         },
         hotpath: None,
         executable: None,
@@ -629,7 +630,8 @@ fn a_version_sixteen_store_moves_each_plan_out_of_its_runs() {
         conn.execute_batch(
             "ALTER TABLE runs DROP COLUMN plan;
              DROP TABLE plans;
-             ALTER TABLE children DROP COLUMN stop_boot_us;
+             ALTER TABLE children DROP COLUMN delivery;
+                 ALTER TABLE children DROP COLUMN stop_boot_us;
              ALTER TABLE children DROP COLUMN stop_wall_us;
              ALTER TABLE children DROP COLUMN stop_procedure;
              PRAGMA user_version = 16;",
@@ -1636,6 +1638,7 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
             .execute_batch(
                 "ALTER TABLE runs DROP COLUMN plan;
                  DROP TABLE plans;
+                 ALTER TABLE children DROP COLUMN delivery;
                  ALTER TABLE children DROP COLUMN stop_boot_us;
                  ALTER TABLE children DROP COLUMN stop_wall_us;
                  ALTER TABLE children DROP COLUMN stop_procedure;
@@ -1671,9 +1674,95 @@ fn a_version_one_store_upgrades_and_its_runs_read_as_timing() {
     let version: i64 = sql(&path)
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 18);
+    assert_eq!(version, 19);
     assert!(store.marks(&doc.project).unwrap().is_empty());
     assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc));
+}
+
+/// Every shape of a delivery reads back as published, on the full range of
+/// its counts; one no reader could make sense of is refused, and a stored one
+/// does not read back.
+#[test]
+fn a_delivery_reads_back_in_each_shape_and_a_malformed_one_is_refused() {
+    use crate::{
+        ClockCalibration, ClockKind, Delivery, PRODUCER_CLOCKS_MAX, ProducerClock, ProducerReport,
+        ReportUnknown,
+    };
+    let clock = |from, to| ProducerClock {
+        advances: ClockKind::Boot,
+        calibration: Some(ClockCalibration {
+            stamp_us: -1,
+            boot_from_us: from,
+            boot_to_us: to,
+        }),
+    };
+    let counted = |attempted, whole, failed, clocks: Vec<ProducerClock>| Delivery {
+        framed: u64::MAX,
+        report: ProducerReport::Counted {
+            declarations: 1,
+            attempted,
+            whole,
+            failed,
+            clocks,
+        },
+    };
+    let with = |uuid: &str, delivery: &Delivery| {
+        let mut doc = document(uuid);
+        doc.iterations[0].children[0].evidence.delivery = Some(delivery.clone());
+        doc
+    };
+    let mut store = store("delivery");
+    let shapes = [
+        counted(u64::MAX, u64::MAX - 1, 1, vec![clock(5, 5)]),
+        Delivery {
+            framed: 0,
+            report: ProducerReport::Unattached,
+        },
+        Delivery {
+            framed: 9,
+            report: ProducerReport::Unknown {
+                reason: ReportUnknown::ReleaseFailed,
+            },
+        },
+    ];
+    let mut last = String::new();
+    for (at, delivery) in shapes.iter().enumerate() {
+        last = format!("{:032x}", 0x60 + at);
+        let doc = with(&last, delivery);
+        store.publish(&doc).unwrap();
+        assert_eq!(store.load(&doc.uuid).unwrap(), Some(doc));
+    }
+
+    let crowd = Delivery {
+        framed: 0,
+        report: ProducerReport::Counted {
+            declarations: 99,
+            attempted: 0,
+            whole: 0,
+            failed: 0,
+            clocks: vec![clock(1, 1); PRODUCER_CLOCKS_MAX + 1],
+        },
+    };
+    let malformed = [
+        (counted(1, 1, 1, Vec::new()), "more outcomes"),
+        (counted(1, u64::MAX, u64::MAX, Vec::new()), "more outcomes"),
+        (counted(1, 1, 0, vec![clock(1, 1); 2]), "too many clocks"),
+        (crowd, "too many clocks"),
+        (counted(1, 1, 0, vec![clock(2, 1)]), "before it begins"),
+    ];
+    for (delivery, why) in &malformed {
+        refused(&with(&"6f".repeat(16), delivery), why);
+    }
+
+    let text = serde_json::to_string(&malformed[0].0).unwrap();
+    store
+        .conn()
+        .execute(
+            "UPDATE children SET delivery = ?1 WHERE delivery IS NOT NULL",
+            [text],
+        )
+        .unwrap();
+    assert!(store.load(&last).is_err());
 }
 
 /// A child's boot interval reads back whole, with its span, with its launch

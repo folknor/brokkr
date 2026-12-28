@@ -439,9 +439,17 @@ ALTER TABLE children ADD COLUMN stop_boot_us INTEGER
     CHECK (stop_boot_us IS NULL OR (stop_procedure IS NOT NULL AND stop_boot_us >= 0));
 ";
 
+/// Version 19: what a child's marker FIFO delivered beside what its
+/// producers reported, a JSON object as the document holds it; NULL for
+/// every earlier child.
+const V19: &str = "
+ALTER TABLE children ADD COLUMN delivery TEXT
+    CHECK (delivery IS NULL OR json_type(delivery) = 'object');
+";
+
 /// The chain. Shipped steps are frozen; append only.
 pub(super) const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
 ];
 
 fn schema() -> Schema {

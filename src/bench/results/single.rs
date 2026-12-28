@@ -299,6 +299,9 @@ fn child(out: &mut String, idx: usize, child: &Child) {
     if e.clock.outliers > 0 {
         losses.push(format!("{} clock outliers", e.clock.outliers));
     }
+    if let Some(delivery) = &e.delivery {
+        losses.extend(crate::sidecar::delivery::losses(delivery));
+    }
     let loss = if losses.is_empty() {
         String::new()
     } else {

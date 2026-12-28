@@ -1089,6 +1089,115 @@ pub struct Evidence {
     pub calls_seen: BTreeSet<String>,
     /// More call ids arrived than the census holds.
     pub calls_overflowed: bool,
+    /// What the marker FIFO delivered beside what its producers say they
+    /// sent. Absent for a child stored before brokkr offered a report, and
+    /// omitted then, so such a document encodes as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
+}
+
+/// The most clock declarations one child's report holds.
+pub const PRODUCER_CLOCKS_MAX: usize = 16;
+
+/// Observations only: what they say of each other is derived when shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    /// Newline-terminated lines brokkr read from the FIFO over the whole
+    /// capture, whatever became of each.
+    pub framed: u64,
+    pub report: ProducerReport,
+}
+
+/// What the FIFO's producers reported, out of its band.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum ProducerReport {
+    /// A report was offered and no producer attached to it.
+    Unattached,
+    /// The producers that attached; one that did not is not counted here.
+    Counted {
+        /// Clock declarations begun, each producer's first included.
+        declarations: u64,
+        attempted: u64,
+        whole: u64,
+        failed: u64,
+        /// The declarations completed, [`PRODUCER_CLOCKS_MAX`] at most.
+        clocks: Vec<ProducerClock>,
+    },
+    Unknown {
+        reason: ReportUnknown,
+    },
+}
+
+/// Why there is no report to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportUnknown {
+    /// brokkr could not offer one.
+    NotOffered,
+    /// The call's borrow could not be released, so a producer may still count
+    /// and the report was not read.
+    ReleaseFailed,
+    /// More outcomes than attempts were counted.
+    Contradictory,
+}
+
+/// One producer's declaration of its stamps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProducerClock {
+    pub advances: ClockKind,
+    /// Absent when the producer made no stamp that can be placed on brokkr's
+    /// boot clock.
+    pub calibration: Option<ClockCalibration>,
+}
+
+/// The clock a producer's stamps advance on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClockKind {
+    Boot,
+    Monotonic,
+}
+
+/// One stamp, made between two readings of the boot clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClockCalibration {
+    pub stamp_us: i64,
+    pub boot_from_us: i64,
+    pub boot_to_us: i64,
+}
+
+impl Delivery {
+    /// The shape a publication and a stored row are both held to.
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let ProducerReport::Counted {
+            declarations,
+            attempted,
+            whole,
+            failed,
+            clocks,
+        } = &self.report
+        else {
+            return Ok(());
+        };
+        if whole.checked_add(*failed).is_none_or(|n| n > *attempted) {
+            return Err("a producer report with more outcomes than attempts".to_owned());
+        }
+        if clocks.len() > PRODUCER_CLOCKS_MAX || clocks.len() as u64 > *declarations {
+            return Err("a producer report with too many clocks".to_owned());
+        }
+        if clocks
+            .iter()
+            .filter_map(|clock| clock.calibration)
+            .any(|c| c.boot_from_us > c.boot_to_us)
+        {
+            return Err("a clock calibration that ends before it begins".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// Retained sidecar evidence counts. Census entries belong to each child,
@@ -1848,6 +1957,9 @@ impl Child {
             || i64::try_from(evidence.loss.rejected_lines).is_err()
         {
             return Err("a capture count past the store's range".to_owned());
+        }
+        if let Some(delivery) = &evidence.delivery {
+            delivery.validate()?;
         }
         if let Some(capture) = &self.hotpath {
             capture.validate()?;

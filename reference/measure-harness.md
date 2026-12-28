@@ -18,6 +18,8 @@ The plumbing is spread over these modules:
 - `src/sidecar.rs`: the `/proc` sampler, `SidecarFifo` and
   `MeasurementTunables`.
 - `crates/marker-fifo/`: the FIFO record codec and its frozen corpora.
+- `crates/marker-report/`: the producers' report beside the FIFO, both ends.
+- `src/sidecar/delivery.rs`: what that report says against the lines framed.
 - `src/process/directory.rs`: the pinned procfs directory used for sidecar
   sampling and lock-wait snapshots.
 - `src/sidecar/namespace.rs`: FIFO naming and the legacy project-state sweep.
@@ -240,6 +242,7 @@ its tests pin. `decode` keeps the legacy grammar verbatim; `encode` writes a
 stricter subset and refuses any record that would not decode back. Only
 `%!` extension lines may gain meaning in a later version (`brokkr man
 measure`, "Wire version"). Clock and transport stay each producer's own.
+A producer declares its clock in its report ("Producer reports").
 
 `SidecarFifo::drain` frames lines and hands each body to `decode`: brokkr
 keeps the framing, budgets, loss accounting and stop markers. Its per-line
@@ -270,6 +273,49 @@ stdout and stderr directly to spools. The runner reads their previews
 after supervision. `OpenCapture` owns the FIFO from the child's end. A script-bench call pumps it while its borrow's
 release waits; if the release fails, the capture closes without a last
 drain and is marked as possibly missing records.
+
+## Producer reports
+
+`brokkr-marker-report` (`crates/marker-report/`) holds both ends of the
+producers' report. brokkr's `Offer` is one page in a memfd sealed against
+resizing. A producer's `Reporter` maps the same page. The counters are atomics,
+so counting takes no lock, no allocation and no system call, and any process
+that inherits the mapping counts into the same totals.
+
+`SidecarFifo::create_at` makes the offer, and a capture without one goes on.
+The locator beside the FIFO holds brokkr's PID and the descriptor, which the
+producer reopens through `/proc/PID/fd`. That keeps `BROKKR_MARKER_FIFO` the
+only attachment: no descriptor of the report has to be inherited. brokkr reuses descriptor numbers, so a copied or
+stale locator can lead to a later capture's page. The page therefore holds
+the name of its FIFO, and a producer refuses any other.
+
+An attempt is counted before the write and its outcome after it. A writer
+killed at any point leaves a stated outcome, an unresolved attempt or no
+attempt, never a missing line counted as sent.
+
+`OpenCapture::finish` reads the page once the call's borrow was released. A
+process holding the mapping holds the borrow too, under the same cooperative
+contract as a FIFO writer. After a failed release the totals may still move,
+so they are unknown. `framed` is counted in `read_bounded_line` where the
+newline is consumed, before anything classifies the line.
+
+Lines carry no writer, so whole writes and framed lines are compared only as
+bounds: `whole - framed` is the least that was lost, and `framed - whole -
+unresolved` the least that nobody reported. Both can be zero while lines were
+lost and others went unreported. No wording may call a capture complete.
+
+The clock declaration is outside the FIFO for the same reason as the counts.
+The producer hands the library a closure that makes one stamp, and the
+library reads the boot clock before and after it. A producer with only
+`Instant` can therefore be placed. The two readings bound the stamp's distance
+from the samples' timeline. They say nothing about its origin: a monotonic
+clock declared after a suspend is behind without having started late. The page
+names brokkr's time namespace, and the library leaves out the readings of a
+producer in another or an unknown one, whose boot clock can have an offset.
+
+The page's magic and the locator's first line name the layout. Changing it
+means a new magic for both, and a producer built against the old one then
+finds no report.
 
 ## MeasurementTunables
 

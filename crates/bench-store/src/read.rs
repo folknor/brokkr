@@ -8,10 +8,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use super::StoreError;
 use super::document::{
     BoundParam, Build, CacheFile, CacheMode, CachePreparation, CaptureOutcome, Child,
-    ChildBootInterval, ChildEnding, Clock, Conditions, DeviceCounters, Evidence, Executable,
-    ExecutableIdentity, HostTrace, HotpathCapture, Iteration, IterationOutcome, Loss, Measurement,
-    ParamValue, Reading, Record, Reset, ResolvedBuild, RunDocument, RunOutcome, Sample, SinkEnd,
-    StderrCapture, StderrTail,
+    ChildBootInterval, ChildEnding, Clock, Conditions, Delivery, DeviceCounters, Evidence,
+    Executable, ExecutableIdentity, HostTrace, HotpathCapture, Iteration, IterationOutcome, Loss,
+    Measurement, ParamValue, Reading, Record, Reset, ResolvedBuild, RunDocument, RunOutcome,
+    Sample, SinkEnd, StderrCapture, StderrTail,
 };
 use super::list::StoredRun;
 use super::schedule::Plan;
@@ -392,6 +392,7 @@ struct ChildRow {
     boot: (Option<i64>, Option<i64>),
     cpu_tick_hz: Option<NonZeroU32>,
     stop: StopFields<String>,
+    delivery: Option<String>,
 }
 
 /// A non-negative count column; a negative one does not read back.
@@ -430,6 +431,7 @@ fn child_row(row: &Row<'_>) -> rusqlite::Result<ChildRow> {
         boot: (row.get(21)?, row.get(22)?),
         cpu_tick_hz: row.get(23)?,
         stop: (row.get(24)?, row.get(25)?, row.get(26)?),
+        delivery: row.get(27)?,
     })
 }
 
@@ -439,7 +441,7 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
                 ending_value, ending_text, rejected_lines, fifo_unread, records_capped,
                 samples_capped, output_truncated, clock_outliers, clock_outlier_min_us,
                 calls_seen, calls_overflowed, measured, boot_launch_us, boot_interval_us,
-                cpu_tick_hz, stop_procedure, stop_wall_us, stop_boot_us
+                cpu_tick_hz, stop_procedure, stop_wall_us, stop_boot_us, delivery
          FROM children WHERE run_id = ?1 AND iteration = ?2 ORDER BY idx",
     )?;
     let rows = stmt
@@ -467,6 +469,7 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
                 clock: row.clock,
                 calls_seen: json(&row.calls_seen)?,
                 calls_overflowed: row.calls_overflowed,
+                delivery: load_delivery(row.delivery.as_deref())?,
             },
             hotpath: load_capture(conn, row.id)?,
             executable: load_executable(conn, row.id)?,
@@ -484,6 +487,16 @@ fn load_children(conn: &Connection, run_id: i64, iteration: i64) -> Result<Vec<C
         });
     }
     Ok(children)
+}
+
+fn load_delivery(text: Option<&str>) -> Result<Option<Delivery>, StoreError> {
+    let delivery: Option<Delivery> = text.map(json).transpose()?;
+    if let Some(delivery) = &delivery {
+        delivery
+            .validate()
+            .map_err(|_| unreadable("child delivery"))?;
+    }
+    Ok(delivery)
 }
 
 fn load_cache(

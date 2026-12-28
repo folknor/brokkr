@@ -336,5 +336,6 @@ pub(crate) fn evidence(data: &SidecarData) -> store::Evidence {
         },
         calls_seen: data.calls_seen.ids.clone(),
         calls_overflowed: data.calls_seen.overflowed,
+        delivery: Some(data.summary.delivery.clone()),
     }
 }

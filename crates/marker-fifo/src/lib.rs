@@ -17,7 +17,9 @@
 //!
 //! The framing (bounded line reads, drains, budgets), the clock a stamp
 //! counts on and how a producer finds and opens the FIFO are not the codec's:
-//! the reader frames, and each producer owns its transport and clock.
+//! the reader frames, and each producer owns its transport and clock. What a
+//! producer sent and which clock it stamps with can't be trusted to the FIFO:
+//! the `brokkr-marker-report` crate carries both beside it.
 //!
 //! # Versioning
 //!

@@ -23,6 +23,13 @@
 //! capture while its borrow's release waits. A failed release closes the
 //! capture with possible unread records.
 //!
+//! # Delivery
+//!
+//! Beside each FIFO brokkr offers its producers a report in shared memory
+//! (`brokkr_marker_report`): what they sent, and the clock they stamp
+//! with. [`delivery`] reads it when the capture closes, next to the number
+//! of lines framed here.
+//!
 //! # Last marker
 //!
 //! Each drain that saw a phase marker records the latest name, with the time
@@ -66,6 +73,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::time::{Duration, Instant};
 
+pub(crate) mod delivery;
 pub(crate) mod namespace;
 mod switches;
 
@@ -724,6 +732,8 @@ pub struct SidecarSummary {
     pub(crate) loss: CaptureLoss,
     /// Records stamped outside the run interval, by [`clock_outliers`].
     pub(crate) clock: ClockOutliers,
+    /// What the FIFO delivered and its producers report.
+    pub(crate) delivery: brokkr_bench_store::Delivery,
 }
 
 brokkr_policy::declare! {
@@ -855,6 +865,7 @@ impl SidecarData {
             summary: SidecarSummary {
                 loss: CaptureLoss::default(),
                 clock: ClockOutliers::default(),
+                delivery: delivery::settle(0, None, true),
             },
         }
     }
@@ -1178,6 +1189,10 @@ pub(crate) struct SidecarFifo {
     markers_remaining: usize,
     counters_remaining: usize,
     census_limit: usize,
+    /// Lines read whole, newline included, whatever became of each.
+    framed: u64,
+    /// The producers' report; `None` when it could not be offered.
+    offer: Option<brokkr_marker_report::Offer>,
 }
 
 /// What the drains of one child's run have gathered.
@@ -1298,6 +1313,7 @@ impl SidecarFifo {
                 crate::output::path(&path)
             )));
         }
+        let offer = delivery::offer(console, &entry);
 
         Ok(Self {
             #[cfg(test)]
@@ -1314,6 +1330,8 @@ impl SidecarFifo {
             markers_remaining: tunables.max_markers.min(remaining.markers),
             counters_remaining: tunables.max_counters.min(remaining.counters),
             census_limit: CALL_CENSUS_LIMIT.min(remaining.call_ids),
+            framed: 0,
+            offer,
         })
     }
 
@@ -1574,6 +1592,7 @@ impl SidecarFifo {
             self.reader.consume(consume);
             *budget = budget.saturating_sub(consume);
             if line_end {
+                self.framed = self.framed.saturating_add(1);
                 return Ok(self.finish_pending_line(true));
             }
         }
@@ -1861,6 +1880,7 @@ impl OpenCapture {
         } else {
             self.capture.loss.fifo_unread = true;
         }
+        let delivery = delivery::settle(self.fifo.framed, self.fifo.offer.as_ref(), complete);
         drop(self.fifo);
         let capture = self.capture;
         let samples = self.samples;
@@ -1912,6 +1932,13 @@ impl OpenCapture {
         if let Some(message) = clock.message(&label) {
             console.warn(&message);
         }
+        let life = delivery::Lifetime {
+            launch_us: boot_origin.as_us(),
+            wall: run.elapsed,
+            boot: boot.interval.map(BootElapsed::as_duration),
+        };
+        delivery::report(console, &label, &delivery, Some(life));
+        console.detail(&format!("{label}: {}", delivery::describe(&delivery)));
         announce_ending(console, &run.ending);
 
         console.detail(&run_summary_line(
@@ -1932,6 +1959,7 @@ impl OpenCapture {
                 summary: SidecarSummary {
                     loss: capture.loss,
                     clock,
+                    delivery,
                 },
             },
         }
@@ -2335,6 +2363,60 @@ mod tests {
         assert!(census.overflowed, "a third id passed the bound");
     }
 
+    /// The FIFO's own path leads a producer to the report, and the lines are
+    /// counted by their newlines whatever else is wrong with them.
+    #[test]
+    fn a_producer_reports_beside_the_lines_the_fifo_framed() {
+        use brokkr_bench_store::ProducerReport;
+        use std::io::Write;
+
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("sidecar", "fifo_delivery");
+        let mut tunables = DEFAULT_MEASUREMENT_TUNABLES;
+        tunables.max_markers = 1;
+        let mut fifo = SidecarFifo::create(console, &dir, tunables, SidecarCounts::RUN).unwrap();
+        let reporter = brokkr_marker_report::Reporter::open(
+            fifo.path(),
+            brokkr_marker_report::Clock::Monotonic,
+            || Some(0),
+        )
+        .unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&fifo.path).unwrap();
+        for name in ["A", "PAST_THE_MARKER_LIMIT"] {
+            let attempt = reporter.attempt();
+            let line = wire::encode(&wire::Record::Marker {
+                ts: 1,
+                call: None,
+                name,
+            })
+            .unwrap();
+            attempt.record(&wire::emit(&mut writer, &line));
+        }
+        reporter.attempt().failed();
+        // Three more lines, and an overlong one that never ends.
+        let long = "x".repeat(MAX_FIFO_LINE_BYTES + 1);
+        writer
+            .write_all(format!("rejected\n\n{long}\n{long}").as_bytes())
+            .unwrap();
+        drop(writer);
+
+        let mut capture = FifoCapture::default();
+        fifo.drain_after_exit(&mut capture);
+        let delivery = delivery::settle(fifo.framed, fifo.offer.as_ref(), true);
+        assert_eq!(delivery.framed, 5);
+        let ProducerReport::Counted {
+            attempted: 3,
+            whole: 2,
+            failed: 1,
+            clocks,
+            ..
+        } = &delivery.report
+        else {
+            panic!("{delivery:?}");
+        };
+        assert_eq!(clocks.len(), 1);
+    }
+
     /// A read error ends the drain and marks records possibly unread.
     #[test]
     fn a_fifo_read_error_marks_the_capture_incomplete() {
@@ -2552,6 +2634,63 @@ mod tests {
         let (span, interval) = (stop.boot.unwrap(), run.boot.interval.unwrap());
         assert!(span < interval, "{span:?} of {interval:?}");
         assert_eq!(run.data.records.len(), 1);
+    }
+
+    const PRODUCER_FIFO: &str = "SIDECAR_TEST_PRODUCER_FIFO";
+
+    /// The child of the test below; does nothing in an ordinary run.
+    #[test]
+    fn a_reporting_producer() {
+        use brokkr_marker_report::{Clock, Reporter};
+        let Some(path) = std::env::var_os(PRODUCER_FIFO) else {
+            return;
+        };
+        let reporter = Reporter::open(Path::new(&path), Clock::Boot, || Some(0)).unwrap();
+        let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        reporter.attempt().failed();
+        for name in ["A", "M"] {
+            let attempt = reporter.attempt();
+            let record = wire::Record::Marker {
+                ts: 1,
+                call: None,
+                name,
+            };
+            attempt.record(&wire::emit(&mut writer, &wire::encode(&record).unwrap()));
+        }
+        // SIGKILLed here or a little before.
+        std::thread::sleep(Duration::from_secs(25));
+    }
+
+    /// Another process finds the report from the FIFO's path alone, and what
+    /// it counted is kept although its stop marker had it killed.
+    #[test]
+    fn a_stopped_producers_report_is_kept_with_its_capture() {
+        use brokkr_bench_store::ProducerReport;
+        let exe = std::env::current_exe().unwrap();
+        let run = stopped_run(
+            "stop_reported",
+            &format!(
+                "{PRODUCER_FIFO}=\"$1\" exec '{}' --exact sidecar::tests::a_reporting_producer",
+                exe.to_str().unwrap()
+            ),
+            None,
+        );
+        assert!(matches!(run.data.ending, Ending::StopMarker(_)));
+        let delivery = &run.data.summary.delivery;
+        assert_eq!(delivery.framed, 2);
+        let ProducerReport::Counted {
+            attempted,
+            whole,
+            failed,
+            clocks,
+            ..
+        } = &delivery.report
+        else {
+            panic!("{delivery:?}");
+        };
+        // The kill may come before the last line's outcome was counted.
+        assert_eq!((*attempted, *failed, clocks.len()), (3, 1, 1));
+        assert!((1..=2).contains(whole), "{delivery:?}");
     }
 
     /// The marker a cut drain leaves in the reader's own buffer, the pipe

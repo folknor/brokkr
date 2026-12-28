@@ -92,12 +92,13 @@ no child` instead.
 In JSONL, `run` is the iteration, in sample records too. The provenance
 header on stderr names the bench, project, start, commit and outcome. It
 lists each selected iteration and its child's argv, PID when available,
-start offset in the block, wall and any abnormal ending. `--compare` prints
-a header for each side in argument order.
+start offset in the block, wall, any abnormal ending and its marker FIFO
+counts (see "Producer reports"). `--compare` prints a header for each side
+in argument order.
 
 Each selected child's capture loss is warned
-with its exact causes, and its clock check (see "Clock check"), labelled
-`--run N --child N`.
+with its exact causes, and its clock check (see "Clock check"), and what its
+producers report lost or misplaced, labelled `--run N --child N`.
 
 ### Child timeline
 
@@ -330,7 +331,8 @@ and `%!` must come right after that space. Version 1 rejects it, since `!`
 is never a call id. A later version gives meaning only to extension lines: every
 other rejected line stays malformed, and no accepted line is ever read
 differently. A producer writing a newer extension to an older brokkr costs
-one rejected line.
+one rejected line. No extension is assigned: a producer states its clock and
+its delivery counts outside the FIFO (see "Producer reports").
 
 A producer should write the canonical subset: a stamp of 0 or more; names
 that aren't empty, hold no ASCII control character and have no whitespace at either
@@ -387,7 +389,8 @@ rebased.
 
 Such a record is off the contract clock, or was written after the process
 exited by a descendant still holding the FIFO. Passing proves nothing: a late
-origin stamps early, never late, so it passes.
+origin stamps early, never late, so it passes. A producer can declare its
+clock and be checked more closely (see "Producer reports").
 
 When the interval exceeds the wall by more than a second, brokkr warns once
 that the boot clock ran ahead of the wall over the capture interval. A
@@ -406,11 +409,84 @@ Every rejected line warns and marks the child's stored capture incomplete,
 so a later `brokkr sidecar` query still says so. That includes invalid UTF-8
 and a record cut off without a newline when the writers close. A query that
 finds no fault doesn't mean every line arrived: the FIFO is best effort, and
-a harness's own end-of-call snapshot is the authoritative figure.
+a harness's own end-of-call snapshot is the authoritative figure. A producer
+can say what it sent, without the FIFO (see "Producer reports").
 
 brokkr asks the kernel for a 1 MiB FIFO buffer, the unprivileged default
 ceiling, so a producer between two drains drops fewer lines. Where that's
 refused, the default stays.
+
+### Producer reports
+
+A producer can report what it sent, and which clock it stamps with, in memory
+brokkr shares with it. Nothing in the report goes through the FIFO, so a full
+pipe can't lose it. It also survives any end of the producer, SIGKILL
+included. A producer without one works as before. brokkr's repository holds
+the Linux library for it, for producers to depend on by path or git. The library
+finds the report from the path in `BROKKR_MARKER_FIFO`. A small file beside
+the FIFO, named like it with `.report` added, leads to it.
+
+A producer counts an attempt before it does anything for a line, and the
+outcome once it knows it. That gives three figures:
+
+- **whole writes**: one write to the FIFO took the whole line
+- **failed attempts**: the producer knows the line didn't go out whole. The
+  pipe was full, the write failed or was cut short, or no write was made for
+  want of a clock or a descriptor.
+- **unresolved attempts**: nobody said. The producer was killed before
+  it counted the outcome, or never stated one.
+
+brokkr counts the lines it framed: everything it read up to a newline, over
+the whole capture, rejected lines and lines past the retention limits
+included. The header of a `brokkr sidecar` query shows both sides:
+
+```text
+marker FIFO: 410 lines framed; producers report 412 whole writes, 3 failed attempts, 1 unresolved attempt
+```
+
+The capture and every later query warn about failed attempts, and about whole
+writes past the framed lines: brokkr framed at least that many fewer than
+producers report sending. `brokkr results UUID` lists the same losses. An
+unresolved attempt isn't warned about, since stopping a child can leave one.
+
+The figures cover only the producers that report. A line names no writer, so
+the lines of one that doesn't report can hide a loss of one that does. Equal
+figures are no proof that every line arrived. When brokkr framed more lines
+than the reported attempts account for, the header says at least how many are
+outside them.
+
+Without figures, the header says why, and what was sent is unknown rather
+than zero:
+
+- no producer attached to the report, or every one that tried failed
+- brokkr couldn't offer one
+- brokkr couldn't release the call, so a process it started may still have
+  been counting
+- the report counts more outcomes than attempts
+
+A child stored before brokkr offered reports has no such header line.
+
+A producer that attaches also declares its clock: whether its stamps advance
+on the boot clock or on the monotonic one. A second header line counts the
+declarations of each. With the declaration goes one stamp, if the producer
+can make one, between two readings of the boot clock. brokkr places that
+stamp against its own reading from just before the spawn. It warns in two
+cases:
+
+- The stamp was surely more than one sample interval (100 ms) early or late
+  against the samples. That finds the late origin the clock check can't see.
+  It doesn't say why the stamp was off: a slow launch and a late origin look
+  alike.
+- A producer declared a monotonic clock, and the boot clock ran more than a
+  second ahead of the child's wall. Its stamps may have drifted by a suspend.
+
+A declaration holds from then on. A producer whose stamps change their clock
+or their origin declares again, and so does a process that starts a timer of
+its own. The report has room for the first 16 declarations a child's producers
+begin, and one that never finished keeps its place. With several producers a
+warning is about one of them, not about particular records. A stamp is placed
+only when procfs shows the producer in brokkr's own time namespace, since boot
+clocks can differ between namespaces.
 
 ### Streams in views
 

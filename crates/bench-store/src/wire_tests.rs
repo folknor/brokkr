@@ -99,6 +99,7 @@ fn frozen_child() -> Child {
             },
             calls_seen: BTreeSet::from(["c1".to_owned()]),
             calls_overflowed: false,
+            delivery: Some(frozen_deliveries().remove(0)),
         },
         hotpath: Some(HotpathCapture {
             stage: "decode".into(),
@@ -188,6 +189,42 @@ fn frozen_stops() -> Vec<ChildEnding> {
             stop,
         })
         .collect()
+}
+
+/// Every shape of a delivery, frozen with the protocol; the fixture child has
+/// the first.
+fn frozen_deliveries() -> Vec<crate::Delivery> {
+    use crate::{ClockKind, ProducerReport, ReportUnknown};
+    let unknown = |reason| ProducerReport::Unknown { reason };
+    [
+        ProducerReport::Counted {
+            declarations: 3,
+            attempted: u64::MAX,
+            whole: 7,
+            failed: 2,
+            clocks: vec![
+                crate::ProducerClock {
+                    advances: ClockKind::Boot,
+                    calibration: Some(crate::ClockCalibration {
+                        stamp_us: -4,
+                        boot_from_us: 5,
+                        boot_to_us: i64::MAX,
+                    }),
+                },
+                crate::ProducerClock {
+                    advances: ClockKind::Monotonic,
+                    calibration: None,
+                },
+            ],
+        },
+        ProducerReport::Unattached,
+        unknown(ReportUnknown::NotOffered),
+        unknown(ReportUnknown::ReleaseFailed),
+        unknown(ReportUnknown::Contradictory),
+    ]
+    .into_iter()
+    .map(|report| crate::Delivery { framed: 8, report })
+    .collect()
 }
 
 /// Every executable identity but the fixture child's, frozen with the
@@ -625,6 +662,7 @@ fn frozen_encoding() -> String {
     lines.push(serde_json::to_string(&frozen_executable_identities()).unwrap());
     lines.push(serde_json::to_string(&frozen_stderr_captures()).unwrap());
     lines.push(serde_json::to_string(&frozen_stops()).unwrap());
+    lines.push(serde_json::to_string(&frozen_deliveries()).unwrap());
     lines.push(
         serde_json::to_string(&[
             Measurement::Timing,
@@ -714,6 +752,34 @@ fn a_stop_decodes_strictly() {
         let ending = format!(r#"{{"stop_marker": {stop}}}"#);
         let decoded = serde_json::from_str::<ChildEnding>(&ending);
         assert_eq!(decoded.is_ok(), reads, "{stop}");
+    }
+}
+
+/// A document without a delivery decodes, and one extended anywhere inside it
+/// does not.
+#[test]
+fn a_delivery_decodes_strictly() {
+    let document = serde_json::to_value(frozen_document()).unwrap();
+    let request = |document: serde_json::Value| {
+        serde_json::json!({"publish": {"document": document}}).to_string()
+    };
+    let evidence = "/iterations/0/children/0/evidence";
+    let mut before_delivery = document.clone();
+    before_delivery
+        .pointer_mut(evidence)
+        .and_then(serde_json::Value::as_object_mut)
+        .unwrap()
+        .remove("delivery");
+    assert!(serde_json::from_str::<Request>(&request(before_delivery)).is_ok());
+    for at in [
+        "/delivery",
+        "/delivery/report/counted",
+        "/delivery/report/counted/clocks/0",
+        "/delivery/report/counted/clocks/0/calibration",
+    ] {
+        let mut novel = document.clone();
+        novel.pointer_mut(&format!("{evidence}{at}")).unwrap()["novel"] = serde_json::json!(1);
+        refuses::<Request>(&request(novel));
     }
 }
 

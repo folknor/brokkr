@@ -67,6 +67,7 @@ fn iteration(wall_us: i64, verdict: Option<&str>, record: &serde_json::Value) ->
                 },
                 calls_seen: std::collections::BTreeSet::new(),
                 calls_overflowed: false,
+                delivery: None,
             },
             hotpath: None,
             executable: None,
