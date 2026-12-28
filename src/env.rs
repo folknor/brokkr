@@ -1,4 +1,4 @@
-//! `brokkr env`: collects host facts, tool versions, datasets and brokkr's
+//! `brokkr env`: collects project config, host facts, tools, datasets and brokkr's
 //! own store sizes into one report and formats it. The host probes are
 //! `host`'s, the store observations `health`'s. `env --policies` renders the
 //! built-in policy index. `--effective` adds the values resolved from the
@@ -21,6 +21,8 @@ use crate::project::Project;
 
 /// Environment information for `brokkr env`.
 pub struct EnvInfo {
+    project_config: PathBuf,
+    project_name: String,
     pub hostname: String,
     pub kernel: crate::host::kernel::KernelInfo,
     pub cpu: crate::host::cpu::CpuInfo,
@@ -76,6 +78,8 @@ pub(crate) fn collect(
         .collect();
 
     EnvInfo {
+        project_config: project_root.join("brokkr.toml"),
+        project_name: project.name().to_owned(),
         hostname: paths.hostname.clone(),
         kernel: crate::host::kernel::collect(),
         cpu: crate::host::cpu::collect(),
@@ -391,6 +395,13 @@ fn write_header(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
         format_optional_gib(info.memory.swap_free_mb),
     )?;
     writeln!(out, "{:<12} {}", "io_uring:", info.kernel.io_uring.status())?;
+    writeln!(
+        out,
+        "{:<12} {} (project = {:?})",
+        "project cfg:",
+        output::path(&info.project_config),
+        info.project_name,
+    )?;
     if let Some(uc) = &info.user_config {
         let summary = if uc.present {
             format!(
@@ -752,7 +763,7 @@ mod tests {
     use crate::host::kernel::extract_kernel_version;
 
     #[test]
-    fn revision_follows_the_checkout_under_a_parent_config()
+    fn report_names_the_parent_config_and_the_checkout_revision()
     -> Result<(), Box<dyn std::error::Error>> {
         let console = &ConsoleSession::new();
         let parent = crate::test_scratch::SCRATCH.dir("env", "nested-revision");
@@ -781,11 +792,35 @@ mod tests {
                 assert!(result.status.success(), "{result:?}");
             }
         }
-        let (project, _, _, _) = crate::config::load_with_sources(console, &parent)?;
-        let tools = collect_tools(console, &project, &child);
+        let (project, config, _, sources) = crate::config::load_with_sources(console, &parent)?;
+        let paths = crate::config::resolve_paths(&config, "fixture", &parent);
+        let info = collect(
+            console,
+            &paths,
+            None,
+            &project,
+            &parent,
+            &child,
+            &sources,
+            CacheMiss::Skip,
+        );
+        let mut report = Vec::new();
+        write_header(&mut report, &info)?;
+        let expected = format!(
+            r#"project cfg: {} (project = "brokkr")"#,
+            output::path(&parent.join("brokkr.toml"))
+        );
+        assert!(
+            String::from_utf8(report)?
+                .lines()
+                .any(|line| line == expected)
+        );
         let revision = read_git_rev(console, &child);
         assert_ne!(revision, read_git_rev(console, &parent));
-        assert_eq!(tools.last(), Some(&(project.name().to_owned(), revision)));
+        assert_eq!(
+            info.tools.last(),
+            Some(&(project.name().to_owned(), revision))
+        );
         Ok(())
     }
 

@@ -24,11 +24,15 @@ A two-competitor invocation with two independent 300-key scalar fans creates 180
 
 ## Naming a run's rounds invocation in its own view
 
-`brokkr results UUID` prints no invocation ID, slot or phase for a run that `brokkr bench --rounds` stored, and neither does the table. `brokkr bench` prints the ID in its last line, and `--compare` names the invocations that measured both of its commits under a row's key; otherwise the way from a stored run to `brokkr results --invocation ID` is to read `document` in the output of `--json`. One field in the view would do, with the full ID, the round, the competitor and the workload, or the build for a build-phase run. The run in hand holds all of it. Sites: `format_single` in `src/bench/results/single.rs`, `docs/commands/results.md`.
+`brokkr results UUID` prints no invocation ID, slot or phase for a run that `brokkr bench --rounds` stored, and neither does the table. `brokkr bench` prints the ID in its last line, and `--compare` names the invocations that measured both of its commits under a row's key; otherwise the way from a stored run to `brokkr results --invocation ID` is to read `document` in the output of `--json`. One field in the view would do, with the invocation ID, the round, the competitor and the workload, or the build for a build-phase run. The run in hand holds all of it. Sites: `format_single` in `src/bench/results/single.rs`, `docs/commands/results.md`.
 
 ## Combining several rounds invocations
 
 No view combines several `brokkr bench --rounds` invocations, and none lists them. `brokkr results --invocation ID` summarizes one, and `--compare` only names the invocations that measured both of its commits under a row's key. A combined view would take the invocations the operator names, match competitors by full commit and cells by workload, show each invocation's contribution and missing cells, compute paired differences only within one invocation's round, and say when hosts, configs or builds differ. A plain pooled median would mislead: with a fast host giving A 100, 100, 100 and B 110, and a slow host A 200 and B 210, 210, 210, every round has B 10 slower and the pooled medians say 110% slower. A listing of a project's invocations is the smaller half. Sites: `src/bench/results/rounds.rs`, `BenchReader::invocation` in `src/bench/results/mod.rs`, `ResultsCmd` in `src/cli/schema.rs`, `docs/commands/results.md`.
+
+## A lockfile digest for a workspace member's bench
+
+A script bench whose build directory is a member of a workspace declared above it records its lockfile as `unmanaged`, with no digest. `conventional` in `src/worktree_lock.rs` answers whether brokkr may seed `Cargo.lock` there, and `digest` takes the same answer as a reason not to read one. So two such runs whose workspace lockfiles differ compare without the `root Cargo.lock differs:` line. The missing digest is documented for an unmanaged layout. `brokkr crit` digests the lockfile at the workspace root Cargo metadata reports, which a script bench could do too without changing what is seeded. Found by reading the code, not reproduced. Sites: `src/worktree_lock.rs`, `src/bench/runner/mod.rs`, `docs/commands/results.md`, `reference/bench-store.md`.
 
 ## Refusing to build a program's peers from a changed tree
 
