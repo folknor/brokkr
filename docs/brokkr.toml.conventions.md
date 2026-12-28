@@ -10,9 +10,10 @@ dependency rules. Each `##` section is one table, addressable by its name:
 ## gremlins
 
 The `[gremlins]` section tunes the scan for banned Unicode (curly quotes,
-dashes, the ellipsis, invisible characters) and the `--fix-gremlins` rewrite. Omit the
-section to scan every default file with the built-in banned set. This example
-sets every key:
+dashes, the ellipsis, invisible characters) and the repair. Every `brokkr check`
+rewrites what it has a replacement for, and these keys are the only way to opt
+a file, a character or the project out. Omit the section to repair and scan
+every default file with the built-in banned set. This example sets every key:
 
 ```toml
 [gremlins]
@@ -26,12 +27,12 @@ ban = ["U+2011"]                    # flag these codepoints
 The keys:
 
 - **`disable`** (default `false`): skip the whole gremlin phase, both the
-  scan and `--fix-gremlins`. Use it to drive a foreign checkout whose Unicode
+  scan and the repair. Use it to drive a foreign checkout whose Unicode
   you don't want brokkr to police or edit.
-- **`exclude`**: directories that both the scan and `--fix-gremlins` skip.
+- **`exclude`**: files and directories that both the scan and the repair skip.
   Use it for vendored material from an outside source that legitimately has
   typographic punctuation, BOMs and bidi marks. Entries are
-  project-root-relative directories, matched by path prefix on the
+  project-root-relative paths, matched by path prefix on the
   git-relative path: `docs/manual` covers `docs/manual/` and below, but not a
   sibling `docs/manual-extra`. brokkr rejects empty and absolute entries at
   parse time. `exclude` wins over `include` and over the built-in extension
@@ -45,15 +46,15 @@ The keys:
   extensionless file such as `LICENSE`, or a file with any other extension.
   brokkr rejects an invalid glob at load time.
 - **`allow`**: codepoints to remove from the built-in banned set. The scan
-  skips them and `--fix-gremlins` leaves them in place. For example, permit
+  skips them and the repair leaves them in place. For example, permit
   `U+2019` if a repo deliberately uses curly apostrophes.
 - **`ban`**: codepoints to flag beyond the built-in set. This is
   **scan-only**: brokkr has no ASCII mapping for an arbitrary codepoint, so
-  `--fix-gremlins` doesn't rewrite them, and you fix them by hand.
+  the repair doesn't rewrite them, and you fix them by hand.
   Use `U+000A` to flag line feeds or `U+000D` to flag carriage returns.
   If you ban both, a CRLF pair yields two findings at the same column.
 
-`--fix-gremlins` follows the scan, so it can rewrite an included file too.
+The repair follows the scan, so it rewrites an included file too.
 Name paths deliberately, never test fixtures that have typographic Unicode on
 purpose. An included file gets the same byte scan and fix as any other, with
 no check that it is text:
@@ -88,7 +89,7 @@ when the same codepoint also matches `ban`. The `U+XXXX` form keeps
 
 brokkr reads files as bytes. A scanned file that isn't valid UTF-8, such as a
 Latin-1 `.md` whose raw 0xA0 is an NBSP, reports each invalid byte as
-`byte 0xNN INVALID UTF-8` at its own line and column. `--fix-gremlins` leaves
+`byte 0xNN INVALID UTF-8` at its own line and column. The repair leaves
 such a file untouched, since rewriting it would mean guessing its encoding.
 
 An unreadable file fails the phase, which names the file. The same holds
@@ -134,7 +135,7 @@ The selectors and what each does:
 | `[manifest].shape_exclude` | Skip structural and target-shape checks for matching included manifests; dependency-content checks still run. |
 | `[gremlins].include` | Add matching files to the gremlin scan beyond the built-in extension list. A glob counts as matching even when the extension list already covers its files or `[gremlins].exclude` removes them. |
 
-`[gremlins].exclude` is a directory-prefix list, not a glob selector; the
+`[gremlins].exclude` is a path-prefix list, not a glob selector; the
 gremlins section states its path rules. The audit judges its entries against
 the built-in extension list plus `include`.
 
@@ -609,6 +610,9 @@ Each entry runs `command` through `sh -c`. The shell must exit normally
 and the selected output must match `expect`. brokkr accepts any numeric
 exit code. If a signal kills the shell, the entry fails.
 
+An entry can't run `cargo` or `rustc`, and it can't write files unless it sets
+`writes = true`. The commands and writes sections have the rules.
+
 brokkr keeps at most 1 MiB per output stream. For each selected stream,
 brokkr must reach end of file within the drain grace and retain the full
 output. On failure, brokkr shows the captured output and marks any capture
@@ -628,6 +632,7 @@ stage   = "pre-clippy"  # pre-clippy | pre-test | post-test | background
 diagnostics = "opaque"  # opaque | rustc
 when    = "always"      # off | gate | always
 note    = "notice:"     # line prefix echoed on a pass, default none
+writes  = false         # true lets the command write files
 ```
 
 The keys:
@@ -636,7 +641,8 @@ The keys:
   (`beta: stdout did not match "ok"`), or ahead of a passing entry's `note`
   lines.
 - **`command`**: run as `sh -c "COMMAND"` with the code tree as the working
-  directory, so pipes, redirects and environment expansion work.
+  directory, so pipes, redirects and environment expansion work. See the
+  commands section for what it can't run.
 - **`expect`**: the success sentinel. Keep it ASCII: a non-ASCII sentinel,
   such as a check mark, would trip the gremlin scan on `brokkr.toml` itself.
 - **`match`**: `exact` (the whole trimmed output equals `expect`),
@@ -650,6 +656,8 @@ The keys:
 - **`when`**: which runs the entry is part of; see the when section.
 - **`note`**: a line prefix for the script's pass-time disclosures; see the
   note section.
+- **`writes`** (default `false`): whether the command may write files; see
+  the writes section.
 
 `stream = "both"` concatenates the separately captured streams: stdout, a
 newline, then stderr. It can't preserve their original write order. `exact`
@@ -665,6 +673,98 @@ is `script-check (N checks)` on the conventions line; a later stage prints
 its own `script-check: ok (N checks)` line. A passing gate's name gives you
 nothing to act on, while the count still says which corpus passed. A stage
 with some failures prints `script-check: M of N ok` above the failure block.
+
+When the shell exits, brokkr waits for the output to settle, then kills what
+is left in the entry's process group.
+
+### commands
+
+A script check has to stay cheap, so its `command` can't run `cargo` or
+`rustc`. brokkr refuses the config at load, names the entry and points at what
+runs that work instead:
+
+| Command | Use instead |
+| --- | --- |
+| `cargo doc` | The `[rustdoc]` table |
+| `cargo build`, `check`, `clippy`, `test`, `nextest` | A `[[check]]` or `[[lint_sweep]]` entry (`brokkr man sweeps`) |
+| `cargo tree`, `cargo metadata` | A `[[dependency_rule]]` entry |
+| Anything else, such as `cargo miri` | `brokkr lock run -- COMMAND`, run by itself |
+
+brokkr looks for the name where the shell would run it:
+
+- in each command of a list, a pipeline, a subshell or a `$(...)`
+- after assignments, and after `env`, `command`, `exec`, `nohup`, `nice`,
+  `time`, `timeout` and `rustup run TOOLCHAIN`
+- inside `sh -c`, and the same for `bash`, `dash`, `ksh` and `zsh`
+- written with a path, such as `~/.cargo/bin/cargo`
+
+A name the shell only reads passes: a `grep` pattern, a file name, quoted text
+or `command -v cargo`. So do other programs, `rustdoc` and `cargo-deny`
+included. brokkr doesn't guess: a command line with a `case`, a function, a
+here-document or an option it doesn't know passes too.
+
+brokkr doesn't read the script files a command runs. The writes section says
+what stops a build there.
+
+### writes
+
+A script check can't write files unless it sets `writes = true`. The kernel
+enforces it, for the command and everything the command starts, at every
+stage and with `--script`. The entry sees the whole file system read-only.
+Creating, changing, renaming or removing a file, or changing its mode, owner
+or times, fails with `Read-only file system`.
+
+This entry clears a scratch directory, so it has to opt in:
+
+```toml
+[[script_check]]
+name = "clear-test-scratch"
+command = "python3 scripts/clear_scratch.py"
+expect = "scratch is empty"
+stage = "pre-test"
+writes = true
+```
+
+What a read-only entry can still do, and what it can't:
+
+- **Output** works: stdout, stderr, pipes between commands, and `/dev/null`.
+- **Reading** works, Git queries included. Git skips refreshing its index, and
+  Python skips its bytecode cache.
+- **Temporary files** don't work, wherever `TMPDIR` points. `mktemp`, Python's
+  `tempfile` and `multiprocessing`, a `sort` too large for memory and a large
+  bash here-document all need one. brokkr offers no scratch directory instead:
+  a script that needs one sets `writes = true`.
+- **Standard input** is empty, and no other descriptor of brokkr's is open.
+  A make jobserver isn't passed on.
+- **Other owners** show as `nobody` and `nogroup`. A script that checks who
+  owns a file sees only your own user and group.
+- **Privileges** can't be gained: `sudo` and other setuid programs don't work.
+- **A cargo build** started from a script file fails, because cargo can't open
+  its build directory. `cargo metadata` works only when it has nothing to
+  download and no `Cargo.lock` to update.
+
+A refused write is the command's own error. It doesn't fail the entry by
+itself: a script that prints its sentinel anyway still passes. Let the sentinel
+depend on every step.
+
+The restriction needs Linux 5.12 and unprivileged user namespaces. Where the
+kernel refuses it, brokkr doesn't run the entry and says which step was
+refused. It never runs the entry unrestricted instead. Allow user namespaces
+on the host, or set `writes = true`.
+
+The restriction covers what the command writes itself. It doesn't stop a
+running daemon the command asks to write, a lock the command takes on a file
+it reads, or a process that leaves the entry's process group and keeps
+reading.
+
+`writes = true` doesn't allow `cargo` or `rustc`.
+
+A read-only `pre-clippy` entry can run twice in one check. When the check would
+have to wait for the brokkr lock, brokkr first runs the entry without it, and a
+failure ends the check there (`brokkr man check lock-wait`). So a read-only
+entry must be able to run beside other builds and tests, and its failure must
+mean the same then. An entry that can't promise that sets `writes = true`,
+which keeps it under the lock.
 
 ### when
 
@@ -682,10 +782,11 @@ runs everywhere, and `[[lint_sweep]]` (`brokkr man sweeps`) also defaults to
 `always`. `[member_check]` and `[[fixture_lint]]` are expensive by nature and
 default to gate-only.
 
-Use `gate` for an expensive check, such as Miri, that belongs in the
-pre-landing run and not the edit loop. It avoids a `skip_phases` profile,
-which would also drop the cheap phases. `when` is orthogonal to `stage`, so a
-gate-only entry may sit at any stage, and `background` suits a slow one.
+Use `gate` for an expensive check, such as a full documentation site build,
+that belongs in the pre-landing run and not the edit loop. It avoids a
+`skip_phases` profile, which would also drop the cheap phases. `when` is
+orthogonal to `stage`, so a gate-only entry may sit at any stage, and
+`background` suits a slow one.
 
 `brokkr check --script NAME` runs the named entry whatever its `when`. It is
 an explicit request, and the way to try a gate-only check without running the
@@ -695,7 +796,7 @@ its `when`, and a complete profile can't skip phases.
 
 brokkr doesn't count an entry its `when` leaves out on the stage's
 `script-check (N checks)` line. The run log names the entries left out, for
-example `script-check: 1 gate-only check not run, no complete claim: miri`.
+example `script-check: 1 gate-only check not run, no complete claim: site`.
 The console stays quiet, since that line would be noise on every edit-loop
 run.
 
@@ -766,14 +867,9 @@ The only narrowing `rustc` performs is by diagnostic level, which is a claim
 about what you need. The warning count says that brokkr chose the omission,
 so a `warning:`-shaped cause reads as withheld rather than absent.
 
-Set `rustc` on a command that emits rustc-shaped diagnostics, such as a
-`cargo doc`, `cargo build` or `cargo rustdoc` gate. In the measured case, a
-`cargo doc --no-deps --workspace` entry failed on 27 denied
-`broken-intra-doc-links` errors. They were interleaved with several hundred
-`private-intra-doc-links` warnings from every other workspace crate. That is
-a 1:20 signal-to-noise ratio at roughly 12 lines per diagnostic, with the
-signal uniformly at `error`. The full output was unreadable; the failing
-level alone took a third of a screen.
+Set `rustc` on a command that prints diagnostics in rustc's shape, such as an
+analyser that copies it. Use it where the errors that fail the entry come
+mixed with warnings that don't.
 
 Only `error` and `warning` at **column zero** open a block. A column-zero
 `note:` doesn't, so rustc's trailing notes stay attached to the diagnostic
@@ -798,28 +894,27 @@ runs, once:
 | `pre-clippy` (default) | With the other convention phases, before clippy builds anything | Cheap source-level gates, which fail before the run spends time compiling |
 | `pre-test` | After clippy, before the test phase | Gates that want a clippy-clean tree but shouldn't wait on the suite |
 | `post-test` | After the test phase and the coverage audit | Gates that need built binaries or test output |
-| `background` | Starts with the convention scans after any gremlin repairs, concurrently with everything up to the prepare phase's builds; joined before any test binary is listed | Slow gates, such as one that drives its own cargo, that should not hold the pipeline up |
+| `background` | Starts with the convention scans, after the gremlin repair, concurrently with everything up to the prepare phase's builds; joined before any test binary is listed | Slow gates that should not hold the pipeline up |
 
 Entries at the same stage run in declaration order. Every entry at a stage
 runs even when an earlier one failed, so a run surfaces all broken gates at
 once.
 
-A script that edits a manifest can change which lanes the run owes. Put it at
-`pre-clippy`, so that brokkr plans the lanes after the edit and clippy sees
-it. `brokkr man check invocation-selection` says what happens at each stage.
+A script that edits a manifest needs `writes = true`, and it can change which
+lanes the run owes. Put it at `pre-clippy`, so that brokkr plans the lanes
+after the edit and clippy sees it. `brokkr man check invocation-selection` says what happens at each stage.
 
 `background` entries are the exception to ordering. Each runs on its own,
 concurrently with the other background entries, the convention scans,
 clippy, rustdoc and the prepare phase's builds. brokkr joins them after those
 builds and before anything is listed, and prints their one
 `script-check: ok (N background checks)` line or failure block then. So a
-background `cargo` never runs beside a listing or a test, both of which run
+background entry never runs beside a listing or a test, both of which run
 under wall-clock limits. A run with no listing joins them before its verdict,
 and every run joins them before it ends.
 
-With `--fix-gremlins`, brokkr starts background entries once all repairs
-succeed, before scanning for remaining gremlins. If a repair fails, brokkr
-starts no background entries.
+brokkr starts background entries once the gremlin repair has succeeded. If a
+repair fails, brokkr starts none.
 
 Each background entry gets the script_check ceiling, measured from its own
 start. A background failure takes precedence over ordinary foreground
@@ -827,11 +922,11 @@ failures and names `script_check` as the failed phase. A watchdog stop uses
 the scope of the expired clock.
 
 The `background` stage is opt-in because brokkr can't tell from a command
-what it reads and writes. A `background` command must write nothing that the
-convention phases, clippy or the build read: sources, generated inputs, and
-the target dirs the run builds into. It must not depend on anything they
-write, except for the gremlin repairs brokkr completes before launch.
-A script that runs `cargo` should give it a target dir of its own.
+what it reads. A `background` command must not depend on anything the
+convention phases, clippy or the build write, except for the gremlin repairs
+brokkr completes before launch. One with `writes = true` must also write
+nothing that they read: sources, generated inputs, and the target dirs the run
+builds into.
 
 brokkr skips `post-test` entries **entirely when the test phase failed**. The
 test phase fails fast, so its later lanes never ran. A script check has no

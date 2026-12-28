@@ -712,8 +712,10 @@ pub enum ChildIsolation<'guard> {
 }
 
 impl ChildIsolation<'_> {
-    pub(crate) const fn is_process_group(self) -> bool {
-        matches!(self, Self::ProcessGroup(_))
+    /// Never in the process of the early checks: its parent ends it by its
+    /// group, so everything it starts has to stay in that group.
+    pub(crate) fn is_process_group(self) -> bool {
+        matches!(self, Self::ProcessGroup(_)) && !crate::process::early::active()
     }
 }
 

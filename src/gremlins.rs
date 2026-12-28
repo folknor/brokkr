@@ -114,6 +114,33 @@ pub(crate) fn fix(
     Ok(())
 }
 
+/// The first file [`fix`] would write to: one with a replaceable gremlin, or
+/// one whose interrupted repair it would recover. Reads only, and decides by
+/// the same selection and the same rewrite as `fix`.
+pub(crate) fn pending_repair<'t>(
+    tree: &'t crate::scope::TreeSnapshot,
+    config: Option<&GremlinsConfig>,
+) -> Result<Option<&'t Path>, DevError> {
+    let allow = allow_set(config);
+    let ban = ban_set(config);
+    for rel in tree.files() {
+        if !is_selected(rel, config) {
+            continue;
+        }
+        if tree.owes_recovery(rel)? {
+            return Ok(Some(rel));
+        }
+        let Some(bytes) = tree.read_file(rel)? else {
+            continue;
+        };
+        if std::str::from_utf8(&bytes).is_ok_and(|content| fix_content(content, &allow, &ban).1 > 0)
+        {
+            return Ok(Some(rel));
+        }
+    }
+    Ok(None)
+}
+
 fn fix_content(content: &str, allow: &CodepointSet, ban: &CodepointSet) -> (String, usize) {
     let mut out = String::with_capacity(content.len());
     let mut count = 0;
@@ -456,8 +483,8 @@ fn pictograph_name(cp: u32) -> Option<&'static str> {
     }
 }
 
-/// Whether the scan and `--fix-gremlins` take `rel`: a [candidate](is_candidate)
-/// not under a `[gremlins].exclude` directory. Exclusion wins over `include`.
+/// Whether the scan and the repair take `rel`: a [candidate](is_candidate)
+/// not under a `[gremlins].exclude` path. Exclusion wins over `include`.
 fn is_selected(rel: &Path, config: Option<&GremlinsConfig>) -> bool {
     is_candidate(rel, config) && !config.is_some_and(|c| c.is_excluded(rel))
 }
@@ -1032,7 +1059,7 @@ mod tests {
     fn banning_a_builtin_gremlin_keeps_its_real_name() {
         // U+2019 (right single quote) is a built-in gremlin. Listing it in `ban`
         // too must not downgrade the label to the generic ban text - the
-        // specific name wins, matching what `--fix-gremlins` rewrites.
+        // specific name wins, matching what the repair rewrites.
         let allow = CodepointSet::default();
         let ban = CodepointSet {
             singles: ['\u{2019}'].into_iter().collect(),

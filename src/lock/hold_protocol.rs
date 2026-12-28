@@ -304,13 +304,10 @@ pub(super) fn acquire_at_with(
     // the marker can cause a conservative refusal after the last lease
     // descriptor closes. Closing this process's descriptor alone cannot
     // establish that a waiting ancestor released its copy.
-    if crate::hold::inside_admitted_compilation() {
-        return Err(DevError::Lock(LockError::acquisition(
-            AcquireRefusal::InsideCompilation {
-                marker: brokkr_child_env::LEASE_MARKER_ENV,
-            },
-        )));
-    }
+    //
+    // A script check is refused here too, before the lock file is opened: one
+    // that may not write can't open it, and the I/O error would not say why.
+    refuse_marked_descendant()?;
 
     let layout = LockLayout::at(path);
     let open_error = |source| {
@@ -383,6 +380,24 @@ pub(super) fn acquire_at_with(
         );
     }
     Ok(guard)
+}
+
+/// Refuse a fresh hold to a process an ancestor marked as one that must not
+/// take it.
+fn refuse_marked_descendant() -> Result<(), DevError> {
+    if crate::process::early::active() {
+        return Err(crate::process::early::refuse("taking the lock"));
+    }
+    let refusal = if crate::hold::inside_admitted_compilation() {
+        AcquireRefusal::InsideCompilation {
+            marker: brokkr_child_env::LEASE_MARKER_ENV,
+        }
+    } else if crate::hold::inside_script_check() {
+        AcquireRefusal::InsideScriptCheck
+    } else {
+        return Ok(());
+    };
+    Err(DevError::Lock(LockError::acquisition(refusal)))
 }
 
 /// A fresh exclusive flock before the draining record is published.

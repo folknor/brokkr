@@ -35,6 +35,8 @@ const PARTIAL_CHECK_EXIT_CODE: i32 = 10;
 #[derive(Default)]
 pub(super) struct RunReport {
     runtime_budget_failed: bool,
+    /// Files the gremlin repair rewrote before the run judged the tree.
+    repaired_files: usize,
     /// How the run stopped, when something stopped it.
     termination: Option<TerminationSummary>,
     /// Under a complete claim: the policy, execution-accounting and doctest
@@ -46,6 +48,22 @@ pub(super) struct RunReport {
 }
 
 impl RunReport {
+    pub(super) fn note_repaired(&mut self, files: usize) {
+        self.repaired_files = files;
+    }
+
+    /// Say at the end of a run that it rewrote files. The list printed at the
+    /// start has scrolled away, and staged content still has what the working
+    /// tree no longer does.
+    pub(super) fn disclose_repairs(&self, console: &ConsoleSession) {
+        if self.repaired_files > 0 {
+            console.warn(&format!(
+                "gremlins: rewrote {} in the working tree; the Git index is unchanged",
+                output::count(self.repaired_files, "file")
+            ));
+        }
+    }
+
     /// Record a termination unless an earlier one is already recorded.
     pub(super) fn note_termination(&mut self, termination: Option<TerminationSummary>) {
         if self.termination.is_none() {
@@ -281,6 +299,7 @@ pub(super) fn finish_check(
         None => FailureKind::Error,
     });
     let verdict = Verdict::decide(certifies, failure_kind, skip_phases, prose_only, package);
+    report.disclose_repairs(console);
 
     match (&verdict, failure) {
         (Verdict::Passed { prose_only }, None) => {
@@ -562,6 +581,8 @@ struct CheckSummary<'a> {
     diagnostic_continuation: Option<ContinuationReport>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     runtime_budget_failed: bool,
+    /// How many files the run rewrote before it judged the tree.
+    repaired_files: usize,
     elapsed_ms: u64,
 }
 
@@ -600,6 +621,7 @@ fn check_summary<'a>(
         doctests,
         diagnostic_continuation: report.continuation,
         runtime_budget_failed: report.runtime_budget_failed,
+        repaired_files: report.repaired_files,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     }
 }

@@ -1,6 +1,6 @@
 //! The checkout as it is without this process's tree policy edits.
 //!
-//! The convention scans judge the project's files, and `--fix-gremlins`
+//! The convention scans judge the project's files, and the gremlin repair
 //! rewrites them, while Cargo and rustup need the edited ones on disk. So the
 //! scans resolve names through a [`View`]: a moved toolchain pin and a
 //! filtered Cargo config stand under their own names with their own contents,

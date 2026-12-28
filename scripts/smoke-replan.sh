@@ -123,17 +123,20 @@ cat >> scripted.toml <<'EOF'
 name = "edit-pre-clippy"
 command = "sh edit.sh pre-clippy"
 expect = "edit: ok"
+writes = true
 
 [[script_check]]
 name = "edit-pre-test"
 command = "sh edit.sh pre-test"
 expect = "edit: ok"
+writes = true
 stage = "pre-test"
 
 [[script_check]]
 name = "edit-background"
 command = "sh edit.sh background"
 expect = "edit: ok"
+writes = true
 stage = "background"
 EOF
 cp doctest-off.toml member/Cargo.toml

@@ -467,39 +467,6 @@ pub(crate) fn run_captured_in_group_unsetting(
     captured_without_incomplete_output(program, run?, options)
 }
 
-/// [`run_captured_with_env_and_deadline`] keeping at most `cap` bytes of each
-/// stream, for a caller whose own contract bounds the output it accepts.
-/// A runaway child costs that much memory and no more. Plain profile.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_captured_bounded(
-    console: &ConsoleSession,
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    deadline: Duration,
-    on_spawn: Option<&dyn Fn(u32)>,
-    isolation: ChildIsolation<'_>,
-    cap: CaptureCap,
-) -> Result<DeadlineCapture, DevError> {
-    run_captured_limited(
-        console,
-        program,
-        args,
-        cwd,
-        env,
-        ChildLimit::Wall(deadline),
-        on_spawn,
-        isolation,
-        SpawnProfile::Plain,
-        ChildOptions {
-            capture_cap: cap,
-            ..ChildOptions::DEFAULT
-        },
-        true,
-    )
-}
-
 /// Capture a cargo-env evaluator with its configured names removed and kill
 /// any surviving members of its group before reaping the evaluator itself.
 #[allow(

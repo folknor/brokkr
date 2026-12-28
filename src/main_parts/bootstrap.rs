@@ -118,6 +118,7 @@ fn parse_cli(detection: Option<&project::Detection>, raw_argv: &[String]) -> (Cl
 enum InvocationMode<'a> {
     Harness(test_runner::ShimInvocation<'a>),
     ServeSupervisor(&'a [OsString]),
+    EarlyCheck(&'a [OsString]),
     Version,
     Cli,
 }
@@ -140,6 +141,7 @@ impl<'a> InvocationMode<'a> {
             [flag, rest @ ..] if flag == crate::serve::SUPERVISOR_ARG => {
                 Self::ServeSupervisor(rest)
             }
+            [flag, rest @ ..] if flag == check_cmd::WORKER_ARG => Self::EarlyCheck(rest),
             [flag] if flag == "--version" || flag == "-V" => Self::Version,
             _ => Self::Cli,
         }
@@ -167,7 +169,10 @@ pub(crate) fn main() {
     crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
     let mode = InvocationMode::from_argv(startup::argv());
-    if matches!(mode, InvocationMode::Cli | InvocationMode::Version) {
+    if matches!(
+        mode,
+        InvocationMode::Cli | InvocationMode::Version | InvocationMode::EarlyCheck(_)
+    ) {
         shed_inherited_run_env();
     }
     startup::environment();
@@ -177,6 +182,17 @@ pub(crate) fn main() {
         }
         InvocationMode::ServeSupervisor(args) => {
             std::process::exit(crate::serve::run_supervisor(&console, args));
+        }
+        InvocationMode::EarlyCheck(args) => {
+            let code = match run_early_check(&console, args) {
+                Ok(()) => EXIT_SUCCESS,
+                Err(DevError::ExitCode(code)) => code,
+                Err(error) => {
+                    console.error(&error.to_string());
+                    crate::error::EXIT_FAILURE
+                }
+            };
+            std::process::exit(code);
         }
         // The banner skips project detection and history. It warns on a
         // stdout failure without changing its documented exit status.
@@ -306,6 +322,107 @@ fn run_cli(console: &ConsoleSession) {
     verdict.render(console).exit();
 }
 
+/// What `run_check` does with the inputs it resolves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckMode {
+    Run,
+    Audit,
+    /// The phases that need no lock, in their own process.
+    Early,
+}
+
+/// The private process of `check`'s early pass (`check_cmd::preflight`): the
+/// fingerprint of the parent's config, then the parent's argv. It never goes
+/// through `run_cli`, so it leaves no history, run log or project state.
+fn run_early_check(console: &ConsoleSession, args: &[OsString]) -> Result<(), DevError> {
+    crate::process::early::restrict();
+    startup::prepare_audit_environment();
+    // Stdout carries the parent's records and nothing else.
+    console.reserve_stdout();
+    let argv: Option<Vec<String>> = args
+        .iter()
+        .map(|arg| arg.to_str().map(str::to_owned))
+        .collect();
+    let Some((expected, argv)) = argv.as_deref().and_then(<[String]>::split_first) else {
+        return Err(DevError::Internal(
+            "early checks need their arguments".into(),
+        ));
+    };
+    crate::user_dirs::checked_home()?;
+    let detection = project::detect_optional(console, |_, _| {})?;
+    let cwd = startup::cwd()?;
+    let root = detection.as_ref().map_or(cwd, |d| d.project_root.as_path());
+    output::set_path_anchor(cwd, root);
+    let (cli, command_id) = parse_cli(detection.as_ref(), argv);
+    cli::set_invocation(command_id);
+    let Command::Check(check) = &cli.command else {
+        return Err(DevError::Internal(
+            "early checks run for `check` only".into(),
+        ));
+    };
+    if config_fingerprint(console, detection.as_ref())?.to_string() != *expected {
+        return Ok(());
+    }
+    if let Some(detection) = &detection {
+        command_id.spec().require(&detection.project)?;
+    }
+    check_as(console, check, CheckMode::Early, detection.as_ref())
+}
+
+/// Identifies the config a check judges by: everything composed, the user-wide
+/// layer included, and the two roots. Both sides run this same executable, so
+/// the hash only has to be stable within it.
+fn config_fingerprint(
+    console: &ConsoleSession,
+    detection: Option<&project::Detection>,
+) -> Result<u64, DevError> {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+
+    let mut hasher = DefaultHasher::new();
+    match detection {
+        Some(d) => {
+            d.project_root.as_path().hash(&mut hasher);
+            d.build_root.as_path().hash(&mut hasher);
+            d.config_sources.composed().to_string().hash(&mut hasher);
+        }
+        None => {
+            startup::cwd()?.hash(&mut hasher);
+            let user = config::compose::compose_user_only(console)?;
+            user.composed().to_string().hash(&mut hasher);
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// Reject a check that would fail in its first seconds before it queues for
+/// the lock. `Ok(())` goes on to the lock.
+pub(super) fn reject_check_early(
+    console: &ConsoleSession,
+    check: &cli::CheckCmd,
+    detection: Option<&project::Detection>,
+    state_root: &project::ProjectRoot,
+) -> Result<(), DevError> {
+    // Dispatch hides brokkr's own state from Git after this point, so until
+    // then a scan could judge files the locked run never sees.
+    if state_root.state().owes_self_ignore() || !check_cmd::early_pass_applies(check) {
+        return Ok(());
+    }
+    let (Some(argv), Ok(fingerprint)) =
+        (startup::cli_argv(), config_fingerprint(console, detection))
+    else {
+        return Ok(());
+    };
+    let no_lints = config::LintsConfig::default();
+    let lints = detection.and_then(|d| d.config.lints.as_ref());
+    check_cmd::reject_early(
+        console,
+        check,
+        argv,
+        fingerprint,
+        lints.unwrap_or(&no_lints),
+    )
+}
+
 fn run_audit_command(
     console: &ConsoleSession,
     check: &cli::CheckCmd,
@@ -315,6 +432,15 @@ fn run_audit_command(
     if let Some(detection) = detection {
         spec.require(&detection.project)?;
     }
+    check_as(console, check, CheckMode::Audit, detection)
+}
+
+fn check_as(
+    console: &ConsoleSession,
+    check: &cli::CheckCmd,
+    mode: CheckMode,
+    detection: Option<&project::Detection>,
+) -> Result<(), DevError> {
     run_check(
         console,
         &check.features,
@@ -324,12 +450,11 @@ fn run_audit_command(
         &check.gate,
         &check.force_rust,
         &check.json,
-        &check.fix_gremlins,
         &check.timings,
         &check.commands,
         &check.textlint_names,
         &check.script_names,
-        true,
+        mode,
         &check.args,
         detection,
     )
@@ -954,12 +1079,11 @@ pub(super) fn run_check(
     gate: &bool,
     force_rust: &bool,
     json: &bool,
-    fix_gremlins: &bool,
     timings: &bool,
     commands: &bool,
     textlint_names: &[String],
     script_names: &[String],
-    audit: bool,
+    mode: CheckMode,
     args: &[String],
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
@@ -1054,29 +1178,44 @@ pub(super) fn run_check(
     // The `[lints]` config, loaded once; a tree without one allows nothing.
     let no_lints = config::LintsConfig::default();
     let lints = clippy_cfg.unwrap_or(&no_lints);
-    if audit {
+    if mode != CheckMode::Run {
         let policy = detection.map_or_else(crate::tree_policy::TreePolicy::default, |d| {
             crate::tree_policy::TreePolicy::of(&d.config)
         });
+        let plan = check_cmd::PlanInputs {
+            project_root,
+            check_entries,
+            lint_sweeps,
+            quarantine,
+            test_cfg,
+            gated,
+            script_checks,
+            rustdoc_configured: rustdoc_cfg.is_some(),
+            features,
+            no_default_features: *no_default_features,
+            packages: package,
+            profile_name: profile.as_deref(),
+            gate: *gate,
+            force_rust: *force_rust,
+            extra_args: args,
+        };
+        if mode == CheckMode::Early {
+            return check_cmd::run_early(
+                console,
+                &check_cmd::EarlyInputs {
+                    plan,
+                    gremlins_cfg,
+                    header_cfg,
+                    textlint_rules,
+                    manifest_cfg,
+                    dependency_rules,
+                    tree_edits_owed: super::dispatch::cargo_tree_needs_lock(project_root, &policy),
+                },
+            );
+        }
         return check_cmd::cmd_check_audit(
             console,
-            &check_cmd::PlanInputs {
-                project_root,
-                check_entries,
-                lint_sweeps,
-                quarantine,
-                test_cfg,
-                gated,
-                script_checks,
-                rustdoc_configured: rustdoc_cfg.is_some(),
-                features,
-                no_default_features: *no_default_features,
-                packages: package,
-                profile_name: profile.as_deref(),
-                gate: *gate,
-                force_rust: *force_rust,
-                extra_args: args,
-            },
+            &plan,
             &check_cmd::AuditInputs {
                 gremlins_cfg,
                 header_cfg,
@@ -1133,7 +1272,6 @@ pub(super) fn run_check(
         *gate,
         *force_rust,
         *json,
-        *fix_gremlins,
         *timings,
         *commands,
         args,

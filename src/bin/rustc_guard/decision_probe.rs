@@ -35,6 +35,7 @@ struct Case<'a> {
     held: bool,
     capability: Option<&'static str>,
     override_value: Option<&'static str>,
+    script_check: bool,
     args: &'static [&'static str],
     state_dir: bool,
     relative_home: bool,
@@ -51,6 +52,7 @@ impl<'a> Case<'a> {
             held,
             capability: None,
             override_value: None,
+            script_check: false,
             args: COMPILE_ARGS,
             state_dir: true,
             relative_home: false,
@@ -90,6 +92,7 @@ pub(super) fn emit(out: impl io::Write) -> io::Result<()> {
         "capability_env": child_env::CAPABILITY_ENV,
         "override_env": child_env::CARGO_OVERRIDE_ENV,
         "lease_env": child_env::LEASE_MARKER_ENV,
+        "script_env": child_env::SCRIPT_CHECK_ENV,
         "lock_file": paths.lock_file,
         "compile_lock": paths.compile_lock,
         "cases": cases,
@@ -104,7 +107,7 @@ fn record(auth: &str, draining: bool) -> String {
     )
 }
 
-fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 16] {
+fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 19] {
     [
         Case::compile("idle, unlocked record", Some(draining), false),
         Case::compile("idle, stale active record", Some(active), false),
@@ -174,6 +177,32 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
             override_value: Some("1"),
             lease: Some(false),
             ..Case::compile("active, manual override", Some(active), true)
+        },
+        Case {
+            held: false,
+            script_check: true,
+            ..Case::refuses(
+                "idle, script check",
+                active,
+                None,
+                "script check may not run cargo",
+            )
+        },
+        Case {
+            override_value: Some("1"),
+            script_check: true,
+            ..Case::refuses(
+                "active, script check with a capability and the override",
+                active,
+                Some(MATCHING_NONCE),
+                "script check may not run cargo",
+            )
+        },
+        Case {
+            args: VERSION_PROBE_ARGS,
+            lease: Some(false),
+            script_check: true,
+            ..Case::compile("active, script check version query", Some(active), true)
         },
     ]
 }

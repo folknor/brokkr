@@ -51,6 +51,7 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::test_cmd::TEST_SELECTION_POLICIES,
     crate::config::CONFIG_PARSER_POLICIES,
     crate::check_cmd::CONVENTIONS_POLICIES,
+    crate::check_cmd::PREFLIGHT_POLICIES,
     crate::script_check::SCRIPT_CHECK_POLICIES,
     crate::textlint::TEXTLINT_POLICIES,
     crate::target_platform::TARGET_PLATFORM_POLICIES,

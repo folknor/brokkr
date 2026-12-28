@@ -279,6 +279,33 @@ pub(crate) fn recover(path: &Path) -> io::Result<()> {
     resume().map_err(|e| pending(&backup, &e))
 }
 
+/// Whether [`recover`] would find a backup for the file `path` names now.
+/// Reads only: a run without the lock asks this to learn that the bytes on
+/// disk may not be the project's.
+pub(super) fn owes_recovery(path: &Path) -> io::Result<bool> {
+    let stamp = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => Stamp::from(&meta),
+        Ok(_) => return Ok(false),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if journal(stamp)?.try_exists()? {
+        return Ok(true);
+    }
+    let undated = Stamp {
+        created: None,
+        ..stamp
+    };
+    Ok(stamp.created.is_some() && journal(undated)?.try_exists()?)
+}
+
 /// The saved name, original and intended bytes, as [`save`] wrote them.
 fn parse(data: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let (original, data) = data.split_first_chunk::<8>()?;

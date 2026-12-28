@@ -433,6 +433,16 @@ impl TreeSnapshot {
         Ok(bytes)
     }
 
+    /// Whether an interrupted repair of `rel` still waits to be recovered, so
+    /// its bytes are not the project's. Reads only.
+    pub(crate) fn owes_recovery(&self, rel: &Path) -> Result<bool, DevError> {
+        let Some((stored, _)) = self.inspect(rel)? else {
+            return Ok(false);
+        };
+        repair::owes_recovery(&stored)
+            .map_err(|e| DevError::io_at("cannot inspect repair", &self.root.join(rel), e))
+    }
+
     pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
         if let Some((stored, _)) = self.inspect(rel)? {
             repair::recover(&stored)

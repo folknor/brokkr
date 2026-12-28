@@ -116,7 +116,7 @@ anything does:
 | `$XDG_DATA_HOME/brokkr/bench.db` | nothing: every attempted run with its evidence, never pruned |
 | `SCRATCH/bench-iterations/` | each script-bench iteration's directory goes with its lease, at its end or, after a crash, once nothing holding its reservation runs; the empty container stays |
 | `$XDG_DATA_HOME/brokkr/sidecar-backups/` | nothing: up to three whole copies of each project root's sidecar.db, in a directory per root whose `origin` file names it, plus the kind-keyed `KIND-sidecar.db`, `.1` and `.2` at the top level; never read or written, never pruned; delete by hand |
-| `~/.brokkr/repairs/` | one backup per file a `brokkr check --fix-gremlins` was rewriting when it was interrupted. The next one in that checkout recovers the file and removes its backup, or names a backup to reconcile by hand (`brokkr man check gremlins`) |
+| `~/.brokkr/repairs/` | one backup per file a `brokkr check` was rewriting when it was interrupted. The next one in that checkout recovers the file and removes its backup, or names a backup to reconcile by hand (`brokkr man check gremlins`) |
 | `.brokkr/hash_cache`, `hash_cache.lock` | a save keeps at most 4096 entries and 1 MiB, newest records first. A run that only hits the cache does not save |
 | `.brokkr/pbfhogg-capabilities` | not read or written; safe to delete |
 | `.brokkr/worktrees.toml` | cutting a new `--commit` worktree drops the vanished records of that checkout only; nothing else does |

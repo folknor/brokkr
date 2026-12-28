@@ -87,6 +87,35 @@ the holder recorded the same `CODEX_THREAD_ID` as the waiting command, the
 wait says so: the holder is almost certainly the agent's own earlier command,
 still running in another exec session.
 
+### Failing before the wait
+
+When `check` would have to wait, it first runs the phases that only read, for
+at most 10s:
+
+- gremlins, header, textlint and manifest
+- the `pre-clippy` script checks that can't write, in order, up to the first
+  that can
+- dependency rules that name no sweep, and publish cycle, if no `pre-clippy`
+  or `background` script check can write
+
+The first failure ends the command: it exits 1 without queueing, and the
+`--json` trailer names the phase. brokkr changes nothing in this pass. It says
+`stopped before queueing for the lock`, and no run log is written.
+
+A pass here doesn't count. Once the check has the lock it runs every phase,
+since the tree can change during the wait. The early phases also leave the
+verdict to the locked run in these cases:
+
+- A file needs a gremlin repair. The repair waits for the lock, so brokkr names
+  the file and judges nothing.
+- A `background` script check can write, or brokkr has to edit the toolchain
+  pin or a Cargo config first. No script check runs early.
+- A phase can't finish, or the 10s pass.
+
+An `--audit`, `--textlint` or `--script` run has no early phases.
+
+### Waiting beneath a brokkr
+
 A command doesn't wait for its own ancestor. A brokkr started beneath a locked
 brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 
@@ -111,8 +140,6 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 - **`--json`**: append one machine-readable summary object as the last line
   of stdout. Human output, warnings included, stays on stdout. See
   "JSON summary".
-- **`--fix-gremlins`**: rewrite banned characters that have a built-in
-  replacement in place before the scan.
 - **`--commands`**: print every sweep's full cargo command instead of the
   collapsed shape line. A failing sweep prints its command either way (see
   "Sweep log lines").
@@ -295,7 +322,10 @@ hung-test snapshot the run captured stays. For the whole run, `check` kills
 the registered test groups as soon as the signal arrives, every runner that
 polls the stop flag returns, and no new test group is spawned.
 
-After a graceful interrupt, `--json` still emits its trailer, with verdict
+An interrupt before the check has the lock, in the early phases or the wait,
+ends it with exit 130 and no trailer. The check has judged nothing by then.
+
+After a later graceful interrupt, `--json` still emits its trailer, with verdict
 `"failed"`.
 
 A second signal while brokkr is still honouring the first takes the default
@@ -560,8 +590,7 @@ member, change the default members, or turn a library's doctests on. What
 brokkr does depends on the script's `stage`:
 
 - **`pre-clippy`**: brokkr plans every lane again once the convention phases
-  have passed, before clippy builds anything. `--fix-gremlins` has the same
-  effect.
+  have passed, before clippy builds anything.
 - **`pre-test`**: brokkr plans the test lanes again before it builds them. A
   doctest carrier the edit calls for runs in this same run. Clippy and rustdoc
   are done by then and never see the edit, so a script whose edits they should
@@ -674,8 +703,9 @@ clippy before reaching it each time. It is never a gate:
 - It prints `selected entries only - not a gate` up front.
 - Clap refuses it beside `--gate`, `--profile`, `-p`, `--features`,
   `--no-default-features`, `--force-rust`, `--json`, `--timings`,
-  `--commands`, `--fix-gremlins` and forwarded test args. `--json` is refused
-  because its trailer is a verdict a machine could read as a pass.
+  `--commands` and forwarded test args. `--json` is refused because its
+  trailer is a verdict a machine could read as a pass.
+- It repairs no gremlins, since it runs no gremlins phase.
 - A name that matches no entry is an error listing the known names, so a typo
   can't print a green run.
 - A failing selection exits 1 with no closing `[error]` echo of the phases'
@@ -708,8 +738,7 @@ inspection it had to skip. Independent configuration findings still print.
 The audit takes the flags that shape a run (`--profile`, `--gate`,
 `--features`, `--no-default-features`, `-p`, `--force-rust`, forwarded
 `-- ARGS`) and explains that run. Clap refuses it beside the flags that act on
-one: `--json`, `--fix-gremlins`, `--timings`, `--commands`, `--textlint` and
-`--script`.
+one: `--json`, `--timings`, `--commands`, `--textlint` and `--script`.
 
 ### Plan
 
@@ -871,8 +900,8 @@ skipped)`. The `--json` trailer has it as `scope: "prose_only"`.
 
 ## gremlins
 
-The gremlins phase runs first and fails the check on any banned Unicode
-character. It scans tracked and untracked-not-gitignored files, so new plan
+The gremlins phase runs first. It rewrites every banned Unicode character that
+has a built-in replacement and fails the check on any that is left. It scans tracked and untracked-not-gitignored files, so new plan
 docs are caught before staging:
 
 - files with the extensions `.rs`, `.toml`, `.md`, `.markdown`, `.js`, `.sh`,
@@ -893,13 +922,17 @@ The Arrows block (`U+2190..=21FF`) and the box-drawing and geometric shapes
 (`U+2500..=25FF`) are deliberately spared: comments, formatter output and
 tree or table rendering use them legitimately.
 
-`--fix-gremlins` applies built-in replacements in place before the scan.
-Background script checks wait for repairs to succeed before they start.
+The repair edits files in place, before brokkr plans the run or starts a
+script check. brokkr lists the files it rewrote, repeats their number beside
+the verdict, and puts it in the `--json` trailer as `repaired_files`. The Git
+index is unchanged, so stage those files again before you commit. No flag turns
+the repair off. To keep a file or a character as it is, use `[gremlins]`.
+
 Keep editors from writing the same files during repair. If a write fails,
 brokkr tries to restore the original bytes.
 
 A repair interrupted partway leaves a marker at the end of the file: a NUL
-byte, `brokkr repair` and a hexadecimal digest. Rerun `--fix-gremlins` with
+byte, `brokkr repair` and a hexadecimal digest. Rerun `brokkr check` with
 the same HOME and selection to recover it. Before reading each target,
 brokkr checks for its backup under `~/.brokkr/repairs`:
 
@@ -922,13 +955,11 @@ The backup starts with two little-endian 64-bit unsigned lengths, for the
 original contents and the resolved path. The path bytes follow, then the
 original contents and the intended output.
 
-`--fix-gremlins` leaves files with invalid UTF-8 untouched. The scan still reports
-violations in those files and codepoints with scan-only bans. The failure
-hint recommends `--fix-gremlins` only when some finding can be fixed
-automatically.
+The repair leaves files with invalid UTF-8 untouched. The scan still reports
+violations in those files and codepoints with scan-only bans.
 
 `[gremlins]` can include further files (an extensionless `LICENSE`), exclude
-directories (vendored material) and adjust the banned set; see
+files and directories (vendored material) and adjust the banned set; see
 `brokkr man conventions gremlins`.
 
 ## header
@@ -1079,8 +1110,8 @@ must reach end of file within the drain grace and retain the full output.
 brokkr attempts every entry in a stage and reports by name any background
 entry it could not start. Each failing script prints its retained stdout and
 stderr, rendered against the entry's declared `diagnostics` shape. The keys
-(`match`, `stream`, `stage`, `diagnostics`, `when`, `note`) and what each
-failure view prints are in `brokkr man conventions script_check`.
+(`match`, `stream`, `stage`, `diagnostics`, `when`, `note`, `writes`) and what
+each failure view prints are in `brokkr man conventions script_check`.
 
 A clean stage reports once rather than per entry: `script-check (21 checks)`
 on the conventions line for the `pre-clippy` stage, and its own
@@ -1093,9 +1124,10 @@ An entry that declares a `note` prefix is the exception. When it passes, its
 lines with that prefix print as `script-check: NAME: LINE`, so a script can
 say it skipped an optional part without failing.
 
-For `cargo doc`, prefer the native rustdoc phase (see "rustdoc") over a
-script check: it reads cargo's JSON, so each diagnostic is one line with its
-lint code.
+An entry can't run `cargo` or `rustc`, and it runs with a read-only file system
+unless it sets `writes = true` (`brokkr man conventions script_check-writes`).
+A failing read-only entry says so below its output, since the failure can be a
+refused write.
 
 `post-test` entries are skipped when the test phase failed. The test phase
 fails fast, so its later lanes never ran and a sentinel gate has no

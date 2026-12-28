@@ -1,5 +1,6 @@
-//! `[[script_check]]`: command gates matched against a sentinel, and the
-//! load-time rule that a `gate` entry needs a complete profile to run under.
+//! `[[script_check]]`: command gates matched against a sentinel, and two
+//! load-time rules: a command may not run cargo or rustc, and a `gate` entry
+//! needs a complete profile to run under.
 
 use std::collections::BTreeSet;
 
@@ -7,6 +8,7 @@ use serde::Deserialize;
 
 use super::DevConfig;
 use super::check::{Cadence, complete_profile_declared};
+use super::command_words::compiler_command;
 use crate::error::DevError;
 
 /// How a [`ScriptCheck`]'s captured output is compared to its `expect`
@@ -122,6 +124,24 @@ pub struct ScriptCheck {
     /// a pass prints nothing of its own. Never changes the verdict.
     #[serde(default)]
     pub note: Option<String>,
+    /// Whether the command may write files; `false` when absent. See
+    /// [`ScriptCheck::may_write`]. It never permits `cargo` or `rustc`.
+    #[serde(default)]
+    pub writes: bool,
+}
+
+impl ScriptCheck {
+    /// Whether the entry may write files. One that may not is run in a
+    /// read-only view of every mount, which the kernel enforces
+    /// ([`crate::script_check::run_one`]). So it is the only kind that can be
+    /// run without the brokkr lock: it can't change a tree another command is
+    /// reading, and a cargo build in it fails before it compiles. That says
+    /// nothing about what the entry reads: one that depends on an earlier
+    /// entry's writes, a gremlin repair or a built artifact still has to wait
+    /// for them.
+    pub fn may_write(&self) -> bool {
+        self.writes
+    }
 }
 
 /// The `when` default: every script check ran on every check before the key
@@ -177,8 +197,37 @@ pub(super) fn parse(
                 check.name
             )));
         }
+        refuse_compiler_command(check)?;
     }
     Ok(checks)
+}
+
+/// Refuse an entry whose command runs `cargo` or `rustc`, with or without
+/// `writes`. Script checks have to stay cheap, and what compiles has a phase
+/// of its own, where brokkr reads the diagnostics, bounds the time and keeps
+/// the build directories apart. A script file that compiles isn't seen here.
+fn refuse_compiler_command(check: &ScriptCheck) -> Result<(), DevError> {
+    let Some(found) = compiler_command(&check.command) else {
+        return Ok(());
+    };
+    let subcommand = found.subcommand.as_deref();
+    let instead = match (found.tool, subcommand) {
+        (_, Some("doc" | "d" | "rustdoc")) => "The [rustdoc] table runs cargo doc as a phase",
+        (_, Some("build" | "b" | "check" | "c" | "clippy" | "test" | "t" | "nextest")) => {
+            "A [[check]] or [[lint_sweep]] entry builds, lints or tests it as a phase"
+        }
+        (_, Some("tree" | "metadata")) => "A [[dependency_rule]] judges the dependency graph",
+        _ => "No check phase does this: run it by itself with `brokkr lock run -- COMMAND`",
+    };
+    let command = match subcommand {
+        Some(subcommand) => format!("{} {subcommand}", found.tool),
+        None => found.tool.to_owned(),
+    };
+    Err(DevError::Config(format!(
+        "[[script_check]] {:?} runs `{command}`, and a script check may not run cargo or \
+         rustc. {instead}. See `brokkr man conventions script_check-commands`.",
+        check.name
+    )))
 }
 
 /// Refuse a project-contributed `[[script_check]]` with `when = "gate"` in a
@@ -292,6 +341,36 @@ stage = "post-test"
         assert_eq!(whens, vec![Cadence::Always, Cadence::Gate, Cadence::Off]);
         let typo = GATE_AND_OFF_SCRIPTS.replace("when = \"off\"", "when = \"never\"");
         assert!(script_checks_of(&typo).is_err());
+    }
+
+    fn one_check(name: &str, command: &str, rest: &str) -> Result<Vec<ScriptCheck>, DevError> {
+        script_checks_of(&format!(
+            "[[script_check]]\nname = \"{name}\"\ncommand = \"{command}\"\nexpect = \"ok\"\n{rest}"
+        ))
+    }
+
+    #[test]
+    fn script_check_refuses_cargo_and_rustc_and_names_the_phase() {
+        for (command, phase) in [
+            ("cargo doc --no-deps", "[rustdoc]"),
+            ("true && cargo nextest run", "[[check]]"),
+            ("cargo tree -p app", "[[dependency_rule]]"),
+            ("cargo miri test", "brokkr lock run"),
+            ("rustc --version", "brokkr lock run"),
+        ] {
+            for writes in ["", "writes = true\n"] {
+                let message = one_check("gate", command, writes).unwrap_err().to_string();
+                assert!(message.contains("\"gate\" runs `"), "{message}");
+                assert!(message.contains(phase), "{message}");
+            }
+        }
+        one_check("docs", "grep -rn cargo docs", "").unwrap();
+    }
+
+    #[test]
+    fn script_check_writes_is_off_unless_set() {
+        assert!(!one_check("a", "true", "").unwrap()[0].may_write());
+        assert!(one_check("a", "true", "writes = true\n").unwrap()[0].may_write());
     }
 
     #[test]

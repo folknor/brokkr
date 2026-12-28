@@ -15,11 +15,12 @@ pub const GUARD_INFO_ARG: &str = "--brokkr-guard-info";
 /// Version 2: the guard follows the holder's relative-`HOME` anchor.
 /// Version 3: a query reached through a nested wrapper chain is admitted as
 /// a query, which brokkr's own wrapped compiler probes rely on.
-pub const GUARD_PROTOCOL: u32 = 3;
+/// Version 4: a compile beneath a script check is refused.
+pub const GUARD_PROTOCOL: u32 = 4;
 pub const GUARD_HANDSHAKE_PREFIX: &str = "brokkr-rustc-guard protocol=";
 pub const GUARD_CAPABILITIES_KEY: &str = "capabilities";
 pub const GUARD_CAPABILITIES: &str =
-    "capability-lease-v1,query-bypass-v1,holder-home-v1,nested-query-v1";
+    "capability-lease-v1,query-bypass-v1,holder-home-v1,nested-query-v1,script-check-v1";
 
 pub fn guard_handshake() -> String {
     format!(

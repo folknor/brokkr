@@ -12,8 +12,8 @@ survives into the published manifest. Only that shape emits a publish_cycle.
 
 Creates a new <outdir> and refuses an existing path. Once the fixture has
 a Cargo.lock, run `brokkr deps --json` from <outdir>. Run the audit outside
-an active brokkr command. A script check holds the global lock and the
-lock protocol refuses a child brokkr deps that needs the same lock.
+an active brokkr command. The lock protocol refuses a child brokkr deps that
+needs the lock its ancestor holds.
 """
 
 import pathlib

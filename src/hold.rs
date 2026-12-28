@@ -17,8 +17,9 @@
 //! So the holder marks its descendants instead. The mark is a per-acquisition
 //! nonce, minted when a hold begins and inherited by every process the holder
 //! starts. Inheritance is the whole point: it reaches a grandchild cargo
-//! spawned by a test binary or a script check without brokkr having to predict
-//! which executables might eventually invoke cargo.
+//! spawned by a test binary without brokkr having to predict which executables
+//! might eventually invoke cargo. A script check may not compile, so it gets a
+//! marker instead (`process::spawn`).
 //!
 //! # Why the nonce is per-acquisition and not per-process
 //!
@@ -127,6 +128,15 @@ pub fn stamp(cmd: &mut std::process::Command) {
 /// own waiting ancestor holds a share of. See `lockfile::acquire`.
 pub fn inside_admitted_compilation() -> bool {
     crate::startup::var_os(LEASE_MARKER_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// Whether this process runs beneath a script check.
+///
+/// A brokkr command started from there takes no hold. Under the lock it would
+/// wait for its own ancestor, and it has no capability to recognise it by.
+/// Before the lock it would wait in a pass that must not wait.
+pub fn inside_script_check() -> bool {
+    crate::startup::var_os(brokkr_child_env::SCRIPT_CHECK_ENV).is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(test)]

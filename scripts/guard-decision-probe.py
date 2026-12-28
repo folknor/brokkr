@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Exercise this checkout's guard against isolated records emitted by the guard.
 
-The pre-test script check supplies the build's outer deadline and process
-group. The script builds the guard in a project-local cache because script
-checks have no declared binary artifact inputs. The guard and fixture
-subprocesses each have a separate short timeout.
+The caller builds the guard and passes its path: the `guard_decision_probe`
+integration test does, with the guard of the build under test. The guard and
+fixture subprocesses each have a separate short timeout.
 
-Usage: python3 scripts/guard-decision-probe.py
+Usage: python3 scripts/guard-decision-probe.py GUARD
 """
 
 import contextlib
@@ -22,13 +21,11 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".brokkr" / "guard-decision-probe"
-GUARD_BIN = "brokkr-rustc-guard"
 CASE_TIMEOUT = 30
 SHORT_OUTPUT_CAP = 64 * 1024
-BUILD_JSON_CAP = 16 * 1024 * 1024
 
 
-def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP, cwd=ROOT):
+def capture(argv, env, owner, *, timeout, cwd=ROOT):
     """Bound retained output without letting bytes on either pipe block the child."""
     with subprocess.Popen(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -36,13 +33,13 @@ def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP, cwd=ROOT)
     ) as child:
         try:
             with selectors.DefaultSelector() as selector:
-                selector.register(child.stdout, selectors.EVENT_READ, stdout_cap)
+                selector.register(child.stdout, selectors.EVENT_READ, SHORT_OUTPUT_CAP)
                 selector.register(child.stderr, selectors.EVENT_READ, SHORT_OUTPUT_CAP)
                 streams = {child.stdout: bytearray(), child.stderr: bytearray()}
-                deadline = None if timeout is None else time.monotonic() + timeout
+                deadline = time.monotonic() + timeout
                 while selector.get_map():
-                    left = None if deadline is None else deadline - time.monotonic()
-                    if left is not None and left <= 0:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
                         raise subprocess.TimeoutExpired(argv, timeout)
                     for key, _ in selector.select(left):
                         block = os.read(key.fd, 65536)
@@ -52,7 +49,7 @@ def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP, cwd=ROOT)
                         retained = streams[key.fileobj]
                         retained.extend(block[:max(0, key.data + 1 - len(retained))])
 
-                left = None if deadline is None else max(0, deadline - time.monotonic())
+                left = max(0, deadline - time.monotonic())
                 status = child.wait(timeout=left)
         except BaseException:
             child.kill()
@@ -61,73 +58,9 @@ def capture(argv, env, owner, *, timeout, stdout_cap=SHORT_OUTPUT_CAP, cwd=ROOT)
     stdout, stderr = streams[child.stdout], streams[child.stderr]
     if len(stderr) > SHORT_OUTPUT_CAP:
         stderr[SHORT_OUTPUT_CAP:] = b"\n[stderr truncated by guard decision probe]\n"
-    if len(stdout) > stdout_cap:
-        raise ValueError(f"{argv[0]} exceeded the probe's stdout limit ({stdout_cap} bytes)")
+    if len(stdout) > SHORT_OUTPUT_CAP:
+        raise ValueError(f"{argv[0]} exceeded the probe's stdout limit ({SHORT_OUTPUT_CAP} bytes)")
     return status, bytes(stdout), stderr.decode(errors="replace")
-
-
-def cargo_records(stdout):
-    """Read Cargo's JSON records, ignoring only plainly non-JSON output."""
-    for line_number, line in enumerate(stdout.splitlines(), start=1):
-        if not line.lstrip().startswith((b"{", b"[")):
-            continue
-        try:
-            record = json.loads(line)
-        except (UnicodeError, ValueError) as error:
-            raise ValueError(
-                f"malformed cargo JSON on stdout line {line_number}: {error}"
-            ) from error
-        if not isinstance(record, dict) or not isinstance(record.get("reason"), str):
-            raise ValueError(
-                f"malformed cargo JSON on stdout line {line_number}: missing string reason"
-            )
-        yield line_number, record
-
-
-def guard_artifact(stdout):
-    executable = None
-    for line_number, message in cargo_records(stdout):
-        if message["reason"] != "compiler-artifact":
-            if message.get("executable") is not None:
-                raise ValueError(f"unexpected executable on cargo stdout line {line_number}")
-            continue
-
-        target = message.get("target")
-        if not isinstance(target, dict) or not isinstance(target.get("name"), str):
-            raise ValueError(f"missing artifact target name on cargo stdout line {line_number}")
-        if "executable" not in message:
-            raise ValueError(f"missing artifact executable on cargo stdout line {line_number}")
-        reported = message["executable"]
-        if reported is not None and (not isinstance(reported, str) or not reported):
-            raise ValueError(f"invalid artifact executable on cargo stdout line {line_number}")
-        if target["name"] == GUARD_BIN and reported is not None:
-            if executable is not None and executable != reported:
-                raise ValueError(f"cargo reported multiple {GUARD_BIN} executables")
-            executable = reported
-
-    if executable is None:
-        raise ValueError(f"cargo did not report the {GUARD_BIN} executable")
-    guard = pathlib.Path(executable).resolve(strict=True)
-    if not guard.is_file() or not os.access(guard, os.X_OK):
-        raise ValueError(f"built guard is not executable: {guard}")
-    return guard
-
-
-def build_guard(cache, owner):
-    env = dict(os.environ)
-    env["CARGO_CACHE_RUSTC_INFO"] = "0"
-    env["CARGO_TARGET_DIR"] = str(cache / "target")
-    env["CARGO_BUILD_BUILD_DIR"] = str(cache / "build")
-    # Match the script-check build budget. A private Cargo timeout or process
-    # group would compete with brokkr's supervision of the command's tree.
-    code, stdout, stderr = capture(
-        ["cargo", "build", "--locked", "-p", "brokkr", "--bin", GUARD_BIN,
-         "--message-format=json-render-diagnostics"],
-        env, owner, timeout=None, stdout_cap=BUILD_JSON_CAP,
-    )
-    if code:
-        raise ValueError(f"could not build this tree's guard (exit {code})\n{stderr}")
-    return guard_artifact(stdout)
 
 
 def lease_blocks_exclusive(path):
@@ -183,6 +116,9 @@ def run_case(guard, plan, case, home, owner):
         env = dict(os.environ)
         env[plan["home_env"]] = str(home)
         env.pop(plan["lease_env"], None)
+        env.pop(plan["script_env"], None)
+        if case["script_check"]:
+            env[plan["script_env"]] = "1"
         cwd = ROOT
         if case["relative_home"]:
             # The relative spelling reaches the fixture from this cwd.
@@ -345,7 +281,10 @@ def real_cargo_stage(guard, plan, home, owner):
         remove_home(home)
 
 
-def main():
+def main(argv):
+    if len(argv) != 2:
+        raise ValueError("usage: guard-decision-probe.py GUARD")
+    guard = pathlib.Path(argv[1]).resolve(strict=True)
     cache = CACHE.resolve()
     system_tmp = pathlib.Path("/tmp").resolve()
     if cache == system_tmp or system_tmp in cache.parents:
@@ -359,7 +298,6 @@ def main():
         home = cache / "home"
         remove_home(home)
         fd = owner.fileno()
-        guard = build_guard(cache, fd)
         code, stdout, stderr = capture(
             [guard, "--brokkr-guard-info", "--decision-probe"], os.environ, fd,
             timeout=CASE_TIMEOUT,
@@ -383,6 +321,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        main(sys.argv)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"FAILED: {error}")

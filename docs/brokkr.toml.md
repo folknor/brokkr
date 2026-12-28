@@ -540,7 +540,7 @@ instead, under this key and `strip_rustflags` alike:
 
 - An edited file has its own name, contents and line numbers, also through a
   symlink. The names brokkr moves files to aren't scanned.
-- `--fix-gremlins` repairs the file you get back when the lock is released.
+- The gremlin repair edits the file you get back when the lock is released.
 - The markdown-only shortcut ignores brokkr's edits. An uncommitted change
   of yours to the pin or the Cargo config still counts as code.
 
@@ -642,7 +642,7 @@ itself. That line is how a later run tells its own untouched install from an
 edit. If you settle a conflict by keeping the installed copy, delete that
 line.
 
-**Repairing the file.** When `--fix-gremlins` repairs a Cargo config that
+**Repairing the file.** When the gremlin repair edits a Cargo config that
 has a filtered copy installed, brokkr first swaps in a copy filtered from the
 repaired text, so cargo builds with what the repair leaves. It then repairs
 the original in place. If the run dies in between, the next one puts back the
@@ -707,9 +707,9 @@ The rules for entries:
   `--help`, including help for a built-in subcommand named directly, such
   as `cargo build --help`. Help passed to a program, as in
   `cargo test -- --help`, still allows a build and evaluates commands.
-  A cargo run by a script check, a test or a build script is outside this
-  rule. A `brokkr check` lane that runs prepared binaries uses the value
-  those binaries were built with.
+  A cargo run by a test, a build script or a script check's script file is
+  outside this rule. A `brokkr check` lane that runs prepared binaries uses
+  the value those binaries were built with.
 - **Where it runs.** brokkr runs `sh -c` in cargo's launch directory,
   before cargo handles `-C`. For a `--commit` build, a relative command runs
   that tree's own script against that tree. The entries are the current

@@ -2,6 +2,7 @@
 
 pub(crate) mod child_wait;
 mod directory;
+pub(crate) mod early;
 mod facts;
 mod helpers;
 mod identity;
@@ -10,6 +11,7 @@ pub(crate) mod owned_child;
 pub(crate) mod pidfd;
 pub(crate) mod pipe_capture;
 mod pipe_read;
+pub(crate) mod read_only;
 mod reap;
 pub(crate) use reap::REAP_POLICIES;
 pub(crate) mod spawn;

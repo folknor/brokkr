@@ -1,8 +1,8 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    ServeRequest, require_detection, run_build, run_check, run_clippy, run_deps, run_install,
-    run_man, run_program, run_serve, run_wc,
+    CheckMode, ServeRequest, reject_check_early, require_detection, run_build, run_check,
+    run_clippy, run_deps, run_install, run_man, run_program, run_serve, run_wc,
 };
 use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
@@ -84,6 +84,10 @@ pub(super) fn run(
         .map(|d| &d.project_root)
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
+    // Before project state and the run log: a check rejected here never ran.
+    if let (Command::Check(check), Some(state_root)) = (&cli.command, state_root) {
+        reject_check_early(console, check, detection, state_root)?;
+    }
     if spec.initializes_project_state(&cli.command, reads_only) {
         init_project_state(console, state_root.map(project::ProjectRoot::as_path));
     }
@@ -430,12 +434,12 @@ pub(super) fn run(
             gate,
             force_rust,
             json,
-            fix_gremlins,
             timings,
             commands,
             textlint_names,
             script_names,
-            audit,
+            // Startup routes the audit past dispatch.
+            audit: _,
             args,
         }) => run_check(
             console,
@@ -446,12 +450,11 @@ pub(super) fn run(
             gate,
             force_rust,
             json,
-            fix_gremlins,
             timings,
             commands,
             textlint_names,
             script_names,
-            *audit,
+            CheckMode::Run,
             args,
             detection,
         ),
@@ -503,7 +506,10 @@ fn init_project_state(console: &ConsoleSession, root: Option<&std::path::Path>) 
 
 /// Inspect the build root before a normally unlocked Cargo invocation. Only
 /// the lock's tree activation may apply policy or recover an interrupted edit.
-fn cargo_tree_needs_lock(dir: &std::path::Path, policy: &crate::tree_policy::TreePolicy) -> bool {
+pub(super) fn cargo_tree_needs_lock(
+    dir: &std::path::Path,
+    policy: &crate::tree_policy::TreePolicy,
+) -> bool {
     policy.is_active()
         || crate::cargo_config_strip::has_leftovers(dir)
         || crate::toolchain::moved_paths().any(|(_, aside)| {

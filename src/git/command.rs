@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::{ChildFailureKind, DevError};
 use crate::output::child::{
-    ChildLimit, ChildOptions, DrainIssue, Exits, IterationVerdict, StdoutSink, verdict,
+    ChildLimit, ChildOptions, DrainIssue, Exits, IterationVerdict, StdoutSink, SupervisedChild,
+    verdict,
 };
 use crate::process::spawn::{self, ChildPolicy};
 use crate::shutdown::{ChildIsolation, SigtermGuard};
@@ -227,9 +228,11 @@ fn capture(
     let isolation = if matches!(limit, ChildLimit::None) {
         ChildIsolation::Inherit
     } else {
-        command.process_group(0);
         ChildIsolation::ProcessGroup(&guard)
     };
+    if isolation.is_process_group() {
+        command.process_group(0);
+    }
     command.stdin(Stdio::null());
     ChildPolicy::plain().apply_runtime_policy(console, &mut command);
     spawn::capture_stdio(&mut command);
@@ -272,6 +275,16 @@ fn capture(
         IterationVerdict::Failed(error) => return Err(error),
         IterationVerdict::Interrupted => return Err(DevError::Interrupted),
     };
+    require_whole_capture(&child, &label, &options)?;
+    failure.map_or(Ok(child.stdout), Err)
+}
+
+/// Refuse output that was not read to its end.
+fn require_whole_capture(
+    child: &SupervisedChild,
+    label: &str,
+    options: &ChildOptions,
+) -> Result<(), DevError> {
     for (stream, truncated, bound, issue) in [
         (
             "stdout",
@@ -288,7 +301,7 @@ fn capture(
     ] {
         if truncated {
             return Err(DevError::ChildFailure {
-                program: label.into(),
+                program: label.to_owned().into(),
                 failure: ChildFailureKind::CaptureLimit {
                     stream,
                     limit: bound,
@@ -304,13 +317,13 @@ fn capture(
     }
     if child.output_cut {
         return Err(DevError::ChildFailure {
-            program: label.into(),
+            program: label.to_owned().into(),
             failure: ChildFailureKind::OutputDrain {
                 grace: options.drain_grace,
             },
         });
     }
-    failure.map_or(Ok(child.stdout), Err)
+    Ok(())
 }
 
 /// Anchor porcelain and committed-blob lookups at Git's actual top level.

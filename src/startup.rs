@@ -77,6 +77,20 @@ pub(crate) fn prepare_audit_environment() {
     });
 }
 
+/// Give a script check run by the early checks the values it would get under
+/// the lock. The compiler cache switch stays, since every child gets it.
+pub(crate) fn undo_probe_environment(command: &mut std::process::Command) {
+    for (key, _) in AUDIT_PROBE_ENV {
+        if key == brokkr_child_env::RUSTC_INFO_CACHE_ENV {
+            continue;
+        }
+        match inherited_environment().values.get(OsStr::new(key)) {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+}
+
 /// The public CLI scrubs invocation-owned keys before capturing the base.
 /// The harness shim snapshots its untouched environment.
 pub(crate) fn environment() -> &'static BTreeMap<OsString, OsString> {

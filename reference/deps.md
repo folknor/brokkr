@@ -166,6 +166,5 @@ so the two commands can't disagree about a tree. Keep it one function.
 
 `scripts/publish-cycle-fixture.py` creates a new throwaway workspace in either
 shape for manual end-to-end checks. Choose an unused output path for each
-shape. Run the audit from outside an active brokkr command. A script check
-holds the global lock, and the lock protocol refuses a child command that
-requires the same lock.
+shape. Run the audit from outside an active brokkr command. The lock protocol
+refuses a child command that requires the lock its ancestor holds.

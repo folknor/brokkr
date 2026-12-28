@@ -580,6 +580,13 @@ pub struct Entry {
     pub record: Result<WaiterRecord, String>,
 }
 
+/// Whether a live waiter would be ahead of a command that joined now, by the
+/// rules admission uses. One look: it creates nothing, joins nothing and does
+/// not wait out a heartbeat, so a waiter that has stopped still counts.
+pub(crate) fn has_waiters(dir: &Path) -> io::Result<bool> {
+    Order::load(dir)?.has_predecessor(dir, None, &mut Observations::default())
+}
+
 /// Read the committed order, then the live records it references.
 pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     let order = Order::load(dir)?;

@@ -7,10 +7,12 @@
 //! `BROKKR_EXEC` cohort per lane.
 //!
 //! The hold capability is stamped last, after caller env, so nothing
-//! displaces it. `output::child::command_output` applies the policy after
-//! caller configuration for probes and downloads with their own command
-//! builders. The test-only `command_status` does the same for the scope
-//! fixture's `git init` with inherited streams. Process-group isolation
+//! displaces it. A script check is the one child that must not have it:
+//! [`spawn_script_check`] removes it after the last stamp.
+//! `output::child::command_output` applies the policy after caller
+//! configuration for probes and downloads with their own command builders.
+//! The test-only `command_status` does the same for the scope fixture's
+//! `git init` with inherited streams. Process-group isolation
 //! (`ChildIsolation::ProcessGroup`) can be chosen only while a `SigtermGuard`
 //! is borrowed.
 //!
@@ -29,11 +31,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
-use brokkr_child_env::{CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, detached_keys};
+use brokkr_child_env::{
+    CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, SCRIPT_CHECK_ENV, detached_keys,
+};
+
+use super::read_only::{REFUSAL_BYTES, ReadOnlyView, ViewRefused};
 
 /// The capability's entries, replaced or removed as one unit.
 const CAPABILITY_KEYS: [&str; 3] = [CAPABILITY_ENV, HOLD_HOME_ENV, HOLD_CWD_ENV];
 use crate::error::{DevError, Program};
+use crate::lockfile::activity::LaunchContext;
 use crate::shutdown::ChildIsolation;
 
 #[derive(Clone, Copy)]
@@ -592,7 +599,55 @@ pub(crate) fn spawn(
         admission,
     } = command.into();
     stamp_launch_context(&mut inner);
-    spawn_command(console, inner, &admission, on_spawn)
+    spawn_command(console, inner, &admission, on_spawn, None)
+}
+
+/// Whether a child may write files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileAccess {
+    ReadWrite,
+    /// Every mount is read-only to the child and its descendants, enforced by
+    /// the kernel (`super::read_only`).
+    ReadOnly,
+}
+
+/// [`spawn`] for a `[[script_check]]` command (`crate::script_check`). Its file
+/// access is an argument here and not a property of the command, so no other
+/// launch path can be handed a restricted command and drop the restriction.
+///
+/// A read-only child gets `/dev/null` as stdin and no other descriptor but
+/// its output streams, since one the caller opened for writing would still
+/// write. The jobserver variables name descriptors, so they go too. When the
+/// kernel refuses the view nothing starts, and the [`DevError::Spawn`] holds a
+/// [`ViewRefused`].
+///
+/// Whatever its access, a script check may not compile or take the lock
+/// ([`mark_script_check`]).
+pub(crate) fn spawn_script_check(
+    console: &ConsoleSession,
+    command: impl Into<PreparedCommand>,
+    access: FileAccess,
+) -> Result<Child, DevError> {
+    let PreparedCommand {
+        mut inner,
+        admission,
+    } = command.into();
+    let view = match access {
+        FileAccess::ReadWrite => None,
+        FileAccess::ReadOnly => {
+            inner.stdin(Stdio::null());
+            for name in brokkr_child_env::JOBSERVER_KEYS {
+                inner.env_remove(name);
+            }
+            Some(ReadOnlyView::prepare())
+        }
+    };
+    if super::early::active() {
+        crate::startup::undo_probe_environment(&mut inner);
+    }
+    let launch = crate::lockfile::activity::launch_context(&launch_label(&inner));
+    mark_script_check(&mut inner, launch);
+    spawn_command(console, inner, &admission, None, view)
 }
 
 pub(crate) fn spawn_full_env(
@@ -603,7 +658,7 @@ pub(crate) fn spawn_full_env(
     if command.stamp_launch {
         stamp_launch_context(&mut command.inner);
     }
-    spawn_command(console, command.inner, &command.admission, on_spawn)
+    spawn_command(console, command.inner, &command.admission, on_spawn, None)
 }
 
 fn spawn_command(
@@ -611,9 +666,14 @@ fn spawn_command(
     mut command: Command,
     admission: &Admission,
     on_spawn: Option<&dyn Fn(u32)>,
+    view: Option<ReadOnlyView>,
 ) -> Result<std::process::Child, DevError> {
+    // The one other child of the early checks is a read-only script check.
+    if view.is_none() {
+        super::early::admit(&command)?;
+    }
     let program = Program::Executable(command.get_program().into());
-    let gate = LaunchGuard::arm(&mut command, &program, true)?;
+    let gate = LaunchGuard::arm(&mut command, &program, true, view)?;
     let child = match admission.at_spawn(|| command.spawn())? {
         Ok(child) => child,
         Err(error) => return Err(gate.classify(console, DevError::Spawn { program, error })),
@@ -631,6 +691,8 @@ fn spawn_command(
 const GATE_REFUSED: u8 = b's';
 const EXEC_REACHED: u8 = b'x';
 const OOM_FAILED: u8 = b'o';
+/// Followed by the refusal's own bytes, in the same write.
+const VIEW_REFUSED: u8 = b'r';
 
 /// The admission of one launch against a stop.
 ///
@@ -641,7 +703,8 @@ const OOM_FAILED: u8 = b'o';
 /// child. Stopping never waits for a fork or exec.
 ///
 /// Only the refusal marker distinguishes a stop from another spawn error.
-/// For ordinary children this pipe also carries the optional OOM outcome.
+/// For ordinary children this pipe also carries the optional OOM outcome and,
+/// for a read-only child, why its view could not be set up.
 struct LaunchGuard {
     reader: std::os::fd::OwnedFd,
 }
@@ -649,19 +712,29 @@ struct LaunchGuard {
 impl LaunchGuard {
     /// Refuse a launch during a stop, else register the child's gate
     /// as the command's last `pre_exec` step.
-    fn arm(command: &mut Command, program: &Program, adjust_oom: bool) -> Result<Self, DevError> {
+    fn arm(
+        command: &mut Command,
+        program: &Program,
+        adjust_oom: bool,
+        view: Option<ReadOnlyView>,
+    ) -> Result<Self, DevError> {
         use std::os::unix::process::CommandExt as _;
         let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
         // SAFETY: the closure runs between fork and exec and calls only an
-        // OOM adjustment and the gate's atomic load and writes to a descriptor
-        // prepared before the fork. The close-on-exec writer is dropped by
-        // the parent with the command, after the spawn.
+        // OOM adjustment, the read-only view's system calls on memory
+        // rendered before the fork, and the gate's atomic load and writes to
+        // a descriptor prepared before the fork. The close-on-exec writer is
+        // dropped by the parent with the command, after the spawn.
         unsafe {
             command.pre_exec(move || {
                 let _keep = &writer;
+                // Before the view, which makes procfs read-only.
                 if adjust_oom {
                     adjust_child_oom(signal);
+                }
+                if let Some(view) = &view {
+                    enter_view(view, signal)?;
                 }
                 check_launch_permit(permit.allowed(), signal)
             });
@@ -670,13 +743,20 @@ impl LaunchGuard {
     }
 
     /// A failed spawn's error: [`DevError::Interrupted`] when the child's
-    /// gate refused it, else `error` as it is.
+    /// gate refused it, the [`ViewRefused`] when its read-only view could not
+    /// be set up, else `error` as it is.
     fn classify(&self, console: &ConsoleSession, error: DevError) -> DevError {
         let DevError::Spawn { program, .. } = &error else {
             return error;
         };
         match read_launch_marker(console, &self.reader, program) {
             Ok(Some(GATE_REFUSED)) => return DevError::Interrupted,
+            Ok(Some(VIEW_REFUSED)) => {
+                return DevError::Spawn {
+                    program: program.clone(),
+                    error: read_view_refusal(&self.reader),
+                };
+            }
             Err(read_error) => {
                 console.warn(&format!("cannot read the launch marker: {read_error}"));
             }
@@ -726,6 +806,31 @@ fn check_launch_permit(allowed: bool, writer: std::os::fd::RawFd) -> std::io::Re
     }
     write_marker(writer, GATE_REFUSED)?;
     Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
+}
+
+/// Enter the child's read-only view, or say why not and refuse the launch.
+fn enter_view(view: &ReadOnlyView, writer: RawFd) -> std::io::Result<()> {
+    let Err(refused) = view.enter() else {
+        return Ok(());
+    };
+    let mut packet = [VIEW_REFUSED; 1 + REFUSAL_BYTES];
+    packet[1..].copy_from_slice(&refused.to_bytes());
+    write_launch_record(writer, &packet)?;
+    Err(refused.errno())
+}
+
+/// The refusal behind a [`VIEW_REFUSED`] marker, as an I/O error a caller can
+/// find a [`ViewRefused`] in.
+fn read_view_refusal(reader: &std::os::fd::OwnedFd) -> std::io::Error {
+    let mut bytes = [0; REFUSAL_BYTES];
+    for byte in &mut bytes {
+        match read_marker(reader) {
+            Ok(Some(read)) => *byte = read,
+            Ok(None) => return std::io::Error::other("incomplete read-only view refusal"),
+            Err(error) => return error,
+        }
+    }
+    std::io::Error::other(ViewRefused::from_bytes(bytes))
 }
 
 /// Send an optional OOM error before the gate or exact-exec marker. The
@@ -832,6 +937,9 @@ pub(crate) fn spawn_detached(
 ) -> Result<std::process::Child, DevError> {
     use std::os::unix::process::CommandExt as _;
 
+    if super::early::active() {
+        return Err(super::early::refuse("starting a detached process"));
+    }
     let program = Program::Executable(command.get_program().into());
     // The supervisor outlives the make job whose tokens jobserver variables
     // name, so it gets none, like the server's saved map.
@@ -874,7 +982,7 @@ pub(crate) fn spawn_detached(
     }
     // Detachment decides who owns the process, not whether it may start: a
     // serve launched during a stop is refused like any launch.
-    let gate = LaunchGuard::arm(&mut command, &program, false)?;
+    let gate = LaunchGuard::arm(&mut command, &program, false, None)?;
     let child = command
         .spawn()
         .map_err(|error| gate.classify(console, DevError::Spawn { program, error }))?;
@@ -968,8 +1076,26 @@ pub(crate) fn spawn_reserved_for_test<L: SpawnLease>(
     })
 }
 
+/// Give a script check the cohort of its launch and [`SCRIPT_CHECK_ENV`], and
+/// take the hold's capability away. The rustc guard refuses on the marker, and
+/// a brokkr that has it takes no lock. A descendant that lost the marker is
+/// still refused by a guard that can see the hold, since it has no capability.
+fn mark_script_check(command: &mut Command, launch: Option<LaunchContext>) {
+    stamp_launch(command, launch);
+    // After the stamp, which would bring the capability back.
+    for name in CAPABILITY_KEYS {
+        command.env_remove(name);
+    }
+    command.env(SCRIPT_CHECK_ENV, "1");
+}
+
 fn stamp_launch_context(command: &mut Command) {
-    if let Some(launch) = crate::lockfile::activity::launch_context(&launch_label(command)) {
+    let launch = crate::lockfile::activity::launch_context(&launch_label(command));
+    stamp_launch(command, launch);
+}
+
+fn stamp_launch(command: &mut Command, launch: Option<LaunchContext>) {
+    if let Some(launch) = launch {
         command.env(EXEC_ENV, launch.exec);
         match launch.capability {
             Some(capability) => {
@@ -1078,6 +1204,11 @@ fn spawn_exact_inner(
 ) -> Result<std::process::Child, ExactSpawnError> {
     use std::os::unix::process::CommandExt as _;
 
+    if super::early::active() {
+        return Err(ExactSpawnError::Setup(super::early::refuse(
+            "starting a program",
+        )));
+    }
     let ExactCommand {
         command,
         mut inherited,
@@ -1444,6 +1575,74 @@ mod exact_tests {
             output.stdout,
             format!("{RUSTC_INFO_CACHE_ENV}=0\n").as_bytes()
         );
+    }
+
+    /// Under a hold that has a capability, which the ordinary test hold
+    /// doesn't mint.
+    #[test]
+    fn a_script_check_keeps_its_cohort_and_loses_the_capability() {
+        let nonce = brokkr_lock::Nonce::parse("0123456789abcdef0123456789abcdef").unwrap();
+        let mut command = ChildPolicy::plain_command("true");
+        command.env(CAPABILITY_ENV, "inherited nonce");
+        mark_script_check(
+            &mut command,
+            Some(LaunchContext {
+                exec: "acquisition.1".into(),
+                capability: Some(crate::hold::Capability::new(nonce)),
+            }),
+        );
+        let env = FullEnv::from_snapshot_command(&command);
+        let value = |name: &str| env.get(OsStr::new(name)).and_then(|value| value.to_str());
+        assert_eq!(value(EXEC_ENV), Some("acquisition.1"));
+        assert_eq!(value(SCRIPT_CHECK_ENV), Some("1"));
+        for name in CAPABILITY_KEYS {
+            assert_eq!(value(name), None, "{name}");
+        }
+    }
+
+    /// The reason crosses the launch pipe, also behind a failed OOM
+    /// adjustment, and stays recognisable to the caller.
+    #[test]
+    fn a_refused_read_only_view_starts_nothing_and_says_why() {
+        let console = &crate::output::ConsoleSession::new();
+        let marker = crate::test_scratch::SCRATCH
+            .dir("spawn_gate", "refused_view")
+            .join("ran");
+        let mut command = ChildPolicy::plain_command("touch");
+        command.arg(&marker);
+        let error = spawn_command(
+            console,
+            command,
+            &Admission::default(),
+            None,
+            Some(ReadOnlyView::refused_for_test()),
+        )
+        .unwrap_err();
+        let DevError::Spawn { error, .. } = error else {
+            panic!("not a launch error");
+        };
+        let refused = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<ViewRefused>());
+        assert!(
+            refused.is_some_and(|refused| refused.to_string().contains("map the user")),
+            "{error}"
+        );
+        assert!(!marker.exists());
+
+        let program = Program::from("probe");
+        let (_permit, reader, writer) = gate_parts(&program).unwrap();
+        let mut oom = [OOM_FAILED; 1 + size_of::<libc::c_int>()];
+        oom[1..].copy_from_slice(&libc::EACCES.to_ne_bytes());
+        write_launch_record(writer.as_raw_fd(), &oom).unwrap();
+        let mut packet = [VIEW_REFUSED; 1 + REFUSAL_BYTES];
+        packet[1..].copy_from_slice(&refused.unwrap().to_bytes());
+        write_launch_record(writer.as_raw_fd(), &packet).unwrap();
+        assert_eq!(
+            read_launch_marker(console, &reader, &program).unwrap(),
+            Some(VIEW_REFUSED)
+        );
+        assert_eq!(read_view_refusal(&reader).to_string(), error.to_string());
     }
 
     /// Park a forked child until a scoped stop has arrived and cleared.

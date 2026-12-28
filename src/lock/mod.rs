@@ -789,6 +789,16 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
     Ok(Some(records.read().unwrap_or_default()))
 }
 
+/// Whether an acquisition made now would have to wait: the lock is held, or a
+/// live waiter is ahead. An observation to save work by, never a permission.
+/// Anything that cannot be read answers no, and the acquisition decides.
+pub(crate) fn contended() -> bool {
+    if matches!(status(), Ok(Some(_))) {
+        return true;
+    }
+    matches!(queue_dir(), Ok(Some(dir)) if queue::has_waiters(&dir.fd_path()).unwrap_or(false))
+}
+
 /// Confirm release by an idle flock or a different, valid acquisition id.
 /// A held lock with incomplete metadata cannot confirm either outcome.
 pub(crate) fn confirms_release(info: Option<&LockInfo>, previous: Option<&AcqId>) -> bool {

@@ -46,6 +46,48 @@ impl Phase {
     }
 }
 
+/// Whether a phase may run before `brokkr check` holds the lock.
+///
+/// # The early phases must stay cheap
+///
+/// A check can wait half an hour for the lock, so the phases that only read
+/// run once before it queues (`preflight.rs`). They run beside whatever holds
+/// the lock, a benchmark included, and in every waiting check at once. So an
+/// early phase builds nothing, writes nothing and takes seconds at most for
+/// the whole set. Its only children are Git reads, `cargo metadata --no-deps`
+/// and read-only script checks. A phase that needs more is `Locked`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Early {
+    /// Reads project files and nothing else.
+    Scan,
+    /// Runs the `pre-clippy` entries that may not write, up to the first that
+    /// may.
+    ReadOnlyScripts,
+    /// Judges manifests, which a script check that writes may still change:
+    /// early only when the run owes no such entry.
+    Manifests,
+    /// Never early, for this reason.
+    Locked(&'static str),
+}
+
+impl Phase {
+    /// Exhaustive on purpose: a new phase does not compile until someone has
+    /// decided whether it is cheap enough.
+    pub(super) const fn early(self) -> Early {
+        match self {
+            Self::Gremlins | Self::Header | Self::Textlint | Self::Manifest => Early::Scan,
+            Self::ScriptCheck => Early::ReadOnlyScripts,
+            Self::DependencyRules | Self::PublishCycle => Early::Manifests,
+            Self::Bench => Early::Locked("contract tests run project code"),
+            Self::Clippy | Self::Rustdoc | Self::MemberCheck | Self::FixtureLint => {
+                Early::Locked("compiles")
+            }
+            Self::Prepare | Self::Coverage => Early::Locked("builds and lists the tests"),
+            Self::Test => Early::Locked("runs the tests"),
+        }
+    }
+}
+
 /// A check phase's outcome before the command boundary decides how to render
 /// it. Findings have already printed their report; operational errors have
 /// not, while a stop has its own exit path.

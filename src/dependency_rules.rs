@@ -183,6 +183,9 @@ pub fn check(
     project_root: &Path,
     rules: &[DependencyRule],
     scopes: &SweepScopes,
+    // Whether to take the rules that name a sweep. Labels keep their position
+    // in the full list either way.
+    sweeps: bool,
 ) -> Result<DependencyReport, DevError> {
     let metadata = crate::cargo::metadata::load(
         console,
@@ -191,7 +194,7 @@ pub fn check(
         &[],
         None,
     )?;
-    evaluate_metadata(&metadata, rules, scopes)
+    evaluate_metadata(&metadata, rules, scopes, sweeps)
 }
 
 #[cfg(test)]
@@ -199,7 +202,7 @@ fn check_metadata(
     metadata: &CargoMetadata,
     rules: &[DependencyRule],
 ) -> Result<DependencyReport, DevError> {
-    let mut report = evaluate_metadata(metadata, rules, &SweepScopes(BTreeMap::new()))?;
+    let mut report = evaluate_metadata(metadata, rules, &SweepScopes(BTreeMap::new()), true)?;
     match report.refusal.take() {
         Some(error) => Err(error),
         None => Ok(report),
@@ -210,6 +213,7 @@ fn evaluate_metadata(
     metadata: &CargoMetadata,
     rules: &[DependencyRule],
     scopes: &SweepScopes,
+    sweeps: bool,
 ) -> Result<DependencyReport, DevError> {
     let workspace = WorkspacePackages::new(metadata);
     let mut direct = Vec::new();
@@ -217,6 +221,9 @@ fn evaluate_metadata(
     let mut refusal = None;
     let mut checked = BTreeSet::new();
     for (index, rule) in rules.iter().enumerate() {
+        if rule.sweep.is_some() && !sweeps {
+            continue;
+        }
         let label = rule_label(rule, index);
         let polarity = RulePolarity::from_config(rule, &label)?;
         match workspace.resolve_scoped(rule, &label, scopes) {
@@ -565,8 +572,13 @@ mod tests {
     #[test]
     fn a_resolved_rule_becomes_a_job_and_judges_no_direct_edge() {
         let rules = [resolved_rule(&["app"], "core")];
-        let report =
-            evaluate_metadata(&metadata(), &rules, &sweeps(&[("core", &["app", "db"])])).unwrap();
+        let report = evaluate_metadata(
+            &metadata(),
+            &rules,
+            &sweeps(&[("core", &["app", "db"])]),
+            true,
+        )
+        .unwrap();
         assert!(report.refusal.is_none());
         // app depends on db directly, but a resolved rule leaves that to the
         // sweep's graph.
@@ -606,7 +618,7 @@ mod tests {
             findings[0].contains("'db' outside sweep \"core\""),
             "{findings:?}"
         );
-        let report = evaluate_metadata(&metadata(), &rules, &scopes).unwrap();
+        let report = evaluate_metadata(&metadata(), &rules, &scopes, true).unwrap();
         assert!(report.refusal.is_some() && report.resolved.is_empty());
     }
 

@@ -69,6 +69,14 @@ impl ProjectState {
         self.root.join(SELF_IGNORE_NAME)
     }
 
+    /// Whether the directory exists and [`Self::ensure_self_ignored`] has yet
+    /// to hide it from Git, so a scan made now can see files a scan after it
+    /// won't.
+    pub(crate) fn owes_self_ignore(&self) -> bool {
+        fs::symlink_metadata(&self.root).is_ok()
+            && fs::symlink_metadata(self.self_ignore_file()).is_err()
+    }
+
     /// Publish a complete self-ignore marker. This sets up Git ignores only.
     /// Each writer still opens its own store and handles I/O there. A marker
     /// already there may be operator-owned, including an empty file or

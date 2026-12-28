@@ -7,6 +7,7 @@ config schema lives in `docs/brokkr.toml.md`, `docs/brokkr.toml.conventions.md`
 and `docs/brokkr.toml.sweeps.md`. The sections cover, in order:
 
 - **Convention inputs**: the Git inventory and per-file observations
+- **The early pass**: what a check judges before it queues for the lock
 - **Runtime budget**: phase measurements, the history store and comparisons
 - **Textlint source and match policy**: source observations and scan limits
 - **Invocation selection**: which lanes each phase attempts
@@ -60,10 +61,15 @@ exist. These rules keep the view exact:
   an edit by its shape instead, whoever made it.
 
 Scanning before the edits are applied can't replace the view. Planning
-queries Cargo before the first scan, and background script checks can run
-Cargo beside all of them. Background scripts read the live tree, so brokkr
-starts them only after any gremlin repairs succeed. Otherwise Cargo could
-read a manifest while it still has the repair marker.
+queries Cargo before the first scan, and background script checks read the live
+tree beside all of them.
+
+A run repairs gremlins first and plans second (`repair_gremlins`). The plan, the
+metadata behind it and the markdown-only answer then describe the tree the
+phases judge, and nothing reads a manifest that still has the repair marker.
+What the command line and the config refuse on their own is refused before the
+repair, so a mistyped profile rewrites nothing. A failed repair is a gremlins
+verdict with its trailer, although no plan exists yet.
 
 Repairs write in place to preserve hard links, so an interruption can leave
 a file half written. `scope::tree::repair` makes that state recognizable:
@@ -99,6 +105,51 @@ compiled into help or doctests. Prior depfiles cover only builds that ran,
 and source searches miss generated dependencies and macro inputs. A
 complete answer would require the build the edit-loop shortcut skips.
 `--force-rust` runs that build on demand.
+
+## The early pass
+
+A check that would have to queue for the lock runs its cheap phases once first
+(`src/check_cmd/preflight.rs`). The invariant: before the lock, `check` reads
+and may reject, and every source write belongs to the locked run.
+
+`Phase::early` in `src/check_cmd/phase_type.rs` decides which phases take part,
+in an exhaustive match, so a new phase has to be classified. The early phases
+must stay cheap: they run beside whatever holds the lock, a benchmark included,
+and in every waiting check at once. `bench` stays locked because its contract
+tests run project code. Clippy stays locked because it compiles.
+
+The phases run in a process of their own, started from the same executable:
+
+- **No state crosses over.** The metadata cache lives for the process, so an
+  answer from before the wait can't reach the locked run.
+- **It can be ended.** The parent stops the worker at the ceiling whatever it is
+  doing. brokkr's own children of the worker stay in its process group, which
+  dies with it. Before a forced stop the parent also takes a census of what
+  left the group. A descendant that left the group and lost its parent first
+  isn't found.
+- **It can't start work.** `src/process/early.rs` judges every launch by its
+  argv at the spawn boundary: Git reads, `cargo metadata --no-deps` and
+  read-only script checks. What a script starts is limited by its read-only
+  view and the rustc guard. A refused launch or lock attempt is recorded, and
+  the parent reports it as a brokkr bug.
+
+The parent rejects only on a complete finding record together with the
+worker's dedicated exit status. A crash, a cut-off script, a changed config
+fingerprint or anything malformed says nothing about the tree, so the check
+queues. A rejection goes through `finish_check` like any verdict.
+
+What a later write could change is not judged early:
+
+- A `.brokkr` that Git doesn't ignore yet defers the whole pass, since dispatch
+  hides it before the locked run scans. So does a failed Git status, which
+  can't rule out the markdown-only shortcut.
+- A pending gremlin repair defers the whole pass. Judging the files as if they
+  were repaired could reject what the locked run accepts.
+- Pre-clippy scripts run in order up to the first that may write, since a later
+  one can depend on it. Owed tree edits or a background writer defer them all.
+- Dependency rules and publish cycle read manifests, so any pre-clippy or
+  background writer defers them. A rule that names a sweep is left out and
+  always waits, because it makes Cargo resolve.
 
 ## Runtime budget
 
@@ -239,7 +290,7 @@ one binds when the phases that use it start:
 
 A run plans again after the scripts that can move a part:
 
-- After pre-clippy scripts or a gremlin repair, brokkr plans everything again
+- After pre-clippy scripts, brokkr plans everything again
   and always takes the new plan. Equal lanes are no reason to keep the old
   one, because the workspace carrier rule judges the snapshot a plan was made
   from. A markdown-only run skips this. Its shortcut stands on the inventory
@@ -276,7 +327,7 @@ is one they never saw.
 `cargo::metadata::load` keys its cache on the root and ancestor manifests, not
 on member manifests or discovered targets. A plan made again over a cached
 answer would repeat the old one. `metadata::forget` empties the cache after
-each foreground script, after the background join, after a gremlin repair and
+each foreground script, after the background join, after the gremlin repair and
 at the hold. Values taken from an earlier answer don't refresh themselves, so
 preparation reads the target directory and the diagnostic owners again for its
 authoritative builds. The compiler's identity has a cache of its own and
@@ -1255,7 +1306,7 @@ Instead, the holder marks its descendants. When a hold begins, brokkr mints a
 random per-acquisition **nonce** (`src/lock/hold_protocol.rs`) and
 `src/hold.rs` hands it to every child
 it starts, through the environment. Inheritance is the point: the nonce
-reaches a grandchild cargo spawned by a test binary or a script check, without
+reaches a grandchild cargo spawned by a test binary, without
 brokkr having to predict which executables might invoke cargo. The lock file
 holds only the nonce's *hash*, so reading the world-readable lock file
 doesn't hand a bystander a working capability.
@@ -1328,22 +1379,24 @@ cannot signal after the next acquisition starts.
 
 The guard decides in this order:
 
-1. A nonempty `BROKKR_CARGO` passes. The guard checks it before taking any
+1. A nonempty `BROKKR_SCRIPT_CHECK` refuses, hold or no hold ("Script
+   checks" below).
+2. A nonempty `BROKKR_CARGO` passes. The guard checks it before taking any
    lease so the hatch works when the lock infrastructure is unavailable.
-2. The guard takes the lease, opens `brokkr.lock` nonblocking, and reads
+3. The guard takes the lease, opens `brokkr.lock` nonblocking, and reads
    through the first `auth` field of a regular file, up to the authorization
    prefix cap (`brokkr_lock::auth`, which also owns the writer). It uses that
    descriptor for the flock probe.
-3. A flock probe of `brokkr.lock` has the final word on whether a hold exists
+4. A flock probe of `brokkr.lock` has the final word on whether a hold exists
    at all. A verified idle flock passes, whatever the file says, and so does
    a probe that fails to establish a holder; both keep the shared lease
    through `exec` so a later hold drains this compilation. An unusable lock
    file or an exhausted auth read limit leaves the hold unverified, and the
    guard passes silently with the lease.
-4. Held with an empty `auth` refuses: a hold is starting up. An unreadable or
+5. Held with an empty `auth` refuses: a hold is starting up. An unreadable or
    malformed `auth` under a confirmed hold, when the read stays within its
    limit, is a refusal of its own.
-5. Held with a non-empty `auth` admits only a matching capability. An empty
+6. Held with a non-empty `auth` admits only a matching capability. An empty
    capability nonce counts as missing.
 
 The flock probe is last on purpose. Deciding from the record alone is a bug
@@ -1455,7 +1508,7 @@ preserve the child environment. Both keys remain loadable in config and
 outside the nextest filter.
 Leave transport keys to brokkr in Cargo config, build scripts and shell
 commands. The guard decision probe sets the Cargo cache switch to `0` for
-its isolated Cargo build, which bypasses the spawn policy.
+its fixture crate's Cargo, which bypasses the spawn policy.
 
 A forced Cargo `[env]` entry can replace an environment value brokkr set
 on Cargo's command. The nextest lane filters the keys its policy can
@@ -1515,8 +1568,9 @@ its copy.
 The same shape one level up: a locked brokkr started *beneath* a command that
 holds the lock would wait on the flock while its ancestor waits for it to
 exit. The machine-wide lock then stays held until someone kills both. Examples
-are `brokkr run brokkr -- test NAME`, and a script check or a test that shells
-out to brokkr.
+are `brokkr run brokkr -- test NAME`, and a test that shells out to brokkr. A
+script check has no capability to compare, so its marker decides instead
+("Script checks" below).
 
 So a descendant of the holder refuses rather than waits. A waiting
 acquisition compares the capability nonce it inherited (`crate::hold`; every
@@ -1550,15 +1604,43 @@ fingerprint (cargo #9348), so a wrapper that came and went per invocation
 would ping-pong full rebuilds. Enrollment therefore costs one full rebuild
 per target dir, once.
 
-`[[script_check]]` children need no special treatment. A script check is
-arbitrary shell that may run cargo (`cargo doc --no-deps` is the usual one),
-and its descendants can detach or reparent below `sh -c`. The guard admits
-compiler-information probes under "Query admission". The inherited capability
-admits compilation even after detaching, re-execing or reparenting.
-
 brokkr never grants `BROKKR_CARGO` to its own children. That would let a
-script descendant keep compiling into later holds it was never authorized
-for, which is the failure the per-acquisition nonce exists to prevent.
+descendant keep compiling into later holds it was never authorized for, which
+is the failure the per-acquisition nonce exists to prevent.
+
+### Script checks
+
+A script check has to stay cheap, and one that doesn't declare `writes = true`
+has to be safe beside another command's hold. `script_check::run_one` is the
+one place that runs an entry, and `spawn_script_check` the one place that
+starts it, so every stage and `--script` get the same restrictions:
+
+- **No writes by default.** The child enters a user and mount namespace of its
+  own, in which `mount_setattr` makes every mount read-only
+  (`src/process/read_only.rs`). The mount covers modes, times, attributes and
+  inode flags as well as content. Landlock leaves those alone, and `touch` on
+  a source file is enough to make cargo rebuild. A step the kernel refuses
+  goes back through the launch marker pipe, and the entry doesn't start. There
+  is no unrestricted fallback.
+- **No compiles.** Config loading refuses a command that names `cargo` or
+  `rustc` (`src/config_parts/command_words.rs`). That is a diagnostic: it
+  answers only where the command position is certain, since a wrong hit is a
+  config that doesn't load. For a script file, a read-only entry's cargo can't
+  open its build directory. Every entry also has `BROKKR_SCRIPT_CHECK`, on
+  which the guard refuses, and no capability. The marker has to come before
+  the lease: the read-only view makes `compile.lock` unopenable, which is a
+  case the guard otherwise fails open on.
+- **No lock.** A brokkr beneath a script check refuses a fresh acquisition by
+  the same marker, before it opens the lock file.
+
+The guard still admits the queries behind `cargo metadata` and `cargo tree`
+from a script file. In a read-only entry, cargo fails if it also has to
+download something or update the lockfile. A compiler that runs
+outside cargo's wrapper is seen by neither the guard nor the config rule. In
+a read-only entry it can use processor time but has nowhere to put its output.
+
+The process group is killed once an entry's output settles. A process that left
+the group can outlive the entry, and with `writes = true` the lock too.
 
 ### The spawn choke point
 
@@ -1660,10 +1742,10 @@ environment. It works with no `brokkr.toml`. The flags:
 
 ### The decision probe
 
-`scripts/guard-decision-probe.py` builds this checkout's `brokkr-rustc-guard`
-in the checkout's `.brokkr/guard-decision-probe/` cache, kept separate from
-check and test artifacts. A later run reclaims the single scratch `$HOME`
-there under an ownership flock. The guard itself generates the cases
+The `guard_decision_probe` integration test runs
+`scripts/guard-decision-probe.py` with the `brokkr-rustc-guard` of the build
+under test. A later run reclaims the single scratch `$HOME` in the checkout's
+`.brokkr/guard-decision-probe/` under an ownership flock. The guard itself generates the cases
 (`--brokkr-guard-info --decision-probe`), encoding their lock records with
 the holder's own codec, so no case can carry a record the holder would never
 write. The cases cover the capability paths:
@@ -1673,16 +1755,14 @@ write. The cases cover the capability paths:
 - a draining hold
 - matching, mismatched, stale and missing capabilities
 - the `BROKKR_CARGO` hatch
+- a script check, idle and with both a capability and the hatch
 - query admission against a refusing hold, with a compiler stand-in that
   records the argv and lease state it sees
 
 Each case checks the exact exit code, the forwarded argv, the lease marker,
 and real flock contention after `exec` and after exit. Captures are bounded.
-The probe's host build runs under the enclosing script check's deadline;
-run directly, it has no separate build deadline.
 
-The `rustc-guard-decision-probe` script check runs it at the `pre-test`
-stage, so it doesn't depend on the binary `brokkr install` installed. Run it
+The test doesn't depend on the binary `brokkr install` installed. Run it
 after any change to `decide()` or `classify()`: it caught the stale-record
 refusal described in "The decision order". `brokkr check` covers the admitted
 path end to end by compiling anything at all while brokkr holds its own lock;
@@ -1936,6 +2016,7 @@ caps, and script budgets at call sites covered by the index.
 | Minimum config filter length | 4 bytes | Fixed | `src/config_parts/check.rs` |
 | Serial script ceiling margin | 10s | Fixed | `src/check_cmd/conventions.rs` |
 | Serial script deadline floor | 1s | Fixed | `src/check_cmd/conventions.rs` |
+| Check early pass ceiling | 10s | Fixed | `src/check_cmd/preflight.rs` |
 | Script check capture cap per stream | 1048576 bytes | Fixed | `src/script_check.rs` |
 | Script check diagnostic line cap | 5 lines | Fixed | `src/script_check.rs` |
 | Script check diagnostic width | 240 chars | Fixed | `src/script_check.rs` |

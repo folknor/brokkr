@@ -26,6 +26,8 @@ pub mod bench;
 pub mod bench_annotations;
 #[path = "config_parts/check.rs"]
 pub mod check;
+#[path = "config_parts/command_words.rs"]
+mod command_words;
 #[path = "config_parts/compose.rs"]
 pub mod compose;
 #[path = "config_parts/dependency_rules.rs"]

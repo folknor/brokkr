@@ -15,6 +15,10 @@ pub const HOLD_CWD_ENV: &str = "BROKKR_HOLD_CWD";
 // The guard stamps 1 on a compiler holding a lease. Any nonempty inherited
 // value prevents a nested brokkr from taking a fresh hold against that lease.
 pub const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
+// Every script check carries 1, with or without a hold. The guard refuses the
+// compiles of a process that has it, and a brokkr that has it takes no lock.
+// Any nonempty value counts.
+pub const SCRIPT_CHECK_ENV: &str = "BROKKR_SCRIPT_CHECK";
 // The guard accepts any nonempty value as the operator's escape hatch.
 // brokkr never stamps the key. Normal environment inheritance applies.
 // Only the standalone guard reads it.

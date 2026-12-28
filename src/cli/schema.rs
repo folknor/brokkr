@@ -43,7 +43,7 @@ pub(crate) struct Cli {
 
 // What `check --textlint` / `--script` refuse: everything that shapes the build,
 // certifies a run, or runs a phase the selection skips.
-const SELECTION_CONFLICTS: [&str; 11] = [
+const SELECTION_CONFLICTS: [&str; 10] = [
     "features",
     "no_default_features",
     "package",
@@ -51,19 +51,17 @@ const SELECTION_CONFLICTS: [&str; 11] = [
     "gate",
     "force_rust",
     "json",
-    "fix_gremlins",
     "timings",
     "commands",
     "args",
 ];
 
 // What `check --audit` refuses: it runs no phase, so every flag that acts on a
-// run (rewriting, timing, logging, a verdict trailer, a selection). The flags
+// run (timing, logging, a verdict trailer, a selection). The flags
 // that shape a run - profile, gate, features, `-p`, `--force-rust`, forwarded
 // args - are accepted: they name the check the audit's plan explains.
-const AUDIT_CONFLICTS: [&str; 6] = [
+const AUDIT_CONFLICTS: [&str; 5] = [
     "json",
-    "fix_gremlins",
     "timings",
     "commands",
     "textlint_names",
@@ -85,8 +83,9 @@ starts. Extra args after `--` go to the test phase: tokens before a second
 the other phases, use `brokkr test NAME`.
 
 Output (default text mode, no flags):
-  - Gremlins: one line per banned codepoint or invalid UTF-8 byte.
-    `--fix-gremlins` applies built-in replacements before the scan.
+  - Gremlins: every check first rewrites the ones with a built-in
+    replacement in place and names the files. What is left prints one line
+    per banned codepoint or invalid UTF-8 byte. Opt out in `[gremlins]`.
   - Clippy and rustdoc: one line per diagnostic in the form
     `error[CODE] file:line:col message`. Cargo runs with
     `--message-format=json` so every diagnostic carries its lint code,
@@ -104,7 +103,6 @@ Which diagnostics are shown (every diagnostic phase):
 
 Examples:
   brokkr check                                     # configured checks and test sweeps
-  brokkr check --fix-gremlins                      # apply built-in replacements
   brokkr check -- --test read_paths                # run one test file
   brokkr check -- -- --ignored                     # run ignored tests
   brokkr check -- --test read_paths -- --ignored   # one file, ignored only
@@ -631,12 +629,6 @@ pub(crate) struct CheckCmd {
     /// fields. Human output is unchanged; parse the final stdout line.
     #[arg(long)]
     pub(crate) json: bool,
-
-    /// Apply built-in gremlins replacements in place before scanning.
-    /// The fixer uses the scan's file selection and rewrites only valid
-    /// UTF-8 files.
-    #[arg(long)]
-    pub(crate) fix_gremlins: bool,
 
     /// After the check is otherwise done, print every test that ran in
     /// descending order by wall-clock time. Build time is excluded - timing

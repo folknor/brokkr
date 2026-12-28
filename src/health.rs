@@ -230,7 +230,7 @@ fn user_stores() -> Vec<Store> {
         (
             "repairs",
             crate::user_dirs::repairs_dir(),
-            "backups of interrupted --fix-gremlins writes. Rerunning it in the same checkout recovers them",
+            "backups of interrupted gremlin repairs. The next brokkr check in the same checkout recovers them",
         ),
         (
             "worktrees",

@@ -266,16 +266,6 @@ from = "*"
 forbid = "brokkr-test-scratch"
 kinds = ["normal", "build"]
 
-# The probe builds this tree's guard in the checkout's
-# `.brokkr/guard-decision-probe/` cache and exercises Rust-encoded records in a
-# private HOME.
-[[script_check]]
-name = "rustc-guard-decision-probe"
-command = "python3 scripts/guard-decision-probe.py"
-expect = "all guard decision paths behaved as specified"
-match = "last-line"
-stage = "pre-test"
-
 # Procfs CPU and start counters share one source of clock tick units.
 [[textlint]]
 name = "procfs-clock-tick-source"

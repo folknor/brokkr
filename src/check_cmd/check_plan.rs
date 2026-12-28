@@ -117,7 +117,7 @@ impl Narrator {
     }
 
     /// Print nothing.
-    fn collecting() -> Self {
+    pub(super) fn collecting() -> Self {
         Self {
             live: false,
             said: std::cell::RefCell::default(),
@@ -184,8 +184,9 @@ pub(super) struct Invocation<'a> {
 
 impl<'a> Invocation<'a> {
     /// Resolve the profile and its claim, and refuse what a complete claim
-    /// does not allow on the command line.
-    fn resolve(i: &PlanInputs<'a>) -> Result<Self, DevError> {
+    /// does not allow on the command line. Reads nothing but the config and
+    /// the command line, so a run asks this before it rewrites any file.
+    pub(super) fn resolve(i: &PlanInputs<'a>) -> Result<Self, DevError> {
         let profile_name =
             resolve_gate_profile(i.gate, i.test_cfg)?.or_else(|| i.profile_name.map(str::to_owned));
         // Ad-hoc CLI features bypass profiles entirely (priority 1 in
@@ -209,6 +210,12 @@ impl<'a> Invocation<'a> {
             claim,
             skip_phases,
         })
+    }
+
+    /// Whether the profile skips `phase`. The whole schedule also depends on
+    /// the tree and comes with the plan.
+    pub(super) fn skips(&self, phase: Phase) -> bool {
+        self.skip_phases.iter().any(|name| name == phase.as_str())
     }
 }
 
@@ -515,6 +522,24 @@ impl PhaseSchedule {
     }
 }
 
+/// The phases one run skips. The early pass asks this too, so the two can't
+/// disagree about a phase.
+pub(super) fn plan_schedule(
+    console: &ConsoleSession,
+    i: &PlanInputs<'_>,
+    run: &Invocation<'_>,
+    tree: &LazyTree<'_>,
+    narrate: &Narrator,
+) -> Result<PhaseSchedule, DevError> {
+    // The prose-only shortcut keeps conventions in the markdown edit loop.
+    // Anything that shapes or demands the build waives the shortcut. A profile
+    // covers `--gate` and `certifies` too: both imply one is in effect.
+    let shaped = run.adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
+    let waived = i.force_rust || shaped || run.profile_label.is_some();
+    let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
+    Ok(PhaseSchedule::new(run.skip_phases, &prose_skips, run.claim))
+}
+
 /// Plan one check run. Announcements are made through `narrate` in the order
 /// they are decided; an error returns after whatever was already said.
 pub(super) fn plan_check<'a>(
@@ -538,13 +563,7 @@ pub(super) fn plan_check<'a>(
         lint_lanes_for_claim(console, i.lint_sweeps, run.claim, invocation, narrate)?
     };
 
-    // The prose-only shortcut keeps conventions in the markdown edit loop.
-    // Anything that shapes or demands the build waives the shortcut. A profile
-    // covers `--gate` and `certifies` too: both imply one is in effect.
-    let shaped = run.adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
-    let waived = i.force_rust || shaped || run.profile_label.is_some();
-    let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
-    let mut schedule = PhaseSchedule::new(run.skip_phases, &prose_skips, run.claim);
+    let mut schedule = plan_schedule(console, i, &run, tree, narrate)?;
 
     // Which lanes each phase is eligible to attempt, with which packages:
     // decided here and read by every phase. A structural error (package mode
@@ -1633,7 +1652,7 @@ fn announce_skipped_phases(console: &ConsoleSession, skip_phases: &[String], nar
 /// console they would be noise on every edit-loop run. This line accounts
 /// for cadence alone; an owed entry may still not run (`skip_phases`, an
 /// earlier failure, a post-test entry with no test phase).
-fn scripts_for_claim(
+pub(super) fn scripts_for_claim(
     console: &ConsoleSession,
     checks: &[ScriptCheck],
     claim: Claim,
@@ -2499,6 +2518,7 @@ mod complete_rejection_tests {
             diagnostics: Diagnostics::Opaque,
             when,
             note: None,
+            writes: false,
         };
         let all = [
             entry("a", Cadence::Always),

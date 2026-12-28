@@ -10,7 +10,7 @@ mod lock;
 pub(crate) use self::lock::MaintenancePhase;
 pub use self::lock::*;
 pub(crate) use self::lock::{
-    activity, cell_cursor_path, collector, layout, observe, queue, queue_dir, report, schema,
-    total_lock_wait,
+    activity, cell_cursor_path, collector, contended, layout, observe, queue, queue_dir, report,
+    schema, total_lock_wait,
 };
 pub(crate) use self::lock::{escape_value, shell_quote, unescape_value};

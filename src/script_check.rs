@@ -8,9 +8,16 @@
 //! numeric exit codes are accepted, including nonzero codes. Signal death
 //! fails the entry. Spawn failure and cooperative shutdown are errors.
 //!
-//! A script-check may run cargo under the lock brokkr already holds; it is
-//! admitted by the inherited hold capability like every other child - see
-//! [`run_one`].
+//! A script check has to stay cheap and leave the tree alone, because brokkr
+//! may run it beside another command's work. Two rules make that so. The
+//! config refuses a command that runs `cargo` or `rustc`
+//! (`config_parts/script_check.rs`). And an entry that doesn't declare
+//! `writes = true` can't write a file: [`run_one`] starts it in a read-only
+//! view the kernel enforces (`crate::process::read_only`), at every stage.
+//! There is no fallback: where the kernel refuses the view, the entry doesn't
+//! run. A cargo build started from inside a script file fails there too,
+//! since it can't open its build directory's lock. With `writes = true` the
+//! rustc guard refuses it, by the marker `spawn_script_check` sets.
 //!
 //! Each entry runs under a deadline the caller derives from the phase ceiling,
 //! so one hung script fails as that entry - its captured output shown, the
@@ -26,11 +33,13 @@
 
 use crate::output::ConsoleSession;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{MatchMode, ScriptCheck, Stream};
-use crate::error::DevError;
-use crate::output::child::DrainIssue;
+use crate::error::{DevError, Program};
+use crate::output::child::{CaptureCap, ChildLimit, ChildOptions, DrainIssue, Ending};
+use crate::process::read_only::ViewRefused;
+use crate::process::spawn::{self, ChildPolicy, FileAccess};
 
 brokkr_policy::declare! {
     pub(crate) SCRIPT_CHECK_POLICIES in "src/script_check.rs" {
@@ -97,28 +106,23 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 ///
 /// The command is run as `sh -c "<command>"` with `cwd` as the working
 /// directory (the code tree), so pipes, redirects, and env expansion work.
-/// Returns `Err` only when the process could not be spawned, or on a
-/// cooperative shutdown (`Interrupted`).
+/// Returns `Err` only when the process could not be spawned or waited for, or
+/// on a cooperative shutdown (`Interrupted`).
+///
+/// Every path that runs an entry comes through here, so this is where its
+/// file access is decided: read-only unless the entry declares `writes`. A
+/// refused write is the command's own error, `Read-only file system`; it
+/// doesn't fail the entry by itself, the sentinel still decides. The kernel
+/// refusing the view is an `Err` that names the entry and the key.
 ///
 /// `deadline` bounds the command's wall time. The shell runs in its own
 /// process group, so a deadline kill takes the whole pipeline down, not just
 /// `sh`; that is safe because every caller runs inside `check`'s
 /// `SigtermGuard`, whose flag poll forwards an interrupt to the group.
 ///
-/// A script-check runs *inside* a brokkr command that already holds the lock,
-/// so a cargo it starts is brokkr's own work and must not be refused by the
-/// rustc guard (`src/bin/rustc_guard/main.rs`). It gets that admission the same way
-/// every other child of a hold does: the inherited capability, stamped by the
-/// spawn choke point (`crate::hold`). Nothing special is needed here any more.
-///
-/// This used to export `BROKKR_CARGO=1` explicitly, because the guard's other
-/// admission path was a `/proc` ancestor walk that arbitrary shell could break
-/// by detaching, re-execing or reparenting - observed as a `cargo doc`
-/// script-check refused at its `rustc -vV` probe. The capability survives all
-/// three, so the hand-granted override is gone: `BROKKR_CARGO` is a *human*
-/// escape hatch that bypasses the lease protocol entirely, and handing it to
-/// brokkr's own children would let a script descendant keep compiling into
-/// later holds it was never authorized for.
+/// When the shell exits and its output has settled, whatever it left in its
+/// group is killed. Without that, a background job of a `writes` entry could
+/// keep writing after the lock is released.
 pub fn run_one(
     console: &ConsoleSession,
     check: &ScriptCheck,
@@ -126,31 +130,63 @@ pub fn run_one(
     deadline: Duration,
 ) -> Result<Outcome, DevError> {
     let signal_guard = crate::shutdown::SigtermGuard::install(console);
-    // Gates deliberately use the host shell and inherit its ordinary environment.
-    // Confining shell effects would require a new OS isolation boundary.
-    let run = crate::output::child::run_captured_bounded(
+    let isolation = crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard);
+    // Gates deliberately use the host shell and inherit its ordinary
+    // environment; only their file access is confined.
+    let mut command = ChildPolicy::plain().command(
         console,
         "sh",
         &["-c", &check.command],
-        cwd,
+        Some(cwd),
         &[],
-        deadline,
-        None,
-        crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard),
-        crate::output::child::CaptureCap {
+        isolation,
+    )?;
+    let start = Instant::now();
+    spawn::capture_stdio(&mut command);
+    let access = if check.may_write() {
+        FileAccess::ReadWrite
+    } else {
+        FileAccess::ReadOnly
+    };
+    let child = spawn::spawn_script_check(console, command, access)
+        .map_err(|error| name_refused_view(check, error))?;
+    let options = ChildOptions {
+        capture_cap: CaptureCap {
             stdout: CAPTURE_LIMIT + 1,
             stderr: CAPTURE_LIMIT + 1,
         },
-    )?;
+        cleanup_group_on_exit: true,
+        ..ChildOptions::DEFAULT
+    };
+    let run = crate::output::child::supervise_child(
+        console,
+        child,
+        "sh",
+        start,
+        ChildLimit::Wall(deadline),
+        isolation,
+        options,
+        |_| None,
+    );
+    match &run.ending {
+        Ending::Interrupted => return Err(DevError::Interrupted),
+        Ending::WaitFailed(failure) => {
+            return Err(DevError::Wait {
+                program: Program::from("sh"),
+                failure: failure.clone(),
+            });
+        }
+        _ => {}
+    }
     let mut outcome = Outcome {
         passed: false,
         notes: Vec::new(),
-        timed_out: run.killed_on_deadline().then_some(deadline),
-        signal: run.captured.ending.signal(),
-        stdout_truncated: run.captured.stdout.len() > CAPTURE_LIMIT,
-        stderr_truncated: run.captured.stderr.len() > CAPTURE_LIMIT,
-        stdout: run.captured.stdout,
-        stderr: run.captured.stderr,
+        timed_out: run.ending.is_deadline().then_some(deadline),
+        signal: run.ending.signal(),
+        stdout_truncated: run.stdout.len() > CAPTURE_LIMIT,
+        stderr_truncated: run.stderr.len() > CAPTURE_LIMIT,
+        stdout: run.stdout,
+        stderr: run.stderr,
         stdout_drain_issue: run.stdout_drain_issue,
         stderr_drain_issue: run.stderr_drain_issue,
     };
@@ -158,7 +194,7 @@ pub fn run_one(
     outcome.stderr.truncate(CAPTURE_LIMIT);
     // A numeric shell exit can also represent a descendant's signal death.
     // The gate contract accepts every numeric exit when the sentinel matches.
-    outcome.passed = run.captured.ending.exit_code().is_some()
+    outcome.passed = run.ending.exit_code().is_some()
         && !outcome.selected_drain_failed(check.stream)
         && !outcome.selected_truncated(check.stream)
         && evaluate(
@@ -184,6 +220,26 @@ pub fn run_one(
         );
     }
     Ok(outcome)
+}
+
+/// Say which entry could not run read-only, and what would let it run. Any
+/// other launch error is returned as it is.
+fn name_refused_view(check: &ScriptCheck, error: DevError) -> DevError {
+    let DevError::Spawn { error: source, .. } = &error else {
+        return error;
+    };
+    let Some(refused) = source
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<ViewRefused>())
+    else {
+        return error;
+    };
+    DevError::Refused(format!(
+        "script-check {:?} was not run: it may not write files, and {refused}. Running it needs \
+         unprivileged user namespaces on this host. `writes = true` on the entry runs it \
+         without the restriction (`brokkr man conventions script_check-writes`).",
+        check.name
+    ))
 }
 
 /// Decide whether captured output matches `expect`. Pure - no process spawn -
@@ -349,6 +405,7 @@ mod tests {
             diagnostics: Diagnostics::Opaque,
             when: crate::config::Cadence::Always,
             note: None,
+            writes: false,
         };
         let started = std::time::Instant::now();
         let deadline = std::time::Duration::from_millis(300);
@@ -357,6 +414,183 @@ mod tests {
         assert_eq!(outcome.timed_out, Some(deadline));
         assert!(!outcome.passed);
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    fn entry(command: &str, writes: bool) -> ScriptCheck {
+        ScriptCheck {
+            name: "access".into(),
+            command: command.into(),
+            expect: "ok".into(),
+            match_mode: MatchMode::LastLine,
+            stream: Stream::Stdout,
+            stage: Stage::PreClippy,
+            diagnostics: Diagnostics::Opaque,
+            when: crate::config::Cadence::Always,
+            note: None,
+            writes,
+        }
+    }
+
+    /// Creating, writing, renaming and removing, and the metadata changes a
+    /// path-based restriction would miss.
+    #[test]
+    fn an_entry_without_writes_cannot_change_a_file() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("script_check", "read_only");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "text").expect("victim");
+        let before = std::fs::metadata(&victim).expect("metadata");
+        let deadline = std::time::Duration::from_secs(10);
+        for change in [
+            "touch victim",
+            "touch new",
+            "chmod 600 victim",
+            "echo x >> victim",
+            "true > victim",
+            "mv victim moved",
+            "rm -f victim",
+            "mkdir made",
+            "sh -c 'echo x > victim'",
+        ] {
+            let command = format!("export LC_ALL=C; {change} && echo changed; echo ok");
+            let check = entry(&command, false);
+            let outcome = run_one(console, &check, &dir, deadline).expect("spawned");
+            // The denial is the command's to report; the sentinel decides.
+            assert!(outcome.passed, "{change}");
+            assert_eq!(outcome.stdout, b"ok\n", "{change}");
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            assert!(
+                stderr.contains("Read-only file system"),
+                "{change}: {stderr}"
+            );
+        }
+        let after = std::fs::metadata(&victim).expect("metadata");
+        assert_eq!(
+            before.modified().expect("mtime"),
+            after.modified().expect("mtime")
+        );
+        assert_eq!(before.permissions(), after.permissions());
+        assert_eq!(std::fs::read(&victim).expect("text"), b"text");
+        assert_eq!(std::fs::read_dir(&dir).expect("scratch").count(), 1);
+
+        let check = entry("echo x > new && rm victim && echo ok", true);
+        assert!(
+            run_one(console, &check, &dir, deadline)
+                .expect("spawned")
+                .passed
+        );
+        assert!(dir.join("new").exists() && !victim.exists());
+    }
+
+    /// What an ordinary read-only check does, in the restricted view.
+    #[test]
+    fn a_read_only_entry_keeps_pipes_devices_and_its_identity() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("script_check", "identity");
+        std::fs::write(dir.join("own"), "text").expect("own");
+        let deadline = std::time::Duration::from_secs(10);
+        for command in [
+            "echo noise > /dev/null && printf 'b\\nok\\n' | LC_ALL=C sort | tail -n 1",
+            "ls /missing 2> /dev/null; echo ok > /dev/stdout",
+            "test -z \"$(cat)\" && echo ok",
+            "test -n \"$(cat own)\" && echo ok",
+            "test -z \"$MAKEFLAGS$MFLAGS$CARGO_MAKEFLAGS\" && echo ok",
+            "grep -q 'NoNewPrivs:.1' /proc/self/status && echo ok",
+            "grep -q 'CapBnd:.0*$' /proc/self/status && echo ok",
+            "test -O own && echo ok",
+        ] {
+            let outcome =
+                run_one(console, &entry(command, false), &dir, deadline).expect("spawned");
+            assert!(
+                outcome.passed,
+                "{command}: {} {}",
+                String::from_utf8_lossy(&outcome.stdout),
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+        }
+    }
+
+    /// Neither kind of entry can have a compile admitted, not even one brokkr
+    /// itself was started with.
+    #[test]
+    fn an_entry_carries_the_marker_and_no_capability() {
+        let console = &crate::output::ConsoleSession::new();
+        let here = std::path::Path::new(".");
+        let deadline = std::time::Duration::from_secs(10);
+        let command = format!(
+            "test \"${}\" = 1 && test -z \"${}\" && echo ok",
+            brokkr_child_env::SCRIPT_CHECK_ENV,
+            brokkr_child_env::CAPABILITY_ENV,
+        );
+        for writes in [false, true] {
+            let outcome =
+                run_one(console, &entry(&command, writes), here, deadline).expect("spawned");
+            assert!(outcome.passed, "writes = {writes}");
+        }
+    }
+
+    /// A job the shell leaves behind is killed with its group, even one that
+    /// closed both streams. Its end of the FIFO closes when it dies, so no PID
+    /// is looked up.
+    #[test]
+    fn a_background_job_does_not_outlive_its_entry() {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("script_check", "leftover");
+        let deadline = std::time::Duration::from_secs(10);
+        let made = entry("mkfifo alive ready && echo ok", true);
+        assert!(
+            run_one(console, &made, &dir, deadline)
+                .expect("spawned")
+                .passed
+        );
+        let mut alive = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(dir.join("alive"))
+            .expect("alive");
+        // The shell waits for the job to have its streams in place.
+        let left = entry(
+            "(exec > /dev/null 2>&1 3> alive; echo up >&3; echo > ready; sleep 60) & \
+             read -r line < ready; echo ok",
+            true,
+        );
+        assert!(
+            run_one(console, &left, &dir, deadline)
+                .expect("spawned")
+                .passed
+        );
+        let started = std::time::Instant::now();
+        let mut text = Vec::new();
+        // End of file, not WouldBlock: no writer is left.
+        while let Err(error) = alive.read_to_end(&mut text) {
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(text, b"up\n");
+    }
+
+    #[test]
+    fn a_refused_view_names_the_entry_and_the_key() {
+        let mut bytes = [0; crate::process::read_only::REFUSAL_BYTES];
+        bytes[1..].copy_from_slice(&libc::EPERM.to_ne_bytes());
+        let launch = |error| crate::error::DevError::Spawn {
+            program: "sh".into(),
+            error,
+        };
+        let refused = super::ViewRefused::from_bytes(bytes);
+        let check = entry("true", false);
+        let error = super::name_refused_view(&check, launch(std::io::Error::other(refused)));
+        let message = error.to_string();
+        for part in ["\"access\"", "user and mount namespace", "writes = true"] {
+            assert!(message.contains(part), "{message}");
+        }
+        let plain = launch(std::io::Error::from_raw_os_error(libc::ENOENT));
+        let message = super::name_refused_view(&check, plain).to_string();
+        assert!(!message.contains("writes = true"), "{message}");
     }
 
     #[test]
@@ -372,6 +606,7 @@ mod tests {
             diagnostics: Diagnostics::Opaque,
             when: crate::config::Cadence::Always,
             note: None,
+            writes: false,
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
@@ -401,6 +636,7 @@ mod tests {
             diagnostics: Diagnostics::Opaque,
             when: crate::config::Cadence::Always,
             note: Some("note:".into()),
+            writes: false,
         };
         let here = std::path::Path::new(".");
         let deadline = std::time::Duration::from_secs(10);
@@ -645,6 +881,7 @@ errors are bad prose
             diagnostics: Diagnostics::Opaque,
             when: crate::config::Cadence::Always,
             note: None,
+            writes: false,
         };
         let deadline = std::time::Duration::from_secs(10);
         let here = std::path::Path::new(".");

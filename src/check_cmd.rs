@@ -26,8 +26,8 @@ pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 pub(crate) use activation::decide_active_sweeps;
 use activation::effective_profile_name;
 use conventions::{
-    LazyTree, run_bench, run_dependency_rules, run_gremlins, run_header, run_manifest,
-    run_publish_cycle, run_script_checks, run_textlint,
+    LazyTree, repair_gremlins, run_bench, run_dependency_rules, run_gremlins, run_header,
+    run_manifest, run_publish_cycle, run_script_checks, run_textlint,
 };
 /// What the `bench` phase checks: every `[bench.*]` by name, as config
 /// loading leaves them, the `bench_scripts` registry when set, and the
@@ -62,7 +62,11 @@ use phase_type::PhaseFailure;
 mod check_plan;
 pub(crate) use check_plan::{AuditInputs, CHECK_PLAN_POLICIES, PlanInputs, cmd_check_audit};
 mod phase;
+mod preflight;
 pub(crate) use phase::{cmd_check, cmd_check_selected};
+pub(crate) use preflight::{
+    EarlyInputs, PREFLIGHT_POLICIES, WORKER_ARG, early_pass_applies, reject_early, run_early,
+};
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
 mod clippy_cmd;

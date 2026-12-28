@@ -762,14 +762,15 @@ diagnostics use stderr.
 ### Descendant refusal
 
 A locked brokkr started beneath a command that holds the lock refuses rather
-than waits. Examples are `brokkr run brokkr -- test NAME`, or a script check
-or test that shells out to brokkr. Such a brokkr would wait on the lock while
+than waits. Examples are `brokkr run brokkr -- test NAME`, or a test that
+shells out to brokkr. Such a brokkr would wait on the lock while
 its ancestor waits for it to exit. Instead it recognizes the inherited
 capability and refuses at once, naming the holder.
 
 Run the inner command outside the outer one; for brokkr itself, invoke the
 built `target/debug/brokkr` directly. A brokkr started from inside an
 admitted compile (a proc macro shelling out to cargo) refuses the same way.
+So does one started from a script check, whether or not the lock is held.
 
 ## Refusals
 

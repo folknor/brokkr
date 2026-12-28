@@ -24,7 +24,9 @@ use super::accounting::{
     ExecutionAccounting, JournalRecord, Outcome, Reconciliation, TerminationSummary,
     build_continuation, reconcile_run,
 };
-use super::check_plan::{CheckPlan, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check};
+use super::check_plan::{
+    CheckPlan, Invocation, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check,
+};
 use super::fixture_lint::run_fixture_lint_phase;
 use super::lanes::{LaneIdx, Lanes};
 use super::phase_type::{Phase, PhaseFailure};
@@ -37,10 +39,10 @@ use super::watchdog::{CheckRun, WATCHDOG_EXIT_CODE, active_check_run, phase_elap
 use super::{
     BackgroundScripts, Benches, CargoPreparer, FinishInput, LaneInputs, LazyTree, ProfilePrep,
     TestPhaseArgs, TestPhaseFailure, TestTiming, build_profile, emit_timings, finish_check,
-    fmt_wall, prepare_profile, report_dead_filters, report_policy, run_bench, run_clippy_phase,
-    run_dependency_rules, run_gremlins, run_header, run_manifest, run_member_check_phase,
-    run_publish_cycle, run_rustdoc_phase, run_script_checks, run_stop, run_test_phase,
-    run_textlint, runtime_budget, universe_selectors,
+    fmt_wall, prepare_profile, repair_gremlins, report_dead_filters, report_policy, run_bench,
+    run_clippy_phase, run_dependency_rules, run_gremlins, run_header, run_manifest,
+    run_member_check_phase, run_publish_cycle, run_rustdoc_phase, run_script_checks, run_stop,
+    run_test_phase, run_textlint, runtime_budget, universe_selectors,
 };
 use crate::output::ConsoleSession;
 
@@ -72,7 +74,6 @@ pub(crate) fn cmd_check(
     gate: bool,
     force_rust: bool,
     json: bool,
-    fix_gremlins: bool,
     timings: bool,
     commands: bool,
     extra_args: &[String],
@@ -81,7 +82,6 @@ pub(crate) fn cmd_check(
     let run = scope.run();
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();
-    let tree = LazyTree::new(project_root);
     let inputs = PlanInputs {
         project_root,
         check_entries,
@@ -99,29 +99,90 @@ pub(crate) fn cmd_check(
         force_rust,
         extra_args,
     };
-    let plan = plan_check(console, &inputs, &tree, &Narrator::live());
-    let mut plan = match plan {
-        Ok(plan) => plan,
-        Err(error) => {
+    // The summary/trailer scope label: the CLI `-p` set, comma-joined so the
+    // `--json` `package` field stays a string.
+    let package_label = (!packages.is_empty()).then(|| packages.join(","));
+    // What the run reports beyond its verdict: how it stopped, and - under a
+    // complete claim - the policy and execution-accounting blocks.
+    let mut run_report = RunReport::default();
+    let refused = |recording: runtime_budget::Recording, error| {
+        recording.finish(
+            console,
+            runtime_budget::Outcome {
+                profile: profile_name,
+                scope: runtime_budget::Scope::Planning,
+                passed: false,
+                elapsed: started.elapsed(),
+                policy: runtime_policy,
+            },
+        );
+        Err(error)
+    };
+    // What the command line and the config refuse on their own is refused
+    // before anything is rewritten.
+    let invocation = match Invocation::resolve(&inputs) {
+        Ok(invocation) => invocation,
+        Err(error) => return refused(recording, error),
+    };
+    // Repair first and plan second. The plan, the metadata behind it and the
+    // markdown-only answer then all describe the tree the phases judge.
+    if !invocation.skips(Phase::Gremlins) {
+        let repaired = in_phase(run, console, Phase::Gremlins, || {
+            let (files, result) = repair_gremlins(console, project_root, gremlins_cfg);
+            run_report.note_repaired(files);
+            result.map_err(Into::into)
+        });
+        if let Err(failure) = repaired {
+            // A phase ran and failed, so this is a verdict, with its trailer,
+            // although no plan exists yet.
+            let outcome = Err(failure.error.into_dev_error());
+            crate::health::warn_pressure(console, state_root);
+            console.disable_status_line();
+            let deadline = run.seal_check_verdict(console, std::time::Instant::now());
+            let stop = run_stop(&outcome, deadline, crate::shutdown::should_unwind());
+            let elapsed = started.elapsed();
             recording.finish(
                 console,
                 runtime_budget::Outcome {
-                    profile: profile_name,
-                    scope: runtime_budget::Scope::Planning,
+                    profile: invocation.profile_label.as_deref(),
+                    scope: runtime_budget::Scope::Partial,
                     passed: false,
-                    elapsed: started.elapsed(),
+                    elapsed,
                     policy: runtime_policy,
                 },
             );
-            return Err(error);
+            return finish_check(
+                console,
+                FinishInput {
+                    outcome: &outcome,
+                    stop,
+                    certifies: invocation.certifies,
+                    profile_label: &invocation.profile_label,
+                    sweep_labels: &[],
+                    lints,
+                    skip_phases: invocation.skip_phases,
+                    prose_only: false,
+                    package: package_label.as_deref(),
+                    failing_phase: failure.phase,
+                    report: run_report,
+                    runtime_budget_failed: false,
+                    json,
+                    elapsed,
+                },
+            );
+        }
+    }
+    let tree = LazyTree::new(project_root);
+    let mut plan = match plan_check(console, &inputs, &tree, &Narrator::live()) {
+        Ok(plan) => plan,
+        Err(error) => {
+            run_report.disclose_repairs(console);
+            return refused(recording, error);
         }
     };
     let (certifies, skip_phases) = (plan.run.certifies, plan.run.skip_phases);
 
     let mut collected_timings: Vec<TestTiming> = Vec::new();
-    // What the run reports beyond its verdict: how it stopped, and - under a
-    // complete claim - the policy and execution-accounting blocks.
-    let mut run_report = RunReport::default();
     // Which sweeps any phase actually started work on, for the trailer's
     // `sweeps` list. Policy coverage never reads this - it reads the plan.
     let mut ledger = ReachLedger::default();
@@ -140,7 +201,6 @@ pub(crate) fn cmd_check(
             dependency_rules,
             check_entries,
             lint_sweeps,
-            fix_gremlins,
             commands,
         },
         &plan.schedule,
@@ -160,12 +220,10 @@ pub(crate) fn cmd_check(
     let run_phases = || -> Result<(), CheckFailure> {
         conventions?;
 
-        // The conventions have run the only writers this far that brokkr
-        // starts itself. Nothing has been built, so the run takes the lanes
-        // the workspace asks for now.
-        let edited = (fix_gremlins && !plan.schedule.skips(Phase::Gremlins))
-            || runs_scripts_at(&plan, Stage::PreClippy);
-        if edited && !plan.schedule.prose_only {
+        // The pre-clippy scripts are the only writers brokkr has started
+        // since it planned. Nothing has been built, so the run takes the
+        // lanes the workspace asks for now.
+        if runs_scripts_at(&plan, Stage::PreClippy) && !plan.schedule.prose_only {
             plan.replan(console, &inputs, &tree)?;
         }
         // Raised here, after the conventions and before anything is built.
@@ -209,10 +267,6 @@ pub(crate) fn cmd_check(
 
     let ran_labels = ledger.reached_labels(plan.tests.sweeps.iter().chain(plan.linted.lint()));
 
-    // The summary/trailer scope label: the CLI `-p` set, comma-joined so the
-    // `--json` `package` field stays a string.
-    let package_label = (!packages.is_empty()).then(|| packages.join(","));
-
     // Finish the status-line write while the whole-run clock can still fire.
     console.disable_status_line();
     let deadline = run.seal_check_verdict(console, std::time::Instant::now());
@@ -227,7 +281,6 @@ pub(crate) fn cmd_check(
         || no_default_features
         || !packages.is_empty()
         || !extra_args.is_empty()
-        || fix_gremlins
     {
         runtime_budget::Scope::Scoped
     } else {
@@ -503,7 +556,6 @@ struct ConventionPhaseArgs<'a> {
     /// whichever sweeps this run selected.
     check_entries: &'a [CheckEntry],
     lint_sweeps: &'a [LintSweep],
-    fix_gremlins: bool,
     commands: bool,
 }
 
@@ -518,15 +570,13 @@ fn run_convention_phases(
     // and "ok" plus its counts is all a pass has to say.
     let started = std::time::Instant::now();
     conventions_open(console);
-    let mut background = BackgroundScripts::default();
-    let result = run_convention_phases_inner(console, a, schedule, run, || {
-        background = BackgroundScripts::start(
-            console,
-            a.project_root,
-            a.script_checks,
-            schedule.skips(Phase::ScriptCheck),
-        );
-    });
+    let background = BackgroundScripts::start(
+        console,
+        a.project_root,
+        a.script_checks,
+        schedule.skips(Phase::ScriptCheck),
+    );
+    let result = run_convention_phases_inner(console, a, schedule, run);
     conventions_close(console, result.is_ok(), started.elapsed());
     (background, result)
 }
@@ -536,24 +586,11 @@ fn run_convention_phases_inner(
     a: &ConventionPhaseArgs<'_>,
     schedule: &PhaseSchedule,
     run: &CheckRun,
-    start_background: impl FnOnce(),
 ) -> Result<(), CheckFailure> {
-    if schedule.skips(Phase::Gremlins) {
-        start_background();
-    } else {
+    if !schedule.skips(Phase::Gremlins) {
         convention(run, console, Phase::Gremlins, || {
-            run_gremlins(
-                console,
-                a.tree,
-                a.gremlins_cfg,
-                a.fix_gremlins,
-                start_background,
-            )
+            run_gremlins(console, a.tree, a.gremlins_cfg)
         })?;
-        if a.fix_gremlins {
-            // A repair can touch any manifest in the scan.
-            crate::cargo::metadata::forget();
-        }
     }
     if !schedule.skips(Phase::Header) {
         convention(run, console, Phase::Header, || {
@@ -588,6 +625,7 @@ fn run_convention_phases_inner(
                 a.dependency_rules,
                 (a.check_entries, a.lint_sweeps),
                 a.commands,
+                true,
             )
         })?;
     }

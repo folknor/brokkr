@@ -10,11 +10,11 @@ use crate::error::DevError;
 /// `[gremlins]` section: tuning for the `brokkr check` gremlin scanner.
 ///
 /// Knobs:
-/// - `disable` - skip the gremlin phase entirely (scan and `--fix-gremlins`).
+/// - `disable` - skip the gremlin phase entirely (scan and repair).
 ///   The escape hatch for driving a foreign checkout whose Unicode we don't
 ///   want to police.
-/// - `exclude` - directories (relative to the project root) skipped by both
-///   the scan and the `--fix-gremlins` rewrite. Intended for vendored content
+/// - `exclude` - files and directories (relative to the project root) skipped
+///   by both the scan and the repair. Intended for vendored content
 ///   from an outside source that ships its own typographic punctuation, BOMs,
 ///   and other characters the scanner would otherwise flag. Matching is by
 ///   path prefix on the git-relative path: `docs/manual` excludes
@@ -23,12 +23,11 @@ use crate::error::DevError;
 /// - `include` - globs (the shared selector syntax of `[header]` and
 ///   `[[textlint]]`) naming files to scan in addition to the built-in
 ///   extension list, such as an extensionless `LICENSE`. `exclude` still wins,
-///   and `--fix-gremlins` follows the scan, so an included file can be
-///   rewritten too.
-/// - `allow` - codepoints to un-ban: the scan skips them and `--fix-gremlins`
+///   and the repair follows the scan, so an included file is rewritten too.
+/// - `allow` - codepoints to un-ban: the scan skips them and the repair
 ///   leaves them alone, even though they are in the built-in banned set.
 /// - `ban` - codepoints to flag beyond the built-in set. Scan-only: brokkr
-///   has no ASCII mapping for an arbitrary codepoint, so `--fix-gremlins`
+///   has no ASCII mapping for an arbitrary codepoint, so the repair
 ///   does not rewrite them.
 ///
 /// The parsed `allow`/`ban` sets are built once at config load from
@@ -50,7 +49,7 @@ pub struct GremlinsConfig {
     /// leaves alone). Singletons and ranges.
     pub allow: CodepointSet,
     /// Codepoints added to the banned set beyond the built-in list. Detected
-    /// by the scan; not auto-rewritten by `--fix-gremlins`. Singletons and
+    /// by the scan; not rewritten by the repair. Singletons and
     /// ranges.
     pub ban: CodepointSet,
 }

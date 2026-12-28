@@ -41,17 +41,50 @@ impl<'a> LazyTree<'a> {
     }
 }
 
+/// Rewrite every gremlin with a built-in replacement, before the run is
+/// planned: planning, the metadata it reads and the markdown-only answer must
+/// all see the repaired tree. Loads its own inventory, so the caller's first
+/// snapshot is of the result. Returns how many files were rewritten, also when
+/// a later file failed: those writes stand and the run has to disclose them.
+pub(super) fn repair_gremlins(
+    console: &ConsoleSession,
+    root: &Path,
+    config: Option<&GremlinsConfig>,
+) -> (usize, Result<(), DevError>) {
+    if config.is_some_and(|c| c.disable) {
+        return (0, Ok(()));
+    }
+    let tree = match scope::TreeSnapshot::load(console, root) {
+        Ok(tree) => tree,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut fixed = Vec::new();
+    let result = gremlins::fix(&tree, config, &mut fixed);
+    if !fixed.is_empty() {
+        let total: usize = fixed.iter().map(|f| f.count).sum();
+        console.run_msg(&format!(
+            "gremlins: rewrote {} across {}",
+            output::count(total, "char"),
+            output::count(fixed.len(), "file")
+        ));
+        for f in &fixed {
+            console.run_msg(&format!("  {} ({})", output::path(&f.path), f.count));
+        }
+    }
+    // A repair can touch any manifest in the scan, and a failed one can have
+    // rewritten files it never reported.
+    crate::cargo::metadata::forget();
+    (fixed.len(), result)
+}
+
+/// The gremlins phase: report what [`repair_gremlins`] could not rewrite.
 pub(super) fn run_gremlins(
     console: &ConsoleSession,
     tree: &LazyTree<'_>,
     config: Option<&GremlinsConfig>,
-    fix: bool,
-    start_background: impl FnOnce(),
 ) -> Result<(), DevError> {
-    // `[gremlins] disable = true` skips the whole phase - both the scan and
-    // `--fix-gremlins`.
+    // `[gremlins] disable = true` skips the scan and the repair.
     if config.is_some_and(|c| c.disable) {
-        start_background();
         phase_ok(
             console,
             Phase::Gremlins.label(),
@@ -60,29 +93,6 @@ pub(super) fn run_gremlins(
         return Ok(());
     }
 
-    if fix {
-        let tree = tree.get(console)?;
-        let mut fixed = Vec::new();
-        let result = gremlins::fix(tree, config, &mut fixed);
-        let total: usize = fixed.iter().map(|f| f.count).sum();
-        if total != 0 {
-            console.run_msg(&format!(
-                "fix-gremlins: rewrote {} across {}",
-                output::count(total, "char"),
-                output::count(fixed.len(), "file")
-            ));
-            for f in &fixed {
-                console.run_msg(&format!("  {} ({})", output::path(&f.path), f.count));
-            }
-        } else if result.is_ok() {
-            console.run_msg("fix-gremlins: nothing to fix");
-        }
-        result?;
-    }
-
-    // Background Cargo reads the live tree. Only launch it once every
-    // in-place repair has removed its temporary NUL marker.
-    start_background();
     let tree = tree.get(console)?;
     let scan = gremlins::scan_report(tree, config)?;
     let found = scan.violations;
@@ -109,9 +119,10 @@ pub(super) fn run_gremlins(
                 push_finding_line(msg, gremlins::format_one(g));
             }
             if scan.fixable > 0 {
+                // The repair ran first, so these appeared after it.
                 push_finding_line(
                     msg,
-                    "hint: rerun with `brokkr check --fix-gremlins` for built-in replacements",
+                    "hint: some have built-in replacements; rerun `brokkr check` to apply them",
                 );
             }
             if scan.fixable < total {
@@ -633,6 +644,13 @@ pub(super) fn report_script_stage(
                 let reason = script_failure_reason(check, outcome);
                 push_finding_line(msg, format_args!("{}: {reason}", check.name));
                 append_script_failure(msg, check, outcome);
+                if !check.may_write() {
+                    // Always, since a script can word the error its own way.
+                    msg.push_str(
+                        "    (ran with a read-only file system; if it has to write, set \
+                         `writes = true` on the entry)\n",
+                    );
+                }
             }
         },
     );
@@ -800,6 +818,8 @@ pub(super) fn run_dependency_rules(
     rules: &[DependencyRule],
     sweeps: (&[crate::config::CheckEntry], &[crate::config::LintSweep]),
     commands: bool,
+    // Whether to judge the rules that name a sweep, which resolves its graph.
+    resolve: bool,
 ) -> Result<(), DevError> {
     if rules.is_empty() {
         phase_inert(console, Phase::DependencyRules);
@@ -818,7 +838,7 @@ pub(super) fn run_dependency_rules(
             crate::cargo::metadata::Query::workspace().command_line(project_root, &[])
         ),
     );
-    let mut report = dependency_rules::check(console, project_root, rules, &scopes)?;
+    let mut report = dependency_rules::check(console, project_root, rules, &scopes, resolve)?;
     let resolved = super::dependency_graphs::judge(
         console,
         &super::dependency_graphs::Inputs {
@@ -953,6 +973,7 @@ mod script_failure_render_tests {
             diagnostics,
             when: crate::config::Cadence::Always,
             note: None,
+            writes: false,
         }
     }
 
@@ -1125,33 +1146,42 @@ mod gremlins_scope_tests {
     }
 
     #[test]
-    fn background_launch_sees_completed_repairs() {
+    fn the_scan_after_a_repair_reports_only_what_has_no_replacement() {
         let console = &ConsoleSession::new();
-        let root = scope::test_git_tree(console, "gremlins", "background_launch");
+        let root = scope::test_git_tree(console, "gremlins", "repair_then_scan");
         let path = root.join("Cargo.toml");
         std::fs::write(&path, "# a \u{2014} b\n").unwrap();
-        let mut observed = None;
-        run_gremlins(console, &LazyTree::new(&root), None, true, || {
-            observed = Some(std::fs::read_to_string(&path).unwrap());
-        })
-        .unwrap();
-        assert_eq!(observed.as_deref(), Some("# a - b\n"));
+        let (files, result) = repair_gremlins(console, &root, None);
+        result.unwrap();
+        assert_eq!(files, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# a - b\n");
+        run_gremlins(console, &LazyTree::new(&root), None).unwrap();
+
+        std::fs::write(root.join("legacy.md"), b"caf\xe9\n").unwrap();
+        let (files, result) = repair_gremlins(console, &root, None);
+        result.unwrap();
+        assert_eq!(files, 0);
+        assert!(run_gremlins(console, &LazyTree::new(&root), None).is_err());
     }
 
     #[test]
-    fn failed_repair_keeps_background_scripts_idle() {
+    fn a_disabled_or_excluded_file_is_never_rewritten() {
         let console = &ConsoleSession::new();
-        let root = scope::test_git_tree(console, "gremlins", "background_failure");
-        let path = root.join("lib.rs");
-        std::fs::write(&path, "// source").unwrap();
-        let tree = LazyTree::new(&root);
-        tree.get(console).unwrap();
-        // Replace a selected file after inventory so the repair read fails.
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        let mut started = false;
-        assert!(run_gremlins(console, &tree, None, true, || started = true).is_err());
-        assert!(!started);
+        let root = scope::test_git_tree(console, "gremlins", "repair_opt_out");
+        let path = root.join("page.md");
+        std::fs::write(&path, "a \u{2014} b\n").unwrap();
+        let disabled = GremlinsConfig {
+            disable: true,
+            ..Default::default()
+        };
+        // An exclusion names a single file as well as a directory.
+        for cfg in [disabled, config(&[], &["page.md"])] {
+            let (files, result) = repair_gremlins(console, &root, Some(&cfg));
+            result.unwrap();
+            assert_eq!(files, 0);
+            run_gremlins(console, &LazyTree::new(&root), Some(&cfg)).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a \u{2014} b\n");
     }
 
     #[test]
