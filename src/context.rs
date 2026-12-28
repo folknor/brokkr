@@ -227,6 +227,9 @@ where
             crate::stray::reap_after_lock(console, wt.as_path());
             let result = f(&wt);
             drop(tree_edit);
+            // Under the lock still, and once the tree edit no longer shows as
+            // a change.
+            wt.restore_lockfiles(console, build_root);
             drop(lock);
             result
         }

@@ -234,13 +234,20 @@ impl Parser {
         let (edits, state_dirs, withhold_edits) = match scope {
             EditScope::Possible(prefix) => (
                 TreeEdits::possible(&prefix),
-                prefix.ancestors().map(Path::to_owned).collect(),
+                prefix.ancestors().map(Path::to_owned).collect::<Vec<_>>(),
                 false,
             ),
             EditScope::Held(edits) => (edits, vec![PathBuf::new()], true),
         };
+        // Only a read by shape can defer the lockfiles: the check verdict
+        // withholds every deferred name.
+        let lockfiles = state_dirs
+            .iter()
+            .filter(|_| !withhold_edits)
+            .map(|dir| dir.join(crate::worktree_lock::ROOT_LOCKFILE));
         let deferred = edits
             .names()
+            .chain(lockfiles)
             .map(|path| Deferred {
                 path,
                 first: None,
@@ -479,7 +486,13 @@ impl TreeState {
 
     /// A worktree decision requires status for that checkout itself. A stale
     /// directory inside some other checkout cannot borrow its parent's status.
-    pub(crate) fn read_worktree(console: &ConsoleSession, path: &Path) -> Result<Self, DevError> {
+    /// `build` is the checkout-relative directory cargo runs in, empty for the
+    /// root or for a question about deletion.
+    pub(crate) fn read_worktree(
+        console: &ConsoleSession,
+        path: &Path,
+        build: &Path,
+    ) -> Result<Self, DevError> {
         let root = checkout_root(console, path)?;
         if root != path.canonicalize()? {
             return Err(DevError::Refused(format!(
@@ -495,7 +508,7 @@ impl TreeState {
             None,
             ReadDeadline::Standard,
             None,
-            EditScope::Possible(PathBuf::new()),
+            EditScope::Possible(build.to_owned()),
         )
         .map(|(state, _)| state)
     }
@@ -646,13 +659,37 @@ impl TreeState {
 
     /// Whether a persistent worktree contains anything that makes reusing it
     /// under its commit unsafe. An unchanged moved pin can be restored. An
-    /// untracked root lockfile can be regenerated or overwritten by the seeder.
+    /// untracked lockfile in the root or the build directory can be regenerated
+    /// or overwritten by the seeder.
     /// Existing slots have no ownership marker for Cargo.lock. Reuse can
     /// accept a generated file here, then let the seeder check its type.
     /// That acceptance grants no authority to discard the file.
     pub(crate) fn for_reuse(&self, console: &ConsoleSession) -> bool {
         let toolchain_moves = unchanged_toolchain_moves(console, self, ReadDeadline::Standard);
         self.dirty(Policy::Reuse, &toolchain_moves)
+    }
+
+    /// The tracked lockfiles whose content was changed and not staged, in the
+    /// build directory or above it, when nothing else makes reuse unsafe.
+    /// Empty otherwise. A link, a changed mode or a changed type is no content
+    /// change, and counts as something else.
+    pub(crate) fn restorable_lockfiles(&self, console: &ConsoleSession) -> Vec<PathBuf> {
+        let deadline = ReadDeadline::Standard;
+        let changed: Vec<PathBuf> = self
+            .state_dirs
+            .iter()
+            .map(|dir| dir.join(crate::worktree_lock::ROOT_LOCKFILE))
+            .filter(|path| {
+                entry_status(&self.deferred, path) == Some((b' ', b'M'))
+                    && keeps_head_mode(console, &self.root, path, deadline)
+            })
+            .collect();
+        let mut exempt = unchanged_toolchain_moves(console, self, deadline);
+        exempt.extend(changed.iter().cloned());
+        if self.dirty(Policy::Reuse, &exempt) {
+            return Vec::new();
+        }
+        changed
     }
 
     /// Whether deleting the checkout could destroy uncommitted work. This is
@@ -723,7 +760,13 @@ fn classify_path(
         PathClass::ToolchainOriginal
     } else if is_toolchain_sidecar(path) {
         PathClass::ToolchainSidecar
-    } else if path == Path::new(crate::worktree_lock::ROOT_LOCKFILE) {
+    } else if path.file_name() == Some(crate::worktree_lock::ROOT_LOCKFILE.as_ref())
+        // The root and the build directory, where the seeder writes.
+        && [state.state_dirs.first(), state.state_dirs.last()]
+            .into_iter()
+            .flatten()
+            .any(|dir| path.parent() == Some(dir))
+    {
         PathClass::CargoLock
     } else if path == Path::new("brokkr.toml") {
         PathClass::RootConfig
@@ -823,6 +866,27 @@ fn matches_head_bytes(
         .as_deref()
         .and_then(|listed| listed.strip_prefix(mode)?.strip_prefix(" blob "))
         .is_some_and(|oid| blob_is(console, root, oid, actual, deadline))
+}
+
+/// Whether `path` is a regular file in `HEAD` and on disk, of one mode.
+fn keeps_head_mode(
+    console: &ConsoleSession,
+    root: &Path,
+    path: &Path,
+    deadline: ReadDeadline,
+) -> bool {
+    let Ok(meta) = root.join(path).symlink_metadata() else {
+        return false;
+    };
+    let args = ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--"];
+    meta.is_file()
+        && listed_object(console, root, "ls-tree HEAD", &args, path, deadline).is_some_and(
+            |listed| {
+                listed
+                    .strip_prefix(git_mode(meta.permissions().mode()))
+                    .is_some_and(|rest| rest.starts_with(" blob "))
+            },
+        )
 }
 
 /// Whether the file stored at `stored` is what the index has for `path`.
@@ -1112,6 +1176,28 @@ mod tests {
     }
 
     #[test]
+    fn an_untracked_lockfile_is_excused_where_the_seeder_writes() {
+        let console = &crate::output::ConsoleSession::new();
+        for (path, dirty) in [
+            ("Cargo.lock", false),
+            ("a/b/Cargo.lock", false),
+            ("a/Cargo.lock", true),
+            ("other/Cargo.lock", true),
+        ] {
+            let (state, _) = parse_porcelain_z(
+                Path::new("."),
+                format!("?? {path}\0").as_bytes(),
+                &HashSet::new(),
+                None,
+                None,
+                Path::new("a/b"),
+            )
+            .expect("valid porcelain fixture");
+            assert_eq!(state.for_reuse(console), dirty, "{path}");
+        }
+    }
+
+    #[test]
     fn a_deferred_name_listed_twice_keeps_its_first_status() {
         let console = &crate::output::ConsoleSession::new();
         // The toolchain exemption shape checks the first status, so a later
@@ -1198,7 +1284,8 @@ mod tests {
         for at in 0..count {
             std::fs::write(dir.join(format!("{stem}{at}")), b"").expect("untracked file");
         }
-        let state = TreeState::read_worktree(console, &root).expect("worktree status");
+        let state =
+            TreeState::read_worktree(console, &root, Path::new("")).expect("worktree status");
         assert!(state.for_reuse(console));
         assert!(state.for_deletion());
     }
@@ -1215,7 +1302,8 @@ mod tests {
         std::fs::write(root.join(".gitignore"), b"*.brokkr-disabled\n").expect("ignore sidecar");
         commit(console, &root);
 
-        let state = || TreeState::read_worktree(console, &root).expect("worktree status");
+        let state =
+            || TreeState::read_worktree(console, &root, Path::new("")).expect("worktree status");
         std::fs::rename(&original, &sidecar).expect("move pin");
         assert!(!state().for_reuse(console));
         assert!(!state().for_measurement(console));
@@ -1279,7 +1367,7 @@ mod tests {
         assert!(!read(&member).for_measurement(console));
         assert!(read(&root).for_measurement(console));
         assert!(
-            TreeState::read_worktree(console, &root)
+            TreeState::read_worktree(console, &root, Path::new(""))
                 .expect("status")
                 .for_reuse(console)
         );
@@ -1322,7 +1410,8 @@ mod tests {
         let measurement =
             TreeState::read_for_measurement(console, &root, &[], None).expect("measurement status");
         let install = TreeState::read_for_install(console, &root, &root).expect("install status");
-        let worktree = TreeState::read_worktree(console, &root).expect("worktree status");
+        let worktree =
+            TreeState::read_worktree(console, &root, Path::new("")).expect("worktree status");
         assert_eq!(check.dirt, Dirt::Clean);
         assert!(measurement.for_measurement(console));
         assert!(install.for_install(console));

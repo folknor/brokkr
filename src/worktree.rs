@@ -79,6 +79,7 @@ use crate::maintenance::ScanErrors;
 use crate::output;
 
 mod cut;
+mod restore;
 
 pub(crate) use cut::is_abandoned;
 use cut::{CUTTING_MARK, DETACHED_GITFILE};
@@ -389,6 +390,8 @@ pub struct Worktree {
     pub path: PathBuf,
     /// Git registration root immediately below the slot.
     pub checkout: PathBuf,
+    /// The commit admission showed the checkout to be at.
+    full_commit: crate::git::Commit,
     /// Fixed-width commit abbreviation.
     pub commit: crate::git::ShortCommit,
     /// First line of the commit message.
@@ -431,7 +434,8 @@ impl Worktree {
     /// Create a worktree of `git_root` at the given commit ref (hash, branch,
     /// tag, HEAD~N, etc.), or reuse the one already there.
     ///
-    /// Reuse requires the checkout to be **pristine**. The
+    /// Reuse requires the checkout to be **pristine**, but for a tracked
+    /// `Cargo.lock`, which cargo rewrites and [`restore`] puts back. The
     /// container is writable to sandboxed agents, so a worktree can be edited
     /// between runs, and a run reusing an edited one would measure modified
     /// code under the commit's name. That fails the run with the path rather
@@ -523,7 +527,8 @@ impl Worktree {
         // remove_one below also checks active serve pins before removing it.
         if stale
             && has_checkout
-            && crate::git::TreeState::read_worktree(console, &checkout)?.for_deletion()
+            && crate::git::TreeState::read_worktree(console, &checkout, Path::new(""))?
+                .for_deletion()
         {
             return Err(DevError::Refused(format!(
                 "worktree at {} is not a complete checkout of {short} and has uncommitted \
@@ -713,7 +718,34 @@ impl Worktree {
         let short = expected.short();
         // A successful post-checkout hook can reset to another clean commit.
         verify_checkout(console, git_root, checkout, expected)?;
-        if crate::git::TreeState::read_worktree(console, checkout)?.for_reuse(console) {
+        // The directory cargo will run in decides which lockfiles are its own.
+        let live_repo = crate::git::checkout_root(console, git_root)?;
+        let build = historical_build(&live_repo, git_root, checkout)?.ok_or_else(|| {
+            DevError::Config(format!(
+                "no directory corresponding to {} in {}",
+                output::path(git_root),
+                output::path(checkout)
+            ))
+        })?;
+        let within = build.strip_prefix(checkout).unwrap_or(Path::new(""));
+        let read = || crate::git::TreeState::read_worktree(console, checkout, within);
+        let state = read()?;
+        let mut dirty = state.for_reuse(console);
+        if dirty {
+            let restored = restore::lockfiles(console, git_root, slot, checkout, expected, &state)?;
+            for lock in &restored {
+                console.warn(&format!(
+                    "{} differed from the one {short} holds; put the commit's back. The changed \
+                     file is kept at {}",
+                    output::path(&checkout.join(&lock.path)),
+                    output::path(&lock.kept)
+                ));
+            }
+            if !restored.is_empty() {
+                dirty = read()?.for_reuse(console);
+            }
+        }
+        if dirty {
             return Err(DevError::Refused(format!(
                 "worktree at {} has been modified since brokkr cut it (by a checkout hook, or by \
                  hand), so a run would measure changed code under {short}'s name; refusing to use \
@@ -723,14 +755,6 @@ impl Worktree {
             )));
         }
         // Derive links only after checking that the manifests belong to this cut.
-        let live_repo = crate::git::checkout_root(console, git_root)?;
-        let build = historical_build(&live_repo, git_root, checkout)?.ok_or_else(|| {
-            DevError::Config(format!(
-                "no directory corresponding to {} in {}",
-                output::path(git_root),
-                output::path(checkout)
-            ))
-        })?;
         furnish(console, git_root, slot, checkout, &live_repo, &build)?;
         let pointers = crate::worktree_lfs::inspect(console, checkout)?;
         if let Some(line) = crate::worktree_lfs::warning(checkout, short.as_str(), &pointers) {
@@ -742,12 +766,58 @@ impl Worktree {
         Ok(Self {
             checkout: path,
             path: build,
+            full_commit: expected.clone(),
             commit: short,
             subject,
             record_name,
             lfs_pointers: pointers,
             lockfile,
         })
+    }
+
+    /// After a run, put back a tracked lockfile the run's cargo amended, so
+    /// the slot is clean for eviction and the next admission. The run's result
+    /// stands whatever happens here, and a stopped run is cleaned up too. It
+    /// says so, since the run may then have built what the commit does not
+    /// lock. A detached server from this slot sees the change under it, as
+    /// `serve` allows.
+    pub(crate) fn restore_lockfiles(&self, console: &ConsoleSession, git_root: &Path) {
+        let _cleanup = crate::shutdown::CleanupScope::enter();
+        let Some(slot) = self.checkout.parent() else {
+            return;
+        };
+        let within = self
+            .path
+            .strip_prefix(&self.checkout)
+            .unwrap_or(Path::new(""));
+        let restored = crate::git::TreeState::read_worktree(console, &self.checkout, within)
+            .and_then(|state| {
+                restore::lockfiles(
+                    console,
+                    git_root,
+                    slot,
+                    &self.checkout,
+                    &self.full_commit,
+                    &state,
+                )
+            });
+        match restored {
+            Ok(restored) => {
+                for lock in restored {
+                    console.warn(&format!(
+                        "{} changed during this run, so the build may not have used the versions \
+                         {} locks; put the commit's back. The changed file is kept at {}",
+                        output::path(&lock.path),
+                        self.commit.as_str(),
+                        output::path(&lock.kept)
+                    ));
+                }
+            }
+            Err(error) => console.warn(&format!(
+                "could not check whether the run changed Cargo.lock in {}: {error}",
+                output::path(&self.checkout)
+            )),
+        }
     }
 }
 
@@ -860,6 +930,7 @@ fn sibling_links(
             CUTTING_MARK,
             DETACHED_GITFILE,
             crate::worktree_lock::STAGING,
+            restore::KEPT,
         ]
         .into_iter()
         .any(|name| dep == name)
@@ -1906,7 +1977,8 @@ pub(crate) fn is_dirty(console: &ConsoleSession, path: &Path) -> Result<bool, De
     // The answer gates a removal, itself cleanup, so the read must also run
     // while a stop unwinds the command.
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    crate::git::TreeState::read_worktree(console, path).map(|state| state.for_deletion())
+    crate::git::TreeState::read_worktree(console, path, Path::new(""))
+        .map(|state| state.for_deletion())
 }
 
 #[cfg(test)]

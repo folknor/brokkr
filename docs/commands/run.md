@@ -390,18 +390,22 @@ commit's manifests: the seed equalizes the starting bytes, not the
 resolution. brokkr reports a seeded build that fails as it is, never retried
 unseeded.
 
-brokkr never touches a lockfile the commit tracks. With no live lock, the
-worktree keeps the one it holds, or cargo resolves afresh. brokkr manages
-only the conventional layout, where each side's root `Cargo.toml` is its own
-workspace root: a `[workspace]` table, or a `[package]` naming no other
-workspace, with no directory above it declaring one. If brokkr can't read or
-parse an ancestor manifest, it leaves lockfile resolution to Cargo. Reuse
-allows an untracked root lockfile. Automatic retention still counts it as a
+brokkr never seeds a lockfile the commit tracks. Every run starts from the
+committed one: if Cargo amends it to fit the commit's manifests, brokkr puts
+it back after the run and warns (`brokkr man config worktree_keep`).
+
+With no live lock, the worktree keeps the untracked one it holds, or cargo
+resolves afresh. brokkr manages only the conventional layout, where each
+side's root `Cargo.toml` is its own workspace root: a `[workspace]` table,
+or a `[package]` naming no other workspace, with no directory above it
+declaring one. If brokkr can't read or parse an ancestor manifest, it
+leaves lockfile resolution to Cargo. Reuse allows an untracked lockfile in
+the root or the build directory. Automatic retention still counts it as a
 change when Git reports it. It doesn't detect a `resolver.lockfile-path`
-override. The run log says which case applied, and a script bench stores it,
-with the file's digest after the build for a regular lockfile in a managed
-layout (`brokkr man results`). A crit baseline's stamp records the digest
-of the workspace root's lockfile after the run, whatever its source
+override. The run log says which case applied, and a script bench stores
+it, with the file's digest after the build for a regular lockfile in a
+managed layout (`brokkr man results`). A crit baseline's stamp records the
+digest of the workspace root's lockfile after the run, whatever its source
 (`brokkr man crit`).
 
 Without `--commit` you would hand-roll the A/B with a second

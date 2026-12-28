@@ -8,7 +8,8 @@
 //! in dependency versions as well as in code (brokkr#105). [`seed`] copies the
 //! live tree's lock into such a worktree on every admission, cut or reuse, so
 //! both start from the same file. Cargo may still amend each copy to fit its
-//! manifests; a seed only equalizes the starting bytes.
+//! manifests; a seed only equalizes the starting bytes. A lock the commit does
+//! track is never seeded: `worktree::restore` puts it back to the commit's.
 //!
 //! Only the conventional layout is managed: the root `Cargo.toml` is its own
 //! workspace root (a `[workspace]` table, or a standalone `[package]`) on
@@ -37,7 +38,8 @@ pub(super) const STAGING: &str = ".brokkr-lock-seed";
 pub enum Source {
     /// The live tree's own.
     Live,
-    /// The worktree's commit tracks it; never touched.
+    /// The worktree's commit tracks it, and it held those bytes at admission;
+    /// never seeded.
     Tracked,
     /// Copied from the live tree's at this admission.
     Seeded,
@@ -142,7 +144,7 @@ fn invalid_lock(path: &Path) -> DevError {
 
 /// Open the same kind of file that seeding admits. Protect the open as
 /// well as the metadata probe: another writer can replace the leaf.
-fn open_lock(path: &Path) -> Result<Option<File>, DevError> {
+pub(crate) fn open_lock(path: &Path) -> Result<Option<File>, DevError> {
     if !present(path)? {
         return Ok(None);
     }
@@ -199,10 +201,22 @@ pub fn seed(
             Source::Fresh
         });
     };
-    // The shared writer stages beside its destination. An interrupted seed
-    // beside Cargo.lock could make the next pristine check refuse reuse.
-    // Use the slot's one reserved name so a killed seed leaves at most one
-    // file there. Exclusive creation avoids following links at that name.
+    install(slot, &dest, &mut source, None)?;
+    Ok(Source::Seeded)
+}
+
+/// Put `contents` at a lock path in the slot's checkout in one rename.
+///
+/// The shared writer stages beside its destination, where an interrupted one
+/// could make the next pristine check refuse reuse. This uses the slot's one
+/// reserved name, so a killed copy leaves at most one file there. Exclusive
+/// creation avoids following links at that name.
+pub(crate) fn install(
+    slot: &Path,
+    dest: &Path,
+    contents: &mut impl Read,
+    permissions: Option<std::fs::Permissions>,
+) -> Result<(), DevError> {
     let staging = slot.join(STAGING);
     match std::fs::remove_file(&staging) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
@@ -213,11 +227,14 @@ pub fn seed(
             .write(true)
             .create_new(true)
             .open(&staging)?;
-        std::io::copy(&mut source, &mut file)?;
+        std::io::copy(contents, &mut file)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.sync_all()?;
     }
-    std::fs::rename(&staging, &dest)?;
-    Ok(Source::Seeded)
+    std::fs::rename(&staging, dest)?;
+    Ok(())
 }
 
 /// The xxh3-128 digest of `root/Cargo.lock` once a build there succeeded:

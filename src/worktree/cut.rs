@@ -59,12 +59,12 @@ const GIT_ADD_LOCK: &[u8] = b"initializing";
 const REGISTERED: &str = "registered";
 const ABANDONED: &str = "abandoned";
 
-const LFS_SKIP: [(&str, &str); 1] = [("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")];
+pub(super) const LFS_SKIP: [(&str, &str); 1] = [("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")];
 
 /// What Git takes its repository, checkout and index from ahead of where it
 /// runs. A caller's values name the live checkout, which `git reset --hard`
-/// would then reset, so nothing run in a new checkout inherits them.
-const REPOSITORY_ENV: [&str; 4] = [
+/// would then reset, so nothing run to write a slot's checkout inherits them.
+pub(super) const REPOSITORY_ENV: [&str; 4] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -569,9 +569,10 @@ pub(super) fn populate(
     post_checkout(console, git_root, &checkout, commit)
 }
 
-/// The registration Git just made, shown to be this checkout's, at `commit`:
-/// `git reset --hard` must have no way to reach any other checkout.
-fn verified_registration(
+/// The registration of `checkout`, shown to be its own and at `commit`: a Git
+/// command that writes files, `git reset --hard` above all, must have no way to
+/// reach any other checkout.
+pub(super) fn verified_registration(
     console: &ConsoleSession,
     git_root: &Path,
     checkout: &Path,
@@ -580,7 +581,7 @@ fn verified_registration(
     let common = git_common_dir(console, git_root)?;
     let Link::Live(registration) = link(&common, checkout) else {
         return Err(DevError::Refused(format!(
-            "Git registered no worktree of {} at {}",
+            "Git has no worktree of {} registered at {}",
             output::path(git_root),
             output::path(checkout)
         )));
@@ -669,7 +670,7 @@ fn post_checkout(
     Ok(())
 }
 
-fn joined(prefix: &str, value: &OsStr) -> OsString {
+pub(super) fn joined(prefix: &str, value: &OsStr) -> OsString {
     let mut arg = OsString::from(prefix);
     arg.push(value);
     arg

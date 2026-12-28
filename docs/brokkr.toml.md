@@ -478,11 +478,32 @@ their historical fixed-width abbreviation. A slot cut beside an interrupted
 one adds a number from 2, as in `COMMIT_ID.2`.
 
 **Reuse.** brokkr reuses a worktree only if its checkout matches its commit.
-It accepts an untracked root `Cargo.lock` and a moved toolchain pin whose
-sidecar still matches the committed pin. Both reuse and eviction count
-submodule changes even when Git is configured to hide them. An edited
-worktree fails admission with its path. Save any edits you want to keep
-before clearing the slot with `brokkr clean --worktrees`.
+It accepts an untracked `Cargo.lock` in the root or the build directory, and
+a moved toolchain pin whose sidecar still matches the committed pin. Both
+reuse and eviction count submodule changes even when Git is configured to
+hide them. An edited worktree fails admission with its path. Save any edits
+you want to keep before clearing the slot with `brokkr clean --worktrees`.
+
+**A tracked `Cargo.lock` goes back to the commit's.** Cargo rewrites a
+lockfile that doesn't fit the commit's manifests, so building such a commit
+changes its worktree. After the run, and again when a later run finds the file
+changed, brokkr writes the committed version back and warns. Every run at the
+commit thus starts from the committed lockfile, and Cargo can resolve what is
+missing from it to a newer version on another day. To pin another resolution,
+commit it.
+
+This covers the `Cargo.lock` in the build directory and in the directories
+above it in the checkout. brokkr can't tell Cargo's change from yours, so an
+edit you make to that file in a worktree is replaced too. The changed file is
+first copied to `.brokkr-lockfiles` in the slot, under its xxh3-128 digest.
+That copy goes when the slot does, and eviction doesn't wait for it, so move
+one you want to keep. brokkr replaces the lockfile only if its content is the
+only change in the checkout. A staged, deleted or linked lockfile, a changed
+file mode, or any other edit fails admission as above.
+
+A run that is killed can leave the changed lockfile behind. Until the next run
+at that commit puts it back, eviction counts it as uncommitted work and keeps
+the worktree.
 
 **Interrupted cuts.** If you stop a run while Git is writing the checkout, or
 Git fails there, brokkr removes the unfinished worktree before it exits. A

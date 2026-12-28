@@ -376,3 +376,85 @@ fn only_brokkrs_own_generation_names_are_slots() {
     ));
     assert!(super::super::is_record_name("key/", &format!("key/{id}.2")));
 }
+
+/// A commit whose lockfile does not fit its manifests has it amended by every
+/// build, which must neither spoil the slot nor be undone over other work.
+#[test]
+fn a_tracked_lockfile_a_build_amended_is_put_back() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _process = crate::test_scratch::process_global_lock();
+    let mut fixture = Fixture::new("cut_lockfile");
+    let committed = b"# committed\n";
+    std::fs::write(fixture.origin.join("Cargo.lock"), committed).unwrap();
+    std::fs::write(
+        fixture.origin.join(".gitattributes"),
+        "Cargo.lock text eol=crlf\n",
+    )
+    .unwrap();
+    fixture.git(&["add", "--force", "Cargo.lock", ".gitattributes"]);
+    fixture.git(&["commit", "--quiet", "-m", "track the lockfile"]);
+    fixture.commit = crate::git::resolve_commit(&fixture.console, &fixture.origin, "HEAD").unwrap();
+    let lock = fixture.hold();
+    let tree = fixture.create(&lock).unwrap();
+    let path = tree.checkout.join("Cargo.lock");
+    let cut = std::fs::read(&path).unwrap();
+    assert_eq!(cut, b"# committed\r\n", "a checkout converts it");
+    let kept = fixture.slot(1).join(super::super::restore::KEPT);
+    let copies = || {
+        let mut found: Vec<_> = std::fs::read_dir(&kept)
+            .unwrap()
+            .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+            .collect();
+        found.sort();
+        found
+    };
+    let dirty = || super::super::is_dirty(&fixture.console, &tree.checkout).unwrap();
+
+    // After the run, twice with the same amendment: eviction sees it clean.
+    for _ in 0..2 {
+        std::fs::write(&path, b"amended\n").unwrap();
+        assert!(dirty());
+        tree.restore_lockfiles(&fixture.console, &fixture.origin);
+        assert_eq!(std::fs::read(&path).unwrap(), cut);
+        assert!(!dirty());
+        assert_eq!(copies(), [b"amended\n"]);
+    }
+
+    // A run that was killed left it: admission mends it.
+    std::fs::write(&path, b"left\n").unwrap();
+    assert_eq!(fixture.create(&lock).unwrap().checkout, tree.checkout);
+    assert_eq!(std::fs::read(&path).unwrap(), cut);
+    assert_eq!(copies(), [&b"amended\n"[..], b"left\n"]);
+
+    let refused = |why: &str| {
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            matches!(fixture.create(&lock), Err(DevError::Refused(_))),
+            "{why}"
+        );
+        tree.restore_lockfiles(&fixture.console, &fixture.origin);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{why}");
+    };
+    // Beside any other change it is left alone.
+    let source = tree.checkout.join("src/lib.rs");
+    std::fs::write(&source, b"// edited\n").unwrap();
+    std::fs::write(&path, b"mine\n").unwrap();
+    refused("another file is edited");
+    std::fs::write(&source, b"").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    refused("its mode changed too");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Nothing is replaced that was not kept first.
+    std::fs::rename(&kept, fixture.slot(1).join("moved")).unwrap();
+    std::os::unix::fs::symlink(&fixture.origin, &kept).unwrap();
+    refused("the place for the copy is a link");
+    std::fs::remove_file(&kept).unwrap();
+    fixture.create(&lock).unwrap();
+    assert_eq!(copies(), [b"mine\n"]);
+    let copy = std::fs::read_dir(&kept).unwrap().next().unwrap().unwrap();
+    std::fs::write(copy.path(), b"").unwrap();
+    std::fs::write(&path, b"mine\n").unwrap();
+    refused("the copy already there is another file");
+}

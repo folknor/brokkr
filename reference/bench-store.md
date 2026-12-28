@@ -165,7 +165,9 @@ while the checkout is live.
 - `digest` is its xxh3-128, read from a regular file after a successful
   build. It is absent if the file is missing, is a symlink or another
   non-regular file, or cannot be read. It is also absent for a failed or
-  unfinished build or an `unmanaged` layout.
+  unfinished build or an `unmanaged` layout. For a `tracked` lockfile it can
+  differ from the committed file's: Cargo amends one that does not fit the
+  manifests, and brokkr puts the committed file back after the build.
 
 The `runs` column is `lockfile` (schema step 10), NULL when not recorded.
 
@@ -438,6 +440,32 @@ of documents already published.
 
 The fields below are each omitted when absent, so a child without one
 encodes as a child stored before the field existed.
+
+### Delivery
+
+The evidence's `delivery` holds what the child's marker FIFO delivered beside
+what its producers reported (`reference/measure-harness.md`, Producer
+reports). It has:
+
+- `framed`: the newline-terminated lines brokkr read over the whole capture
+- `report`, one of `unattached` (no producer attached), `unknown` with a
+  `reason` (`not_offered`, `release_failed` or `contradictory`), or `counted`
+
+A `counted` report has `declarations`, `attempted`, `whole`, `failed` and the
+completed clock declarations in `clocks`, `PRODUCER_CLOCKS_MAX` at most. Each
+clock says what it `advances` on, `boot` or `monotonic`, and has a
+`calibration` when one was made: `stamp_us` between `boot_from_us` and
+`boot_to_us`. More declarations than clocks says that some were past the
+limit or never completed.
+
+The fields are observations. Losses, lines nobody reported and misplaced
+stamps are derived when shown, and no verdict is stored. Publication and read
+both refuse more outcomes than attempts, more clocks than declarations or
+than the limit, and a calibration that ends before it begins. The clocks are
+bounded per child and take nothing from the run's sidecar budget. The
+`children` column is `delivery` (schema step 19), a JSON object, NULL for a
+child stored before the field existed, which is absent on read and
+republication.
 
 ### Stop
 
@@ -921,6 +949,7 @@ either a JSON string for a scalar or an ordered array of strings for a
 collection. A scalar and a one-key collection are distinct filters.
 Protocol 18 adds `summaries` and `plan`, and `run` no longer reads a run
 without its children. Protocol 19 adds the `stop` of a stop marker ending.
+Protocol 20 adds the evidence's `delivery`.
 
 The server answers a successful publication with
 `{"published":{"uuid":UUID,"outcome":"stored"}}`, or `already_stored` on

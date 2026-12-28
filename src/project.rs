@@ -175,6 +175,13 @@ impl BuildRoot {
             Checkout::Live(path) => crate::worktree_lock::live(path),
         }
     }
+    /// End a run in a `--commit` worktree cut from `live`
+    /// ([`crate::worktree::Worktree::restore_lockfiles`]).
+    pub(crate) fn restore_lockfiles(&self, console: &ConsoleSession, live: &Self) {
+        if let Checkout::Worktree(worktree) = &self.checkout {
+            worktree.restore_lockfiles(console, live.as_path());
+        }
+    }
     pub(crate) fn at_commit(
         &self,
         console: &ConsoleSession,
