@@ -17,6 +17,13 @@
 //! offsets across time namespaces and wall-clock changes cannot affect it.
 //! A missed or failed flock try retires no place.
 //!
+//! A first waiter (`super::queue_first`) goes ahead of the ordinary ones, and
+//! each kind keeps its own arrival order. First come, first served among the
+//! first ones too: any command can be one, and a newcomer that passed them
+//! could keep an earlier one waiting without bound. Ordinary waiters have no
+//! such bound against a steady supply of first ones, which is what going
+//! first means.
+//!
 //! The mutex covers a fixed number of filesystem operations, which can
 //! still stall in the kernel or while their caller is stopped. Cancellation
 //! uses only the record name and does not need the mutex. A coordinator
@@ -44,6 +51,8 @@ const QUEUED_EXT: &str = "queued";
 const CANCEL_EXT: &str = "cancel";
 
 const ORDER: &str = "order";
+/// Ends the order line of a first place. An ordinary line has no third word.
+const FIRST_MARK: &str = "first";
 const MAX_TICKETS: usize = 1024;
 const MAX_SWEEP_ENTRIES: usize = 4096;
 const MAX_ORDER_BYTES: u64 = 64 * 1024;
@@ -112,7 +121,7 @@ pub(super) struct Ticket {
     console: ConsoleSession,
     token: RunToken,
     file: File,
-    /// Joins and rejoins ahead of the other waiters, never of the holder.
+    /// Joins and rejoins as a first place, never ahead of the holder.
     first: bool,
     pulse: u64,
     observations: Observations,
@@ -217,9 +226,10 @@ impl Ticket {
         let mine = order
             .tickets
             .iter()
-            .find(|ticket| ticket.token == self.token)
-            .map(|ticket| ticket.seq);
-        let Some(mine) = mine.filter(|seq| *seq > order.retired) else {
+            .enumerate()
+            .find(|(_, ticket)| ticket.token == self.token)
+            .map(|(at, ticket)| (at, ticket.seq));
+        let Some((at, mine)) = mine.filter(|(_, seq)| *seq > order.retired) else {
             if !self.cancelled()? {
                 order.prune(&self.dir);
                 order.enter(&self.token, self.first)?;
@@ -228,7 +238,7 @@ impl Ticket {
             return Ok(false);
         };
         let tested = Instant::now();
-        if order.has_predecessor(&self.dir, Some(mine), &mut self.observations)? {
+        if order.has_predecessor(&self.dir, at, &mut self.observations)? {
             return Ok(false);
         }
         order.retired = mine;
@@ -251,7 +261,7 @@ pub(super) fn admit_nonblocking(
     let dir = directory.fd_path();
     let mut order = Order::load(&dir)?;
     let mut observations = Observations::default();
-    if order.has_predecessor(&dir, None, &mut observations)? {
+    if order.has_predecessor(&dir, order.entry_index(false), &mut observations)? {
         return Ok(None);
     }
     order.retired = order.last;
@@ -270,6 +280,31 @@ fn mint_token() -> io::Result<RunToken> {
 struct Place {
     seq: u64,
     token: RunToken,
+    first: bool,
+}
+
+impl Place {
+    fn parse(line: &str) -> Option<Self> {
+        let (seq, rest) = line.split_once(' ')?;
+        let (token, first) = match rest.split_once(' ') {
+            Some((token, FIRST_MARK)) => (token, true),
+            Some(_) => return None,
+            None => (rest, false),
+        };
+        Some(Self {
+            seq: seq.parse().ok()?,
+            token: RunToken::parse(token)?,
+            first,
+        })
+    }
+
+    fn write(&self, mut out: impl io::Write) -> io::Result<()> {
+        write!(out, "{} {}", self.seq, self.token.as_str())?;
+        if self.first {
+            write!(out, " {FIRST_MARK}")?;
+        }
+        writeln!(out)
+    }
 }
 
 #[derive(Default)]
@@ -314,17 +349,15 @@ impl Order {
         let mut tickets: Vec<Place> = Vec::new();
         let mut seen = HashSet::new();
         for line in lines {
-            let (seq, token) = line
-                .split_once(' ')
-                .and_then(|(seq, token)| Some((seq.parse::<u64>().ok()?, RunToken::parse(token)?)))
-                .filter(|(seq, _)| {
-                    *seq > tickets.last().map_or(0, |ticket| ticket.seq) && *seq <= last
+            let place = Place::parse(line)
+                .filter(|place| {
+                    place.seq > tickets.last().map_or(0, |ticket| ticket.seq) && place.seq <= last
                 })
                 .ok_or_else(invalid)?;
-            if tickets.len() == MAX_TICKETS || !seen.insert(token.clone()) {
+            if tickets.len() == MAX_TICKETS || !seen.insert(place.token.clone()) {
                 return Err(invalid());
             }
-            tickets.push(Place { seq, token });
+            tickets.push(place);
         }
         Ok(Self {
             source: Some((file, (meta.dev(), meta.ino()))),
@@ -334,24 +367,33 @@ impl Order {
         })
     }
 
-    /// Give `token` a place: the last one, or with `first` the one ahead of
-    /// every place not yet retired. The places it moves back keep their
-    /// relative order under sequences never used before, and each waiter
-    /// finds its own again by token.
+    /// Where a place entered now goes: last, or with `first` behind the first
+    /// places not yet retired and ahead of the ordinary ones. An order that
+    /// somehow mixes the two still answers. Refusing it would stop every
+    /// waiter over which of them goes sooner.
+    fn entry_index(&self, first: bool) -> usize {
+        if !first {
+            return self.tickets.len();
+        }
+        self.tickets
+            .iter()
+            .rposition(|ticket| ticket.seq <= self.retired || ticket.first)
+            .map_or(0, |at| at + 1)
+    }
+
+    /// Give `token` a place at [`Order::entry_index`]. The places it moves
+    /// back keep their relative order under sequences never used before, and
+    /// each waiter finds its own again by token.
     fn enter(&mut self, token: &RunToken, first: bool) -> io::Result<()> {
         self.tickets.retain(|ticket| &ticket.token != token);
         if self.tickets.len() >= MAX_TICKETS {
             return Err(io::Error::other("the lock queue is full"));
         }
-        let retired = self.retired;
-        let at = if first {
-            self.tickets.partition_point(|ticket| ticket.seq <= retired)
-        } else {
-            self.tickets.len()
-        };
+        let at = self.entry_index(first);
         let entering = Place {
             seq: 0,
             token: token.clone(),
+            first,
         };
         self.tickets.insert(at, entering);
         for ticket in self.tickets.iter_mut().skip(at) {
@@ -372,14 +414,19 @@ impl Order {
             .retain(|ticket| !matches!(live_record(dir, &ticket.token), Ok(None)));
     }
 
+    /// Whether a live waiter is ahead of the place at index `at`.
     fn has_predecessor(
         &self,
         dir: &Path,
-        before: Option<u64>,
+        at: usize,
         observations: &mut Observations,
     ) -> io::Result<bool> {
-        let ahead = |seq| seq > self.retired && before.is_none_or(|mine| seq < mine);
-        let predecessors = || self.tickets.iter().filter(|ticket| ahead(ticket.seq));
+        let predecessors = || {
+            self.tickets
+                .iter()
+                .take(at)
+                .filter(|ticket| ticket.seq > self.retired)
+        };
         let tokens: HashSet<&RunToken> = predecessors().map(|ticket| &ticket.token).collect();
         observations.0.retain(|token, _| tokens.contains(token));
         for ticket in predecessors() {
@@ -413,7 +460,7 @@ impl Order {
             |file| {
                 writeln!(file, "{} {}", self.last, self.retired)?;
                 for ticket in &self.tickets {
-                    writeln!(file, "{} {}", ticket.seq, ticket.token.as_str())?;
+                    ticket.write(&*file)?;
                 }
                 Ok(())
             },
@@ -580,11 +627,13 @@ pub struct Entry {
     pub record: Result<WaiterRecord, String>,
 }
 
-/// Whether a live waiter would be ahead of a command that joined now, by the
-/// rules admission uses. One look: it creates nothing, joins nothing and does
-/// not wait out a heartbeat, so a waiter that has stopped still counts.
-pub(crate) fn has_waiters(dir: &Path) -> io::Result<bool> {
-    Order::load(dir)?.has_predecessor(dir, None, &mut Observations::default())
+/// Whether a live waiter would be ahead of a command that joined now, with
+/// `first` as it would join, by the rules admission uses. One look: it creates
+/// nothing, joins nothing and does not wait out a heartbeat, so a waiter that
+/// has stopped still counts.
+pub(super) fn would_follow(dir: &Path, first: bool) -> io::Result<bool> {
+    let order = Order::load(dir)?;
+    order.has_predecessor(dir, order.entry_index(first), &mut Observations::default())
 }
 
 /// Read the committed order, then the live records it references.
@@ -872,11 +921,79 @@ mod tests {
     }
 
     #[test]
-    fn a_passed_first_waiter_rejoins_at_the_front() {
+    fn first_waiters_keep_their_arrival_order_ahead_of_the_others() {
+        let dir = scratch("first_order");
+        let a = join(&dir, "a");
+        let f1 = join_first(&dir, "f1");
+        let b = join(&dir, "b");
+        let f2 = join_first(&dir, "f2");
+        let c = join(&dir, "c");
+        let f3 = join_first(&dir, "f3");
+        let mut waiting = vec![f1, f2, f3, a, b, c];
+        let calls = std::cell::Cell::new(0);
+        while !waiting.is_empty() {
+            for later in waiting.iter_mut().skip(1) {
+                assert!(!later.admit(&mut try_lock(&calls, true)).unwrap());
+            }
+            assert_eq!(calls.get(), 0, "only the head tries the lock");
+            let mut head = waiting.remove(0);
+            assert!(head.admit(&mut || Ok(true)).unwrap());
+            assert!(head.claim().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_command_follows_only_the_waiters_it_would_join_behind() {
+        let dir = scratch("follow");
+        let follows = |first| would_follow(&dir, first).unwrap();
+        assert!(!follows(false) && !follows(true));
+        let ordinary = join(&dir, "ordinary");
+        assert!(follows(false) && !follows(true));
+        let first = join_first(&dir, "first");
+        assert!(follows(true));
+        drop(first);
+        assert!(follows(false) && !follows(true));
+        drop(ordinary);
+        assert!(!follows(false));
+    }
+
+    #[test]
+    fn an_order_line_ends_at_the_token_or_the_first_mark() {
+        let token = "0123456789abcdef0123456789abcdef";
+        for line in [format!("7 {token}"), format!("7 {token} first")] {
+            let place = Place::parse(&line).unwrap();
+            assert_eq!(place.first, line.ends_with(FIRST_MARK));
+            let mut written = Vec::new();
+            place.write(&mut written).unwrap();
+            assert_eq!(written, format!("{line}\n").into_bytes());
+        }
+        for rest in [" ", " last", " first ", "  first", " first first"] {
+            assert!(Place::parse(&format!("7 {token}{rest}")).is_none());
+        }
+    }
+
+    #[test]
+    fn a_full_queue_of_first_places_fits_the_order_file() {
+        let mut order = Vec::new();
+        writeln!(order, "{0} {0}", u64::MAX).unwrap();
+        for _ in 0..MAX_TICKETS {
+            let place = Place {
+                seq: u64::MAX,
+                token: mint_token().unwrap(),
+                first: true,
+            };
+            place.write(&mut order).unwrap();
+        }
+        assert!(order.len() as u64 <= MAX_ORDER_BYTES);
+    }
+
+    #[test]
+    fn a_passed_first_waiter_rejoins_behind_the_other_first_ones() {
         let dir = scratch("first_rejoin");
         let calls = std::cell::Cell::new(0);
         let mut first = join_first(&dir, "first");
-        let mut passer = join(&dir, "passer");
+        let mut passer = join_first(&dir, "passer");
+        let peer = join_first(&dir, "peer");
         let waiting = join(&dir, "waiting");
         let old = Instant::now().checked_sub(HEARTBEAT_GRACE).unwrap();
         passer
@@ -886,7 +1003,10 @@ mod tests {
         assert!(passer.admit(&mut try_lock(&calls, true)).unwrap());
         assert!(passer.claim().unwrap());
         assert!(!first.admit(&mut try_lock(&calls, true)).unwrap());
-        assert_eq!(listed(&dir), [first.token.clone(), waiting.token.clone()]);
+        assert_eq!(
+            listed(&dir),
+            [&peer, &first, &waiting].map(|ticket| ticket.token.clone())
+        );
     }
 
     /// Moving a stalled waiter back must not restart its quiet interval.

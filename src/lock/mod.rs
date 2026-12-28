@@ -546,16 +546,16 @@ pub fn acquire(console: &ConsoleSession, ctx: &LockContext<'_>) -> Result<LockGu
     acquire_at(console, &path, ctx, &HOST_EFFECTS)
 }
 
-/// Whether startup found `INSTALL_FIRST_ENV` set. Only `install` and
-/// `lock run` act on it.
-static INSTALL_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+/// Whether startup found `QUEUE_FIRST_ENV` set. Every acquisition this process
+/// queues for then waits ahead of the ordinary waiters, whatever the command.
+static QUEUE_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-pub(crate) fn set_install_first(first: bool) {
-    INSTALL_FIRST.set(first).ok();
+pub(crate) fn set_queue_first(first: bool) {
+    QUEUE_FIRST.set(first).ok();
 }
 
-fn install_first() -> bool {
-    INSTALL_FIRST.get().copied().unwrap_or(false)
+fn queue_first() -> bool {
+    QUEUE_FIRST.get().copied().unwrap_or(false)
 }
 
 /// Time this process spent queued for the global lock, summed over every
@@ -803,7 +803,10 @@ pub(crate) fn contended() -> bool {
     if matches!(status(), Ok(Some(_))) {
         return true;
     }
-    matches!(queue_dir(), Ok(Some(dir)) if queue::has_waiters(&dir.fd_path()).unwrap_or(false))
+    matches!(
+        queue_dir(),
+        Ok(Some(dir)) if queue::would_follow(&dir.fd_path(), queue_first()).unwrap_or(false)
+    )
 }
 
 /// Confirm release by an idle flock or a different, valid acquisition id.

@@ -4,7 +4,7 @@
 brokkr command runs beside it. This page covers how the command runs, exit
 statuses, stopping it, what the lock doesn't cover, and the refusals.
 
-This example runs a script once every earlier brokkr command has finished:
+This example runs a script once it has the lock:
 
 ```sh
 brokkr lock run -- ./swap-toolchain.sh nightly

@@ -48,10 +48,11 @@ pub const MARKER_FIFO_ENV: &str = "BROKKR_MARKER_FIFO";
 pub const HARNESS_ARTEFACT_DIR_ENV: &str = "BROKKR_HARNESS_ARTEFACT_DIR";
 pub const INVOCATION_ENV: &[&str] = &[MARKER_FIFO_ENV, HARNESS_ARTEFACT_DIR_ENV];
 
-// Exactly 1 lets an install or a `lock run` wait ahead of the other queued
-// commands. Startup takes it out of the environment, so a command under
-// `lock run` never sees it. Deliberately in no doc, help or output.
-pub const INSTALL_FIRST_ENV: &str = "BROKKR_INSTALL_FIRST";
+// Exactly 1 lets any command that takes the global lock wait ahead of the
+// ordinary queued ones. Startup takes it out of the environment, so it speaks
+// for this invocation alone and a command under `lock run` never sees it.
+// Deliberately in no doc, help or output.
+pub const QUEUE_FIRST_ENV: &str = "BROKKR_QUEUE_FIRST";
 
 // Cargo passes the harness shim its socket path and, for a strict session,
 // a strictness flag. An empty socket path fails to connect. Any present

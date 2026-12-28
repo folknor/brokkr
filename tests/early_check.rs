@@ -28,6 +28,8 @@ struct Fixture {
     home: PathBuf,
     /// Another command's hold, as far as the check can tell.
     held: File,
+    /// Whether its checks ask to go ahead of the ordinary waiters.
+    first: bool,
 }
 
 impl Fixture {
@@ -61,6 +63,7 @@ impl Fixture {
             project,
             home,
             held,
+            first: false,
         }
     }
 
@@ -88,6 +91,9 @@ impl Fixture {
             if name_text.starts_with("BROKKR_") || name_text.starts_with("XDG_") {
                 command.env_remove(&name);
             }
+        }
+        if self.first {
+            command.env(brokkr_child_env::QUEUE_FIRST_ENV, "1");
         }
         let mut child = command.spawn().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
@@ -189,6 +195,32 @@ fn a_finding_ends_the_check_before_it_queues() {
         &[("a.txt", "none\n")],
     )
     .rejects("header", "a.txt");
+}
+
+/// With the lock free, a check that goes first has nobody to wait for.
+#[test]
+fn a_check_that_goes_first_does_not_count_the_ordinary_waiters() {
+    let mut fixture = Fixture::new("goes_first", NO_TODO, &[("a.txt", "FIXME\n")]);
+    let queue = fixture.home.join(".brokkr/queue");
+    fs::DirBuilder::new().mode(0o700).create(&queue).unwrap();
+    let token = "0123456789abcdef0123456789abcdef";
+    let waiter = File::create(queue.join(format!("{token}.queued"))).unwrap();
+    waiter.set_len(8).unwrap();
+    waiter.lock().unwrap();
+    fs::write(queue.join("order"), format!("1 0\n1 {token}\n")).unwrap();
+    fixture.held.unlock().unwrap();
+
+    let early = "stopped before queueing for the lock";
+    let (stdout, status) = fixture.check(&[]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains(early), "{stdout}");
+
+    fixture.first = true;
+    let (stdout, status) = fixture.check(&[]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("finish it"), "{stdout}");
+    assert!(!stdout.contains(early), "{stdout}");
+    assert!(!stdout.contains(WAITING), "{stdout}");
 }
 
 #[test]

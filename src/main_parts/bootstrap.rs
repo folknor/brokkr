@@ -160,8 +160,8 @@ impl<'a> InvocationMode<'a> {
 /// The harness shim forwards its own environment to the program Cargo meant
 /// to run.
 fn shed_inherited_run_env() {
-    let first = brokkr_child_env::INSTALL_FIRST_ENV;
-    crate::lockfile::set_install_first(std::env::var_os(first).is_some_and(|value| value == "1"));
+    let first = brokkr_child_env::QUEUE_FIRST_ENV;
+    crate::lockfile::set_queue_first(std::env::var_os(first).is_some_and(|value| value == "1"));
     for name in brokkr_child_env::INVOCATION_ENV.iter().chain([&first]) {
         // SAFETY: called from `main` before brokkr starts any thread, so no
         // other thread can read or write the environment concurrently.

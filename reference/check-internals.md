@@ -1931,7 +1931,7 @@ The order file holds at most 1,024 entries. Admission checks predecessors
 and prepares the new order outside `admit.lock`. Under the mutex, it
 validates the old order's pinned inode, tries the global flock and
 publishes the replacement. A successful flock try advances the retirement
-sequence in one replacement. A stale waiter rejoins at the tail using the
+sequence in one replacement. A passed waiter rejoins with a new place using the
 same record. Cancels and claims remove the waiter from admission at once.
 Later joins and rejoins prune the resulting entries after the record is
 gone, including entries left by a crashed process.

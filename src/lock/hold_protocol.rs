@@ -343,11 +343,7 @@ pub(super) fn acquire_at_with(
                 &queue,
                 &records,
                 &|| waiter_record(&identity),
-                // The only `lock` that acquires is `lock run`.
-                matches!(
-                    ctx.command,
-                    crate::cli::CommandId::Install | crate::cli::CommandId::Lock
-                ) && super::install_first(),
+                super::queue_first(),
             )?;
             flocked.ticket = Some(ticket);
             did_wait

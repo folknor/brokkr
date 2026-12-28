@@ -505,9 +505,9 @@ sampled from here, and `brokkr lock` says so.
 
 ### Queue
 
-Waiters take the lock in the order brokkr publishes their queue places.
-A later waiter can pass an older one after observing a full second without
-a heartbeat change. The passed waiter rejoins at the back when it resumes.
+Waiters take the lock in queue order. A waiter can pass one ahead of it after
+observing a full second without a heartbeat change. The passed waiter gets a
+new place when it resumes.
 An immediate attempt refuses while a live waiter is ahead.
 
 A mutex serializes admission. If a command stops while holding that mutex,
