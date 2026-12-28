@@ -77,6 +77,11 @@ and before reporting project detection warnings or taking a lock.
 Reservation sends console messages to stderr, disables the status line
 and leaves stdout available for the report or program.
 
+`-C DIR` is announced with `ConsoleSession::directory_msg` on stderr. The line
+comes before the command is parsed, so no stream policy applies yet. It names
+the directory and promises nothing about later hints: `kill` and the stack
+listing print commands that belong to other checkouts.
+
 The detached serve supervisor reserves stdout for readiness notifications
 as soon as startup recognises its private entry point. It sends its own
 notices to stderr, including errors in the entry path or flock descriptor.
@@ -228,9 +233,14 @@ failed wait keeps its operation, child PID and original cause. Bench and serve
 records use the rendered reason, and older sidecar rows still decode as text.
 
 The anchor is fixed from the startup working directory and detected project
-root. Before that, paths keep the spelling they were given unless absolute
-mode resolves them against the process cwd. Run-log headers use the startup
-working directory and the validated public CLI argv.
+root. `-C DIR` moves the process before that directory is captured, so it is
+`DIR` for the anchor and for every other reader. Before the anchor is fixed,
+paths keep the spelling they were given unless absolute mode resolves them
+against the process cwd. Run-log headers use the startup
+working directory and the validated public CLI argv. That argv never has the
+leading `-C` options, and neither do the lock record, history or bench
+records: with the working directory beside it, a relative `DIR` would name
+the wrong place.
 
 ## Command lines
 

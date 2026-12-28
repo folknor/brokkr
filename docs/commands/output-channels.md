@@ -49,6 +49,7 @@ UTF-8 bytes so a filename stays on one line.
 Each prefix is padded to ten columns, and a tag of ten or more
 (`[download]`) is followed by one space instead of being cut. The prefixes mean:
 
+- **`[dir]`**: the directory `-C` selected
 - **`[lock]`**: lock events
 - **`[strays]`**: the stray-process reaps and `brokkr strays`
 - **`[guard]`**: `brokkr guard`
@@ -56,6 +57,7 @@ Each prefix is padded to ten columns, and a tag of ten or more
 
 Lines go to stdout, with these exceptions on stderr:
 
+- the `[dir]` line
 - `[sidecar]` narration, so `brokkr sidecar ... | jq` stays clean
 - the deliberately bounded `[warn]` bookkeeping paths, which attempt both
   logging and rendering; they use stderr so a final JSON summary remains the
@@ -77,10 +79,10 @@ for operator prose doesn't touch data:
 - Operator messages and the command-history listing use human-readable
   durations. Stored metrics keep their original units.
 - A path inside the project prints relative to the directory brokkr was
-  invoked from in operator lines and in the run log, whose header records
-  that directory. Operator paths escape invalid UTF-8 bytes, control
-  characters and backslashes. Diagnostic commands quote argv and their
-  working directory for Bash or zsh.
+  invoked from, or the one `-C` selected, in operator lines and in the run
+  log, whose header records that directory. Operator paths escape invalid
+  UTF-8 bytes, control characters and backslashes. Diagnostic commands quote
+  argv and their working directory for Bash or zsh.
 
 Commands can replay captured output after the child exits. Focused tests
 also show filtered child output live. See "Output" in `brokkr man test`.

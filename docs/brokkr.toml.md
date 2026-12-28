@@ -83,12 +83,54 @@ aliases. Two things follow:
 Git configuration set in the environment still applies. The programs brokkr
 runs for you, such as tests, scripts and cargo, inherit all of these variables.
 
-**Run brokkr from inside the checkout, not from the directory holding
-`brokkr.toml`.** From the config directory, every cargo-driving command would
-point at a directory with no `Cargo.toml`. brokkr refuses by name
-(`no Cargo.toml in DIR or any parent`) rather than forwarding cargo's own
-error, which walks to the root and reads as though the project were broken.
+**Run brokkr from inside the checkout, or name the checkout with `-C`, not
+the directory holding `brokkr.toml`.** From the config directory, every
+cargo-driving command would point at a directory with no `Cargo.toml`. brokkr
+refuses by name (`no Cargo.toml in DIR or any parent`) rather than forwarding
+cargo's own error, which walks to the root and reads as though the project
+were broken.
 Config-only commands (`man`, `results`, `history`) work from either
+directory.
+
+### Another directory
+
+`brokkr -C DIR COMMAND` runs any command as if you had started brokkr in
+`DIR`. This example checks and installs two other checkouts:
+
+```sh
+brokkr -C ../pbfhogg check
+brokkr -C ~/Programs/nidhogg install
+```
+
+The option goes before the command. After the command, `-C` is an error or
+belongs to a program the command starts, as with `brokkr lock run -- git -C`.
+You can repeat it, and each `DIR` is relative to the one before.
+
+`DIR` replaces the working directory for everything the command does:
+
+- **Project**: brokkr looks for `brokkr.toml` in `DIR` and its parent. `DIR`
+  is the build root.
+- **Relative paths**: a path that brokkr would resolve against your working
+  directory, from an argument or the environment, resolves against `DIR`.
+  Your shell expands `~` and globs first, in its own directory.
+- **Programs**: a program that brokkr would start in your working directory
+  starts in `DIR`. `PWD` is set to `DIR`.
+- **Records**: the lock, the queue, `brokkr history`, worktrees, serves and
+  stacks record what they would if you had started brokkr in `DIR`. The
+  recorded command omits the leading `-C` options.
+
+brokkr first prints `[dir]     working in DIR` on stderr, with the absolute
+path. Relative paths in the output are relative to that directory, not to
+yours. Commands that brokkr suggests don't include `-C`, so check which
+checkout one is for before you run it.
+
+`-C` doesn't narrow a command. `brokkr -C DIR kill` stops the commands of
+every checkout with that project key (`brokkr man hygiene kill`), and `brokkr
+strays` still covers the host.
+
+If brokkr can't enter `DIR`, the command doesn't run. brokkr prints `-C:
+cannot enter DIR` with the reason and exits 1, or 125 for `lock run`. An empty
+`DIR` is refused too, so an unset shell variable can't select the current
 directory.
 
 ### Unfinished repairs

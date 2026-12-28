@@ -546,6 +546,7 @@ enum Tag {
     Result,
     Bench,
     DryRun,
+    Dir,
     Lock,
     Serve,
     Strays,
@@ -570,6 +571,7 @@ impl Tag {
             Self::Result => "[result]",
             Self::Bench => "[bench]",
             Self::DryRun => "[dry-run]",
+            Self::Dir => "[dir]",
             Self::Lock => "[lock]",
             Self::Serve => "[serve]",
             Self::Strays => "[strays]",
@@ -645,6 +647,16 @@ impl ConsoleSession {
     /// A planned action under `--dry-run`, tagged `[dry-run]`.
     pub fn dry_run_msg(&self, msg: &str) {
         self.emit_tag(Tag::DryRun, msg);
+    }
+
+    /// The directory `-C` moved this invocation to. On stderr for every
+    /// command, since it is printed before the command is known.
+    pub(crate) fn directory_msg(&self, msg: &str) {
+        self.tee(
+            Stream::Err,
+            Message::Tagged(Tag::Dir, msg),
+            LogPriority::Normal,
+        );
     }
 
     /// Lock events: acquisition, the wait, `brokkr lock`, `brokkr kill`.

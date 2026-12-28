@@ -36,9 +36,23 @@ brokkr_policy::declare! {
 
 #[derive(Parser)]
 #[command(name = "brokkr", about = "Shared development tooling", version = LONG_VERSION)]
+#[command(arg = directory_option())]
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Command,
+}
+
+/// `-C DIR`, for clap's help and its error on a missing DIR. Startup takes the
+/// option off argv and acts on it before clap parses
+/// (`crate::startup::enter_directories`), so no parsed value exists to read.
+fn directory_option() -> clap::Arg {
+    clap::Arg::new("directory")
+        .short('C')
+        .value_name("DIR")
+        .help(
+            "Run as if brokkr had been started in DIR. Goes before the command; \
+             each further -C is relative to the one before",
+        )
 }
 
 // What `check --textlint` / `--script` refuse: everything that shapes the build,

@@ -1592,8 +1592,7 @@ fn list_or_none(names: &[&str]) -> String {
 /// marks the child for the OOM killer ahead of brokkr, and publishes its PID
 /// into the lockfile so `kill --hard` and `brokkr lock` can see it.
 ///
-/// No `current_dir`: `build_root` is cwd by construction, which is where the
-/// caller's `project_root` argument comes from.
+/// No `current_dir`: the build root is the process's working directory.
 pub(crate) fn run_cargo(
     console: &ConsoleSession,
     args: &[String],

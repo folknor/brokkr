@@ -146,8 +146,8 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
   `--no-default-features` and `-p`. Any `complete` claim rejects trailing
   `-- ...` test args (see "Exit codes").
 - **`--json`**: append one machine-readable summary object as the last line
-  of stdout. Human output, warnings included, stays on stdout. See
-  "JSON summary".
+  of stdout. Human output, warnings included, stays on stdout, except the
+  `[dir]` line that `-C` adds and startup warnings. See "JSON summary".
 - **`--commands`**: print every sweep's full cargo command instead of the
   collapsed shape line. A failing sweep prints its command either way (see
   "Sweep log lines").

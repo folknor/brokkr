@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+
+use crate::error::DevError;
 
 struct Inputs {
     argv: Vec<OsString>,
@@ -36,22 +39,95 @@ fn inputs() -> &'static Inputs {
     })
 }
 
-pub(crate) fn argv() -> &'static [OsString] {
+/// The process's own words, for choosing between the private entry points and
+/// the public CLI. Everything the public CLI does reads [`cli_argv`].
+pub(crate) fn raw_argv() -> &'static [OsString] {
     &inputs().argv
 }
 
-/// Public CLI arguments and history use UTF-8. Private entry points use
-/// the original OS strings.
+/// The public invocation: argv without its leading `-C DIR` options, which
+/// [`enter_directories`] has acted on. The subcommand is always the word after
+/// the program, and what brokkr records reads as if typed in DIR. Public CLI
+/// arguments and history use UTF-8; a DIR may be any path.
 pub(crate) fn cli_argv() -> Option<&'static [String]> {
     inputs()
         .cli_argv
         .get_or_init(|| {
-            argv()
+            raw_argv()
                 .iter()
+                .take(1)
+                .chain(public_words())
                 .map(|arg| arg.to_str().map(str::to_owned))
                 .collect()
         })
         .as_deref()
+}
+
+/// The words after the program and its leading `-C DIR` options, as given.
+pub(crate) fn public_words() -> &'static [OsString] {
+    split_directories(raw_argv()).1
+}
+
+/// The leading `-C DIR`, `-CDIR` and `-C=DIR` options, and the words after
+/// them. A `-C` with no word after it stays, for clap to refuse. Only the
+/// words before the subcommand are brokkr's to read: a later `-C` can belong to
+/// the program a command starts.
+fn split_directories(argv: &[OsString]) -> (Vec<&OsStr>, &[OsString]) {
+    let mut directories = Vec::new();
+    let mut rest = argv.get(1..).unwrap_or_default();
+    while let [word, after @ ..] = rest
+        && let Some(attached) = word.as_bytes().strip_prefix(b"-C")
+    {
+        if !attached.is_empty() {
+            let directory = attached.strip_prefix(b"=").unwrap_or(attached);
+            directories.push(OsStr::from_bytes(directory));
+            rest = after;
+        } else if let [directory, after @ ..] = after {
+            directories.push(directory);
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    (directories, rest)
+}
+
+/// Make this process one that was started in the directory `-C` names. The
+/// kernel's working directory moves, so every relative path, child and library
+/// follows without knowing about the option. Returns the directory entered, or
+/// `None` without a `-C`.
+///
+/// Only `main` calls this: for the public CLI, before it starts a thread or
+/// reads [`cwd`] or [`environment`].
+pub(crate) fn enter_directories() -> Result<Option<&'static Path>, DevError> {
+    let (directories, rest) = split_directories(raw_argv());
+    if rest.first().is_some_and(|word| word == "-C") {
+        return Err(DevError::Usage("-C needs a directory".into()));
+    }
+    if directories.is_empty() {
+        return Ok(None);
+    }
+    // Each is relative to the one before, which is also how `push` joins them.
+    let mut named = PathBuf::new();
+    for directory in directories {
+        // An unset shell variable must not mean the current directory.
+        if directory.is_empty() {
+            return Err(DevError::Usage("-C was given an empty directory".into()));
+        }
+        named.push(directory);
+        std::env::set_current_dir(directory).map_err(|error| cannot_enter(&named, &error))?;
+    }
+    let entered = cwd().map_err(|error| cannot_enter(&named, &error))?;
+    // As a shell's `cd` does, for the children that trust it.
+    // SAFETY: called from `main` before brokkr starts any thread, so no other
+    // thread can read or write the environment concurrently.
+    unsafe { std::env::set_var("PWD", entered) };
+    Ok(Some(entered))
+}
+
+fn cannot_enter(directory: &Path, error: &io::Error) -> DevError {
+    let shown = crate::output::path(directory);
+    DevError::Refused(format!("-C: cannot enter {shown}: {error}"))
 }
 
 pub(crate) fn cwd() -> io::Result<&'static Path> {
@@ -129,4 +205,40 @@ fn inherited_environment() -> &'static InheritedEnvironment {
         }
         InheritedEnvironment { values, first_path }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(args: &[&str]) -> (Vec<String>, Vec<String>) {
+        let argv: Vec<OsString> = ["brokkr"].iter().chain(args).map(OsString::from).collect();
+        let (directories, rest) = split_directories(&argv);
+        let text = |word: &OsStr| word.to_string_lossy().into_owned();
+        (
+            directories.into_iter().map(text).collect(),
+            rest.iter().map(|word| text(word)).collect(),
+        )
+    }
+
+    #[test]
+    fn only_leading_directories_are_taken() {
+        for (args, directories, rest) in [
+            (&["check"][..], &[][..], &["check"][..]),
+            (&["-C", "a", "check"], &["a"], &["check"]),
+            (&["-Ca", "-C=b", "-C", "c", "wc"], &["a", "b", "c"], &["wc"]),
+            (&["-C", "", "wc"], &[""], &["wc"]),
+            (&["-C=", "wc"], &[""], &["wc"]),
+            (&["-C", "-C", "-V"], &["-C"], &["-V"]),
+            (&["-C", "a", "-C"], &["a"], &["-C"]),
+            (&["-C"], &[], &["-C"]),
+            (&["fmt", "-C", "a"], &[], &["fmt", "-C", "a"]),
+            (&["-h", "-C", "a"], &[], &["-h", "-C", "a"]),
+            (&[], &[], &[]),
+        ] {
+            let (taken, left) = split(args);
+            assert_eq!(taken, directories, "{args:?}");
+            assert_eq!(left, rest, "{args:?}");
+        }
+    }
 }

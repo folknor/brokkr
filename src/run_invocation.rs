@@ -1,8 +1,9 @@
-//! The brokkr invocation a run records: its exact argv, captured at the CLI
-//! boundary before parsing. Writers redact credentials from it
-//! (`history::redact_secret_argv`) before anything stores it.
+//! The brokkr invocation a run records: its argv, captured at the CLI
+//! boundary before parsing and without the leading `-C DIR` options. Writers
+//! redact credentials from it (`history::redact_secret_argv`) before anything
+//! stores it.
 
-/// Exact brokkr argv captured at the CLI boundary.
+/// `startup::cli_argv`, as captured at the CLI boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RunInvocation {
     pub(crate) argv: Vec<String>,

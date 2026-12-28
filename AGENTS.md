@@ -4,7 +4,7 @@ Shared development tooling for pbfhogg, elivagar, nidhogg, litehtml-rs, sluggrs,
 
 ## How it works
 
-Invoked as `brokkr` from any project root. Reads `brokkr.toml` for project detection (`project = "foo"`), looked up in the working directory or its immediate parent. Commands are gated by project: `brokkr --help` lists only the ones that apply, and a hidden subcommand still parses but is refused before its handler runs.
+Invoked as `brokkr` from any project root. Reads `brokkr.toml` for project detection (`project = "foo"`), looked up in the working directory or its immediate parent; `brokkr -C DIR` acts as if started in `DIR`. Commands are gated by project: `brokkr --help` lists only the ones that apply, and a hidden subcommand still parses but is refused before its handler runs.
 
 ## Detailed docs
 

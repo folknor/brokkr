@@ -22,9 +22,10 @@ releases the lock when your command exits. No brokkr option limits the wait.
 
 - **Streams**: the command has brokkr's own stdin, stdout and stderr.
   Everything brokkr prints goes to stderr.
-- **Directory**: the command runs in your working directory. You need no
-  project and no terminal. brokkr reads no build or tree settings from a
-  `brokkr.toml`, and one that doesn't load isn't an error.
+- **Directory**: the command runs in your working directory, or in `DIR`
+  with `brokkr -C DIR lock run`. You need no project and no terminal. brokkr
+  reads no build or tree settings from a `brokkr.toml`, and one that doesn't
+  load isn't an error.
 - **Lookup**: a name without a slash is searched on `PATH` when the lock is
   won. brokkr runs the file itself, so a script needs a `#!` line. Use
   `sh -c` for shell syntax.

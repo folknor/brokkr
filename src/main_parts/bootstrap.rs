@@ -123,14 +123,16 @@ enum InvocationMode<'a> {
     Harness(test_runner::ShimInvocation<'a>),
     ServeSupervisor(&'a [OsString]),
     EarlyCheck(&'a [OsString]),
-    Version,
-    Cli,
+    Public,
 }
 
 impl<'a> InvocationMode<'a> {
+    /// Takes the raw argv, and only once. A private entry point's own words can
+    /// start with `-C` (rustdoc's codegen options do), and a public `-C DIR`
+    /// must not uncover a private word behind it.
     fn from_argv(argv: &'a [OsString]) -> Self {
         let Some((program, args)) = argv.split_first() else {
-            return Self::Cli;
+            return Self::Public;
         };
         if Path::new(program)
             .file_name()
@@ -146,8 +148,7 @@ impl<'a> InvocationMode<'a> {
                 Self::ServeSupervisor(rest)
             }
             [flag, rest @ ..] if flag == check_cmd::WORKER_ARG => Self::EarlyCheck(rest),
-            [flag] if flag == "--version" || flag == "-V" => Self::Version,
-            _ => Self::Cli,
+            _ => Self::Public,
         }
     }
 }
@@ -172,13 +173,15 @@ fn shed_inherited_run_env() {
 pub(crate) fn main() {
     crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
-    let mode = InvocationMode::from_argv(startup::argv());
-    if matches!(
-        mode,
-        InvocationMode::Cli | InvocationMode::Version | InvocationMode::EarlyCheck(_)
-    ) {
+    let mode = InvocationMode::from_argv(startup::raw_argv());
+    if matches!(mode, InvocationMode::Public | InvocationMode::EarlyCheck(_)) {
         shed_inherited_run_env();
     }
+    // Before the environment and working directory are captured.
+    let entered = match mode {
+        InvocationMode::Public => startup::enter_directories(),
+        _ => Ok(None),
+    };
     startup::environment();
     match mode {
         InvocationMode::Harness(invocation) => {
@@ -198,17 +201,34 @@ pub(crate) fn main() {
             };
             std::process::exit(code);
         }
-        // The banner skips project detection and history. It warns on a
-        // stdout failure without changing its documented exit status.
-        InvocationMode::Version => {
-            crate::version_cmd::print_version(&console);
-            std::process::exit(EXIT_SUCCESS);
-        }
-        InvocationMode::Cli => run_cli(&console),
+        InvocationMode::Public => run_public(&console, entered),
     }
 }
 
-fn run_cli(console: &ConsoleSession) {
+fn run_public(console: &ConsoleSession, entered: Result<Option<&Path>, DevError>) {
+    // The caller is somewhere else, while the paths, compiler diagnostics and
+    // rerun hints that follow are written for this directory.
+    if let Ok(Some(directory)) = &entered {
+        console.directory_msg(&format!("working in {}", output::path(directory)));
+    }
+    let entered = entered.map(drop);
+    let words = startup::public_words();
+    let version = matches!(words, [flag, ..] if flag == "--version" || flag == "-V");
+    if version && entered.is_err() {
+        // Clap would answer the flag and exit 0 before the failure is reported.
+        ProcessVerdict::from_result(&entered).render(console).exit();
+    } else if version && words.len() == 1 {
+        // The banner skips project detection and history. It warns on a
+        // stdout failure without changing its documented exit status.
+        crate::version_cmd::print_version(console);
+    } else {
+        run_cli(console, entered);
+    }
+}
+
+/// `entered` is how `-C` went. Without its directory there is no project to
+/// detect, so a failure takes the path an unusable HOME does.
+fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // The CLI and its history use UTF-8. Validate before any downstream
     // consumer uses the shared text arguments.
     let Some(raw_argv) = startup::cli_argv() else {
@@ -226,11 +246,11 @@ fn run_cli(console: &ConsoleSession) {
     // the command decides below whether that detection error is fatal.
     // Detection reads the user config, so only run it after validating HOME.
     // Clap can still print help without detection or access to per-user state.
-    let home = crate::user_dirs::checked_home();
+    let ready = entered.and_then(|()| crate::user_dirs::checked_home().map(drop));
     // Lead our own process group before spawning children or acquiring the lock.
     shutdown::isolate_process_group();
     let mut skipped_configs = Vec::new();
-    let detection = if home.is_ok() {
+    let detection = if ready.is_ok() {
         project::detect_optional(console, |path, error| skipped_configs.push((path, error)))
     } else {
         Ok(None)
@@ -255,7 +275,7 @@ fn run_cli(console: &ConsoleSession) {
             output::path(&path)
         ));
     }
-    if let Err(error) = home {
+    if let Err(error) = ready {
         let error = match &cli.command {
             Command::Lock(cli::LockCmd {
                 action: Some(_), ..

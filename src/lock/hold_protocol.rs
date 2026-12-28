@@ -954,12 +954,14 @@ fn identity_of(ctx: &LockContext<'_>) -> Identity {
     )
 }
 
-/// This invocation's arguments (argv minus `argv[0]`), shell-quoted for display.
+/// This invocation's arguments (argv minus `argv[0]`), shell-quoted for
+/// display. Only the public CLI takes the lock, and its argv is UTF-8.
 fn current_invocation_args() -> String {
-    crate::startup::argv()
+    crate::startup::cli_argv()
+        .unwrap_or_default()
         .iter()
         .skip(1)
-        .map(|arg| shell_quote(arg))
+        .map(|arg| shell_quote(arg.as_ref()))
         .collect::<Vec<_>>()
         .join(" ")
 }
