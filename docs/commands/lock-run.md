@@ -1,8 +1,9 @@
 # brokkr lock run
 
-`brokkr lock run` runs any command under the global brokkr lock, so no
-brokkr command runs beside it. This page covers how the command runs, exit
-statuses, stopping it, what the lock doesn't cover, and the refusals.
+`brokkr lock run` runs any command under the global brokkr lock. Other brokkr
+commands wait only when they need the lock. You can still run `brokkr lock`
+to see who holds it. This page covers how the command runs, exit statuses,
+stopping it, what the lock doesn't cover, and the refusals.
 
 This example runs a script once it has the lock:
 

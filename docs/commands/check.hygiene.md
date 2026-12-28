@@ -508,7 +508,6 @@ sampled from here, and `brokkr lock` says so.
 Waiters take the lock in queue order. A waiter can pass one ahead of it after
 observing a full second without a heartbeat change. The passed waiter gets a
 new place when it resumes.
-An immediate attempt refuses while a live waiter is ahead.
 
 A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
@@ -851,8 +850,6 @@ fills in:
 | `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a live holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |
-| `lock: the brokkr lock is held ... and this command does not wait for it` | A command that doesn't wait found the lock held. | Rerun once `brokkr lock` shows no holder. |
-| `lock: commands are queued for the brokkr lock and this command does not wait for it` | A command that doesn't wait found a waiter ahead of it (see "Queue"). | Rerun once `brokkr lock` shows no queue. |
 | `lock: compilation leases did not drain within Ns` | A compile admitted before this hold still holds its lease (see "guard"). | Run `brokkr strays` to find it, stop it, and rerun. |
 | `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
