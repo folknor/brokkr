@@ -629,8 +629,8 @@ impl Drop for LogCapture<'_> {
 enum OnPublish {
     /// Store it, and before acknowledging the Nth, request a stop.
     StoreStoppingAt(usize),
-    /// Refuse every one, finally: the run is not stored.
-    Refuse,
+    /// Store up to N runs, then refuse every subsequent publication.
+    RefuseAfter(usize),
 }
 
 /// A results server on a loopback port over a real store behind
@@ -674,13 +674,14 @@ impl Loopback {
                     } else {
                         let nth = publishes.fetch_add(1, Ordering::SeqCst) + 1;
                         match on_publish {
-                            OnPublish::Refuse => (
+                            OnPublish::RefuseAfter(n) if nth > n => (
                                 400,
                                 wire::Failure::new(wire::Kind::Refused, "scripted").encode(),
                             ),
-                            OnPublish::StoreStoppingAt(at) => {
+                            OnPublish::StoreStoppingAt(_) | OnPublish::RefuseAfter(_) => {
                                 let reply = wire::serve(&mut served, &request.body);
-                                if nth == at {
+                                if matches!(on_publish, OnPublish::StoreStoppingAt(at) if nth == at)
+                                {
                                     crate::shutdown::request_shutdown();
                                 }
                                 (if reply.failure.is_none() { 200 } else { 400 }, reply.body)
@@ -911,6 +912,7 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
         [(0, "a"), (0, "b"), (1, "b"), (1, "a"), (2, "a"), (2, "b")]
     );
     let invocation = &runs[0].schedule.as_ref().unwrap().invocation;
+    ran.says(&format!("brokkr results --invocation {invocation}"));
     for run in &runs {
         let schedule = run.schedule.as_ref().unwrap();
         assert_eq!(&schedule.invocation, invocation);
@@ -1647,6 +1649,35 @@ fn a_stop_while_an_arm_is_stored_ends_the_invocation_unless_it_was_the_last() {
     );
 }
 
+#[test]
+fn interrupted_rounds_report_the_invocation_even_on_the_first_publication() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    for (name, bench) in [("stop-cell", "probe"), ("stop-build", "stops")] {
+        let fixture = Fixture::with_files(console, name, &[("build.rs", BUILD_RS)]);
+        let _hold = crate::lockfile::test_hold(
+            console,
+            &fixture.detection.project_root,
+            &fixture.detection.build_root,
+        );
+        let ran = fixture.rounds(console, name, bench, 2, "mode", &["--mode", "stop,b"]);
+        assert!(
+            matches!(ran.result, Err(DevError::Interrupted)),
+            "{}",
+            ran.console
+        );
+        let runs = fixture.stored();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, store::RunOutcome::Interrupted);
+        let id = &runs[0].schedule.as_ref().unwrap().invocation;
+        ran.says(&format!("brokkr results --invocation {id}"));
+        assert_eq!(
+            ran.console.matches("brokkr results --invocation").count(),
+            1
+        );
+    }
+}
+
 /// A run that cannot be stored ends the invocation: a failed arm's cause is
 /// printed, since it is stored nowhere, and the arms after it are named.
 #[test]
@@ -1660,7 +1691,7 @@ fn a_run_that_cannot_be_stored_ends_the_invocation() {
         &fixture.detection.build_root,
     );
 
-    let server = Loopback::serve("refusing", OnPublish::Refuse);
+    let server = Loopback::serve("refusing", OnPublish::RefuseAfter(0));
     fixture.detection.config.results_server = Some(server.url.clone());
     let ran = fixture.bench(console, "unstored", "probe", 1, &["--mode", "fail,b"]);
     let error = ran.error();
@@ -1669,6 +1700,33 @@ fn a_run_that_cannot_be_stored_ends_the_invocation() {
     ran.says("not run, so not stored: mode=b");
     assert_eq!(server.publishes.load(Ordering::SeqCst), 1);
     assert!(server.stored(fixture.detection.project.name()).is_empty());
+
+    let ran = fixture.rounds(
+        console,
+        "unstored-rounds",
+        "probe",
+        2,
+        "mode",
+        &["--mode", "a,b"],
+    );
+    assert!(ran.error().contains("was not stored"));
+    assert!(!ran.console.contains("brokkr results --invocation"));
+
+    let partial = Loopback::serve("partial-rounds", OnPublish::RefuseAfter(1));
+    fixture.detection.config.results_server = Some(partial.url.clone());
+    let ran = fixture.rounds(
+        console,
+        "partial-rounds",
+        "probe",
+        2,
+        "mode",
+        &["--mode", "a,b"],
+    );
+    assert!(ran.error().contains("was not stored"));
+    let runs = partial.stored(fixture.detection.project.name());
+    assert_eq!(runs.len(), 1);
+    let id = &runs[0].schedule.as_ref().unwrap().invocation;
+    ran.says(&format!("brokkr results --invocation {id}"));
 }
 
 /// Set in the child process of the committed-stop test below: the stop is

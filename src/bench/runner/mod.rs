@@ -769,8 +769,10 @@ fn publish_arm(
             document.uuid
         ));
     }
-    destination.publish(console, document)?;
-    report(console, document, shown, &destination.shown(), took);
+    destination.target.publish(console, document)?;
+    // Even an interrupted or over-budget run can now be retrieved.
+    destination.published = true;
+    report(console, document, shown, &destination.target.shown(), took);
     if matches!(document.outcome, store::RunOutcome::Interrupted) {
         return Err(DevError::Interrupted);
     }
@@ -1253,7 +1255,10 @@ fn prepare(
     needed: &BTreeSet<(usize, usize)>,
     trims: &[bool],
 ) -> Result<(Destination, Prepared), DevError> {
-    let destination = Destination::open(console, &detection.config)?;
+    let destination = Destination {
+        target: StoreTarget::open(console, &detection.config)?,
+        published: false,
+    };
     let union = params::union_inputs(entries.iter().flat_map(|entry| &entry.arms));
     let inputs_held = if union.is_empty() {
         None
@@ -2540,7 +2545,12 @@ fn reason_of(error: &DevError) -> String {
 
 /// Where a run is published: the local bench store, or the results server
 /// the user-wide config names.
-enum Destination {
+struct Destination {
+    target: StoreTarget,
+    published: bool,
+}
+
+enum StoreTarget {
     Local {
         store: store::Store,
         path: PathBuf,
@@ -2551,7 +2561,7 @@ enum Destination {
     },
 }
 
-impl Destination {
+impl StoreTarget {
     // Dry runs skip this: SQLite can create or migrate the store, and a
     // server identity response can't establish that it will accept a write.
     fn open(console: &ConsoleSession, config: &crate::config::DevConfig) -> Result<Self, DevError> {

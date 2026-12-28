@@ -546,19 +546,32 @@ fn execute(
             return Err(error);
         }
     }
+    let result = finish(console, &run, phase, &mut destination);
+    if destination.published {
+        let id = &run.invocation;
+        console.bench_msg(&format!(
+            "invocation {id}: `brokkr results --invocation {id}` summarizes it"
+        ));
+    }
+    result
+}
+
+/// Publish failed builds and run cells. The caller prints the retrieval hint
+/// even when a stop or a later publication failure ends the invocation.
+fn finish(
+    console: &ConsoleSession,
+    run: &Run<'_, '_>,
+    phase: Phase,
+    destination: &mut Destination,
+) -> Result<(), DevError> {
+    let planned = run.planned;
     let mut failed: Vec<String> = Vec::new();
-    publish_failed(console, &run, &phase, &mut destination, &mut failed)?;
+    publish_failed(console, run, &phase, destination, &mut failed)?;
     if let Some(error) = phase.ended {
         not_run(console, planned.names, &["every cell".to_owned()]);
         return Err(error);
     }
-    run_cells(console, &run, &phase, &mut destination, &mut failed)?;
-    let id = &run.invocation;
-    // The bench tag uses the persistent console renderer, as do per-run
-    // receipts. Both retrieval hints are visible at every verbosity.
-    console.bench_msg(&format!(
-        "invocation {id}: `brokkr results --invocation {id}` summarizes it"
-    ));
+    run_cells(console, run, &phase, destination, &mut failed)?;
     if failed.is_empty() {
         return Ok(());
     }

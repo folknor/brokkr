@@ -1391,6 +1391,13 @@ pub(super) fn project_targets_with(
             continue;
         }
         check_cmd::require_targets(&sweep, filters.targets.iter().map(Into::into), &domain)?;
+        // Leave an unknown package and the original selectors for cargo.
+        // Only a matched member can be known to lack a target.
+        if packages.is_empty() {
+            out.push(sweep);
+            unselected.push(false);
+            continue;
+        }
         let kept: Vec<_> = filters
             .targets
             .iter()

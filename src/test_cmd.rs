@@ -537,6 +537,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unknown_package_keeps_valid_target_selectors_for_cargo() {
+        let meta = two_package_metadata();
+        let targets = vec![test_target("native_*"), crate::profile::TargetSelector::Lib];
+        for pkg in ["missing", "a@9.0.0"] {
+            let sweeps = vec![selecting("s", &[], targets.clone())];
+            let (projected, unselected) = project_targets_with(sweeps, pkg, &meta).unwrap();
+            assert_eq!(unselected, [false]);
+            assert_eq!(projected[0].lane_filters().targets, targets);
+            let invalid = vec![selecting("s", &[], vec![test_target("cli")])];
+            assert!(project_targets_with(invalid, pkg, &meta).is_err());
+        }
+    }
+
     /// A selector live only in a package outside the sweep's own selection is
     /// a config error, as cargo would make it under `check` - never an
     /// exclusion that hides the mistake. A bare sweep's domain is cargo's
