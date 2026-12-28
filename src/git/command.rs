@@ -149,14 +149,27 @@ pub(crate) fn fold_nul_records<T: Send + 'static>(
     Ok(result)
 }
 
+/// A mutation under no reservation, with `env` over the inherited environment
+/// and `unset` taken out of it. Git dies with brokkr, so none goes on writing
+/// a checkout unseen by the next command. It lends the child no lease and
+/// marks it with no run token, unlike [`run_reserved_mutation`]: a checkout can
+/// start an SSH master or a credential cache that outlives it, which would
+/// hold the lease and be killed for the token.
 pub(crate) fn run_mutation(
     console: &ConsoleSession,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     env: &[(&str, &str)],
+    unset: &[&str],
 ) -> Result<Vec<u8>, DevError> {
-    run_mutation_with(console, cwd, operation, args, env, None)
+    let mut command = ChildPolicy::plain_command("git");
+    command.envs(env.iter().copied());
+    for name in unset {
+        command.env_remove(name);
+    }
+    crate::shutdown::die_with_parent(&mut command);
+    run_mutation_with(console, command, cwd, operation, args, None)
 }
 
 pub(crate) fn run_reserved_mutation(
@@ -166,23 +179,20 @@ pub(crate) fn run_reserved_mutation(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     claim: &crate::reservations::Mutation,
 ) -> Result<Vec<u8>, DevError> {
-    run_mutation_with(console, cwd, operation, args, &[], Some(claim))
+    let command = ChildPolicy::plain_command("git");
+    run_mutation_with(console, command, cwd, operation, args, Some(claim))
 }
 
 fn run_mutation_with(
     console: &ConsoleSession,
+    mut command: Command,
     cwd: &Path,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    env: &[(&str, &str)],
     claim: Option<&crate::reservations::Mutation>,
 ) -> Result<Vec<u8>, DevError> {
-    let mut command = ChildPolicy::plain_command("git");
-    command
-        .current_dir(cwd)
-        .args(args)
-        .envs(env.iter().copied());
-    // Git gives this capture no progress contract. An add may spend an
+    command.current_dir(cwd).args(args);
+    // Git gives this capture no progress contract. A checkout may spend an
     // unbounded time in a checkout hook or processing LFS objects. Remove
     // and prune can spend their time in filesystem operations, and the
     // removal caller retries filesystem deletion when Git fails. A shared

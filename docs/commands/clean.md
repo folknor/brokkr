@@ -416,6 +416,12 @@ reports an ambiguous `.git` as a scan failure. Each worktree gets
 one line once its fate is known: `removed worktree NAME`, or a warning that
 it was kept and why.
 
+The purge also removes checkouts left by interrupted cuts
+(`brokkr man config worktree_keep`). A `git worktree add` that was killed
+leaves its own lock, with the reason `initializing`, and the purge takes that
+one off. It does so only where the slot records that the command never
+finished. Every other lock keeps its worktree.
+
 `--worktrees` is the explicit hammer. Cutting a new `--commit` worktree
 already evicts the least-recently-used ones beyond `worktree_keep` (default
 6, per host; see `brokkr man config worktree_keep`). That bound applies only

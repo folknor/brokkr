@@ -57,10 +57,11 @@
 //!
 //! Admission checks that the checkout is pristine after cargo config recovery
 //! and then finds the tracked files left as LFS pointers
-//! ([`crate::worktree_lfs`]). A cut checks capacity before it runs
-//! `git worktree add` with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so
+//! ([`crate::worktree_lfs`]). A cut checks capacity before it has Git write
+//! the checkout with `GIT_LFS_SKIP_DOWNLOAD_ERRORS=1`, so
 //! an object the LFS server can't serve stays a pointer instead of failing
-//! the checkout.
+//! the checkout. How the cut is made, and what a cut that was interrupted
+//! leaves, is [`cut`].
 //!
 //! [`remove_one`] is the one slot removal (target dir, worktree, links), used
 //! by [`purge_all`], retention eviction and `create`'s stale replacement; the
@@ -77,15 +78,13 @@ use crate::error::DevError;
 use crate::maintenance::ScanErrors;
 use crate::output;
 
+mod cut;
+
+pub(crate) use cut::is_abandoned;
+use cut::{CUTTING_MARK, DETACHED_GITFILE};
+
 /// The slot entry linking to the worktree's isolated target dir.
 const TARGET_LINK: &str = ".brokkr-target";
-
-/// The slot entry marking a cut that has not been admitted yet. Written before
-/// `git worktree add` and removed once the checkout passed admission, so a cut
-/// that failed or was killed partway (a hook that exited non-zero after the
-/// checkout, a stop mid-checkout) is never reused as if it were complete: the
-/// next run treats the slot as stale, under the same dirty rule as any other.
-const CUTTING_MARK: &str = ".brokkr-cutting";
 
 /// The directory under the project's effective target dir that holds the
 /// worktrees' isolated target dirs.
@@ -96,8 +95,16 @@ const TARGET_SUBDIR: &str = crate::target_namespace::WORKTREES;
 /// still looks for these, so worktrees cut before the move are not orphaned.
 pub const LEGACY_PREFIX: &str = ".brokkr-worktree-";
 
-/// `~/.brokkr/worktrees`.
+/// `~/.brokkr/worktrees`; one scratch directory per process under `cfg(test)`.
 fn container() -> Result<PathBuf, DevError> {
+    #[cfg(test)]
+    {
+        static CONTAINER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        Ok(CONTAINER
+            .get_or_init(|| crate::test_scratch::SCRATCH.dir("worktree", "container"))
+            .clone())
+    }
+    #[cfg(not(test))]
     crate::user_dirs::worktrees().ok_or_else(|| {
         DevError::Config(
             "$HOME is not set or is empty - cannot locate the worktree container".into(),
@@ -330,22 +337,9 @@ fn cold_origin(container: &Path, checkout: &Path) -> Result<Option<PathBuf>, Dev
     let Some(registration) = git_registration(checkout)? else {
         return Ok(None);
     };
-    let backlink = registration.join("gitdir");
-    let named = match crate::fs_probe::read_regular(
-        &backlink,
-        crate::fs_probe::LeafSymlinks::Reject,
-        GITFILE_LIMIT,
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(named) = backlink(&registration)? else {
+        return Ok(None);
     };
-    // Git writes a relative backlink against the registration directory
-    // under `worktree.useRelativePaths`.
-    let named = registration.join(OsStr::from_bytes(
-        named.strip_suffix(b"\n").unwrap_or(&named),
-    ));
     if canonical_or_given(&named) != canonical_or_given(&checkout.join(".git")) {
         return Ok(None);
     }
@@ -366,6 +360,24 @@ fn cold_origin(container: &Path, checkout: &Path) -> Result<Option<PathBuf>, Dev
         .any(|dir| dir == key);
     let named_after = checkout.file_name() == Some(OsStr::new(&checkout_name(origin)));
     Ok((keyed && named_after).then(|| origin.to_owned()))
+}
+
+/// The gitfile a registration says is its own; `None` when it says nothing.
+fn backlink(registration: &Path) -> Result<Option<PathBuf>, DevError> {
+    let named = match crate::fs_probe::read_regular(
+        &registration.join("gitdir"),
+        crate::fs_probe::LeafSymlinks::Reject,
+        GITFILE_LIMIT,
+    ) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let named = named.strip_suffix(b"\n").unwrap_or(&named);
+    // Git writes a relative backlink against the registration directory
+    // under `worktree.useRelativePaths`.
+    Ok((!named.is_empty()).then(|| registration.join(OsStr::from_bytes(named))))
 }
 
 /// A persistent git worktree checked out at a specific commit.
@@ -460,15 +472,17 @@ impl Worktree {
 
         let [dir, legacy_dir] = checkout_dirs(git_root)?;
         directory_present(&dir)?;
-        let full_slot = dir.join(full_hash.as_str());
-        let stale = directory_present(&full_slot)?;
+        // Settled before anything reads the checkout, since an interrupted
+        // cut's can hold nothing a later step would accept.
+        let choice = cut::choose(console, git_root, &dir, &full_hash)?;
+        let stale = choice.present;
         let legacy = if stale {
             None
         } else {
             reusable_legacy_slot(console, git_root, &legacy_dir, &full_hash)?
         };
         let reused_legacy = legacy.is_some();
-        let slot = legacy.unwrap_or(full_slot);
+        let slot = legacy.unwrap_or_else(|| choice.slot.clone());
         let checkout = checkout_in(git_root, &slot);
         let record_name = record_name(&slot).ok_or_else(|| {
             DevError::Config(format!("bad worktree slot {}", crate::output::path(&slot)))
@@ -503,8 +517,8 @@ impl Worktree {
             return Self::admit(console, git_root, &slot, &full_hash, subject, record_name);
         }
 
-        // A missing checkout, interrupted cut or different commit makes the
-        // slot stale. Replacement of a checkout goes through the same dirty
+        // A missing checkout, a cut that was not admitted or a different
+        // commit makes the slot stale. Replacement goes through the same dirty
         // rule eviction obeys, with a status failure refusing replacement.
         // remove_one below also checks active serve pins before removing it.
         if stale
@@ -541,30 +555,15 @@ impl Worktree {
             free_registration(console, git_root, &checkout)?;
         }
 
+        choice.warn(console);
+        cut::settle(console, lock, git_root, &dir, &slot)?;
         before_cut(lock, &slot);
 
         console.detail_or_console(&format!(
             "creating worktree for {short} ({subject}); it is persistent, `brokkr clean --worktrees` removes it"
         ));
 
-        std::fs::create_dir_all(&slot)?;
-        std::fs::write(slot.join(CUTTING_MARK), b"")?;
-        // A suppressed LFS download error can leave pointer text in a
-        // usable checkout. `admit` reports the pointer text it finds.
-        crate::git::run_mutation(
-            console,
-            git_root,
-            "worktree add",
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("--detach"),
-                OsStr::new("--"),
-                checkout.as_os_str(),
-                OsStr::new(full_hash.as_str()),
-            ],
-            &[("GIT_LFS_SKIP_DOWNLOAD_ERRORS", "1")],
-        )?;
+        cut::populate(console, lock, git_root, &slot, &full_hash)?;
         let tree = Self::admit(console, git_root, &slot, &full_hash, subject, record_name)?;
         std::fs::remove_file(slot.join(CUTTING_MARK))?;
         Ok(tree)
@@ -856,9 +855,14 @@ fn sibling_links(
             continue;
         }
         let link = slot.join(&dep);
-        if [TARGET_LINK, CUTTING_MARK, crate::worktree_lock::STAGING]
-            .into_iter()
-            .any(|name| dep == name)
+        if [
+            TARGET_LINK,
+            CUTTING_MARK,
+            DETACHED_GITFILE,
+            crate::worktree_lock::STAGING,
+        ]
+        .into_iter()
+        .any(|name| dep == name)
         {
             return Err(DevError::Refused(format!(
                 "worktree sibling path {} conflicts with a brokkr slot entry",
@@ -1105,8 +1109,11 @@ fn list_at_with_scan(
         let Some(entries) = scan.read_dir(dir, dir) else {
             continue;
         };
-        let slots =
-            scan.matching_dirs(dir, entries, |name| name.to_str().is_some_and(is_slot_name));
+        let slots = scan.matching_dirs(dir, entries, |name| {
+            name.to_str().is_some_and(|name| {
+                is_slot_name(name) || (!earlier && cut::is_generation_name(name))
+            })
+        });
         if !earlier {
             found.extend(slots);
             continue;
@@ -1294,6 +1301,15 @@ fn is_slot_name(name: &str) -> bool {
     is_worktree_name("", name)
 }
 
+/// Whether a record under `prefix` (a checkout key and its slash) names a
+/// slot, a later generation of one included.
+pub(crate) fn is_record_name(prefix: &str, name: &str) -> bool {
+    is_worktree_name(prefix, name)
+        || name
+            .strip_prefix(prefix)
+            .is_some_and(cut::is_generation_name)
+}
+
 /// True when `name` is `prefix` followed by a Git object id or abbreviation.
 ///
 /// Matched by construction, not by prefix alone. A prefix test lets checkout
@@ -1334,7 +1350,8 @@ pub(crate) fn purge_all(
     for slot in slots {
         crate::shutdown::check_stop()?;
         let name = record_name(slot).unwrap_or_else(|| crate::output::path(slot).to_string());
-        if reported(console, remove_one(console, lock, git_root, slot), &name)? {
+        let result = remove_slot(console, lock, git_root, slot, LeftLock::Take);
+        if reported(console, result, &name)? {
             *removed += 1;
         }
     }
@@ -1440,15 +1457,35 @@ fn reported(
 /// that leaves a target no slot names.
 pub(crate) fn remove_one(
     console: &ConsoleSession,
+    lock: &crate::lockfile::LockGuard,
+    git_root: &Path,
+    slot: &Path,
+) -> Result<Removal, DevError> {
+    remove_slot(console, lock, git_root, slot, LeftLock::Keep)
+}
+
+/// What a removal does with the lock a killed `git worktree add` left. Its
+/// reason is a guess at whose lock it is, so only the purge, which was asked for
+/// by name, takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftLock {
+    Keep,
+    Take,
+}
+
+fn remove_slot(
+    console: &ConsoleSession,
     _lock: &crate::lockfile::LockGuard,
     git_root: &Path,
     slot: &Path,
+    left: LeftLock,
 ) -> Result<Removal, DevError> {
     if let Some(why) = served(console, slot)? {
         return Ok(Removal::kept(why));
     }
     let checkout = checkout_in(git_root, slot);
-    let registered = match victim(console, git_root, &checkout)? {
+    let cut_short = left == LeftLock::Take && cut::add_was_cut_short(console, git_root, slot)?;
+    let registered = match victim(console, git_root, &checkout, cut_short)? {
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
@@ -1539,7 +1576,7 @@ fn remove_legacy(
     git_root: &Path,
     path: &Path,
 ) -> Result<Removal, DevError> {
-    let registered = match victim(console, git_root, path)? {
+    let registered = match victim(console, git_root, path, false)? {
         Ok(registered) => registered,
         Err(why) => return Ok(Removal::kept(why)),
     };
@@ -1561,8 +1598,10 @@ fn served(console: &ConsoleSession, slot: &Path) -> Result<Option<String>, DevEr
 }
 
 /// Whether brokkr may remove `checkout`, decided before anything is deleted:
-/// `Ok(registered)` when it may, with whether the origin repository has a
-/// worktree registered at that path; `Err(why)` when it must keep it.
+/// `Ok` when it may, with what the origin repository has registered at that
+/// path; `Err(why)` when it must keep it. `cut_short` says the slot's cut died
+/// before `git worktree add` returned, which makes a lock with Git's own reason
+/// for that time no one's: Git keeps it when it is killed.
 ///
 /// Kept: a checkout entry that is a symlink or not a directory (Git would
 /// resolve the whole operand and could remove the worktree it leads to), a
@@ -1577,7 +1616,8 @@ fn victim(
     console: &ConsoleSession,
     git_root: &Path,
     checkout: &Path,
-) -> Result<Result<bool, String>, DevError> {
+    cut_short: bool,
+) -> Result<Result<Registered, String>, DevError> {
     match checkout.symlink_metadata() {
         Ok(meta) if meta.is_dir() => {
             match matches_origin(console, git_root, checkout, &mut None) {
@@ -1604,19 +1644,32 @@ fn victim(
         Err(e) => return Err(e.into()),
     }
     Ok(match registration(console, git_root, checkout)? {
-        Some(Registration { locked: true, .. }) => {
+        Some(Registration {
+            lock: Some(reason), ..
+        }) if cut_short && cut::is_git_add_lock(&reason) => Ok(Registered::LeftLocked),
+        Some(Registration { lock: Some(_), .. }) => {
             Err("Git has it locked; run `git worktree unlock` to let it go".to_owned())
         }
-        Some(_) => Ok(true),
-        None => Ok(false),
+        Some(_) => Ok(Registered::Yes),
+        None => Ok(Registered::No),
     })
+}
+
+/// What the origin has registered where a checkout brokkr may remove is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Registered {
+    No,
+    Yes,
+    /// Still under the lock a killed `git worktree add` left.
+    LeftLocked,
 }
 
 /// One worktree from `git worktree list --porcelain -z`.
 #[derive(Debug, Default)]
 struct Registration {
     path: OsString,
-    locked: bool,
+    /// The reason of the lock on it, empty when none was given.
+    lock: Option<Vec<u8>>,
 }
 
 /// The origin's registration at `checkout`, if any.
@@ -1649,18 +1702,19 @@ fn registrations(console: &ConsoleSession, git_root: &Path) -> Result<Vec<Regist
 }
 
 /// Fold one porcelain record: `worktree PATH` opens an entry, a bare
-/// `locked` or `locked REASON` marks it; the other attributes and the empty
+/// `locked` or `locked REASON` locks it; the other attributes and the empty
 /// record between entries are ignored.
 fn parse_registration_record(found: &mut Vec<Registration>, record: &[u8]) {
     if let Some(path) = record.strip_prefix(b"worktree ") {
         found.push(Registration {
             path: OsStr::from_bytes(path).to_owned(),
-            locked: false,
+            lock: None,
         });
-    } else if (record == b"locked" || record.starts_with(b"locked "))
+    } else if let Some(reason) = record.strip_prefix(b"locked")
+        && (reason.is_empty() || reason.starts_with(b" "))
         && let Some(last) = found.last_mut()
     {
-        last.locked = true;
+        last.lock = Some(reason.strip_prefix(b" ").unwrap_or(reason).to_vec());
     }
 }
 
@@ -1693,7 +1747,7 @@ fn free_registration(
     let Some(found) = registration(console, git_root, checkout)? else {
         return Ok(());
     };
-    if found.locked {
+    if found.lock.is_some() {
         return Err(DevError::Refused(format!(
             "Git has a locked worktree registered at {}, whose directory is gone; run \
              `git worktree unlock` and `git worktree prune`, then rerun",
@@ -1747,11 +1801,11 @@ fn remove_checkout(
     claim: &crate::reservations::Mutation,
     git_root: &Path,
     path: &Path,
-    registered: bool,
+    registered: Registered,
 ) -> Result<Option<String>, DevError> {
     // Removal is cleanup: it must still run while a stop unwinds the command.
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    if !registered {
+    if registered == Registered::No {
         if path.symlink_metadata().is_ok() {
             claim.remove_dir_all(path).map_err(|e| {
                 DevError::Io(io::Error::new(
@@ -1761,6 +1815,28 @@ fn remove_checkout(
             })?;
         }
         return Ok(None);
+    }
+    if registered == Registered::LeftLocked {
+        // Git's unlock takes any lock, so the reason is read again right
+        // before it. Another Git client can still replace the lock between.
+        if !registration(console, git_root, path)?
+            .and_then(|r| r.lock)
+            .is_some_and(|reason| cut::is_git_add_lock(&reason))
+        {
+            return Ok(Some("its Git lock changed while it was removed".to_owned()));
+        }
+        crate::git::run_reserved_mutation(
+            console,
+            git_root,
+            "worktree unlock",
+            [
+                OsStr::new("worktree"),
+                OsStr::new("unlock"),
+                OsStr::new("--"),
+                path.as_os_str(),
+            ],
+            claim,
+        )?;
     }
     // Git does the unlinking, so what it frees is measured around it. The
     // walk comes before the name check, which must stay next to the call.
@@ -1788,7 +1864,7 @@ fn remove_checkout(
     let Err(git_error) = git else {
         return Ok(None);
     };
-    if registration(console, git_root, path)?.is_some_and(|r| r.locked) {
+    if registration(console, git_root, path)?.is_some_and(|r| r.lock.is_some()) {
         return Ok(Some(format!(
             "Git has it locked; run `git worktree unlock` to let it go ({git_error})"
         )));
@@ -1953,7 +2029,7 @@ mod tests {
     }
 
     #[test]
-    fn porcelain_records_mark_bare_and_reasoned_locks() {
+    fn porcelain_records_keep_the_reason_of_a_lock() {
         let mut found = Vec::new();
         for record in [
             &b"worktree /src/foo"[..],
@@ -1972,8 +2048,11 @@ mod tests {
         ] {
             super::parse_registration_record(&mut found, record);
         }
-        let locks: Vec<bool> = found.iter().map(|r| r.locked).collect();
-        assert_eq!(locks, [false, true, true, false]);
+        let locks: Vec<_> = found.iter().map(|r| r.lock.as_deref()).collect();
+        assert_eq!(
+            locks,
+            [None, Some(&b""[..]), Some(b"kept for a study"), None]
+        );
         assert_eq!(
             std::os::unix::ffi::OsStrExt::as_bytes(found[1].path.as_os_str()),
             b"/w/a\xff"
@@ -2113,7 +2192,7 @@ mod tests {
             let refused = || {
                 // Kept with a reason, so a purge goes on with the others.
                 assert!(matches!(
-                    super::victim(console, &origin, &checkout),
+                    super::victim(console, &origin, &checkout, false),
                     Ok(Err(_))
                 ));
             };
@@ -2251,8 +2330,8 @@ mod tests {
         assert!(super::verify_checkout(console, &git_root, &checkout, &commit).is_err());
         std::fs::remove_file(checkout.join(".git")).expect("lose checkout metadata");
         assert_eq!(
-            super::victim(console, &other, &checkout).expect("origin registration"),
-            Ok(true)
+            super::victim(console, &other, &checkout, false).expect("origin registration"),
+            Ok(super::Registered::Yes)
         );
         // A standalone repository in the slot is not reused, and does not
         // refuse a cut that goes under the current key.

@@ -250,7 +250,7 @@ impl Store {
         };
         let prefix = format!("{key}/");
         self.entries.retain(|name, _| {
-            if !crate::worktree::is_worktree_name(&prefix, name) {
+            if !crate::worktree::is_record_name(&prefix, name) {
                 return true;
             }
             let slot = dir.join(&name[prefix.len()..]);
@@ -324,7 +324,11 @@ pub fn enforce(
     keep: usize,
     cutting: &Path,
 ) -> Result<(), DevError> {
-    let slots = crate::worktree::list(console, git_root)?;
+    let mut slots = crate::worktree::list(console, git_root)?;
+    // An abandoned cut is not a worktree a run can use, and brokkr cannot tell
+    // whether it holds work, so it neither takes a place nor can give one up.
+    // One whose mark cannot be read stays in, for the checks below to keep.
+    slots.retain(|slot| !matches!(crate::worktree::is_abandoned(slot), Ok(true)));
     let listed: Vec<String> = slots
         .iter()
         .filter_map(|p| crate::worktree::record_name(p))

@@ -329,6 +329,38 @@ removed from the filesystem. When Git refuses, the list is read again and a
 lock taken since keeps the checkout; any other refusal falls back to a
 directory removal and prune, after which the registration must be gone.
 
+One lock doesn't keep a slot: the one `git worktree add` holds while it runs,
+which stays when Git is killed. Three things identify it. The slot's
+`.brokkr-cutting` mark doesn't record that the add returned, no index in a
+registration naming this checkout shows that it did, and the lock's reason is
+Git's `initializing`. Someone could have given that reason by hand to such a
+slot, so only the purge acts on it. Git's unlock takes no expected
+reason, so brokkr reads the reason again just before it, and an independent Git
+client can still replace the lock in between.
+
+A cut (`src/worktree/cut.rs`) runs the steps of `git worktree add` apart: an add
+without a checkout, `git reset --hard`, then the origin's post-checkout hook. The
+process writing the files is then brokkr's direct child, limited to one
+checkout worker and killed with brokkr, and Git holds no lock while it writes.
+Filters and anything a hook detaches are outside that bound. The reset
+names its registration and checkout explicitly and inherits none of the
+caller's repository variables, which would lead it to the live checkout.
+
+The index is the last thing the reset writes. A marked checkout without
+one that is provably its own is abandoned. Its files cannot show whether
+they were half written or edited, so a later cut never judges, moves or
+unlocks it, and takes the next free generation name instead. The choice is
+recorded in the mark, so that work staged there later does not make the slot a
+candidate again. Two alternatives were rejected. Comparing the files with the
+commit takes a truncated or deleted file for a half-written one. Moving the
+checkout aside has its own interrupted states, and Git's repair for them
+rewrites every worktree of the repository.
+
+Git names a registration after the checkout's directory and hands a free name
+out again. A gitfile whose registration is gone would then lead an old checkout
+to a new one's index, so each cut first moves such gitfiles out of the marked
+slots under every checkout key.
+
 The target dir goes before the checkout because the slot is the only route
 back to it: no allocation record exists, so a failure after the target leaves
 a slot the next purge finds. An interrupted furnish, between creating the

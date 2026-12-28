@@ -1,0 +1,378 @@
+#![allow(clippy::unwrap_used)]
+
+use super::super::{Worktree, checkout_dirs, list, purge_all};
+use super::*;
+use crate::lockfile::LockGuard;
+
+/// A smudge command that kills the `git reset` running it.
+const KILL_RESET: &str = "kill -9 $PPID; cat";
+/// One that kills the `git worktree add` above that too, as a killed brokkr's
+/// whole tree dies.
+const KILL_ADD: &str = "read -r _ _ _ up _ < /proc/$PPID/stat; kill -9 $up $PPID; cat";
+
+struct Fixture {
+    console: ConsoleSession,
+    origin: PathBuf,
+    commit: Commit,
+}
+
+impl Fixture {
+    /// A repository whose last file goes through the `boom` filter, so a
+    /// checkout has written the others when that runs.
+    fn new(name: &str) -> Self {
+        let console = ConsoleSession::new();
+        let origin = crate::test_scratch::cargo_fixture(name).join("live");
+        std::fs::create_dir_all(origin.join("src")).unwrap();
+        let manifest =
+            "[package]\nname = \"live\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[workspace]\n";
+        for (file, text) in [
+            ("Cargo.toml", manifest),
+            (".gitignore", "/target\nCargo.lock\n"),
+            ("src/lib.rs", ""),
+            (".gitattributes", "z.txt filter=boom\n"),
+            ("z.txt", "last\n"),
+        ] {
+            std::fs::write(origin.join(file), text).unwrap();
+        }
+        let git = |args: &[&str]| {
+            crate::git::run(&console, &origin, "fixture", args.iter().copied()).unwrap();
+        };
+        git(&["init", "--quiet", "--template="]);
+        for (key, value) in [
+            ("user.name", "Tester"),
+            ("user.email", "test@example.invalid"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", ".githooks"),
+        ] {
+            git(&["config", key, value]);
+        }
+        git(&["add", "--force", "--all"]);
+        git(&["commit", "--quiet", "-m", "fixture"]);
+        let commit = crate::git::resolve_commit(&console, &origin, "HEAD").unwrap();
+        Self {
+            console,
+            origin,
+            commit,
+        }
+    }
+
+    fn git(&self, args: &[&str]) -> Vec<u8> {
+        crate::git::run(&self.console, &self.origin, "fixture", args.iter().copied()).unwrap()
+    }
+
+    fn hold(&self) -> LockGuard {
+        let (project, build) = crate::project::detect_roots().unwrap();
+        crate::lockfile::test_hold(&self.console, &project, &build)
+    }
+
+    fn create(&self, lock: &LockGuard) -> Result<Worktree, DevError> {
+        Worktree::create(&self.console, lock, &self.origin, "HEAD", |_, _| {})
+    }
+
+    fn slot(&self, number: u32) -> PathBuf {
+        let [dir, _] = checkout_dirs(&self.origin).unwrap();
+        generation_slot(&dir, &self.commit, number)
+    }
+
+    fn checkout(&self, number: u32) -> PathBuf {
+        checkout_in(&self.origin, &self.slot(number))
+    }
+
+    fn assert_lock(&self, checkout: &Path, reason: Option<&[u8]>) {
+        let registered = registrations(&self.console, &self.origin).unwrap();
+        let found = registered_at(&registered, checkout).unwrap();
+        assert_eq!(found.lock.as_deref(), reason);
+    }
+
+    /// What a brokkr that let `git worktree add` write the files left when it
+    /// was killed.
+    fn kill_an_add(&self) {
+        std::fs::create_dir_all(self.slot(1)).unwrap();
+        std::fs::write(self.slot(1).join(CUTTING_MARK), b"").unwrap();
+        self.git(&["config", "filter.boom.smudge", KILL_ADD]);
+        let checkout = self.checkout(1);
+        let added = crate::git::run(
+            &self.console,
+            &self.origin,
+            "worktree add",
+            [
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().unwrap(),
+                self.commit.as_str(),
+            ],
+        );
+        assert!(matches!(added, Err(DevError::Subprocess { .. })));
+        self.git(&["config", "--unset", "filter.boom.smudge"]);
+        assert!(checkout.join("Cargo.toml").exists());
+        self.assert_lock(&checkout, Some(GIT_ADD_LOCK));
+    }
+
+    fn purge(&self, lock: &LockGuard) -> usize {
+        let slots = list(&self.console, &self.origin).unwrap();
+        let mut removed = 0;
+        purge_all(&self.console, lock, &self.origin, &slots, &[], &mut removed).unwrap();
+        removed
+    }
+}
+
+#[test]
+fn a_commit_whose_cut_was_killed_is_cut_again_beside_it() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_killed");
+    let lock = fixture.hold();
+    fixture.kill_an_add();
+    let edited = fixture.checkout(1).join("Cargo.toml");
+    std::fs::write(&edited, b"[pack").unwrap();
+    assert!(!fixture.slot(2).exists());
+
+    let tree = fixture.create(&lock).unwrap();
+    assert_eq!(tree.checkout, fixture.checkout(2));
+    assert_eq!(std::fs::read(tree.path.join("z.txt")).unwrap(), b"last\n");
+    fixture.assert_lock(&tree.checkout, None);
+    assert!(Mark::read(&fixture.slot(2)).unwrap().is_none());
+
+    // The interrupted one is as it was, and out of every later choice, also
+    // once someone has staged work in it.
+    assert_eq!(std::fs::read(&edited).unwrap(), b"[pack");
+    fixture.assert_lock(&fixture.checkout(1), Some(GIT_ADD_LOCK));
+    assert!(is_abandoned(&fixture.slot(1)).unwrap());
+    assert!(!is_abandoned(&fixture.slot(2)).unwrap());
+    let common = git_common_dir(&fixture.console, &fixture.origin).unwrap();
+    let Link::Live(registration) = link(&common, &fixture.checkout(1)) else {
+        panic!("the killed add linked its checkout");
+    };
+    std::fs::remove_file(registration.join("index.lock")).unwrap();
+    crate::git::run(
+        &fixture.console,
+        &fixture.checkout(1),
+        "add",
+        ["add", "Cargo.toml"],
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.create(&lock).unwrap().checkout,
+        fixture.checkout(2),
+        "reused"
+    );
+    let removed = remove_one(&fixture.console, &lock, &fixture.origin, &fixture.slot(2)).unwrap();
+    assert!(matches!(removed, Removal::Removed));
+    assert_eq!(fixture.create(&lock).unwrap().checkout, fixture.checkout(2));
+}
+
+#[test]
+fn a_purge_takes_gits_leftover_lock_and_no_one_elses() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_purge");
+    let lock = fixture.hold();
+    fixture.kill_an_add();
+    let checkout = fixture.checkout(1);
+    let path = checkout.to_str().unwrap();
+    fixture.git(&["worktree", "unlock", path]);
+    fixture.git(&["worktree", "lock", "--reason", "mine", path]);
+    assert_eq!(fixture.purge(&lock), 0);
+    assert!(checkout.join("Cargo.toml").exists());
+
+    // The same reason under a mark that says the add returned is a person's.
+    let reason = std::str::from_utf8(GIT_ADD_LOCK).unwrap();
+    fixture.git(&["worktree", "unlock", path]);
+    fixture.git(&["worktree", "lock", "--reason", reason, path]);
+    let marked = |registered| Mark {
+        registered,
+        abandoned: true,
+    };
+    marked(true)
+        .write(&fixture.console, &fixture.slot(1))
+        .unwrap();
+    assert_eq!(fixture.purge(&lock), 0);
+    marked(false)
+        .write(&fixture.console, &fixture.slot(1))
+        .unwrap();
+    let kept = remove_one(&fixture.console, &lock, &fixture.origin, &fixture.slot(1)).unwrap();
+    assert!(
+        matches!(kept, Removal::Kept { .. }),
+        "only a purge takes it"
+    );
+    assert_eq!(fixture.purge(&lock), 1);
+    assert!(!fixture.slot(1).exists());
+    let registered = registrations(&fixture.console, &fixture.origin).unwrap();
+    assert_eq!(registered.len(), 1, "only the origin is left");
+}
+
+#[test]
+fn a_checkout_stopped_under_a_live_brokkr_leaves_nothing() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_stopped");
+    let lock = fixture.hold();
+    fixture.git(&["config", "filter.boom.smudge", KILL_RESET]);
+    assert!(matches!(
+        fixture.create(&lock),
+        Err(DevError::Subprocess { .. })
+    ));
+    assert!(!fixture.slot(1).exists());
+    assert_eq!(
+        registrations(&fixture.console, &fixture.origin)
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture.git(&["config", "--unset", "filter.boom.smudge"]);
+    assert_eq!(fixture.create(&lock).unwrap().checkout, fixture.checkout(1));
+}
+
+#[test]
+fn a_locked_registration_without_a_directory_does_not_block_the_commit() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_deleted_slot");
+    let lock = fixture.hold();
+    fixture.kill_an_add();
+    std::fs::remove_dir_all(fixture.slot(1)).unwrap();
+    assert_eq!(fixture.create(&lock).unwrap().checkout, fixture.checkout(2));
+    fixture.assert_lock(&fixture.checkout(1), Some(GIT_ADD_LOCK));
+}
+
+/// Git's own cleanup deletes the registration before the files, so a kill
+/// between leaves a gitfile naming a name the next worktree gets.
+#[test]
+fn a_gitfile_without_its_registration_is_taken_out_of_the_checkout() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_stale_gitfile");
+    let lock = fixture.hold();
+    fixture.kill_an_add();
+    let checkout = fixture.checkout(1);
+    let common = git_common_dir(&fixture.console, &fixture.origin).unwrap();
+    let Link::Live(registration) = link(&common, &checkout) else {
+        panic!("the killed add linked its checkout");
+    };
+    std::fs::remove_dir_all(&registration).unwrap();
+    assert_eq!(link(&common, &checkout), Link::Stale);
+
+    // The inert name can be taken, and a directory under no slot name is not
+    // brokkr's to settle.
+    std::fs::write(fixture.slot(1).join(DETACHED_GITFILE), b"kept").unwrap();
+    let saved = fixture.slot(1).with_file_name("saved");
+    std::fs::create_dir(&saved).unwrap();
+    std::fs::write(saved.join(CUTTING_MARK), b"").unwrap();
+
+    let tree = fixture.create(&lock).unwrap();
+    assert!(saved.exists());
+    assert_eq!(tree.checkout, fixture.checkout(2));
+    assert_eq!(
+        link(&common, &tree.checkout),
+        Link::Live(registration),
+        "Git gave the free name out again"
+    );
+    assert!(!checkout.join(".git").exists());
+    assert!(
+        fixture
+            .slot(1)
+            .join(format!("{DETACHED_GITFILE}.2"))
+            .exists()
+    );
+    assert!(checkout.join("Cargo.toml").exists());
+}
+
+#[test]
+fn the_origins_hook_runs_in_the_new_checkout_as_git_runs_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_hook");
+    let lock = fixture.hold();
+    let hooks = fixture.origin.join(".githooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    let seen = fixture.origin.join("seen");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"$PWD $*\" > '{}'\n", seen.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let tree = fixture.create(&lock).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&seen).unwrap(),
+        format!(
+            "{} {} {} 1\n",
+            tree.checkout.canonicalize().unwrap().display(),
+            "0".repeat(40),
+            fixture.commit.as_str()
+        )
+    );
+}
+
+/// `git reset --hard` obeys an inherited `GIT_DIR` and `GIT_WORK_TREE` over
+/// the directory it runs in.
+#[test]
+fn a_callers_git_variables_never_lead_the_checkout_to_the_live_tree() {
+    const CHILD: &str = "BROKKR_TEST_CUT_LIVE_TREE";
+    if let Some(origin) = std::env::var_os(CHILD) {
+        let console = ConsoleSession::new();
+        let origin = PathBuf::from(origin);
+        let commit = crate::git::resolve_commit(&console, &origin, "HEAD").unwrap();
+        let fixture = Fixture {
+            console,
+            origin,
+            commit,
+        };
+        let lock = fixture.hold();
+        populate(
+            &fixture.console,
+            &lock,
+            &fixture.origin,
+            &fixture.slot(1),
+            &fixture.commit,
+        )
+        .unwrap();
+        assert!(fixture.checkout(1).join("z.txt").exists());
+        return;
+    }
+    let fixture = Fixture::new("cut_live_tree");
+    let live = fixture.origin.join("z.txt");
+    std::fs::write(&live, b"uncommitted\n").unwrap();
+    let ran = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "worktree::cut::tests::a_callers_git_variables_never_lead_the_checkout_to_the_live_tree",
+            "--nocapture",
+        ])
+        .env(CHILD, &fixture.origin)
+        .env("GIT_DIR", fixture.origin.join(".git"))
+        .env("GIT_WORK_TREE", &fixture.origin)
+        .output()
+        .unwrap();
+    assert!(
+        ran.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(std::fs::read(&live).unwrap(), b"uncommitted\n");
+}
+
+#[test]
+fn only_brokkrs_own_generation_names_are_slots() {
+    let id = "a".repeat(40);
+    assert_eq!(generation(&format!("{id}.2")), Some((id.as_str(), 2)));
+    assert!(is_generation_name(&format!("{}.10", "b".repeat(64))));
+    for name in [
+        id.clone(),
+        format!("{id}."),
+        format!("{id}.1"),
+        format!("{id}.02"),
+        format!("{id}.+2"),
+        format!("{id}.2.3"),
+        "a5cc1f812.2".to_owned(),
+        format!("{}.2", "A".repeat(40)),
+    ] {
+        assert!(!is_generation_name(&name), "{name}");
+    }
+    // The sibling layout never had generations.
+    let prefix = super::super::legacy_prefix(Path::new("/src/foo"));
+    assert!(!super::super::is_worktree_name(
+        &prefix,
+        &format!("{prefix}{id}.2")
+    ));
+    assert!(super::super::is_record_name("key/", &format!("key/{id}.2")));
+}
