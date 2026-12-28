@@ -9,6 +9,7 @@
 //! brokkr's own. An edit that happens to be a prefix of either version has
 //! no marker and is refused, never overwritten.
 
+use std::io::Seek as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileExt as _;
 
@@ -45,6 +46,46 @@ fn journal(stamp: Stamp) -> io::Result<PathBuf> {
         Err(before) => format!("minus-{}", before.duration().as_nanos()),
     };
     Ok(dir.join(format!("{key}-{suffix}")))
+}
+
+/// The backup of the file with this stamp, if it has one.
+fn find_backup(stamp: Stamp) -> io::Result<Option<PathBuf>> {
+    let dated = journal(stamp)?;
+    if dated.try_exists()? {
+        return Ok(Some(dated));
+    }
+    // Backups without creation evidence can still belong to an edited
+    // alias. Keep the conservative refusal for those ambiguous files.
+    if stamp.created.is_none() {
+        return Ok(None);
+    }
+    let undated = journal(Stamp {
+        created: None,
+        ..stamp
+    })?;
+    Ok(undated.try_exists()?.then_some(undated))
+}
+
+/// Read `backup` and pass on what it says about the file now at `canonical`.
+/// The contents decide, whatever name reached the inode: a hard link or a
+/// rename still holds brokkr's write. The saved name explains a refusal, since
+/// a freed inode number can also be reused.
+fn with_backup<T>(
+    backup: &Path,
+    canonical: &Path,
+    f: impl FnOnce(&Versions<'_>) -> io::Result<T>,
+) -> io::Result<T> {
+    let data = fs::read(backup)?;
+    let (name, original, intended) =
+        parse(&data).ok_or_else(|| io::Error::other("the repair backup is not readable"))?;
+    f(&Versions::new(name, original, intended)).map_err(|e| {
+        if name == canonical.as_os_str().as_encoded_bytes() {
+            e
+        } else {
+            let saved = Path::new(std::ffi::OsStr::from_bytes(name));
+            io::Error::other(format!("{e} (saved for {})", output::path(saved)))
+        }
+    })
 }
 
 fn writer(path: &Path) -> io::Result<File> {
@@ -182,22 +223,27 @@ fn discard(backup: &Path) -> io::Result<()> {
     sync_all(&File::open(dir)?)
 }
 
-/// Return a partial write to the original. A whole version stays, since a
-/// completed repair can outlive the process that owed its backup's removal.
-/// The marker goes last here too, so an interrupted restore can be retried.
-fn restore(reader: &File, target: &File, versions: &Versions<'_>) -> io::Result<()> {
+/// What `reader` holds, with its bytes. Recovery and the config reader both ask
+/// here, so they cannot disagree about whose write it is.
+fn judge(reader: &File, versions: &Versions<'_>) -> io::Result<(State, Vec<u8>)> {
     let stamp = Stamp::from(&reader.metadata()?);
     let limit = versions.end() + versions.marker.len();
-    let len = usize::try_from(stamp.size)
-        .ok()
-        .filter(|len| *len <= limit)
-        .ok_or_else(foreign)?;
+    let Some(len) = usize::try_from(stamp.size).ok().filter(|len| *len <= limit) else {
+        return Ok((State::Foreign, Vec::new()));
+    };
     let mut current = vec![0; len];
     reader.read_exact_at(&mut current, 0)?;
     if Stamp::from(&reader.metadata()?) != stamp {
         return Err(input_changed());
     }
-    match versions.state(&current) {
+    Ok((versions.state(&current), current))
+}
+
+/// Return a partial write to the original. A whole version stays, since a
+/// completed repair can outlive the process that owed its backup's removal.
+/// The marker goes last here too, so an interrupted restore can be retried.
+fn restore(reader: &File, target: &File, versions: &Versions<'_>) -> io::Result<()> {
+    match judge(reader, versions)?.0 {
         State::Whole => {}
         State::Partial => {
             target.write_all_at(versions.original, 0)?;
@@ -235,23 +281,8 @@ pub(crate) fn recover(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     };
     let stamp = Stamp::from(&meta);
-    let backup = journal(stamp)?;
-    let backup = if backup.try_exists()? {
-        backup
-    } else {
-        // Backups without creation evidence can still belong to an edited
-        // alias. Keep the conservative refusal for those ambiguous files.
-        if stamp.created.is_none() {
-            return Ok(());
-        }
-        let backup = journal(Stamp {
-            created: None,
-            ..stamp
-        })?;
-        if !backup.try_exists()? {
-            return Ok(());
-        }
-        backup
+    let Some(backup) = find_backup(stamp)? else {
+        return Ok(());
     };
     let resume = || {
         let canonical = path.canonicalize()?;
@@ -260,19 +291,8 @@ pub(crate) fn recover(path: &Path) -> io::Result<()> {
         if Stamp::from(&target.metadata()?) != stamp || Stamp::from(&reader.metadata()?) != stamp {
             return Err(input_changed());
         }
-        let data = fs::read(&backup)?;
-        let (name, original, intended) =
-            parse(&data).ok_or_else(|| io::Error::other("the repair backup is not readable"))?;
-        // The contents decide, whatever name reached the inode: a hard link
-        // or a rename still holds brokkr's write. The saved name explains a
-        // refusal, since a freed inode number can also be reused.
-        restore(&reader, &target, &Versions::new(name, original, intended)).map_err(|e| {
-            if name == canonical.as_os_str().as_encoded_bytes() {
-                e
-            } else {
-                let saved = Path::new(std::ffi::OsStr::from_bytes(name));
-                io::Error::other(format!("{e} (saved for {})", output::path(saved)))
-            }
+        with_backup(&backup, &canonical, |versions| {
+            restore(&reader, &target, versions)
         })?;
         discard(&backup)
     };
@@ -296,14 +316,121 @@ pub(super) fn owes_recovery(path: &Path) -> io::Result<bool> {
         }
         Err(e) => return Err(e),
     };
-    if journal(stamp)?.try_exists()? {
-        return Ok(true);
+    Ok(find_backup(stamp)?.is_some())
+}
+
+/// How often [`read_text`] starts over on a file that moves beneath it. No
+/// count is enough for every schedule of a live writer. A file at rest,
+/// interrupted repair or not, never needs a second read.
+const READ_ATTEMPTS: usize = 5;
+
+/// A TOML input's text as its author last left it.
+pub(crate) struct RepairableText {
+    pub(crate) text: String,
+    /// Set when `text` is a repair's saved original and not what is on disk.
+    pub(crate) unfinished: Option<Unfinished>,
+}
+
+/// A repair that was cut short, or that another process is making now. From
+/// outside the target's lock the two look alike.
+pub(crate) struct Unfinished {
+    pub(crate) on_disk: Vec<u8>,
+    pub(crate) backup: PathBuf,
+}
+
+/// Read a TOML input that a repair may have left half written, and write
+/// nothing. The saved original stands in for a file that [`recover`] would
+/// restore to it. Taking no lock on the target is deliberate: a repair gives
+/// up when it finds one, so a reader could fail a healthy check.
+///
+/// Anything but a regular file is read once, to its end.
+pub(crate) fn read_text(file: &File) -> io::Result<RepairableText> {
+    read_text_with(file, |file| fs_probe::read_toml_text(file))
+}
+
+fn read_text_with(
+    mut file: &File,
+    mut read: impl FnMut(&File) -> io::Result<String>,
+) -> io::Result<RepairableText> {
+    if !file.metadata()?.is_file() {
+        return fs_probe::read_toml_text(file).map(|text| RepairableText {
+            text,
+            unfinished: None,
+        });
     }
-    let undated = Stamp {
-        created: None,
-        ..stamp
+    for attempt in 0..READ_ATTEMPTS {
+        // Not before the first read, which a file that can't seek still allows.
+        if attempt > 0 {
+            file.rewind()?;
+        }
+        let stamp = Stamp::from(&file.metadata()?);
+        let result = match read(file) {
+            Ok(text) => Ok(RepairableText {
+                text,
+                unfinished: None,
+            }),
+            // A torn character can stop the read long before the marker.
+            Err(refusal) if refusal.kind() == io::ErrorKind::InvalidData => {
+                read_original(file, stamp, refusal)
+            }
+            Err(error) => Err(error),
+        };
+        // A repair can start or finish between two reads, and what they
+        // returned is then neither version. That also voids an error.
+        if Stamp::from(&file.metadata()?) == stamp {
+            return result;
+        }
+    }
+    Err(io::Error::other("the file kept changing while it was read"))
+}
+
+/// The saved original for a file whose text was refused, or that refusal.
+fn read_original(file: &File, stamp: Stamp, refusal: io::Error) -> io::Result<RepairableText> {
+    let explained = |e: &io::Error| io::Error::other(format!("{refusal}. {e}"));
+    let backup = match find_backup(stamp) {
+        Ok(Some(backup)) => backup,
+        Ok(None) => return Err(refusal),
+        Err(e) => return Err(explained(&e)),
     };
-    Ok(stamp.created.is_some() && journal(undated)?.try_exists()?)
+    let judged = opened_path(file).and_then(|canonical| {
+        with_backup(&backup, &canonical, |versions| {
+            match judge(file, versions)? {
+                (State::Partial, on_disk) => Ok(Some((versions.original.to_vec(), on_disk))),
+                (State::Whole, _) => Ok(None),
+                (State::Foreign, _) => Err(foreign()),
+            }
+        })
+    });
+    match judged {
+        Ok(Some((original, on_disk))) => Ok(RepairableText {
+            // The fixer also takes text that no TOML document may hold.
+            text: fs_probe::read_toml_text(&original[..])?,
+            unfinished: Some(Unfinished { on_disk, backup }),
+        }),
+        Ok(None) => Err(refusal),
+        Err(e) => Err(explained(&pending(&backup, &e))),
+    }
+}
+
+/// Leave the file at `path` as a process that died with `written` bytes of
+/// `intended` in place would, and name the backup.
+#[cfg(test)]
+pub(crate) fn leave_unfinished(path: &Path, intended: &[u8], written: usize) -> PathBuf {
+    let stage = || -> io::Result<PathBuf> {
+        let original = fs::read(path)?;
+        let canonical = path.canonicalize()?;
+        let name = canonical.as_os_str().as_encoded_bytes();
+        let versions = Versions::new(name, &original, intended);
+        let backup = journal(Stamp::from(&fs::metadata(path)?))?;
+        save(&backup, name, &versions)?;
+        let mut torn = original.clone();
+        torn.resize(versions.end(), 0);
+        torn[..written].copy_from_slice(&intended[..written]);
+        torn.extend_from_slice(&versions.marker);
+        fs::write(path, torn)?;
+        Ok(backup)
+    };
+    stage().unwrap_or_else(|error| panic!("cannot stage an unfinished repair: {error}"))
 }
 
 /// The saved name, original and intended bytes, as [`save`] wrote them.
@@ -397,7 +524,7 @@ impl TreeSnapshot {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
 
     use super::*;
 
@@ -471,6 +598,92 @@ mod tests {
             edited[0] = b'#';
             assert_eq!(versions.state(&edited), State::Foreign);
         }
+    }
+
+    #[test]
+    fn a_reader_gets_the_saved_original_and_writes_nothing() {
+        let root = crate::test_scratch::SCRATCH.dir("scope", "repair_read");
+        let path = root.join("config");
+        // The cut leaves half a character, far ahead of the marker.
+        let original = format!("# \u{2014}\n{}a = 1\n", "# filler\n".repeat(20_000));
+        let intended = original.replace('\u{2014}', "-");
+        for written in [0, 3, intended.len()] {
+            fs::write(&path, &original).unwrap();
+            let backup = leave_unfinished(&path, intended.as_bytes(), written);
+            let (torn, saved) = (fs::read(&path).unwrap(), fs::read(&backup).unwrap());
+            let read = read_text(&File::open(&path).unwrap()).unwrap();
+            assert_eq!(read.text, original);
+            let unfinished = read.unfinished.unwrap();
+            assert_eq!(unfinished.backup, backup);
+            assert_eq!(unfinished.on_disk, torn);
+            assert_eq!(fs::read(&path).unwrap(), torn);
+            assert_eq!(fs::read(&backup).unwrap(), saved);
+            recover(&path).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn a_reader_refuses_what_recovery_would_not_restore() {
+        let root = crate::test_scratch::SCRATCH.dir("scope", "repair_read_foreign");
+        let path = root.join("config");
+        let read = || read_text(&File::open(&path).unwrap()).map(|read| read.text);
+        fs::write(&path, b"a = 1 # \0").unwrap();
+        let plain = read().unwrap_err().to_string();
+        assert!(plain.contains("NUL byte"), "{plain}");
+        assert!(!plain.contains("backup"), "{plain}");
+
+        // A whole version that no TOML document may hold stays refused.
+        let backup = leave_unfinished(&path, b"a = 2 # \0", 0);
+        fs::write(&path, b"a = 2 # \0").unwrap();
+        assert_eq!(read().unwrap_err().to_string(), plain);
+
+        fs::write(&path, b"someone else's \0 edit").unwrap();
+        let error = read().unwrap_err().to_string();
+        assert!(error.contains("NUL byte"), "{error}");
+        assert!(
+            error.contains(&output::path(&backup).to_string()),
+            "{error}"
+        );
+        discard(&backup).unwrap();
+    }
+
+    /// Both halves of such a read are valid, and together they are a file
+    /// that never existed.
+    #[test]
+    fn a_read_that_spans_a_repair_starts_over() {
+        let root = crate::test_scratch::SCRATCH.dir("scope", "repair_read_race");
+        let path = root.join("config");
+        let (before, after) = ("a = 'one'\nb = 'one'\n", "a = 'two'\nb = 'two'\n");
+        fs::write(&path, before).unwrap();
+        let file = File::open(&path).unwrap();
+        let mut reads = 0;
+        let read = read_text_with(&file, |mut file| {
+            reads += 1;
+            let mut text = String::new();
+            file.take(10).read_to_string(&mut text)?;
+            if reads == 1 {
+                // Another size too, so that a coarse clock can't hide it.
+                fs::write(&path, format!("{after}# longer\n"))?;
+            }
+            file.read_to_string(&mut text)?;
+            Ok(text)
+        })
+        .unwrap();
+        assert_eq!(read.text, format!("{after}# longer\n"));
+        assert_eq!(reads, 2);
+
+        let restless = read_text_with(&file, |_| {
+            OpenOptions::new()
+                .append(true)
+                .open(&path)?
+                .write_all(b"#")?;
+            Ok(String::new())
+        });
+        let Err(error) = restless else {
+            panic!("a file that never held still was accepted");
+        };
+        assert!(error.to_string().contains("kept changing"), "{error}");
     }
 
     #[test]

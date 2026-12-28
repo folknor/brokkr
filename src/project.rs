@@ -197,6 +197,14 @@ pub(crate) fn detect_roots() -> Result<(ProjectRoot, BuildRoot), DevError> {
     Ok((ProjectRoot(state), BuildRoot::live(cwd.to_path_buf())))
 }
 
+/// Both roots of a tree where detection found no config. It does not look for
+/// one again: a `brokkr.toml` that appears later must not split one command
+/// over two state roots.
+pub(crate) fn unconfigured_roots() -> Result<(ProjectRoot, BuildRoot), DevError> {
+    let cwd = crate::startup::cwd()?.to_path_buf();
+    Ok((ProjectRoot(cwd.clone()), BuildRoot::live(cwd)))
+}
+
 /// A resolved project: its identity, shared and project-specific config, and
 /// the two roots that resolution distinguishes.
 ///

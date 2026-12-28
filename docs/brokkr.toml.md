@@ -77,6 +77,20 @@ error, which walks to the root and reads as though the project were broken.
 Config-only commands (`man`, `results`, `history`) work from either
 directory.
 
+### Unfinished repairs
+
+A gremlin repair that was interrupted, or is still running in another brokkr,
+leaves `brokkr.toml`, a file it includes or the user-wide config half
+written. brokkr then reads the file's original contents from the repair's
+backup, warns on stderr with both paths, and leaves the file as it is.
+
+`brokkr check` finishes the repair in a checkout whose gremlins phase scans
+the file (see `brokkr man check gremlins`). If no checkout selects the file,
+directly or through a link, repair it by hand, then delete its backup.
+
+If brokkr finds a backup but the damaged file doesn't match the repair, the
+config error names the backup.
+
 ## User config
 
 A second, optional config lives at `$XDG_CONFIG_HOME/brokkr/brokkr.toml`,
@@ -138,7 +152,8 @@ user layer applies there too. A repo that never adopted a `brokkr.toml` is
 where a personal convention is likeliest to be the only rule there is. With
 nothing to merge into, the user entries stand alone: `check` runs its
 gremlins, textlint and `script_check` phases from them and skips the
-config-driven rest.
+config-driven rest. It keeps the user config it read at startup through the
+lock wait, so an edit during the wait applies to the next run.
 
 **Overriding the path.** `BROKKR_USER_CONFIG=/path/to/file` reads the layer
 from somewhere else. `BROKKR_USER_CONFIG=` (set, empty) switches it off
@@ -236,7 +251,8 @@ included it:
 A file is read to its end, so `brokkr.toml`, an include or the user-wide file
 may be a link to `/dev/null` (an empty file) or a FIFO, which brokkr waits on
 until its writer finishes. A read stops with an error at the first NUL byte
-or byte that isn't UTF-8, which no TOML file contains, so a link to an
+or byte that isn't UTF-8, which no TOML file contains (a gremlin repair's
+unfinished write is the exception, see "Unfinished repairs"), so a link to an
 endless device such as `/dev/zero` fails at once. Include chains have no
 depth limit.
 

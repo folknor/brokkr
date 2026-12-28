@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use crate::error::DevError;
 
 mod tree;
-pub(crate) use tree::{TreeSnapshot, recover_repair};
+#[cfg(test)]
+pub(crate) use tree::leave_unfinished;
+pub(crate) use tree::{TreeSnapshot, read_repairable_text, recover_repair};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]

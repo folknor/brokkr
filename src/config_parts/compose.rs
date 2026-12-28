@@ -120,7 +120,8 @@ struct Input {
 
 #[derive(Debug, Clone)]
 enum Content {
-    Regular(String),
+    /// The bytes on disk, also where composition read a saved original.
+    Regular(Vec<u8>),
     /// The device and inode of a FIFO or device, which may supply its text
     /// only once.
     Stream(u64, u64),
@@ -131,12 +132,12 @@ impl Input {
         path: &Path,
         canonical: PathBuf,
         file: &std::fs::File,
-        text: String,
+        on_disk: Vec<u8>,
     ) -> std::io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
         let content = if meta.is_file() {
-            Content::Regular(text)
+            Content::Regular(on_disk)
         } else {
             Content::Stream(meta.dev(), meta.ino())
         };
@@ -148,6 +149,7 @@ impl Input {
     }
 
     fn unchanged(&self) -> std::io::Result<bool> {
+        use std::io::Read as _;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         if self.path.canonicalize()? != self.canonical {
             return Ok(false);
@@ -159,14 +161,21 @@ impl Input {
                 let meta = self.path.metadata()?;
                 Ok(!meta.is_file() && (meta.dev(), meta.ino()) == (*dev, *ino))
             }
-            Content::Regular(text) => {
+            Content::Regular(on_disk) => {
                 // A writer can replace even a regular file with a FIFO
                 // between discovery and open. Never wait for it under lock.
                 let file = std::fs::File::options()
                     .read(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(&self.canonical)?;
-                Ok(file.metadata()?.is_file() && crate::fs_probe::read_toml_text(file)? == *text)
+                if !file.metadata()?.is_file() {
+                    return Ok(false);
+                }
+                // Compared as bytes, never through a repair: one that began
+                // or was undone since is a change to the checkout.
+                let mut now = Vec::new();
+                file.take(on_disk.len() as u64 + 1).read_to_end(&mut now)?;
+                Ok(now == *on_disk)
             }
         }
     }
@@ -294,10 +303,11 @@ fn compose_layers(
     console: &ConsoleSession,
     root: Option<&Path>,
 ) -> Result<ConfigSources, DevError> {
-    match load_user_table(console)? {
-        UserConfigRead::Loaded(layer) => compose_layers_with(Some(layer), root),
+    let mut warn = |message: &str| console.startup_warn(message);
+    match load_user_table(&mut warn)? {
+        UserConfigRead::Loaded(layer) => compose_layers_with(Some(layer), root, &mut warn),
         UserConfigRead::Absent(absence) => {
-            let mut sources = compose_layers_with(None, root)?;
+            let mut sources = compose_layers_with(None, root, &mut warn)?;
             sources.user_config_absence = Some(absence);
             Ok(sources)
         }
@@ -308,10 +318,10 @@ fn compose_layers(
 /// affect their results. Tests that need a user layer inject it directly.
 #[cfg(test)]
 fn compose_layers(
-    _console: &ConsoleSession,
+    console: &ConsoleSession,
     root: Option<&Path>,
 ) -> Result<ConfigSources, DevError> {
-    compose_layers_with(None, root)
+    compose_layers_with(None, root, &mut |message| console.startup_warn(message))
 }
 
 /// [`compose_layers`] with the user layer given rather than read, so tests
@@ -319,6 +329,7 @@ fn compose_layers(
 fn compose_layers_with(
     mut user_layer: Option<(PathBuf, toml::Table)>,
     root: Option<&Path>,
+    warn: &mut dyn FnMut(&str),
 ) -> Result<ConfigSources, DevError> {
     let results_server = match &mut user_layer {
         Some((path, table)) => take_results_server(table, path)?,
@@ -344,6 +355,7 @@ fn compose_layers_with(
     let mut inline_lines = BTreeMap::new();
     {
         let mut walk = Walk {
+            warn,
             inputs: &mut inputs,
             stack: Vec::new(),
             active: HashSet::new(),
@@ -429,15 +441,15 @@ pub(in crate::config) mod fixture {
         user_layer: Option<(PathBuf, toml::Table)>,
         root: Option<&Path>,
     ) -> Result<ConfigSources, DevError> {
-        super::compose_layers_with(user_layer, root)
+        super::compose_layers_with(user_layer, root, &mut |_| {})
     }
 
     pub(in crate::config) fn read_user_table(
         path: Option<PathBuf>,
         explicit: bool,
-        warn: impl FnOnce(&str),
+        mut warn: impl FnMut(&str),
     ) -> Result<Option<(PathBuf, toml::Table)>, DevError> {
-        user::read_user_table(path, explicit, warn)
+        user::read_user_table(path, explicit, &mut warn)
     }
 
     pub(in crate::config) fn parse_user_table(
@@ -492,6 +504,30 @@ fn drop_orphaned_user_presets(merged: &mut toml::Table, sources: &ConfigSources)
     }
 }
 
+/// One opened config file's text, and the bytes on disk. The two differ only
+/// where a gremlin repair of the file was cut short: its saved original then
+/// stands in for it. Nothing is written, since this runs before any lock and
+/// in commands that may not write. The warning names the file and the backup,
+/// because the file can be one that no check of this checkout scans.
+fn read_layer(
+    file: &std::fs::File,
+    shown: &Path,
+    warn: &mut dyn FnMut(&str),
+) -> std::io::Result<(String, Vec<u8>)> {
+    let read = crate::scope::read_repairable_text(file)?;
+    let Some(unfinished) = read.unfinished else {
+        let on_disk = read.text.clone().into_bytes();
+        return Ok((read.text, on_disk));
+    };
+    warn(&format!(
+        "{} holds an unfinished gremlin repair, so its original was read from {}. \
+         `brokkr check` finishes the repair in a checkout whose gremlins phase scans the file.",
+        crate::output::path(shown),
+        crate::output::path(&unfinished.backup)
+    ));
+    Ok((read.text, unfinished.on_disk))
+}
+
 /// Locate a decoder error without quoting its message or the TOML source.
 fn toml_syntax_error(text: &str, error: &toml::de::Error) -> String {
     let location = error
@@ -511,6 +547,7 @@ fn toml_syntax_error(text: &str, error: &toml::de::Error) -> String {
 /// stack. No depth budget applies: a chain that loads today must keep
 /// loading, and any number would be arbitrary.
 struct Walk<'a> {
+    warn: &'a mut dyn FnMut(&str),
     inputs: &'a mut Vec<Input>,
     /// Canonical paths of the files currently being expanded, outermost
     /// first, for the cycle message.
@@ -635,9 +672,10 @@ impl Walk<'_> {
         // document holds, so a link to an endless device such as /dev/zero
         // refuses instead of filling memory; /dev/null still reads as empty.
         let file = std::fs::File::open(&canonical).map_err(|e| named_by(e.to_string()))?;
-        let text = crate::fs_probe::read_toml_text(&file).map_err(|e| named_by(e.to_string()))?;
+        let (text, on_disk) =
+            read_layer(&file, path, self.warn).map_err(|e| named_by(e.to_string()))?;
 
-        let input = Input::record(path, canonical.clone(), &file, text.clone())
+        let input = Input::record(path, canonical.clone(), &file, on_disk)
             .map_err(|e| named_by(e.to_string()))?;
         let shown = if from.is_none() {
             path.to_path_buf()
@@ -874,7 +912,8 @@ mod compose_tests {
                 std::fs::write(&shared, "[data]\nx = nan").unwrap();
                 shared
             });
-            let sources = compose_layers_with(None, Some(&dir.join("brokkr.toml"))).unwrap();
+            let sources =
+                compose_layers_with(None, Some(&dir.join("brokkr.toml")), &mut |_| {}).unwrap();
             let shared = writer.join().unwrap();
             assert!(sources.project_unchanged().unwrap());
             std::fs::remove_file(&shared).unwrap();
@@ -896,13 +935,66 @@ mod compose_tests {
         );
         let user = dir.join("user");
         let layer = (user.clone(), toml::Table::new());
-        let sources = compose_layers_with(Some(layer), Some(&dir.join("brokkr.toml"))).unwrap();
+        let sources =
+            compose_layers_with(Some(layer), Some(&dir.join("brokkr.toml")), &mut |_| {}).unwrap();
         std::fs::write(&user, "results_server = 'https://bench.example'").unwrap();
         assert!(sources.project_unchanged().unwrap());
         std::fs::remove_file(user).unwrap();
         assert!(sources.project_unchanged().unwrap());
         std::fs::write(dir.join("brokkr.toml"), "project = 'demo' # edited").unwrap();
         assert!(!sources.project_unchanged().unwrap());
+    }
+
+    #[test]
+    fn a_file_with_an_unfinished_repair_composes_from_its_original() {
+        let dir = tree(
+            "unfinished_repair",
+            &[
+                ("brokkr.toml", "project = 'demo'\ninclude = ['shared']"),
+                ("shared", "[h]\ndata = 'a \u{2014} b'\n"),
+                (
+                    "user",
+                    "[[script_check]]\nname = 'mine' # a \u{2014} b\ncommand = 'true'\nexpect = 'x'\n",
+                ),
+            ],
+        );
+        let (root, shared, user) = (
+            dir.join("brokkr.toml"),
+            dir.join("shared"),
+            dir.join("user"),
+        );
+        let clean = compose_layers_with(None, Some(&root), &mut |_| {}).unwrap();
+        let mut backups = Vec::new();
+        for path in [&shared, &user] {
+            let fixed = std::fs::read_to_string(path)
+                .unwrap()
+                .replace('\u{2014}', "-");
+            backups.push(crate::scope::leave_unfinished(path, fixed.as_bytes(), 8));
+        }
+        // The checkout's bytes changed, although it means the same.
+        assert!(!clean.project_unchanged().unwrap());
+
+        let mut warnings = Vec::new();
+        let mut warn = |message: &str| warnings.push(message.to_owned());
+        let layer = user::read_user_table(Some(user.clone()), true, &mut warn).unwrap();
+        let sources = compose_layers_with(layer, Some(&root), &mut warn).unwrap();
+        assert_eq!(sources.composed()["h"], clean.composed()["h"]);
+        assert_eq!(sources.user_layer().unwrap().script_checks, 1);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for (path, (backup, warning)) in [&user, &shared]
+            .into_iter()
+            .zip(backups.iter().rev().zip(&warnings))
+        {
+            assert!(warning.contains(&crate::output::path(path).to_string()));
+            assert!(warning.contains(&crate::output::path(backup).to_string()));
+        }
+
+        assert!(sources.project_unchanged().unwrap());
+        for path in [&shared, &user] {
+            crate::scope::recover_repair(path).unwrap();
+        }
+        assert!(!sources.project_unchanged().unwrap());
+        assert!(clean.project_unchanged().unwrap());
     }
 
     fn err_of(dir: &Path) -> String {
@@ -1353,6 +1445,7 @@ preset = ["used"]
         let sources = compose_layers_with(
             Some((user_path, user_layer)),
             Some(&dir.join("brokkr.toml")),
+            &mut |_| {},
         )
         .unwrap();
 

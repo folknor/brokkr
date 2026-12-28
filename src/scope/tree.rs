@@ -7,7 +7,9 @@
 //! under another one on disk. Diagnostics keep the project's name.
 
 mod repair;
-pub(crate) use repair::recover as recover_repair;
+#[cfg(test)]
+pub(crate) use repair::leave_unfinished;
+pub(crate) use repair::{read_text as read_repairable_text, recover as recover_repair};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};

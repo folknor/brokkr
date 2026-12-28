@@ -302,10 +302,12 @@ pub fn load(
     Ok((project, config, project_config))
 }
 
-/// Parse a normal config from the user-wide layer alone, for a check run in a
-/// tree without `brokkr.toml`.
-pub fn load_user_only(console: &ConsoleSession) -> Result<DevConfig, DevError> {
-    parse_dev_config(&compose_user_only(console)?)
+/// Load a normal config from the user-wide layer alone, for a check run in a
+/// tree without `brokkr.toml`, with the composition it was decoded from. Every
+/// call reads the file again.
+pub fn load_user_only(console: &ConsoleSession) -> Result<(DevConfig, ConfigSources), DevError> {
+    let sources = compose_user_only(console)?;
+    Ok((parse_dev_config(&sources)?, sources))
 }
 
 fn parse_project(table: &toml::Table) -> Result<Project, DevError> {

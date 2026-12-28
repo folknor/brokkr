@@ -1,9 +1,10 @@
 //! Top-level and project command dispatch.
 
 use super::bootstrap::{
-    CheckMode, ServeRequest, check_before_lock, require_detection, run_build, run_check,
-    run_clippy, run_deps, run_install, run_man, run_program, run_serve, run_wc,
+    ServeRequest, require_detection, run_build, run_clippy, run_deps, run_install, run_man,
+    run_program, run_serve, run_wc,
 };
+use super::check::{CheckConfig, CheckMode, check_before_lock, run_check};
 use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::check_cmd::Next;
@@ -77,7 +78,7 @@ pub(super) fn run(
         BenchRequest::reads_only,
     );
     let fallback_roots = if detection.is_none() && spec.config != cli::ConfigNeed::None {
-        Some(project::detect_roots()?)
+        Some(project::unconfigured_roots()?)
     } else {
         None
     };
@@ -86,9 +87,17 @@ pub(super) fn run(
         .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
     let project = detection.map(|d| d.project.clone());
     // Before project state and the run log: a check that ends here leaves
-    // neither.
-    if let (Command::Check(check), Some(state_root)) = (&cli.command, state_root)
-        && check_before_lock(console, check, detection, state_root)? == Next::Done
+    // neither. The locked run below gets this same config.
+    let check_config = match &cli.command {
+        Command::Check(_) => Some(CheckConfig::resolve(
+            console,
+            detection,
+            fallback_roots.as_ref(),
+        )?),
+        _ => None,
+    };
+    if let (Command::Check(check), Some(config)) = (&cli.command, &check_config)
+        && check_before_lock(console, check, config.inputs())? == Next::Done
     {
         return Ok(());
     }
@@ -430,37 +439,15 @@ pub(super) fn run(
             no_fail,
             focus,
         }) => run_deps(console, *json, *no_fail, focus.clone(), detection),
-        Command::Check(cli::CheckCmd {
-            features,
-            no_default_features,
-            package,
-            profile,
-            gate,
-            force_rust,
-            json,
-            timings,
-            commands,
-            textlint_names,
-            script_names,
-            // Startup routes the audit past dispatch.
-            audit: _,
-            args,
-        }) => run_check(
+        // Startup routes the audit past dispatch.
+        Command::Check(check) => run_check(
             console,
-            features,
-            no_default_features,
-            package,
-            profile,
-            gate,
-            force_rust,
-            json,
-            timings,
-            commands,
-            textlint_names,
-            script_names,
+            check,
             CheckMode::Run,
-            args,
-            detection,
+            check_config
+                .as_ref()
+                .ok_or_else(|| DevError::Internal("check resolves its config".into()))?
+                .inputs(),
         ),
         Command::Clippy(cli::ClippyCmd {
             package,

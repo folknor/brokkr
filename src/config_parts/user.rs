@@ -24,10 +24,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::DevError;
-#[cfg(not(test))]
-use crate::output::ConsoleSession;
 
-use super::toml_syntax_error;
+use super::{read_layer, toml_syntax_error};
 
 /// Env override for the user-wide config path. A set-but-empty value disables
 /// the user-wide layer entirely, which is the documented opt-out for a shell
@@ -173,7 +171,7 @@ pub(super) fn refuse_project_results_server(
 /// project config. Keeping it raw lets presets and named entries resolve with
 /// the project layers that sit above it.
 #[cfg(not(test))]
-pub(super) fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead, DevError> {
+pub(super) fn load_user_table(warn: &mut dyn FnMut(&str)) -> Result<UserConfigRead, DevError> {
     // The version banner also reads this layer outside command startup.
     crate::user_dirs::checked_home()?;
     let override_path = crate::startup::var_os(USER_CONFIG_ENV);
@@ -186,9 +184,7 @@ pub(super) fn load_user_table(console: &ConsoleSession) -> Result<UserConfigRead
         };
         return Ok(UserConfigRead::Absent(absence));
     };
-    match read_user_table(Some(path.clone()), explicit, |message| {
-        console.startup_warn(message);
-    })? {
+    match read_user_table(Some(path.clone()), explicit, warn)? {
         Some(layer) => Ok(UserConfigRead::Loaded(layer)),
         None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(
             path,
@@ -208,7 +204,7 @@ pub(super) enum UserConfigRead {
 pub(super) fn read_user_table(
     path: Option<PathBuf>,
     explicit: bool,
-    warn: impl FnOnce(&str),
+    warn: &mut dyn FnMut(&str),
 ) -> Result<Option<(PathBuf, toml::Table)>, DevError> {
     let Some(path) = path else {
         return Ok(None);
@@ -220,8 +216,10 @@ pub(super) fn read_user_table(
     // a working config, and a FIFO with no writer waits for one. The read
     // stops at the first byte no TOML document holds, so an endless device
     // such as /dev/zero refuses instead of filling memory.
-    let text = match std::fs::File::open(&path).and_then(crate::fs_probe::read_toml_text) {
-        Ok(text) => text,
+    let at = |e: std::io::Error| DevError::Config(format!("{}: {e}", crate::output::path(&path)));
+    // Only the open can say that there is no file.
+    let file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A missing override has always meant an optional layer. Warn
             // here while the attempted path and its caller's intent are known.
@@ -234,13 +232,9 @@ pub(super) fn read_user_table(
             }
             return Ok(None);
         }
-        Err(e) => {
-            return Err(DevError::Config(format!(
-                "{}: {e}",
-                crate::output::path(&path)
-            )));
-        }
+        Err(e) => return Err(at(e)),
     };
+    let (text, _) = read_layer(&file, &path, warn).map_err(at)?;
     parse_user_table(&text, &path).map(|table| Some((path, table)))
 }
 
@@ -251,7 +245,7 @@ fn user_config_warns_only_for_an_explicit_missing_file() {
     let mut warnings = Vec::new();
     let mut check = |path, explicit| {
         assert!(matches!(
-            read_user_table(path, explicit, |msg| warnings.push(msg.to_owned())),
+            read_user_table(path, explicit, &mut |msg| warnings.push(msg.to_owned())),
             Ok(None)
         ));
     };

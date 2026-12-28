@@ -28,7 +28,7 @@ struct Fixture {
     project: PathBuf,
     home: PathBuf,
     /// Another command's hold, as far as the check can tell.
-    _held: File,
+    held: File,
 }
 
 impl Fixture {
@@ -61,13 +61,18 @@ impl Fixture {
         Self {
             project,
             home,
-            _held: held,
+            held,
         }
     }
 
     /// Run `brokkr check` until it exits or queues. Its stdout, and its exit
     /// status if it did not queue.
     fn check(&self, args: &[&str]) -> (String, Option<i32>) {
+        self.check_past(args, None)
+    }
+
+    /// The same, but a check that queues is let through after `at_queue`.
+    fn check_past(&self, args: &[&str], at_queue: Option<&dyn Fn()>) -> (String, Option<i32>) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
         command
             .arg("check")
@@ -103,6 +108,11 @@ impl Fixture {
                     seen.push_str(&line);
                     seen.push('\n');
                     if line.contains(WAITING) {
+                        if let Some(act) = at_queue {
+                            act();
+                            self.held.unlock().unwrap();
+                            continue;
+                        }
                         queued = true;
                         break true;
                     }
@@ -217,11 +227,35 @@ fn an_unconfigured_checkout_follows_the_same_rule() {
     };
     unconfigured("user_rule", &[("a.txt", "FIXME\n")]).rejects("textlint", "a.txt");
 
+    // Its config is the user-wide one, and is refused as early as a project's.
+    let broken = unconfigured("user_rule_broken", &[]);
+    fs::write(broken.home.join(".config/brokkr/brokkr.toml"), "a = @").unwrap();
+    let (stdout, status) = broken.check(&[]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(!broken.project.join(".brokkr").exists());
+
     let fixture = unconfigured("user_rule_state", &[]);
     let state = fixture.project.join(".brokkr");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("old.txt"), "FIXME\n").unwrap();
     fixture.queues(&[]);
+}
+
+/// The locked run judges by the config read before the wait.
+#[test]
+fn an_edit_of_the_user_config_during_the_wait_is_for_the_next_run() {
+    let files = [("a.md", "a \u{2014} b\n"), ("a.txt", "FIXME\n")];
+    let fixture = Fixture::new("user_rule_edited", "", &files);
+    fs::remove_file(fixture.project.join("brokkr.toml")).unwrap();
+    let config = fixture.home.join(".config/brokkr");
+    fs::create_dir_all(&config).unwrap();
+    let config = config.join("brokkr.toml");
+    fs::write(&config, NO_TODO).unwrap();
+    let edit = || fs::write(&config, "a = @").unwrap();
+    let (stdout, status) = fixture.check_past(&[], Some(&edit));
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains(WAITING), "{stdout}");
+    assert!(stdout.contains("[no-todo] finish it"), "{stdout}");
 }
 
 #[test]
@@ -237,6 +271,56 @@ fn a_tree_that_needs_a_repair_is_left_alone_until_the_lock() {
         fs::read_to_string(fixture.project.join("a.md")).unwrap(),
         "a \u{2014} b\n"
     );
+}
+
+/// `brokkr.toml` as a repair that died right after its first marker byte
+/// leaves it, with the backup that repair saved.
+#[test]
+fn a_config_with_an_unfinished_repair_is_read_and_then_repaired() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fixture = Fixture::new("config_repair", "# a \u{2014} b\n", &[]);
+    let path = fixture.project.join("brokkr.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let fixed = original.replace('\u{2014}', "-");
+    let torn = format!("{original}\0");
+    fs::write(&path, &torn).unwrap();
+
+    let name = path.canonicalize().unwrap();
+    let name = name.as_os_str().as_bytes();
+    let backup = [
+        &(original.len() as u64).to_le_bytes()[..],
+        &(name.len() as u64).to_le_bytes()[..],
+        name,
+        original.as_bytes(),
+        fixed.as_bytes(),
+    ]
+    .concat();
+    let meta = fs::metadata(&path).unwrap();
+    let mut key = format!("{}-{}", meta.dev(), meta.ino());
+    if let Ok(created) = meta.created() {
+        let age = created.duration_since(std::time::UNIX_EPOCH).unwrap();
+        key.push_str(&format!("-{}", age.as_nanos()));
+    }
+    let repairs = fixture.home.join(".brokkr/repairs");
+    fs::create_dir(&repairs).unwrap();
+    let saved = repairs.join(key);
+    fs::write(&saved, &backup).unwrap();
+
+    let stdout = fixture.queues(&[]);
+    assert!(
+        stdout.contains("brokkr.toml has gremlins to rewrite"),
+        "{stdout}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), torn);
+    assert_eq!(fs::read(&saved).unwrap(), backup);
+
+    // This tree has nothing to build, so only the repair is judged.
+    fixture.held.unlock().unwrap();
+    let (stdout, _) = fixture.check(&[]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{stdout}");
+    assert!(!saved.exists());
 }
 
 const SELECT: &[&str] = &["--textlint", "no-todo"];
