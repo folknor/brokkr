@@ -1278,9 +1278,13 @@ fn hard_kill_signal(
         &mut report.messages,
         &mut report.failures,
     );
-    report
-        .messages
-        .push("follow up with `brokkr clean` to wipe scratch".into());
+    // With -C even the caller's shell can be outside the path display anchor.
+    report.messages.push(output::with_absolute_paths(|| {
+        format!(
+            "to clean up scratch, run `brokkr clean` from the holder's root ({})",
+            output::path(&info.identity.scope.root)
+        )
+    }));
 }
 
 /// The holder's descendants, less this process: a caller whose ancestry could

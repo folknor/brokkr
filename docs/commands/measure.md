@@ -853,9 +853,12 @@ clean after-an-interrupt`).
 
 `brokkr kill --hard` runs no handler. It SIGKILLs an in-scope holder's
 recorded child and every identity-checked descendant of
-brokkr, then brokkr. Nothing is flushed; follow up with `brokkr clean`.
-brokkr records a child's start time only when procfs uses brokkr's PID
-namespace.
+brokkr, then brokkr. brokkr records a child's start time only when procfs
+uses brokkr's PID namespace.
+
+The holder flushes nothing. Run `brokkr clean` from the holder's root as
+shown by `brokkr kill --hard`. Two checkouts of the same project can have
+separate scratch directories.
 
 Hard kill uses the same namespace and acquisition checks as the SIGTERM
 fallback. Against a sandboxed holder, use the graceful `kill` or stop the
