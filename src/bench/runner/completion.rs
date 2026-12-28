@@ -36,7 +36,7 @@ pub(super) fn not_started(
     }
 }
 
-pub(super) fn preflight_start_error(
+pub(super) fn probe_start_error(
     name: &str,
     program: &str,
     error: &ExactSpawnError,
@@ -109,7 +109,10 @@ fn program_refused(error: &std::io::Error) -> bool {
 }
 
 pub(super) enum Completion<'a> {
-    Preflight { requested: &'a str },
+    /// A child of a hook, `preflight()` or `validate_built()`.
+    Probe {
+        requested: &'a str,
+    },
     Measured,
 }
 
@@ -123,7 +126,7 @@ impl Completion<'_> {
         released: Result<T, E>,
         streams: impl FnOnce(&T) -> Result<CallOutcome, Abort>,
     ) -> Result<(CallOutcome, T), Abort> {
-        if matches!(self, Self::Preflight { .. }) {
+        if matches!(self, Self::Probe { .. }) {
             match ending {
                 Ending::Interrupted => return Err(Abort::Interrupted),
                 Ending::Deadline(_) | Ending::Exited(_) | Ending::Signalled(_) => {}
@@ -133,11 +136,11 @@ impl Completion<'_> {
         let released = released.map_err(|error| {
             let how = match (&self, ending) {
                 (_, Ending::Deadline(limit)) => format!("{}, and", overdue(&program, *limit)),
-                (Self::Preflight { requested }, _) => format!("{requested} exited but"),
+                (Self::Probe { requested }, _) => format!("{requested} exited but"),
                 (Self::Measured, _) => format!("{program} exited but"),
             };
             match self {
-                Self::Preflight { .. } => Abort::Machinery(format!(
+                Self::Probe { .. } => Abort::Machinery(format!(
                     "{how} something it started still holds its lease: {error}"
                 )),
                 Self::Measured => Abort::Failed(format!(
@@ -163,7 +166,7 @@ impl Completion<'_> {
 
     fn unexpected(&self, program: &str, ending: &Ending) -> Abort {
         match self {
-            Self::Preflight { requested } => {
+            Self::Probe { requested } => {
                 Abort::Machinery(format!("{requested} ended unexpectedly: {ending:?}"))
             }
             Self::Measured => match ending {
@@ -195,7 +198,7 @@ mod tests {
             let mut refusals = Vec::new();
             let result = ["first", "second"].into_iter().try_for_each(|arm| {
                 started.push(arm);
-                let outcome = match (Completion::Preflight { requested: arm }).finish(
+                let outcome = match (Completion::Probe { requested: arm }).finish(
                     arm.to_owned(),
                     &Ending::Deadline(Duration::from_secs(1)),
                     release,

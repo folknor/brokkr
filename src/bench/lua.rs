@@ -30,8 +30,8 @@
 //! the host gave out.
 //!
 //! The phase the State is in (top level, `validate()`, `preflight()`,
-//! `bench()`) decides which builtins a call may reach, so every host is
-//! held to the same gate before its own judgement. A module loaded through
+//! `validate_built()`, `bench()`) decides which builtins a call may reach, so
+//! every host is held to the same gate before its own judgement. A module loaded through
 //! `require` lives in the same State and is held by `check_module` to
 //! defining no global. [`Value`] is the dellingr-free form of
 //! `bench(params, keys)`'s arguments, `config()`'s table and JSON, and the
@@ -276,6 +276,9 @@ pub(crate) struct Script {
     validate: bool,
     /// Whether the script declares `fstrim`, decided as `preflight` is.
     fstrim: bool,
+    /// Whether the script declares `validate_built`, decided as `preflight`
+    /// is.
+    validate_built: bool,
     /// The modules `require` loads, frozen with the script.
     library: Option<Arc<super::library::Library>>,
 }
@@ -297,6 +300,13 @@ impl Script {
     /// arm, beside `validate`, whether that arm's iterations trim first.
     pub(crate) fn has_fstrim(&self) -> bool {
         self.fstrim
+    }
+
+    /// Whether the script declares `validate_built`, so the runner calls it
+    /// for every planned arm once every build is made, before anything is
+    /// measured or stored.
+    pub(crate) fn has_validate_built(&self) -> bool {
+        self.validate_built
     }
 
     /// The script with the library its `require` loads from.
@@ -344,6 +354,7 @@ pub(crate) fn load_script(
             preflight: assigns(&program, b"preflight"),
             validate: assigns(&program, b"validate"),
             fstrim: assigns(&program, b"fstrim"),
+            validate_built: assigns(&program, b"validate_built"),
             program,
             lines: lines.clone(),
             library: None,
@@ -355,7 +366,7 @@ pub(crate) fn load_script(
 }
 
 /// Whether `program` makes a bare global assignment of `name` anywhere: how
-/// a script declares `preflight` and `validate`.
+/// a script declares its hooks.
 fn assigns(program: &::dellingr::Program, name: &[u8]) -> bool {
     program
         .globals()
@@ -520,12 +531,18 @@ pub(crate) trait Host: Send + 'static {
         None
     }
 
+    /// A `validate_built()` host's launches of the build.
+    fn built_effects(&mut self) -> Option<&mut dyn LaunchEffects> {
+        None
+    }
+
     fn iteration_effects(&mut self) -> Option<&mut dyn IterationEffects> {
         None
     }
 }
 
-/// Effects shared by a preflight and an iteration, under their call policy.
+/// Effects shared by a preflight, a built validation and an iteration, each
+/// under its own call policy.
 pub(crate) trait LaunchEffects {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort>;
     fn since(&mut self, sha: &str) -> Result<bool, Abort>;
@@ -614,12 +631,15 @@ enum Phase {
     /// Inside `preflight()`, before anything is built: external programs
     /// only, no handle.
     Preflight,
+    /// Inside `validate_built()`, once everything is built and before
+    /// anything is measured: the build only, no handle.
+    ValidateBuilt,
     /// Inside `bench()`: everything.
     Bench,
 }
 
 /// A function a script may declare beside `bench`, which the runner calls
-/// for every arm before anything is built: each in a fresh State, the
+/// for every arm before anything is measured: each in a fresh State, the
 /// chunk's top level first, passing by returning nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hook {
@@ -629,6 +649,9 @@ pub(crate) enum Hook {
     /// `preflight(params, keys)`: does the host provide what the bench
     /// needs? External programs only.
     Preflight,
+    /// `validate_built(params, keys)`: does the build this arm measures take
+    /// these params? The build only, once it exists.
+    ValidateBuilt,
     /// `fstrim(params, keys)`: does each iteration of this arm start on a
     /// freshly trimmed scratch filesystem? Pure as `validate`, and answers
     /// with exactly one boolean.
@@ -641,6 +664,7 @@ impl Hook {
         match self {
             Self::Validate => "validate",
             Self::Preflight => "preflight",
+            Self::ValidateBuilt => "validate_built",
             Self::Fstrim => "fstrim",
         }
     }
@@ -649,6 +673,7 @@ impl Hook {
         match self {
             Self::Validate | Self::Fstrim => Phase::Validate,
             Self::Preflight => Phase::Preflight,
+            Self::ValidateBuilt => Phase::ValidateBuilt,
         }
     }
 }
@@ -1330,13 +1355,29 @@ fn with_iteration<H: Host, T>(
 }
 
 /// The host, for a call: inside `bench()` any, inside `preflight()` only an
-/// external program's, since the build does not exist yet.
-fn require_launch<H: Host>(state: &mut State, name: &str, external: bool) -> Result<(), Error> {
+/// external program's, since the build does not exist yet, and inside
+/// `validate_built()` only the build's. `external` is `None` until the
+/// call's options say which it is.
+fn require_launch<H: Host>(
+    state: &mut State,
+    name: &str,
+    external: Option<bool>,
+) -> Result<(), Error> {
     let phase = ctx::<H>(state).map(|c| c.phase);
-    match phase {
-        Some(Phase::Bench) => {}
-        Some(Phase::Preflight) if external => {}
-        Some(Phase::Preflight) => {
+    match (phase, external) {
+        (Some(Phase::Bench), _)
+        | (Some(Phase::Preflight), None | Some(true))
+        | (Some(Phase::ValidateBuilt), None | Some(false)) => {}
+        (Some(Phase::ValidateBuilt), Some(true)) => {
+            return Err(raise_failed(
+                state,
+                format!(
+                    "{name}(): program is not available inside validate_built(), which runs \
+                     only the build: run an external program in preflight()"
+                ),
+            ));
+        }
+        (Some(Phase::Preflight), Some(false)) => {
             return Err(raise_failed(
                 state,
                 format!(
@@ -1345,26 +1386,36 @@ fn require_launch<H: Host>(state: &mut State, name: &str, external: bool) -> Res
                 ),
             ));
         }
-        other => {
+        (other, _) => {
             let place = other.map_or("at a chunk's top level", Phase::place);
             return Err(raise_failed(
                 state,
-                format!("{name}() is only available inside bench() and preflight(), not {place}"),
+                format!(
+                    "{name}() is only available inside bench(), preflight() and \
+                     validate_built(), not {place}"
+                ),
             ));
         }
     }
     Ok(())
 }
 
-/// The host, for `since()`: a git question, asked inside `bench()` and
-/// `preflight()` only, so a chunk's top level and `validate()` stay pure.
+/// The host, for `since()`: a git question, asked inside `bench()`,
+/// `preflight()` and `validate_built()` only, so a chunk's top level and
+/// `validate()` stay pure.
 fn require_git<H: Host>(state: &mut State, name: &str) -> Result<(), Error> {
     let phase = ctx::<H>(state).map(|c| c.phase);
-    if !matches!(phase, Some(Phase::Bench | Phase::Preflight)) {
+    if !matches!(
+        phase,
+        Some(Phase::Bench | Phase::Preflight | Phase::ValidateBuilt)
+    ) {
         let place = phase.map_or("at a chunk's top level", Phase::place);
         return Err(raise_failed(
             state,
-            format!("{name}() is only available inside bench() and preflight(), not {place}"),
+            format!(
+                "{name}() is only available inside bench(), preflight() and validate_built(), \
+                 not {place}"
+            ),
         ));
     }
     Ok(())
@@ -1384,7 +1435,8 @@ fn with_launch<H: Host, T>(
             .host
             .preflight_effects()
             .map(|host| host as &mut dyn LaunchEffects),
-        _ => None,
+        Phase::ValidateBuilt => ctx.host.built_effects(),
+        Phase::TopLevel | Phase::Validate => None,
     });
     host.map(call)
         .ok_or_else(|| raise_failed(state, format!("{name}(): no launch host")))
@@ -1399,6 +1451,7 @@ impl Phase {
             }
             Self::Validate => "inside validate() or fstrim(), which only judge the params",
             Self::Preflight => "inside preflight(), before anything is built",
+            Self::ValidateBuilt => "inside validate_built(), before anything is measured",
             Self::Bench => "inside bench()",
         }
     }
@@ -1911,16 +1964,16 @@ fn words_from(state: &mut State, first: isize) -> Result<Vec<Word>, Error> {
 
 fn lua_binary<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    require_launch::<H>(state, "binary", false)?;
+    require_launch::<H>(state, "binary", Some(false))?;
     let words = words_from(state, 1)?;
     call_binary::<H>(state, "binary", words, CallOptions::default())
 }
 
 fn lua_binary_with<H: Host>(state: &mut State) -> Result<u8, Error> {
     stop_first::<H>(state)?;
-    require_launch::<H>(state, "binary_with", true)?;
+    require_launch::<H>(state, "binary_with", None)?;
     let options = options_at(state, 1)?;
-    require_launch::<H>(state, "binary_with", options.program.is_some())?;
+    require_launch::<H>(state, "binary_with", Some(options.program.is_some()))?;
     let words = words_from(state, 2)?;
     call_binary::<H>(state, "binary_with", words, options)
 }
@@ -2216,8 +2269,6 @@ fn call_binary<H: Host>(
     options: CallOptions,
 ) -> Result<u8, Error> {
     let ok = ctx::<H>(state).map(|c| c.ok);
-    let external = options.program.is_some();
-    require_launch::<H>(state, function, external)?;
     let outcome = with_launch::<H, _>(state, function, |host| host.binary(words, options))?;
     let outcome = outcome.map_err(|abort| raise(state, abort))?;
     state.new_table()?;

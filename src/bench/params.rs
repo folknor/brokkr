@@ -968,6 +968,48 @@ pub(crate) fn digest_arms<'a>(
     digest_refused(errors)
 }
 
+/// Refused when any bound file is no longer what [`digest_arms`] recorded,
+/// pinned or not: each digested again, through the same hold and the hash
+/// cache, and compared with the arm's own record, which is left as it was.
+pub(crate) fn unchanged_since_digested<'a>(
+    console: &ConsoleSession,
+    arms: impl IntoIterator<Item = &'a Bound>,
+    held: Option<&crate::reservations::ReadHold>,
+    project_root: &Path,
+    sources: &ConfigSources,
+) -> Result<(), DevError> {
+    let mut hashed = HashMap::new();
+    let mut errors = Vec::new();
+    for arm in arms {
+        let mut now = arm.clone();
+        // A file refused here keeps the cloned digest, so it is named once.
+        now.digest_with(
+            console,
+            Depth::Every(held),
+            project_root,
+            sources,
+            &mut hashed,
+            &mut errors,
+        );
+        for ((name, was), now) in arm.params.iter().zip(now.params.values()) {
+            for (was, now) in was.values.iter().zip(&now.values) {
+                let Some(file) = was.file.as_ref().filter(|_| was.digest != now.digest) else {
+                    continue;
+                };
+                errors.push(DevError::Preflight(vec![format!(
+                    "--{name} {}: {} changed while the invocation was validated\n  was: {}\n  \
+                     now: {}",
+                    was.key,
+                    crate::output::path(&file.path),
+                    was.digest.as_deref().unwrap_or("not hashed"),
+                    now.digest.as_deref().unwrap_or("not hashed"),
+                )]));
+            }
+        }
+    }
+    digest_refused(errors)
+}
+
 /// One digest refusal as itself; several, once each, as one preflight list.
 fn digest_refused(mut errors: Vec<DevError>) -> Result<(), DevError> {
     if errors.len() <= 1 {

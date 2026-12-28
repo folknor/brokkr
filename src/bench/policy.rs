@@ -1,13 +1,13 @@
 //! The call policy every host applies before anything runs: what a script's
 //! `binary()` and `binary_with()` declare, judged once here and used by the
-//! real hosts (`runner::host`, `runner::preflight`) and the virtual ones a
+//! real hosts (`runner::host`, `runner::preflight`, `runner::built`) and the virtual ones a
 //! contract test runs (`super::contract`), so the two cannot disagree about
 //! which calls a script may make.
 //!
 //! What is judged here is deterministic state, never the filesystem: the
 //! handle table and its lookups, the measured-once rule, the declared access
-//! (`resources::call_access`), the page-cache options' handle rules, and a
-//! preflight's refusals. What needs the disk stays with the real host:
+//! (`resources::call_access`), the page-cache options' handle rules, and the
+//! refusals of the hooks that launch, `preflight()` and `validate_built()`. What needs the disk stays with the real host:
 //! admission against other leases, program resolution, inode identity.
 //!
 //! One rule is judged after a call: `Declared::ended`, the postcondition a
@@ -270,21 +270,66 @@ pub(crate) struct PreflightCall {
     pub(crate) deadline: Option<Duration>,
 }
 
+/// One call of `validate_built()` as policy admitted it: the build with text
+/// arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuiltCall {
+    pub(crate) argv: Vec<String>,
+    pub(crate) env: Vec<(String, String)>,
+    /// The most the child may live, from its launch.
+    pub(crate) deadline: Option<Duration>,
+}
+
+/// Judge one call of `validate_built()`: the build only, no handle, no
+/// measurement, no NUL in an argument.
+pub(crate) fn declare_built(words: Vec<Word>, options: CallOptions) -> Result<BuiltCall, Abort> {
+    if options.program.is_some() {
+        return Err(Abort::Failed(
+            "binary_with(): program is not available inside validate_built(), which runs only \
+             the build"
+                .into(),
+        ));
+    }
+    Ok(BuiltCall {
+        argv: hook_argv("validate_built", "the build", words, &options)?,
+        env: options.env,
+        deadline: options.deadline,
+    })
+}
+
 /// Judge one call of `preflight()`: an external program only, no handle, no
 /// measurement, no NUL in an argument.
 pub(crate) fn declare_preflight(
     words: Vec<Word>,
     options: CallOptions,
 ) -> Result<PreflightCall, Abort> {
-    let Some(program) = options.program else {
+    let Some(program) = options.program.clone() else {
         return Err(Abort::Failed(
             "binary() runs the build, which does not exist yet inside preflight()".into(),
         ));
     };
+    Ok(PreflightCall {
+        argv: hook_argv("preflight", &program, words, &options)?,
+        program,
+        env: options.env,
+        deadline: options.deadline,
+    })
+}
+
+/// The argv of a call a hook makes outside any iteration: text only, with
+/// every option that needs a handle or a measurement refused. An option that
+/// asks for nothing (`measured = false`, an empty list) passes, so a helper
+/// shared with `bench()` can give it.
+fn hook_argv(
+    hook: &str,
+    program: &str,
+    words: Vec<Word>,
+    options: &CallOptions,
+) -> Result<Vec<String>, Abort> {
     let refused = |what: &str| {
         Abort::Failed(format!(
-            "binary_with(): {what} is not available inside preflight(), which holds no handle \
-             and measures nothing"
+            "binary_with(): {what} is not available inside {hook}(), which holds no handle and \
+             measures nothing"
         ))
     };
     if !options.reads.is_empty() || !options.writes.is_empty() || options.stdin.is_some() {
@@ -316,12 +361,7 @@ pub(crate) fn declare_preflight(
             "binary_with(): an argument to {program} holds a NUL byte"
         )));
     }
-    Ok(PreflightCall {
-        program,
-        argv,
-        env: options.env,
-        deadline: options.deadline,
-    })
+    Ok(argv)
 }
 
 /// Refused unless `path` is one of the arm's bound `inputs`, the only paths

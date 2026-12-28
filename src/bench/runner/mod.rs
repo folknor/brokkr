@@ -6,27 +6,34 @@
 //! run for every arm when it declares one (`preflight`), and the bound files
 //! digested; a refusal there stores nothing, for any arm.
 //!
+//! Then every distinct build the arms ask for is made, once each (`builds`):
+//! the build the bench's TOML asks for (host features folded in), in the
+//! `--commit` worktree when given, failing when the tree built is no longer
+//! at that commit once it is done. The script's `validate_built`, when it
+//! declares one, runs for every arm against the build that arm measures
+//! (`built`); a refusal there stores nothing either, failed builds included.
+//!
 //! Each arm is then one attempt with one document
 //! (`reference/bench-store.md`), run in order; one that fails does not stop
-//! the rest, a stop, a publication failure or (without `--commit`) HEAD moving
-//! off the invocation's commit ends the invocation. An arm is: the build the
-//! bench's TOML asks for (host features folded in), in the `--commit` worktree
-//! when given, failing the arm when the tree built is no longer at that
-//! commit once it is done, then iterations, each a fresh Lua state
-//! over one frozen compiled script, an owner lease and its children on the
-//! resource protocol (`reference/bench-resources.md`), then one publication
-//! to the per-user bench store, local or the configured results server.
-//! Whatever the attempt reached is published, a failed build or an
-//! interrupted iteration included; the command then fails if any arm did.
+//! the rest, a stop or a publication failure ends the invocation. An arm is
+//! iterations of its build's snapshot, each a fresh Lua state over one frozen
+//! compiled script, an owner lease and its children on the resource protocol
+//! (`reference/bench-resources.md`), then one publication to the per-user
+//! bench store, local or the configured results server. Whatever the attempt
+//! reached is published, a failed build or an interrupted iteration
+//! included; the command then fails if any arm did.
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
+mod builds;
+mod built;
 mod capture;
 mod completion;
 pub(crate) mod contract;
 mod host;
 pub(crate) use host::BENCH_HOST_POLICIES;
 mod preflight;
+mod probe;
 mod recipe;
 mod rounds;
 pub(crate) use rounds::BENCH_ROUND_POLICIES;
@@ -38,7 +45,7 @@ mod validate;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::document_budget::{self, Budget as DocumentBudget};
 use super::lua;
@@ -49,6 +56,7 @@ use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
 use brokkr_bench_store as store;
+use builds::{BuildKey, BuildRecord, Built, FailedBuild, Job, Phase, Recipe, RunStart};
 
 /// The CLI flags and unparsed params of a `brokkr bench` invocation.
 pub(crate) struct BenchArgs {
@@ -358,15 +366,7 @@ fn run_arms(
     }
     let hold = require_bench_hold(hold)?;
     let trims = entry.trims.clone();
-    let Prepared {
-        mut destination,
-        inputs_held,
-        helper,
-        keep,
-        tree,
-        mut modules,
-        sinces,
-    } = prepare(
+    let (mut destination, prepared) = prepare(
         console,
         detection,
         std::slice::from_mut(&mut entry),
@@ -375,81 +375,362 @@ fn run_arms(
         &BTreeSet::from([(0, 0)]),
         &trims,
     )?;
-    let modules = modules.remove(&(0, 0)).ok_or_else(|| {
-        DevError::Internal("the bench preparation returned no arm modules".into())
-    })?;
-    let since = &sinces[0];
-    let PreparedBench {
-        frozen,
-        arms,
-        labels,
-        ..
-    } = entry;
     // The whole invocation from here, worktree setup and publication
-    // included: a stop that lands between two children, during the build or
+    // included: a stop that lands between two children, during a build or
     // while publishing is recorded rather than taking the default action, so
     // the attempt is still published (interrupted, unless something it
     // observed decided it).
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
-    let argv = crate::history::redact_secret_argv(&invocation.argv);
-    let total = arms.len();
-    let mut failed: Vec<&str> = Vec::new();
-    for (index, bound) in arms.iter().enumerate() {
-        let label = labels[index].as_str();
-        if let Err(error) = admit_build(console, name, detection, commit, revisions.live) {
-            not_run(console, name, &labels[index..]);
+    let selections = BTreeMap::from([((0, 0), selected)]);
+    let mut run = Invocation {
+        hold,
+        detection,
+        entries: std::slice::from_ref(&entry),
+        selections: &selections,
+        revisions: &revisions,
+        config: &config,
+        hostname: &hostname,
+        container: &container,
+        iterations: args.iteration_count(bench),
+        argv: crate::history::redact_secret_argv(&invocation.argv),
+        measurement,
+        deadline: args.deadline,
+        prepared,
+    };
+    let labels = &entry.labels;
+    let recipes: Vec<Recipe> = (0..labels.len())
+        .map(|arm| Recipe {
+            bench: 0,
+            arm,
+            commit: 0,
+        })
+        .collect();
+    let mut keys = Vec::new();
+    let build_of: Vec<usize> = entry
+        .arms
+        .iter()
+        .map(|bound| {
+            let key = BuildKey::of(console, detection, selected, 0, bound, measurement);
+            builds::intern(&mut keys, key)
+        })
+        .collect();
+    let jobs: Vec<(Recipe, Option<String>)> = (0..keys.len())
+        .filter_map(|build| {
+            let first = build_of.iter().position(|b| *b == build)?;
+            let line = (keys.len() > 1)
+                .then(|| format!("build {}/{}: {}", build + 1, keys.len(), labels[first]));
+            Some((recipes[first], line))
+        })
+        .collect();
+    let phase = run.build_all(console, name, jobs);
+    if phase.ended.is_none() {
+        let planned: Vec<_> = recipes
+            .iter()
+            .filter_map(|recipe| Some((*recipe, phase.ready(build_of[recipe.arm])?)))
+            .collect();
+        if let Err(error) = run.validate_built(console, &planned) {
+            phase.report_unstored(console, name);
             return Err(error);
         }
+    }
+    measure_arms(console, &run, &recipes, &build_of, phase, &mut destination)
+}
+
+/// The arms once the invocation is validated: the failed builds published,
+/// one run for each arm a build served, then every arm that has a build
+/// measured and published in order.
+fn measure_arms(
+    console: &ConsoleSession,
+    run: &Invocation<'_>,
+    recipes: &[Recipe],
+    build_of: &[usize],
+    phase: Phase,
+    destination: &mut Destination,
+) -> Result<(), DevError> {
+    let entry = &run.entries[0];
+    let (name, labels) = (&entry.bench.name, &entry.labels);
+    let total = labels.len();
+    let mut attempted = vec![false; total];
+    let left = |attempted: &[bool]| -> Vec<String> {
+        let unattempted = attempted.iter().zip(labels).filter(|(done, _)| !**done);
+        unattempted.map(|(_, label)| label.clone()).collect()
+    };
+    let announce = |arm: usize| {
+        let label = labels[arm].as_str();
         if total > 1 {
-            console.bench_msg(&format!("arm {}/{total}: {label}", index + 1));
+            console.bench_msg(&format!("arm {}/{total}: {label}", arm + 1));
         }
-        let shown = if label.is_empty() {
-            name.to_owned()
+        if label.is_empty() {
+            name.clone()
         } else {
             format!("{name} ({label})")
+        }
+    };
+    let mut failed: Vec<usize> = Vec::new();
+    for (build, made) in phase.failed() {
+        let served = recipes.iter().filter(|r| build_of[r.arm] == build);
+        // A build that failed is every arm's it served. One that was stopped
+        // decided nothing for the arms after the first.
+        let take = if made.interrupted() { 1 } else { usize::MAX };
+        for recipe in served.take(take) {
+            let document = match run.failed_build(console, recipe, made, None) {
+                Ok(document) => document,
+                Err(error) => {
+                    not_run(console, name, &left(&attempted));
+                    return Err(error);
+                }
+            };
+            attempted[recipe.arm] = true;
+            let shown = announce(recipe.arm);
+            match publish_arm(console, destination, &document, &shown, made.took) {
+                Ok(()) => {}
+                // The phase says so below, once every failure is published.
+                Err(DevError::Interrupted) if made.interrupted() => {}
+                Err(error) => {
+                    not_run(console, name, &left(&attempted));
+                    return Err(error);
+                }
+            }
+            failed.push(recipe.arm);
+        }
+    }
+    if let Some(error) = phase.ended {
+        not_run(console, name, &left(&attempted));
+        return Err(error);
+    }
+    for recipe in recipes {
+        let Some(built) = phase.ready(build_of[recipe.arm]) else {
+            continue;
         };
-        let attempt = Attempt {
-            hold,
-            detection,
-            bench,
-            selected,
-            frozen: &frozen,
-            bound,
-            args: bound.args(),
-            inputs: bound.inputs(),
-            inputs_held: inputs_held.as_deref(),
-            config: std::sync::Arc::clone(&config),
-            committed: args.commit().is_some(),
-            hostname: &hostname,
-            container: &container,
-            iterations: args.iteration_count(bench),
-            argv: argv.clone(),
-            measurement,
-            preflight_modules: &modules[index],
-            fstrim: helper.as_ref().filter(|_| trims[index]),
-            deadline: args.deadline.or(bench.deadline),
-        };
-        let started = Instant::now();
-        let document = match attempt.run(console, commit, &tree, keep, since.clone()) {
+        if crate::shutdown::should_unwind() {
+            not_run(console, name, &left(&attempted));
+            return Err(DevError::Interrupted);
+        }
+        let shown = announce(recipe.arm);
+        let clock = Instant::now();
+        let document = match run.measure(console, recipe, built, None) {
             Ok(document) => document,
             Err(error) => {
-                not_run(console, name, &labels[index..]);
+                not_run(console, name, &left(&attempted));
                 return Err(error);
             }
         };
-        if let Err(error) = publish_arm(console, &mut destination, &document, &shown, started) {
-            not_run(console, name, &labels[index + 1..]);
-            return Err(error);
-        }
-        if let Err(error) = reap_confirmed(&document) {
-            not_run(console, name, &labels[index + 1..]);
+        attempted[recipe.arm] = true;
+        if let Err(error) = publish_arm(console, destination, &document, &shown, clock.elapsed())
+            .and_then(|()| reap_confirmed(&document))
+        {
+            not_run(console, name, &left(&attempted));
             return Err(error);
         }
         if matches!(document.outcome, store::RunOutcome::Failed { .. }) {
-            failed.push(label);
+            failed.push(recipe.arm);
         }
     }
+    failed.sort_unstable();
+    let failed: Vec<&str> = failed.iter().map(|arm| labels[*arm].as_str()).collect();
     summary(console, name, total, &failed)
+}
+
+/// What every arm or cell of an invocation shares once preparation is done.
+struct Invocation<'a> {
+    hold: &'a LockGuard,
+    detection: &'a Detection,
+    entries: &'a [PreparedBench<'a>],
+    /// The recipe each planned bench builds at each commit.
+    selections: &'a BTreeMap<(usize, usize), recipe::Selected<'a>>,
+    revisions: &'a Revisions,
+    config: &'a Arc<lua::Value>,
+    hostname: &'a str,
+    container: &'a Path,
+    iterations: u32,
+    argv: Vec<String>,
+    measurement: store::Measurement,
+    /// `--deadline`, which overrides every bench's own.
+    deadline: Option<Duration>,
+    prepared: Prepared,
+}
+
+impl Invocation<'_> {
+    fn attempt(&self, recipe: &Recipe) -> Attempt<'_> {
+        let entry = &self.entries[recipe.bench];
+        let bound = &entry.arms[recipe.arm];
+        let key = (recipe.bench, recipe.commit);
+        Attempt {
+            hold: self.hold,
+            detection: self.detection,
+            bench: entry.bench,
+            // Every planned (bench, commit) was selected when the invocation
+            // was planned, as its hooks' modules were.
+            selected: self.selections[&key],
+            frozen: &entry.frozen,
+            bound,
+            args: bound.args(),
+            inputs: bound.inputs(),
+            inputs_held: self.prepared.inputs_held.as_deref(),
+            config: Arc::clone(self.config),
+            committed: !self.revisions.live,
+            hostname: self.hostname,
+            container: self.container,
+            iterations: self.iterations,
+            argv: self.argv.clone(),
+            measurement: self.measurement,
+            hook_modules: &self.prepared.modules[&key][recipe.arm],
+            fstrim: self
+                .prepared
+                .helper
+                .as_ref()
+                .filter(|_| entry.trims[recipe.arm]),
+            deadline: self.deadline.or(entry.bench.deadline),
+        }
+    }
+
+    fn commit(&self, recipe: &Recipe) -> &crate::git::Commit {
+        &self.revisions.commits[recipe.commit]
+    }
+
+    /// Make every build, each for the first arm or cell it serves, given
+    /// with its console line.
+    fn build_all(
+        &self,
+        console: &ConsoleSession,
+        name: &str,
+        jobs: Vec<(Recipe, Option<String>)>,
+    ) -> Phase {
+        Phase::run(
+            console,
+            name,
+            self.revisions.live,
+            &self.prepared.tree,
+            self.prepared.keep,
+            jobs.into_iter().map(|(recipe, line)| Job {
+                attempt: self.attempt(&recipe),
+                commit: self.commit(&recipe),
+                line,
+            }),
+        )
+    }
+
+    /// Run the scripts' `validate_built()` for every planned arm whose build
+    /// was made, against that build: any refusal refuses the invocation
+    /// whole, before anything is measured or stored, a failed build's run
+    /// included. A stop wins over every refusal.
+    ///
+    /// The bound files were digested before the builds, and these children
+    /// are given their paths as strings, as a preflight's are. So once any
+    /// ran, every input is digested again and must be what it was: a run's
+    /// recorded digest is of the bytes it measured, as far as brokkr can see.
+    fn validate_built(
+        &mut self,
+        console: &ConsoleSession,
+        planned: &[(Recipe, &Built)],
+    ) -> Result<(), DevError> {
+        let ran = self.judge_built(console, planned);
+        if crate::shutdown::should_unwind() {
+            return Err(DevError::Interrupted);
+        }
+        ran
+    }
+
+    fn judge_built(
+        &mut self,
+        console: &ConsoleSession,
+        planned: &[(Recipe, &Built)],
+    ) -> Result<(), DevError> {
+        let mut refusals = Vec::new();
+        let mut launched = false;
+        for (recipe, built) in planned {
+            let entry = &self.entries[recipe.bench];
+            if !entry.frozen.script.has_validate_built() {
+                continue;
+            }
+            if crate::shutdown::should_unwind() {
+                return Err(DevError::Interrupted);
+            }
+            let host = built::BuiltHost {
+                console: console.clone(),
+                config: Arc::clone(self.config),
+                program: built.program.clone(),
+                cwd: self.detection.project_root.as_path().to_path_buf(),
+                since: self.prepared.sinces[recipe.commit].clone(),
+                launched: false,
+            };
+            let hook = lua::Hook::ValidateBuilt;
+            let bound = &entry.arms[recipe.arm];
+            let (ran, host) = preparation_hook(console, hook, &entry.frozen.script, bound, host);
+            launched |= host.launched;
+            let key = (recipe.bench, recipe.commit);
+            if let Some(modules) = self.prepared.modules.get_mut(&key) {
+                modules[recipe.arm].extend(ran.modules);
+            }
+            let name = self.revisions.name_at(&entry.bench.name, recipe.commit);
+            let label = shown(&name, &entry.labels[recipe.arm]);
+            judge(hook, &label, ran.outcome, &mut refusals)?;
+        }
+        settle((), refusals)?;
+        if !launched {
+            return Ok(());
+        }
+        params::unchanged_since_digested(
+            console,
+            self.entries.iter().flat_map(|entry| &entry.arms),
+            self.prepared.inputs_held.as_deref(),
+            self.detection.project_root.as_path(),
+            &self.detection.config_sources,
+        )
+    }
+
+    /// One arm's or cell's run: its document started now under its own uuid,
+    /// the build it runs recorded as built, its iterations against that
+    /// snapshot.
+    fn measure(
+        &self,
+        console: &ConsoleSession,
+        recipe: &Recipe,
+        built: &Built,
+        schedule: Option<store::Schedule>,
+    ) -> Result<store::RunDocument, DevError> {
+        let attempt = self.attempt(recipe);
+        let record = BuildRecord {
+            build: built.build.clone(),
+            dirty: built.dirty,
+            outcome: store::RunOutcome::Interrupted,
+        };
+        let start = attempt.start(console);
+        let mut document =
+            attempt.document(console, self.commit(recipe), start, record, schedule)?;
+        let mut modules = attempt.hook_modules.clone();
+        attempt.iterate(
+            console,
+            &built.program,
+            &mut document,
+            &mut modules,
+            self.prepared.sinces[recipe.commit].clone(),
+        )?;
+        Ok(document)
+    }
+
+    /// The run a failed build is stored as, for `recipe`: started when that
+    /// build did, under its conditions.
+    fn failed_build(
+        &self,
+        console: &ConsoleSession,
+        recipe: &Recipe,
+        failed: &FailedBuild,
+        schedule: Option<store::Schedule>,
+    ) -> Result<store::RunDocument, DevError> {
+        let record = BuildRecord {
+            build: failed.record.build.clone(),
+            dirty: failed.record.dirty,
+            outcome: failed.record.outcome.clone(),
+        };
+        self.attempt(recipe).document(
+            console,
+            self.commit(recipe),
+            failed.start.clone(),
+            record,
+            schedule,
+        )
+    }
 }
 
 /// Why an invocation without `--rounds` is refused for using what only
@@ -479,7 +760,7 @@ fn publish_arm(
     destination: &mut Destination,
     document: &store::RunDocument,
     shown: &str,
-    started: Instant,
+    took: Duration,
 ) -> Result<(), DevError> {
     // Report the cause once, even if publishing later fails or has to wait.
     if let store::RunOutcome::Failed { reason } = &document.outcome {
@@ -489,7 +770,7 @@ fn publish_arm(
         ));
     }
     destination.publish(console, document)?;
-    report(console, document, shown, &destination.shown(), started);
+    report(console, document, shown, &destination.shown(), took);
     if matches!(document.outcome, store::RunOutcome::Interrupted) {
         return Err(DevError::Interrupted);
     }
@@ -654,11 +935,11 @@ fn find<'a>(benches: &'a BTreeMap<String, Bench>, name: &str) -> Result<&'a Benc
 /// is usually known only to the built program (pbfhogg's library harness
 /// says so in its describe document), which `validate()` and `preflight()`
 /// cannot run. A mode-reading `validate()` would make the script duplicate
-/// that declaration, and a refusal after the build (a post-build hook, or a
-/// builtin aborting the iteration once the script knows) saves only one
-/// iteration per arm on an operator error that already fails safely:
-/// `host::profile_failure` fails the first iteration that marked no call,
-/// the arm stops there, and a failed run never pairs.
+/// that declaration, so `validate_built()` is not told the mode either: a
+/// harness that knows it was built instrumented can refuse there itself. A
+/// bench without one saves nothing but an iteration per arm by an earlier
+/// refusal: `host::profile_failure` fails the first iteration that marked no
+/// call, the arm stops there, and a failed run never pairs.
 fn check_measurement(bench: &Bench, measurement: store::Measurement) -> Result<(), DevError> {
     let key = match measurement {
         store::Measurement::Timing => return Ok(()),
@@ -790,6 +1071,16 @@ impl Revisions {
         Ok(commit)
     }
 
+    /// How a hook's refusal names a bench at commit `index`: with the ref
+    /// when there are several.
+    fn name_at(&self, bench: &str, index: usize) -> String {
+        if self.refs.len() > 1 {
+            format!("{bench} at {}", self.refs[index])
+        } else {
+            bench.to_owned()
+        }
+    }
+
     fn since(&self, index: usize) -> host::Since {
         host::Since::with_revisions(
             &self.repo,
@@ -881,7 +1172,7 @@ fn pure_hooks(script: &lua::Script) -> impl Iterator<Item = lua::Hook> + '_ {
     PURE_HOOKS.into_iter().filter(move |hook| match hook {
         lua::Hook::Validate => script.has_validate(),
         lua::Hook::Fstrim => script.has_fstrim(),
-        lua::Hook::Preflight => false,
+        lua::Hook::Preflight | lua::Hook::ValidateBuilt => false,
     })
 }
 
@@ -940,12 +1231,11 @@ fn resolve_flags(
     }
 }
 
-/// Each bench and commit's per-arm library modules from preparation.
+/// Each bench and commit's per-arm library modules its hooks asked for.
 type Modules = BTreeMap<(usize, usize), Vec<BTreeSet<String>>>;
 
 /// The effects held through execution and publication of a prepared invocation.
 struct Prepared {
-    destination: Destination,
     inputs_held: Option<Arc<crate::reservations::ReadHold>>,
     helper: Option<crate::fstrim::Helper>,
     keep: usize,
@@ -962,7 +1252,7 @@ fn prepare(
     revisions: &Revisions,
     needed: &BTreeSet<(usize, usize)>,
     trims: &[bool],
-) -> Result<Prepared, DevError> {
+) -> Result<(Destination, Prepared), DevError> {
     let destination = Destination::open(console, &detection.config)?;
     let union = params::union_inputs(entries.iter().flat_map(|entry| &entry.arms));
     let inputs_held = if union.is_empty() {
@@ -988,11 +1278,7 @@ fn prepare(
         let mut refusals = Vec::new();
         for &(b, k) in needed {
             let entry = &entries[b];
-            let name = if revisions.refs.len() > 1 {
-                format!("{} at {}", entry.bench.name, revisions.refs[k])
-            } else {
-                entry.bench.name.clone()
-            };
+            let name = revisions.name_at(&entry.bench.name, k);
             let mut found = preflight_arms(
                 console,
                 (&name, entry),
@@ -1019,15 +1305,15 @@ fn prepare(
         detection,
         params::Depth::Every(inputs_held.as_deref()),
     )?;
-    Ok(Prepared {
-        destination,
+    let prepared = Prepared {
         inputs_held,
         helper,
         keep,
         tree,
         modules,
         sinces,
-    })
+    };
+    Ok((destination, prepared))
 }
 
 fn digest_inputs(
@@ -1177,6 +1463,10 @@ fn dry_run(
     ));
     if frozen.script.has_preflight() {
         console.dry_run_msg("preflight not run: it may launch programs, so the run makes it");
+    }
+    if frozen.script.has_validate_built() {
+        console
+            .dry_run_msg("validate_built not run: it runs the build, which a dry run never makes");
     }
     for (index, arm) in arms.iter().enumerate() {
         let shown: Vec<String> = arm
@@ -1625,8 +1915,8 @@ struct Attempt<'a> {
     iterations: u32,
     argv: Vec<String>,
     measurement: store::Measurement,
-    /// The library modules this arm's preflight asked for.
-    preflight_modules: &'a BTreeSet<String>,
+    /// The library modules this arm's hooks asked for.
+    hook_modules: &'a BTreeSet<String>,
     /// The pinned trim helper when this arm's `fstrim()` answered true.
     fstrim: Option<&'a crate::fstrim::Helper>,
     /// Each iteration's deadline: `--deadline`, else the bench's.
@@ -1634,29 +1924,9 @@ struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    /// One arm's whole attempt: its document started now, under its own
-    /// uuid, then the worktree, build and iterations, every outcome decided.
-    /// Encoding and fixed-evidence size errors stop the attempt before measurement.
-    fn run(
-        &self,
-        console: &ConsoleSession,
-        commit: &crate::git::Commit,
-        tree: &crate::tree_policy::TreePolicy,
-        keep: usize,
-        since: host::Since,
-    ) -> Result<store::RunDocument, DevError> {
-        let uuid = crate::uuid::generate_uuid()?;
-        let mut document = self.document(console, commit, &uuid)?;
-        let mut modules = self.preflight_modules.clone();
-        if let Some(program) = self.build_into(console, commit, tree, keep, &mut document) {
-            self.iterate(console, &program, &mut document, &mut modules, since)?;
-        }
-        Ok(document)
-    }
-
     /// The worktree when the attempt has a commit, then the build into
-    /// `document`: the snapshot every child runs, or `None` with the
-    /// document's outcome decided. The iterations run after the worktree is
+    /// `document`, its record: the snapshot every child runs, or `None` with
+    /// the record's outcome decided. The iterations run after the worktree is
     /// released: they run the snapshot from the live project root with the
     /// environment recorded before the worktree stage ends.
     fn build_into(
@@ -1665,7 +1935,7 @@ impl Attempt<'_> {
         commit: &crate::git::Commit,
         tree: &crate::tree_policy::TreePolicy,
         keep: usize,
-        document: &mut store::RunDocument,
+        document: &mut BuildRecord,
     ) -> Option<crate::launch::probed::Program> {
         let mut program = None;
         let worktree = crate::context::with_worktree(
@@ -1715,83 +1985,79 @@ impl Attempt<'_> {
         program
     }
 
-    /// The document as the attempt starts it: identity, conditions and the
-    /// build asked for, its outcome interrupted until something decides it.
-    fn document(
-        &self,
-        console: &ConsoleSession,
-        commit: &crate::git::Commit,
-        uuid: &str,
-    ) -> Result<store::RunDocument, DevError> {
-        let (started_unix_ms, previous_command) =
-            crate::history::HistoryDb::at_bench_start(console, unix_ms);
-        let live = self.detection.build_root.as_path();
-        let subject = crate::git::commit_subject(console, live, commit).ok();
-        // Clean until read: the live tree is read just before the build
-        // (`execute`) and again once it is done (`built_as_recorded`); a
-        // `--commit` worktree counts as clean.
-        let dirty = false;
-        let config = &self.detection.config;
-        let profile = self.profile(console);
+    fn start(&self, console: &ConsoleSession) -> RunStart {
+        RunStart::now(console, config_env(&self.detection.config))
+    }
+
+    /// The build as asked for, before any of it is made.
+    fn build_record(&self, console: &ConsoleSession) -> BuildRecord {
         let recipe = self.selected.recipe;
-        let features = build_features(config, recipe, self.measurement);
-        let captured_env = config_env(config);
-        // Results display this label. Rounds compare the label only
-        // within one invocation, where every build shares the root.
-        let checkout = self.detection.build_root.as_path().display().to_string(); // display-contract: stored checkout key
-        let snapshot = stored_config::render(
-            self.detection,
-            &self.bench.name,
-            self.frozen,
-            self.preflight_modules,
-        )?;
-        let rustflags = self
-            .bound
-            .resolved_flags
-            .clone()
-            .map(|additions| store::Rustflags {
-                additions,
-                placement: None,
-            });
-        let document = store::RunDocument {
-            format: store::DOCUMENT_FORMAT,
-            uuid: uuid.to_owned(),
-            project: self.detection.project.name().to_owned(),
-            bench: self.bench.name.clone(),
-            checkout,
-            hostname: self.hostname.to_owned(),
-            commit: commit.as_str().to_owned(),
-            dirty,
-            subject,
-            started_unix_ms,
-            brokkr_version: env!("CARGO_PKG_VERSION").to_owned(),
-            argv: self.argv.clone(),
-            conditions: store::Conditions {
-                kernel: crate::host::kernel::collect().version,
-                cpu_governor: crate::host::cpu::governor(),
-                avail_memory_mb: crate::host::memory::host_available_mib(),
-                captured_env,
-                previous_command,
-                fstrim_timer_unix_ms: crate::bench::host_trace::fstrim_timer_unix_ms(),
-            },
+        BuildRecord {
             build: store::Build {
                 target: recipe.target.clone(),
-                profile: profile.to_string(),
-                features: features.clone(),
+                profile: self.profile(console).to_string(),
+                features: build_features(&self.detection.config, recipe, self.measurement),
                 default_features: recipe.default_features,
                 resolved: None,
                 artifact: None,
                 lfs_pointers: None,
                 lockfile: None,
-                rustflags,
+                rustflags: self
+                    .bound
+                    .resolved_flags
+                    .clone()
+                    .map(|additions| store::Rustflags {
+                        additions,
+                        placement: None,
+                    }),
             },
+            dirty: false,
+            outcome: store::RunOutcome::Interrupted,
+        }
+    }
+
+    /// A run's document before any iteration, under a uuid of its own: its
+    /// identity, the conditions it started under and the build it runs or
+    /// failed at. Encoding and fixed-evidence size errors stop here, before
+    /// any measurement.
+    fn document(
+        &self,
+        console: &ConsoleSession,
+        commit: &crate::git::Commit,
+        start: RunStart,
+        record: BuildRecord,
+        schedule: Option<store::Schedule>,
+    ) -> Result<store::RunDocument, DevError> {
+        let live = self.detection.build_root.as_path();
+        let document = store::RunDocument {
+            format: store::DOCUMENT_FORMAT,
+            uuid: crate::uuid::generate_uuid()?,
+            project: self.detection.project.name().to_owned(),
+            bench: self.bench.name.clone(),
+            // Results display this label. Rounds compare the label only
+            // within one invocation, where every build shares the root.
+            checkout: live.display().to_string(), // display-contract: stored checkout key
+            hostname: self.hostname.to_owned(),
+            commit: commit.as_str().to_owned(),
+            dirty: record.dirty,
+            subject: crate::git::commit_subject(console, live, commit).ok(),
+            started_unix_ms: start.unix_ms,
+            brokkr_version: env!("CARGO_PKG_VERSION").to_owned(),
+            argv: self.argv.clone(),
+            conditions: start.conditions,
+            build: record.build,
             measurement: self.measurement,
             params: self.bound.document(),
-            config: snapshot,
+            config: stored_config::render(
+                self.detection,
+                &self.bench.name,
+                self.frozen,
+                self.hook_modules,
+            )?,
             iterations_requested: self.iterations,
-            outcome: store::RunOutcome::Interrupted,
+            outcome: record.outcome,
             iterations: Vec::new(),
-            schedule: None,
+            schedule,
         };
         if self.detection.config.results_server.is_some() {
             DocumentBudget::start(&document)?;
@@ -1800,14 +2066,14 @@ impl Attempt<'_> {
     }
 
     /// Build in `build_root` (the live checkout or the `--commit` worktree):
-    /// the snapshot, or `None` with the document's outcome decided.
+    /// the snapshot, or `None` with the record's outcome decided.
     fn execute(
         &self,
         console: &ConsoleSession,
         build_root: &Path,
         source: crate::worktree_lock::Source,
         commit: &crate::git::Commit,
-        document: &mut store::RunDocument,
+        document: &mut BuildRecord,
     ) -> Option<crate::launch::probed::Program> {
         // The live tree's first dirt reading, bracketed by HEAD reads and
         // recorded only once both match, so a reading taken while another
@@ -1868,7 +2134,7 @@ impl Attempt<'_> {
         console: &ConsoleSession,
         build_root: &Path,
         commit: &crate::git::Commit,
-        document: &mut store::RunDocument,
+        document: &mut BuildRecord,
     ) -> bool {
         // No iteration would run; a git read now would be cut short anyway.
         if crate::shutdown::should_unwind() {
@@ -1916,7 +2182,7 @@ impl Attempt<'_> {
         commit: &crate::git::Commit,
         during: &str,
         so: &str,
-        document: &mut store::RunDocument,
+        document: &mut BuildRecord,
     ) -> bool {
         let head = match crate::git::resolve_commit(console, build_root, "HEAD") {
             Ok(head) => head,
@@ -1964,7 +2230,7 @@ impl Attempt<'_> {
     /// How a build failure names a recipe a `before` entry chose, so the
     /// operator sees which entry to correct: empty for the table's own,
     /// whose target and features the stored build already names.
-    fn chosen(&self, document: &store::RunDocument) -> String {
+    fn chosen(&self, document: &BuildRecord) -> String {
         match self.selected.boundary {
             None => String::new(),
             Some(boundary) => format!(
@@ -1992,7 +2258,7 @@ impl Attempt<'_> {
         source: crate::worktree_lock::Source,
         profile: &crate::build::RustProfile,
         features: &[String],
-        document: &mut store::RunDocument,
+        document: &mut BuildRecord,
     ) -> Result<crate::launch::probed::Program, DevError> {
         let config = &self.detection.config;
         let recipe = self.selected.recipe;
@@ -2246,7 +2512,6 @@ fn config_env(config: &crate::config::DevConfig) -> BTreeMap<String, String> {
     super::evidence::redacted_env(&crate::config::captured_env_map(config))
 }
 
-/// An error's text for a document's failure reason, never empty.
 /// The stored form of a build root's lock source.
 fn lock_source(source: crate::worktree_lock::Source) -> store::LockSource {
     use crate::worktree_lock::Source;
@@ -2260,8 +2525,8 @@ fn lock_source(source: crate::worktree_lock::Source) -> store::LockSource {
     }
 }
 
-/// The stored failure reason: rendered with absolute paths, so it reads the
-/// same whichever directory brokkr was invoked from.
+/// The stored failure reason, never empty: rendered with absolute paths, so
+/// it reads the same whichever directory brokkr was invoked from.
 fn reason_of(error: &DevError) -> String {
     output::with_absolute_paths(|| {
         let shown = error.to_string();
@@ -2351,7 +2616,7 @@ fn report(
     document: &store::RunDocument,
     shown: &str,
     place: &str,
-    started: Instant,
+    took: Duration,
 ) {
     let outcome = match &document.outcome {
         store::RunOutcome::Completed => {
@@ -2378,7 +2643,7 @@ fn report(
         "bench {shown}: run {} {outcome}{} in {} ({}); `brokkr results {}` shows it",
         document.uuid,
         if document.dirty { ", dirty tree" } else { "" },
-        output::format_duration(started.elapsed()),
+        output::format_duration(took),
         place,
         document.uuid,
     ));

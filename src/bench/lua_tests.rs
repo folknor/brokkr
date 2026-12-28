@@ -50,6 +50,10 @@ impl Host for Fake {
         Some(self)
     }
 
+    fn built_effects(&mut self) -> Option<&mut dyn LaunchEffects> {
+        Some(self)
+    }
+
     fn iteration_effects(&mut self) -> Option<&mut dyn IterationEffects> {
         Some(self)
     }
@@ -558,7 +562,8 @@ fn resource_builtins_and_since_raise_at_top_level() {
         Fake::default(),
     );
     assert!(
-        reason(&sample).contains("since() is only available inside bench() and preflight()"),
+        reason(&sample)
+            .contains("since() is only available inside bench(), preflight() and validate_built()"),
         "{sample:?}"
     );
     assert!(host.since.is_empty());
@@ -619,6 +624,49 @@ fn validate_is_pure_and_passes_by_returning_nothing() {
         "{:?}",
         ran.outcome
     );
+}
+
+/// `validate_built()` reaches the build and git, never an external program,
+/// a handle or the page cache.
+#[test]
+fn validate_built_runs_the_build_alone() {
+    let hook = |call: &str| {
+        let source = format!("function validate_built()\n  {call}\nend\nfunction bench() end");
+        let script = load_script(source.as_bytes(), Some("test.lua"), None).unwrap();
+        assert!(script.has_validate_built() && !script.has_validate());
+        run_hook(
+            &ConsoleSession::new(),
+            Hook::ValidateBuilt,
+            &script,
+            &Args::default(),
+            Fake {
+                exit: Some(0),
+                ..Fake::default()
+            },
+        )
+    };
+    let (ran, host) = hook("if since('new') then return end binary('check', 4):ok()");
+    assert_eq!(ran.outcome, HookOutcome::Passed);
+    assert_eq!(
+        host.calls,
+        [vec![Word::Text("check".into()), Word::Text("4".into())]]
+    );
+    for (call, needle) in [
+        (
+            "binary_with({program = 'sh'}, 'x')",
+            "run an external program in preflight()",
+        ),
+        ("output('o')", "not inside validate_built()"),
+        ("page_cache('/ok', 'warm')", "not inside validate_built()"),
+    ] {
+        let (ran, host) = hook(call);
+        assert!(
+            matches!(&ran.outcome, HookOutcome::Broken(why) if why.contains(needle)),
+            "{call}: {:?}",
+            ran.outcome
+        );
+        assert!(host.calls.is_empty(), "{call}");
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
-//! The virtual hosts a contract test runs a script's `preflight()` and
-//! `bench()` on: the call policy the real hosts apply (`crate::bench::policy`),
-//! with every effect answered from the test's fixtures instead of the disk,
+//! The virtual hosts a contract test runs a script's `preflight()`,
+//! `validate_built()` and `bench()` on: the call policy the real hosts apply
+//! (`crate::bench::policy`), with every effect answered from the test's fixtures instead of the disk,
 //! a process or git. A fixture the script's behaviour contradicts (a call
 //! nobody declared a response for, a `stopped_at` it never asked for, a file
 //! it was given no contents for) is a fault of the test, kept apart in
@@ -14,7 +14,7 @@ use super::super::PREVIEW_BYTES;
 use super::super::capture;
 use super::super::completion::{Completion, not_started, program_name};
 use super::super::host::{stop_pending, stopping};
-use super::spec::{Ending, PreflightEnding, PreflightResponse, Report, Response};
+use super::spec::{Ending, ProbeEnding, ProbeResponse, Report, Response};
 use crate::bench::lua::{self, Abort, CallOptions, CallOutcome, HandleRef, Value, Word};
 use crate::bench::policy::{self, Calls, Declared};
 use crate::bench::resources::{Handle, Origin};
@@ -25,7 +25,7 @@ use crate::reservations::{Access, NameArea, Names, Preview, SpoolStream, one_com
 /// nothing on disk holds, the same on every host.
 pub(super) const ITERATION_ROOT: &str = "/brokkr-contract/iteration";
 
-/// What both virtual hosts share: the `since()` answers and the fault.
+/// What the virtual hosts share: the `since()` answers and the fault.
 #[derive(Debug, Default)]
 pub(super) struct Shared {
     pub(super) since: BTreeMap<String, bool>,
@@ -93,17 +93,25 @@ fn previews(stdout: &[u8], stderr: &[u8]) -> CallOutcome {
     }
 }
 
-/// One `preflight()` call as observed.
-fn observed_preflight(call: &policy::PreflightCall) -> Value {
+/// One `preflight()` or `validate_built()` call as observed; the build is no
+/// `program` the script named.
+fn observed_probe(
+    program: Option<&str>,
+    argv: &[String],
+    env: &[(String, String)],
+    deadline: Option<std::time::Duration>,
+) -> Value {
     let mut fields = vec![
-        ("program".into(), Value::Text(call.program.clone())),
         (
             "argv".into(),
-            Value::List(call.argv.iter().cloned().map(Value::Text).collect()),
+            Value::List(argv.iter().cloned().map(Value::Text).collect()),
         ),
-        ("env".into(), env_table(&call.env)),
+        ("env".into(), env_table(env)),
     ];
-    if let Some(deadline) = call.deadline {
+    if let Some(program) = program {
+        fields.push(("program".into(), Value::Text(program.to_owned())));
+    }
+    if let Some(deadline) = deadline {
         fields.push(("deadline".into(), Value::Number(deadline.as_secs_f64())));
     }
     Value::Table(fields)
@@ -126,11 +134,103 @@ fn paths(handles: &[Handle]) -> Value {
     )
 }
 
+/// What a hook's child ended as, from its fixture: the completion a real
+/// probe child goes through. `what` names the fixture.
+fn answer_probe(
+    shared: &mut Shared,
+    what: &str,
+    name: &str,
+    deadline: Option<std::time::Duration>,
+    response: ProbeResponse,
+) -> Result<CallOutcome, Abort> {
+    match response.ending {
+        ProbeEnding::StartError { operation, message } => Ok(not_started(
+            name,
+            operation,
+            None,
+            format!("{operation}: {name}: {message}"),
+        )),
+        ProbeEnding::Ran(ending) => {
+            let ending = supervise(ending, deadline, None)
+                .map_err(|why| shared.fault(format!("{what} {why}")))?;
+            Completion::Probe { requested: name }
+                .finish(
+                    program_name(Path::new(name)),
+                    &ending,
+                    response.lease.release(),
+                    |()| Ok(previews(&response.stdout, &response.stderr)),
+                )
+                .map(|(outcome, ())| outcome)
+        }
+    }
+}
+
+/// The builtins' side of one arm's `validate_built()` in a contract test.
+pub(super) struct VirtualBuilt {
+    pub(super) config: Arc<Value>,
+    /// The build's file name, or why it could not be named.
+    pub(super) program: Result<String, String>,
+    pub(super) responses: VecDeque<ProbeResponse>,
+    pub(super) shared: Shared,
+    pub(super) observed: Vec<Value>,
+}
+
+impl lua::Host for VirtualBuilt {
+    fn stop(&mut self) -> Result<(), Abort> {
+        stopping()
+    }
+
+    fn stop_requested() -> bool {
+        stop_pending()
+    }
+
+    fn config(&mut self) -> Result<Arc<Value>, Abort> {
+        stopping()?;
+        Ok(Arc::clone(&self.config))
+    }
+
+    fn built_effects(&mut self) -> Option<&mut dyn lua::LaunchEffects> {
+        Some(self)
+    }
+}
+
+impl lua::LaunchEffects for VirtualBuilt {
+    fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
+        stopping()?;
+        let call = policy::declare_built(words, options)?;
+        self.observed
+            .push(observed_probe(None, &call.argv, &call.env, call.deadline));
+        let n = self.observed.len();
+        let name = match &self.program {
+            Ok(name) => name.clone(),
+            Err(why) => return Err(self.shared.fault(unnamed_build(why))),
+        };
+        let Some(response) = self.responses.pop_front() else {
+            return Err(self.shared.fault(format!(
+                "validate_built() made call {n} ({}), and the spec's validate_built_calls \
+                 declares only {}",
+                call.argv.join(" "),
+                n - 1
+            )));
+        };
+        let what = format!("validate_built_calls[{n}]");
+        answer_probe(&mut self.shared, &what, &name, call.deadline, response)
+    }
+
+    fn since(&mut self, sha: &str) -> Result<bool, Abort> {
+        self.shared.since(sha)
+    }
+}
+
+fn unnamed_build(why: &str) -> String {
+    format!("cannot name the build a binary() call runs: {why}")
+}
+
 /// The builtins' side of one arm's `preflight()` in a contract test.
 pub(super) struct VirtualPreflight {
     pub(super) config: Arc<Value>,
     pub(super) inputs: Vec<PathBuf>,
-    pub(super) responses: VecDeque<PreflightResponse>,
+    pub(super) responses: VecDeque<ProbeResponse>,
     pub(super) page_cache: BTreeMap<String, String>,
     pub(super) shared: Shared,
     pub(super) observed: Vec<Value>,
@@ -159,7 +259,12 @@ impl lua::LaunchEffects for VirtualPreflight {
     fn binary(&mut self, words: Vec<Word>, options: CallOptions) -> Result<CallOutcome, Abort> {
         stopping()?;
         let call = policy::declare_preflight(words, options)?;
-        self.observed.push(observed_preflight(&call));
+        self.observed.push(observed_probe(
+            Some(&call.program),
+            &call.argv,
+            &call.env,
+            call.deadline,
+        ));
         let Some(response) = self.responses.pop_front() else {
             return Err(self.shared.fault(format!(
                 "preflight() made call {} ({}), and the spec's preflight_calls declares only {}",
@@ -168,30 +273,14 @@ impl lua::LaunchEffects for VirtualPreflight {
                 self.observed.len() - 1
             )));
         };
-        match response.ending {
-            PreflightEnding::StartError { operation, message } => Ok(not_started(
-                &call.program,
-                operation,
-                None,
-                format!("{operation}: {}: {message}", call.program),
-            )),
-            PreflightEnding::Ran(ending) => {
-                let ending = supervise(ending, call.deadline, None).map_err(|why| {
-                    self.shared
-                        .fault(format!("preflight_calls[{}] {why}", self.observed.len()))
-                })?;
-                Completion::Preflight {
-                    requested: &call.program,
-                }
-                .finish(
-                    program_name(Path::new(&call.program)),
-                    &ending,
-                    response.lease.release(),
-                    |()| Ok(previews(&response.stdout, &response.stderr)),
-                )
-                .map(|(outcome, ())| outcome)
-            }
-        }
+        let what = format!("preflight_calls[{}]", self.observed.len());
+        answer_probe(
+            &mut self.shared,
+            &what,
+            &call.program,
+            call.deadline,
+            response,
+        )
     }
 
     fn since(&mut self, sha: &str) -> Result<bool, Abort> {
@@ -387,10 +476,7 @@ impl lua::LaunchEffects for VirtualIteration {
             Some(external) => program_name(Path::new(external)),
             None => match &self.program {
                 Ok(name) => program_name(Path::new(name)),
-                Err(why) => {
-                    let why = format!("cannot name the build a binary() call runs: {why}");
-                    return Err(self.shared.fault(why));
-                }
+                Err(why) => return Err(self.shared.fault(unnamed_build(why))),
             },
         };
         let Some(response) = self.responses.pop_front() else {

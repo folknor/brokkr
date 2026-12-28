@@ -17,7 +17,9 @@ pub(super) struct Spec {
     /// The synthetic host's section, as TOML; `None` is a host with none.
     pub(super) host: Option<toml::Table>,
     pub(super) calls: VecDeque<Response>,
-    pub(super) preflight_calls: VecDeque<PreflightResponse>,
+    pub(super) preflight_calls: VecDeque<ProbeResponse>,
+    /// `validate_built()`'s, never a start error: the build is not looked up.
+    pub(super) validate_built_calls: VecDeque<ProbeResponse>,
     pub(super) since: BTreeMap<String, bool>,
     /// The contents of each input, by its path as the script sees it.
     pub(super) files: BTreeMap<String, Vec<u8>>,
@@ -69,17 +71,17 @@ impl Lease {
     }
 }
 
-/// What one call of `preflight()` answers.
+/// What one call of `preflight()` or `validate_built()` answers.
 #[derive(Debug, Clone)]
-pub(super) struct PreflightResponse {
-    pub(super) ending: PreflightEnding,
+pub(super) struct ProbeResponse {
+    pub(super) ending: ProbeEnding,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
     pub(super) lease: Lease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum PreflightEnding {
+pub(super) enum ProbeEnding {
     Ran(Ending),
     /// The program never started: `resolve` or `execute`, and the message.
     StartError {
@@ -249,12 +251,18 @@ pub(super) fn parse(spec: Value) -> Result<Spec, String> {
         .enumerate()
         .map(|(i, call)| response(call, &format!("calls[{}]", i + 1)))
         .collect::<Result<_, _>>()?;
-    let preflight_calls = fields
-        .list("preflight_calls")?
-        .into_iter()
-        .enumerate()
-        .map(|(i, call)| preflight_response(call, &format!("preflight_calls[{}]", i + 1)))
-        .collect::<Result<_, _>>()?;
+    let preflight_calls = probe_responses(&mut fields, "preflight_calls")?;
+    let validate_built_calls = probe_responses(&mut fields, "validate_built_calls")?;
+    if let Some(at) = validate_built_calls
+        .iter()
+        .position(|call| matches!(call.ending, ProbeEnding::StartError { .. }))
+    {
+        return Err(format!(
+            "validate_built_calls[{}] gives start_error: validate_built() runs the build, and \
+             one that cannot start ends the run rather than answering the script",
+            at + 1
+        ));
+    }
     let since = fields
         .map("since")?
         .into_iter()
@@ -297,6 +305,7 @@ pub(super) fn parse(spec: Value) -> Result<Spec, String> {
         host,
         calls,
         preflight_calls,
+        validate_built_calls,
         since,
         files,
         page_cache,
@@ -383,7 +392,17 @@ fn response(value: Value, what: &str) -> Result<Response, String> {
     })
 }
 
-fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, String> {
+/// The responses under `key`, one per call of the hook it names.
+fn probe_responses(fields: &mut Fields, key: &str) -> Result<VecDeque<ProbeResponse>, String> {
+    fields
+        .list(key)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, call)| probe_response(call, &format!("{key}[{}]", i + 1)))
+        .collect()
+}
+
+fn probe_response(value: Value, what: &str) -> Result<ProbeResponse, String> {
     let mut fields = Fields::of(value, what)?;
     let start = match fields.take("start_error") {
         None => None,
@@ -400,7 +419,7 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
             };
             let message = start.text("message")?.unwrap_or_default();
             start.done()?;
-            Some(PreflightEnding::StartError { operation, message })
+            Some(ProbeEnding::StartError { operation, message })
         }
     };
     let ends = ["exit", "signal", "deadline_expired", "wait_error"]
@@ -408,7 +427,7 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
         .any(|key| has(&fields, key));
     let ended = ending(&mut fields, false)?;
     let ending = match start {
-        None => PreflightEnding::Ran(ended),
+        None => ProbeEnding::Ran(ended),
         Some(start) if !ends => start,
         Some(_) => {
             return Err(format!(
@@ -419,7 +438,7 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
     let lease = Lease(fields.text("release_error")?);
     let stdout = fields.bytes("stdout")?;
     let stderr = fields.bytes("stderr")?;
-    if matches!(ending, PreflightEnding::StartError { .. })
+    if matches!(ending, ProbeEnding::StartError { .. })
         && (!stdout.is_empty() || !stderr.is_empty() || lease.0.is_some())
     {
         return Err(format!(
@@ -427,7 +446,7 @@ fn preflight_response(value: Value, what: &str) -> Result<PreflightResponse, Str
         ));
     }
     fields.done()?;
-    Ok(PreflightResponse {
+    Ok(ProbeResponse {
         ending,
         stdout,
         stderr,

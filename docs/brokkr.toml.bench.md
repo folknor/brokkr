@@ -90,7 +90,8 @@ The compile doesn't catch a misspelt field (`json.encdoe`, `params.thread`),
 a wrong `binary_with` option key, a wrong argument type or a nil value. Those
 fail only when the code holding them runs. `brokkr bench --dry-run NAME
 PARAMS` binds an invocation and runs its `validate()` (`brokkr man bench`,
-Dry run), so the checks a script puts there run without a build.
+Dry run), so the checks a script puts there run without a build. A
+`validate_built()` runs only in a real run, against the build.
 
 Contract tests cover the rest of a script's behaviour. With `bench_tests`
 set, the phase runs its suite, each test driving the real script against
@@ -369,7 +370,9 @@ these ways, so no value reaches a script unchecked by oversight:
   as one row of a table the Lua holds, or a rule between params. A bench
   whose script declares no `validate()` is refused when it runs and by
   check's `bench` phase.
-- **`free = true`**: any string, deliberately unchecked.
+- **`free = true`**: any string, which brokkr and `--dry-run` don't check.
+  The bench's own program can still judge it before anything is measured, in
+  the script's `validate_built()` (`brokkr man bench`, Validate built).
 - **`integer = "WIDTH"`**: a canonical decimal within `WIDTH`, one of `u8`,
   `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Canonical means digits
   only, no `+`, no leading zero, and a `-` only on a nonzero value of a
@@ -584,6 +587,10 @@ it checks each input against that pin:
 - An unpinned entry is hashed and its digest recorded.
 - Two entries naming one file are each judged against their own pin.
 
+When a script's `validate_built()` ran the build, brokkr checks every input
+again afterwards and refuses the invocation if one changed (`brokkr man
+bench`, Validate built).
+
 A `file` must be a regular file. A plain dataset's `path` may be a
 directory, digested as a tree. Neither may be a FIFO, device or socket.
 brokkr refuses a file that changes while it's hashed (its stamp moves, or
@@ -687,7 +694,9 @@ it can take. Another bench binds `scale = { from = "data.workloads" }` and
 A refusal `bench()` makes instead comes only once the build has run, and is
 stored as a failed run. A refusal a script's preflight makes (`brokkr man
 bench`, Preflight) comes before any build and stores nothing, but it's still
-the script's code, not the shape of what the script can be given.
+the script's code, not the shape of what the script can be given. So is a
+refusal its `validate_built()` makes, which also stores nothing but comes
+only once everything is built.
 
 ## bench_lib
 

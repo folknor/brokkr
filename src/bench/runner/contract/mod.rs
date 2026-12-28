@@ -5,13 +5,13 @@
 //!
 //! A test file runs in a State of its own (`lua::run_suite`) whose `run(spec)`
 //! reaches [`Session::run`]: one arm of a declared bench, through the real
-//! lifecycle up to the build. The params bind with the real binder against
+//! lifecycle a run takes, but the build. The params bind with the real binder against
 //! the real resolved view of the project's composed config, every host
 //! section replaced by the one the spec gives (held to the host schema a
 //! config load applies). `validate()` and `fstrim()` run on the real
 //! validate host. The test evaluates the trim decision without trimming.
-//! `preflight()` and `bench()` run on virtual hosts that apply the real call
-//! policy and answer every effect from the spec (`host`). A fixture the
+//! `preflight()`, `validate_built()` and `bench()` run on virtual hosts that
+//! apply the real call policy and answer every effect from the spec (`host`). A fixture the
 //! script contradicts fails the test, never the script: it is the spec
 //! that is wrong, or the script does what its test did not expect.
 //!
@@ -300,9 +300,25 @@ impl Ended {
     }
 }
 
+/// The calls each launching phase made of a run, as observed.
+#[derive(Default)]
+struct Observed {
+    preflight: Vec<Value>,
+    validate_built: Vec<Value>,
+    bench: Vec<Value>,
+}
+
+/// How many of the spec's responses each launching phase asked for.
+#[derive(Default)]
+struct Asked {
+    preflight: usize,
+    validate_built: usize,
+    bench: usize,
+}
+
 impl Session {
     /// One arm of the spec's bench, through bind, `validate()`,
-    /// `preflight()` and `bench()`, as far as it gets: the result table,
+    /// `preflight()`, `validate_built()` and `bench()`, as far as it gets: the result table,
     /// or the fault that fails the test.
     fn run(&self, spec: Value) -> Result<Value, Abort> {
         let spec = spec::parse(spec).map_err(|why| fixture_fault(format!("run(): {why}")))?;
@@ -316,25 +332,21 @@ impl Session {
         })?;
         let view = self.view(spec.host.as_ref())?;
         let mut modules = std::collections::BTreeSet::new();
-        let mut preflight_calls = Vec::new();
-        let mut bench_calls = Vec::new();
+        let mut observed = Observed::default();
         // The script's prints are the run's result, not check output.
         let (ended, printed) = lua::capture_prints(|| {
-            self.lifecycle(
-                bench,
-                &spec,
-                &view,
-                &mut modules,
-                &mut preflight_calls,
-                &mut bench_calls,
-            )
+            self.lifecycle(bench, &spec, &view, &mut modules, &mut observed)
         });
         let ended = ended?;
         let mut fields = vec![
             ("stage".into(), Value::Text(ended.stage.into())),
             ("outcome".into(), Value::Text(ended.outcome.into())),
-            ("calls".into(), Value::List(bench_calls)),
-            ("preflight_calls".into(), Value::List(preflight_calls)),
+            ("calls".into(), Value::List(observed.bench)),
+            ("preflight_calls".into(), Value::List(observed.preflight)),
+            (
+                "validate_built_calls".into(),
+                Value::List(observed.validate_built),
+            ),
             (
                 "modules".into(),
                 Value::List(modules.into_iter().map(Value::Text).collect()),
@@ -389,8 +401,7 @@ impl Session {
         spec: &spec::Spec,
         view: &view::View,
         modules: &mut std::collections::BTreeSet<String>,
-        preflight_calls: &mut Vec<Value>,
-        bench_calls: &mut Vec<Value>,
+        observed: &mut Observed,
     ) -> Result<Ended, Abort> {
         let console = &self.console;
         let refused = |stage, error: DevError| Ended::at(stage, "refused", Some(error.to_string()));
@@ -402,11 +413,15 @@ impl Session {
                 ));
             }
             Ok(given) => given,
-            Err(error) => return unconsumed(spec, 0, 0).map(|()| refused("bind", error)),
+            Err(error) => {
+                return unconsumed(spec, &Asked::default()).map(|()| refused("bind", error));
+            }
         };
         let mut arms = match params::bind(bench, &given, view) {
             Ok(arms) => arms,
-            Err(error) => return unconsumed(spec, 0, 0).map(|()| refused("bind", error)),
+            Err(error) => {
+                return unconsumed(spec, &Asked::default()).map(|()| refused("bind", error));
+            }
         };
         if arms.len() != 1 {
             return Err(fixture_fault(format!(
@@ -420,7 +435,7 @@ impl Session {
         // A splice the arm cannot resolve refuses the run before validate(),
         // as the real binder's check does.
         if let Err(error) = super::resolve_flags(bench, &mut arms, &[String::new()]) {
-            return unconsumed(spec, 0, 0).map(|()| refused("bind", error));
+            return unconsumed(spec, &Asked::default()).map(|()| refused("bind", error));
         }
         let bound = arms.remove(0);
         // A contradiction is the spec's whatever the script calls; only an
@@ -462,13 +477,13 @@ impl Session {
             .script(console, bench)?;
         let config = Arc::new(view.lua());
         if let Err(error) = super::require_validation(bench, &script) {
-            return unconsumed(spec, 0, 0).map(|()| refused("validate", error));
+            return unconsumed(spec, &Asked::default()).map(|()| refused("validate", error));
         }
         for hook in super::pure_hooks(&script) {
             let ran = super::pure_hook(console, hook, &script, &bound, &config);
             modules.extend(ran.modules);
             if let Some(ended) = hook_ended(hook.name(), ran.outcome, None)? {
-                unconsumed(spec, 0, 0)?;
+                unconsumed(spec, &Asked::default())?;
                 return Ok(ended);
             }
         }
@@ -476,7 +491,7 @@ impl Session {
             since: spec.since.clone(),
             fault: None,
         };
-        let mut preflight_used = 0;
+        let mut asked = Asked::default();
         if script.has_preflight() {
             let host = host::VirtualPreflight {
                 config: Arc::clone(&config),
@@ -489,11 +504,30 @@ impl Session {
             let (ran, host) =
                 super::preparation_hook(console, lua::Hook::Preflight, &script, &bound, host);
             modules.extend(ran.modules);
-            preflight_calls.extend(host.observed);
-            preflight_used = spec.preflight_calls.len() - host.responses.len();
+            observed.preflight.extend(host.observed);
+            asked.preflight = spec.preflight_calls.len() - host.responses.len();
             shared = host.shared;
             if let Some(ended) = hook_ended("preflight", ran.outcome, shared.fault.take())? {
-                unconsumed(spec, preflight_used, 0)?;
+                unconsumed(spec, &asked)?;
+                return Ok(ended);
+            }
+        }
+        if script.has_validate_built() {
+            let host = host::VirtualBuilt {
+                config: Arc::clone(&config),
+                program: program.clone(),
+                responses: spec.validate_built_calls.clone(),
+                shared,
+                observed: Vec::new(),
+            };
+            let hook = lua::Hook::ValidateBuilt;
+            let (ran, host) = super::preparation_hook(console, hook, &script, &bound, host);
+            modules.extend(ran.modules);
+            observed.validate_built.extend(host.observed);
+            asked.validate_built = spec.validate_built_calls.len() - host.responses.len();
+            shared = host.shared;
+            if let Some(ended) = hook_ended(hook.name(), ran.outcome, shared.fault.take())? {
+                unconsumed(spec, &asked)?;
                 return Ok(ended);
             }
         }
@@ -507,12 +541,12 @@ impl Session {
         );
         let (sample, iteration) = lua::run_sample(console, &script, &bound.args(), iteration);
         modules.extend(sample.modules);
-        bench_calls.extend(iteration.observed);
+        observed.bench.extend(iteration.observed);
         if let Some(fault) = iteration.shared.fault {
             return Err(fixture_fault(fault));
         }
-        let bench_used = spec.calls.len() - iteration.responses.len();
-        unconsumed(spec, preflight_used, bench_used)?;
+        asked.bench = spec.calls.len() - iteration.responses.len();
+        unconsumed(spec, &asked)?;
         Ok(match sample.outcome {
             lua::SampleOutcome::Interrupted => return Err(Abort::Interrupted),
             lua::SampleOutcome::Failed(reason) => Ended::at("bench", "failed", Some(reason)),
@@ -563,14 +597,19 @@ fn hook_ended(
 
 /// Refuse a run that left declared responses unused: a response nobody
 /// asked for means the script skipped the call its test meant to exercise.
-fn unconsumed(spec: &spec::Spec, preflight_used: usize, bench_used: usize) -> Result<(), Abort> {
+fn unconsumed(spec: &spec::Spec, asked: &Asked) -> Result<(), Abort> {
     for (what, declared, used) in [
         (
             "preflight_calls",
             spec.preflight_calls.len(),
-            preflight_used,
+            asked.preflight,
         ),
-        ("calls", spec.calls.len(), bench_used),
+        (
+            "validate_built_calls",
+            spec.validate_built_calls.len(),
+            asked.validate_built,
+        ),
+        ("calls", spec.calls.len(), asked.bench),
     ] {
         if used < declared {
             return Err(fixture_fault(format!(

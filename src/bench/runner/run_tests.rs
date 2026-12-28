@@ -39,6 +39,9 @@ unsafe extern "C" {
 #[cfg(feature = "broken")]
 compile_error!("the broken feature does not build");
 
+#[cfg(layout_broken)]
+compile_error!("the broken layout does not build");
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     #[cfg(feature = "profiled")]
@@ -68,6 +71,17 @@ fn main() {
             }
             std::thread::sleep(std::time::Duration::from_secs(10));
         }
+        "check" => {
+            let judged = std::env::args().nth(2).unwrap_or_default();
+            if judged == "bad" {
+                eprintln!("no engine takes mode bad");
+                std::process::exit(2);
+            }
+            println!("{}", std::env::var("HOTPATH_OUTPUT_FORMAT").unwrap_or_default());
+        }
+        "rewrite" => {
+            std::fs::write(std::env::args().nth(2).unwrap(), "rewritten").unwrap();
+        }
         _ => println!("{mode}"),
     }
 }
@@ -82,6 +96,7 @@ publish = false
 [features]
 broken = []
 moves = []
+stops = []
 dirties = []
 cleans = []
 profiled = []
@@ -91,7 +106,7 @@ instrumented = ["profiled"]
 "#;
 
 /// The build script a fixture gets only when it asks for one: by the
-/// features built, it moves HEAD (`moves`), leaves an untracked file in the
+/// features built, it moves HEAD (`moves`), sends brokkr a stop (`stops`), leaves an untracked file in the
 /// tree (`dirties`) or removes that file (`cleans`), all during the build.
 const BUILD_RS: &str = r#"use std::path::Path;
 use std::process::Command;
@@ -114,6 +129,21 @@ fn main() {
             .status()
             .is_ok_and(|status| status.success());
         assert!(moved, "the build script could not move HEAD");
+    }
+    if std::env::var_os("CARGO_FEATURE_STOPS").is_some() {
+        // This script's parent is cargo, whose parent is brokkr.
+        let cargo = std::os::unix::process::parent_id();
+        let status = std::fs::read_to_string(format!("/proc/{cargo}/status")).unwrap();
+        let brokkr = status.lines().find_map(|l| l.strip_prefix("PPid:")).unwrap().trim();
+        assert_ne!(brokkr, "1");
+        assert!(Command::new("kill").args(["-TERM", brokkr]).status().unwrap().success());
+        // Until cargo is gone: this process must not outlive the stop.
+        for _ in 0..1000 {
+            if std::os::unix::process::parent_id() != cargo {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
     if std::env::var_os("CARGO_FEATURE_DIRTIES").is_some() {
         std::fs::write(root.join("dirt"), "left by the build\n").unwrap();
@@ -261,6 +291,15 @@ end"""
 profile = "dev"
 features = ["instrumented"]
 alloc_features = ["profiled"]
+params.mode = { free = true, default = "plain" }
+script = """
+function bench(params)
+    binary(params.mode):ok()
+end"""
+
+[bench.stops]
+profile = "dev"
+features = ["stops"]
 params.mode = { free = true, default = "plain" }
 script = """
 function bench(params)
@@ -1412,13 +1451,11 @@ fn a_build_failure_fails_its_arm_and_the_rest_still_run() {
     }
 }
 
-/// Without `--commit`, an arm builds the live tree under the sha resolved for
-/// the invocation, so HEAD moving off it ends the invocation once the arm in
-/// flight is stored; the arms after it are named, never run and never stored.
-/// Moved by a child, after the build: the arm measured its snapshot, built at
-/// the recorded commit, so it completes.
+/// The arms share one build, made before any of them ran: HEAD moved by a
+/// child's doing changes no snapshot, so every arm completes under the commit
+/// the invocation resolved and built.
 #[test]
-fn head_moving_off_the_invocations_commit_ends_it_before_the_next_arm() {
+fn head_moving_after_the_build_leaves_every_arm_on_its_snapshot() {
     let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
     let fixture = Fixture::new(console, "head-moves");
@@ -1432,25 +1469,24 @@ fn head_moving_off_the_invocations_commit_ends_it_before_the_next_arm() {
     let ran = fixture.bench(console, "head-moves", "probe", 1, &["--mode", "commit,b,c"]);
     let after = fixture.head(console);
     assert_ne!(before, after, "the fixture's child moved HEAD");
-    let error = ran.error();
-    assert!(
-        error.contains(&format!("HEAD moved from {before} to {after}")),
-        "{error}"
-    );
-    ran.says("not run, so not stored: mode=b; mode=c");
+    assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
 
     let runs = fixture.stored();
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    assert_eq!(mode(&runs[0]), "commit");
-    assert_eq!(runs[0].outcome, store::RunOutcome::Completed);
-    assert_eq!(runs[0].commit, before);
+    assert_eq!(
+        runs.iter().map(mode).collect::<Vec<_>>(),
+        ["b", "c", "commit"]
+    );
+    for run in &runs {
+        completed_once(run);
+        assert_eq!(run.commit, before);
+        assert_eq!(run.build.artifact, runs[0].build.artifact);
+    }
 }
 
-/// HEAD moving during an arm's own build fails that arm: stored with what it
-/// built and no iteration, under the commit it was meant to be, and the move
-/// then ends the invocation before the next arm.
+/// HEAD moving during a build fails every arm it was for: each stored with
+/// what was built and no iteration, under the commit it was meant to be.
 #[test]
-fn head_moving_during_the_build_fails_the_arm() {
+fn head_moving_during_the_build_fails_the_arms_it_serves() {
     let console = &ConsoleSession::new();
     let _serial = crate::test_scratch::process_global_lock();
     let fixture = Fixture::with_files(console, "build-moves", &[("build.rs", BUILD_RS)]);
@@ -1468,28 +1504,23 @@ fn head_moving_during_the_build_fails_the_arm() {
     ran.says(&format!(
         "bench moves (mode=a) failed: {moved} during the build"
     ));
-    let error = ran.error();
-    assert!(
-        error.contains(&format!("{moved} during the run")),
-        "{error}"
-    );
-    ran.says("not run, so not stored: mode=b");
+    ran.exited_with_failure();
 
     let runs: Vec<_> = fixture
         .stored()
         .into_iter()
         .filter(|run| run.bench == "moves")
         .collect();
-    assert_eq!(runs.len(), 1, "{runs:?}");
-    let run = &runs[0];
-    assert_eq!(mode(run), "a");
-    assert_eq!(run.commit, before);
-    assert!(
-        failed_reason(run).starts_with(&format!("{moved} during the build")),
-        "{run:?}"
-    );
-    assert!(run.build.resolved.is_some() && run.build.artifact.is_some());
-    assert!(run.iterations.is_empty());
+    assert_eq!(runs.iter().map(mode).collect::<Vec<_>>(), ["a", "b"]);
+    for run in &runs {
+        assert_eq!(run.commit, before);
+        assert!(
+            failed_reason(run).starts_with(&format!("{moved} during the build")),
+            "{run:?}"
+        );
+        assert!(run.build.resolved.is_some() && run.build.artifact.is_some());
+        assert!(run.iterations.is_empty());
+    }
 }
 
 /// The live tree is read again once the build is done: a run is dirty if the
@@ -1689,4 +1720,209 @@ fn a_committed_stop_refuses_a_launch_but_not_its_stamp() {
         String::from_utf8_lossy(&ran.stdout),
         String::from_utf8_lossy(&ran.stderr)
     );
+}
+
+/// A bench whose build judges `--mode` itself, over layouts one of which does
+/// not compile and an input its harness can be told to overwrite.
+const JUDGED: &str = r#"
+bench_lib = "lib"
+[data.layouts]
+plain = []
+broken = ["--cfg", "layout_broken"]
+[data.inputs.one]
+file = "input.txt"
+[bench.judged]
+profile = "dev"
+hotpath_features = ["profiled"]
+params.mode = { free = true, default = "a" }
+params.layout = { from = "data.layouts", default = "plain" }
+params.input = { from = "data.inputs", default = "one" }
+rustflags = [{ from_param = "layout" }]
+script = """
+function validate_built(params)
+    print("judging " .. params.mode)
+    if params.mode == "rewrite" or params.mode == "stop" then
+        binary(params.mode, params.input.file)
+        return
+    end
+    local r = require("judge").check(params.mode)
+    if r.stdout ~= "none\\n" then fail("stdout holds " .. r.stdout) end
+end
+function bench(params)
+    binary_with({hotpath = "main"}, params.mode):ok()
+end"""
+"#;
+
+fn judged(console: &ConsoleSession, name: &str) -> Fixture {
+    let config = format!("project = \"e2e-{name}\"\n{JUDGED}");
+    Fixture::with_files(
+        console,
+        name,
+        &[
+            ("brokkr.toml", &config),
+            ("input.txt", "as bound"),
+            (
+                "lib/judge.lua",
+                "local M = {}\nfunction M.check(mode) return binary('check', mode):ok() end\nreturn M\n",
+            ),
+        ],
+    )
+}
+
+/// The harness an arm measures judges its params once built: one refusal
+/// refuses every arm and every cell before any is measured or stored, a build
+/// that failed beside it included. Passing, each arm is asked once however
+/// many rounds it runs, and its runs store the modules the hook asked for.
+#[test]
+fn validate_built_asks_the_build_before_anything_is_measured_or_stored() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let fixture = judged(console, "judged");
+    let _hold = crate::lockfile::test_hold(
+        console,
+        &fixture.detection.project_root,
+        &fixture.detection.build_root,
+    );
+
+    let ran = fixture.dry(console, "judged-dry", "judged", &["--mode", "bad"]);
+    assert!(ran.result.is_ok(), "{}", ran.console);
+    ran.says("validate_built not run");
+
+    let refusal = "validate_built refused: ";
+    let params = ["--mode", "a,bad", "--layout", "plain,broken"];
+    let ran = fixture.bench(console, "judged-refused", "judged", 1, &params);
+    let error = ran.error();
+    assert!(
+        error.contains("mode=bad") && error.contains(refusal),
+        "{error}"
+    );
+    assert!(
+        error.contains("exited 2: no engine takes mode bad"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("mode=a"),
+        "a passing arm is not named: {error}"
+    );
+    ran.says("failed too, and is not stored: build: cargo build failed");
+    assert!(!ran.console.contains("arm 1/"), "{}", ran.console);
+    let params = ["--mode", "a,bad"];
+    let ran = fixture.rounds(console, "judged-cells", "judged", 2, "mode", &params);
+    assert!(ran.error().contains(refusal), "{}", ran.error());
+    assert!(fixture.stored().is_empty(), "nothing is stored");
+
+    let params = ["--mode", "a,b"];
+    let hotpath = store::Measurement::Hotpath;
+    let ran = fixture.bench_as(console, "judged-passed", "judged", 1, hotpath, &params);
+    assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
+    let ran = fixture.rounds(console, "judged-rounds", "judged", 3, "mode", &params);
+    assert!(ran.result.is_ok(), "{:?}\n{}", ran.result, ran.console);
+    assert_eq!(
+        ran.console.matches("judging ").count(),
+        2,
+        "{}",
+        ran.console
+    );
+    let runs = fixture.stored();
+    assert_eq!(runs.len(), 2 + 6);
+    for run in &runs {
+        completed_once(run);
+        let stored: toml::Table = run.config.parse().unwrap();
+        assert!(stored["modules"].as_table().unwrap().contains_key("judge"));
+    }
+}
+
+/// With nothing refused, a failed build is stored for every arm it served,
+/// started when it did, and the other builds' arms still run.
+#[test]
+fn a_failed_build_is_stored_for_each_arm_once_the_rest_are_validated() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let fixture = judged(console, "judged-build");
+    let _hold = crate::lockfile::test_hold(
+        console,
+        &fixture.detection.project_root,
+        &fixture.detection.build_root,
+    );
+    let params = ["--mode", "a,b", "--layout", "broken,plain"];
+    let ran = fixture.bench(console, "judged-build", "judged", 1, &params);
+    ran.exited_with_failure();
+    ran.says("2 of 4 arms of bench judged failed: ");
+    let runs = fixture.stored();
+    let (failed, completed): (Vec<_>, Vec<_>) = runs
+        .iter()
+        .partition(|run| run.params["layout"].values[0].key == "broken");
+    assert_eq!((failed.len(), completed.len()), (2, 2));
+    for run in &failed {
+        assert_eq!(failed_reason(run), "build: cargo build failed");
+        assert_eq!(run.started_unix_ms, failed[0].started_unix_ms);
+    }
+    for run in &completed {
+        completed_once(run);
+        assert!(run.started_unix_ms > failed[0].started_unix_ms);
+    }
+}
+
+/// What the hook's children can do to the invocation: an input one rewrote no
+/// longer has the digest the runs would record, and a stop ends it. Neither
+/// stores anything.
+#[test]
+fn a_changed_input_or_a_stop_in_validate_built_stores_nothing() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let fixture = judged(console, "judged-ends");
+    let _hold = crate::lockfile::test_hold(
+        console,
+        &fixture.detection.project_root,
+        &fixture.detection.build_root,
+    );
+    let ran = fixture.bench(console, "judged-stop", "judged", 1, &["--mode", "stop,b"]);
+    assert!(
+        matches!(ran.result, Err(DevError::Interrupted)),
+        "{:?}\n{}",
+        ran.result,
+        ran.console
+    );
+    assert!(!ran.console.contains("judging b"), "{}", ran.console);
+
+    let ran = fixture.bench(
+        console,
+        "judged-input",
+        "judged",
+        1,
+        &["--mode", "a,rewrite"],
+    );
+    let error = ran.error();
+    assert!(
+        error.contains("--input one: ")
+            && error.contains("input.txt changed while the invocation was validated"),
+        "{error}"
+    );
+    assert!(fixture.stored().is_empty(), "nothing is stored");
+}
+
+/// A stop during a build two arms share stores one interrupted run, for the
+/// first of them; the other was never attempted.
+#[test]
+fn a_stop_inside_a_shared_build_stores_its_first_arm_alone() {
+    let console = &ConsoleSession::new();
+    let _serial = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::with_files(console, "build-stops", &[("build.rs", BUILD_RS)]);
+    let _hold = crate::lockfile::test_hold(
+        console,
+        &fixture.detection.project_root,
+        &fixture.detection.build_root,
+    );
+    let ran = fixture.bench(console, "build-stops", "stops", 1, &["--mode", "a,b"]);
+    assert!(
+        matches!(ran.result, Err(DevError::Interrupted)),
+        "{:?}\n{}",
+        ran.result,
+        ran.console
+    );
+    ran.says("not run, so not stored: mode=b");
+    let runs = fixture.stored();
+    assert_eq!(runs.iter().map(mode).collect::<Vec<_>>(), ["a"]);
+    assert_eq!(runs[0].outcome, store::RunOutcome::Interrupted);
+    assert!(runs[0].iterations.is_empty());
 }

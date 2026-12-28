@@ -101,7 +101,9 @@ The unit of a publication and of a whole read is one `RunDocument`: one
 attempted run, whole. Attempted means an identity and a persisted outcome
 whether or not a result came of it. A build that failed, a run interrupted
 before its first iteration and a run whose iterations disagreed are all
-stored. The subsections below describe each part of the document.
+stored. An invocation refused by a script's hooks attempted no run, the
+builds that failed before `validate_built()` refused it included. The
+subsections below describe each part of the document.
 
 ### Identity and conditions
 
@@ -113,6 +115,11 @@ A document's identity is:
 - the full commit sha, whether the tree was dirty, and the commit subject
 - the start time
 - brokkr's version and argv
+
+The start time and the conditions are one observation. A measured run's is
+taken as its iterations are about to start, after the builds. A failed
+build's is taken as that build starts, and every run stored for that build
+has it, however much later it's published.
 
 Its conditions are the kernel, the CPU governor, available memory and the
 captured environment, plus two host facts. brokkr records a governor when

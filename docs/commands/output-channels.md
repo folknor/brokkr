@@ -92,10 +92,10 @@ FIFO markers and counters.
 
 ### stdout and stderr
 
-A script bench spools a child's stdout and stderr in full to the iteration
-directory, and hands the script a bounded preview of each (`brokkr man
-bench`). brokkr parses neither: a metric the child prints is the script's to
-read and record.
+A script bench spools an iteration child's stdout and stderr in full to the
+iteration directory, and hands the script a bounded preview of each (`brokkr
+man bench`). A hook's child has the preview alone. brokkr parses neither: a
+metric the child prints is the script's to read and record.
 
 ### FIFO
 

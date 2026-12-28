@@ -11,13 +11,15 @@
 //! Everything before the first build is the invocation-wide preparation the
 //! plain runner makes: bind, validate, hold the union of inputs, preflight
 //! (per bench and commit, each commit's `since()` answers kept for its
-//! cells), digest. Then every distinct build is made once, up front, and
-//! every cell of it runs its snapshot, so no cell pays for or follows a build
-//! and a ref or HEAD that moves later cannot make a cell's commit false. A
-//! build that fails is stored once, as a build-phase run attributed to the
-//! first slot it serves; the slots it serves are blocked and never run.
-//! Every cell is its own run carrying the whole plan (`store::Schedule`), so
-//! one stored run names every slot planned.
+//! cells), digest. Then every distinct build is made once, up front
+//! (`super::builds`), `validate_built()` runs for every planned bench,
+//! commit and arm against its build, and every cell of a build runs its
+//! snapshot, so no cell pays for or follows a build and a ref or HEAD that
+//! moves later cannot make a cell's commit false. A build that fails is
+//! stored once, once the invocation is validated, as a build-phase run
+//! attributed to the first slot it serves; the slots it serves are blocked
+//! and never run. Every cell is its own run carrying the whole plan
+//! (`store::Schedule`), so one stored run names every slot planned.
 
 use crate::output::ConsoleSession;
 brokkr_policy::declare! {
@@ -31,13 +33,14 @@ mod plan;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::Instant;
 
+use super::builds::{self, BuildKey, Phase, Recipe};
 use super::{
-    Attempt, BenchArgs, Destination, Modules, Prepared, PreparedBench as Entry, Revisions, Target,
-    admit_build, check_measurement, digest_inputs, find, host, iteration_container, not_run,
-    prepare, prepare_bench, prepare_pure, publish_arm,
+    BenchArgs, Destination, Invocation, PreparedBench as Entry, Revisions, Target,
+    check_measurement, digest_inputs, find, iteration_container, not_run, prepare, prepare_bench,
+    prepare_pure, publish_arm,
 };
 use crate::bench::{lua, params, view};
 use crate::config::bench::Bench;
@@ -45,31 +48,7 @@ use crate::error::DevError;
 use crate::output;
 use crate::project::Detection;
 use brokkr_bench_store as store;
-use plan::{Grid, Recipe};
-
-/// What makes two builds one: the tree, everything cargo is asked, and the
-/// profiling features the bench bars from what cargo resolves, which the
-/// build checks for the bench it builds for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct BuildKey {
-    commit: usize,
-    target: Option<String>,
-    profile: String,
-    features: Vec<String>,
-    default_features: bool,
-    hotpath_features: Vec<String>,
-    alloc_features: Vec<String>,
-    /// The bench's `rustflags` as this cell's arm resolves them.
-    rustflags: Option<Vec<String>>,
-}
-
-/// A build made once, which every cell of it runs.
-struct Built {
-    /// The snapshot and the environment cargo computed for it.
-    program: crate::launch::probed::Program,
-    build: store::Build,
-    dirty: bool,
-}
+use plan::Grid;
 
 /// The invocation, planned and validated, before anything is held or run.
 struct Planned<'a> {
@@ -103,7 +82,7 @@ pub(super) fn run(
         return dry_run(console, &mut planned, detection);
     }
     let hold = super::require_bench_hold(hold)?;
-    execute(console, planned, container, detection, invocation, hold)
+    execute(console, planned, &container, detection, invocation, hold)
 }
 
 enum Axis<'a> {
@@ -286,20 +265,15 @@ fn plan_invocation<'a>(
                     )?)
                 }
             };
-            let chosen = selected.recipe;
-            // The boundary that chose a recipe stays out of the key: one
-            // build serves every bench and commit asking cargo the same.
-            let key = BuildKey {
-                commit: recipe.commit,
-                target: chosen.target.clone(),
-                profile: super::profile_of(console, detection, chosen).to_string(),
-                features: super::build_features(&detection.config, chosen, measurement),
-                default_features: chosen.default_features,
-                hotpath_features: chosen.hotpath_features.clone(),
-                alloc_features: chosen.alloc_features.clone(),
-                rustflags: entry.arms[recipe.arm].resolved_flags.clone(),
-            };
-            indices.push(u32::try_from(plan::intern(&mut builds, key)).unwrap_or(u32::MAX));
+            let key = BuildKey::of(
+                console,
+                detection,
+                selected,
+                recipe.commit,
+                &entry.arms[recipe.arm],
+                measurement,
+            );
+            indices.push(u32::try_from(builds::intern(&mut builds, key)).unwrap_or(u32::MAX));
         }
         build_of.push(indices);
     }
@@ -478,47 +452,12 @@ fn builds_line(row: &[u32]) -> String {
 
 /// What every cell and build shares once preparation is done.
 struct Run<'p, 'a> {
-    hold: &'p super::LockGuard,
     planned: &'p Planned<'a>,
-    detection: &'p Detection,
-    container: PathBuf,
-    argv: Vec<String>,
-    modules: Modules,
-    inputs_held: Option<&'p crate::reservations::ReadHold>,
+    shared: Invocation<'p>,
     invocation: String,
-    /// The pinned trim helper when any planned cell's arm trims.
-    helper: Option<crate::fstrim::Helper>,
 }
 
 impl Run<'_, '_> {
-    fn attempt(&self, recipe: &Recipe) -> Attempt<'_> {
-        let entry = &self.planned.entries[recipe.bench];
-        let bound = &entry.arms[recipe.arm];
-        Attempt {
-            hold: self.hold,
-            detection: self.detection,
-            bench: entry.bench,
-            // Every planned (bench, commit) was selected when the plan was
-            // made, as its preflight modules were.
-            selected: self.planned.selections[&(recipe.bench, recipe.commit)],
-            frozen: &entry.frozen,
-            bound,
-            args: bound.args(),
-            inputs: bound.inputs(),
-            inputs_held: self.inputs_held,
-            config: std::sync::Arc::clone(&self.planned.config),
-            committed: !self.planned.revisions.live,
-            hostname: &self.planned.hostname,
-            container: &self.container,
-            iterations: self.planned.iterations,
-            argv: self.argv.clone(),
-            measurement: self.planned.measurement,
-            preflight_modules: &self.modules[&(recipe.bench, recipe.commit)][recipe.arm],
-            fstrim: self.helper.as_ref().filter(|_| entry.trims[recipe.arm]),
-            deadline: self.planned.deadline.or(entry.bench.deadline),
-        }
-    }
-
     fn schedule(&self, slot: store::Slot, phase: store::Phase) -> store::Schedule {
         store::Schedule {
             invocation: self.invocation.clone(),
@@ -547,7 +486,7 @@ impl Run<'_, '_> {
 fn execute(
     console: &ConsoleSession,
     mut planned: Planned<'_>,
-    container: PathBuf,
+    container: &Path,
     detection: &Detection,
     invocation: &crate::run_invocation::RunInvocation,
     hold: &super::LockGuard,
@@ -559,15 +498,7 @@ fn execute(
         .map(|r| planned.entries[r.bench].trims[r.arm])
         .collect();
     let needed = recipes.map(|r| (r.bench, r.commit)).collect();
-    let Prepared {
-        mut destination,
-        inputs_held,
-        helper,
-        keep,
-        tree,
-        modules,
-        sinces,
-    } = prepare(
+    let (mut destination, prepared) = prepare(
         console,
         detection,
         &mut planned.entries,
@@ -576,23 +507,52 @@ fn execute(
         &needed,
         &trims,
     )?;
-    // Worktree setup, builds, iterations and publication: a stop is
-    // recorded, so the run in flight is still published.
+    // Worktree setup, builds, validation, iterations and publication: a stop
+    // is recorded, so the run in flight is still published.
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
-    let run = Run {
-        hold,
+    let mut run = Run {
         planned: &planned,
-        detection,
-        container,
-        argv: crate::history::redact_secret_argv(&invocation.argv),
-        modules,
-        inputs_held: inputs_held.as_deref(),
+        shared: Invocation {
+            hold,
+            detection,
+            entries: &planned.entries,
+            selections: &planned.selections,
+            revisions: &planned.revisions,
+            config: &planned.config,
+            hostname: &planned.hostname,
+            container,
+            iterations: planned.iterations,
+            argv: crate::history::redact_secret_argv(&invocation.argv),
+            measurement: planned.measurement,
+            deadline: planned.deadline,
+            prepared,
+        },
         invocation: crate::uuid::generate_uuid()?,
-        helper,
     };
+    let phase = build_all(console, &run);
+    if phase.ended.is_none() {
+        // Each slot is its own (bench, commit, arm), so each is asked once
+        // however many rounds it runs.
+        let built: Vec<_> = planned
+            .grid
+            .recipes
+            .iter()
+            .zip(&planned.plan.builds)
+            .flat_map(|(row, builds)| row.iter().zip(builds))
+            .filter_map(|(recipe, build)| Some((*recipe, phase.ready(*build as usize)?)))
+            .collect();
+        if let Err(error) = run.shared.validate_built(console, &built) {
+            phase.report_unstored(console, planned.names);
+            return Err(error);
+        }
+    }
     let mut failed: Vec<String> = Vec::new();
-    let made = build_all(console, &run, &tree, keep, &mut destination, &mut failed)?;
-    run_cells(console, &run, &made, &sinces, &mut destination, &mut failed)?;
+    publish_failed(console, &run, &phase, &mut destination, &mut failed)?;
+    if let Some(error) = phase.ended {
+        not_run(console, planned.names, &["every cell".to_owned()]);
+        return Err(error);
+    }
+    run_cells(console, &run, &phase, &mut destination, &mut failed)?;
     let id = &run.invocation;
     // The bench tag uses the persistent console renderer, as do per-run
     // receipts. Both retrieval hints are visible at every verbosity.
@@ -611,63 +571,62 @@ fn execute(
     Err(DevError::ExitCode(crate::error::EXIT_FAILURE))
 }
 
-/// Every build, once each: the snapshot each made, `None` for one that
-/// failed, which is stored as its own build-phase run.
-fn build_all(
+/// The first cell build `index` serves, as its workload and competitor.
+fn first_cell(planned: &Planned<'_>, index: usize) -> (usize, usize) {
+    planned
+        .plan
+        .first_cell_of(u32::try_from(index).unwrap_or(u32::MAX))
+        .map_or((0, 0), |(w, c)| (w as usize, c as usize))
+}
+
+/// Every build, once each, for the first cell it serves.
+fn build_all(console: &ConsoleSession, run: &Run<'_, '_>) -> Phase {
+    let planned = run.planned;
+    let jobs = (0..planned.builds.len())
+        .map(|index| {
+            let (workload, competitor) = first_cell(planned, index);
+            let recipe = planned.grid.recipes[workload][competitor];
+            let workload_label = &planned.grid.workloads[workload];
+            let line = format!(
+                "build {}/{}: {} for {}{}",
+                index + 1,
+                planned.builds.len(),
+                run.bench_name(&recipe),
+                planned.grid.competitors[competitor],
+                if workload_label.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{workload_label}]")
+                }
+            );
+            (recipe, Some(line))
+        })
+        .collect();
+    run.shared.build_all(console, planned.names, jobs)
+}
+
+/// Store each failed build once, as the build it was: every slot of it is
+/// blocked.
+fn publish_failed(
     console: &ConsoleSession,
     run: &Run<'_, '_>,
-    tree: &crate::tree_policy::TreePolicy,
-    keep: usize,
+    phase: &Phase,
     destination: &mut Destination,
     failed: &mut Vec<String>,
-) -> Result<Vec<Option<Built>>, DevError> {
+) -> Result<(), DevError> {
     let planned = run.planned;
-    let mut made = Vec::with_capacity(planned.builds.len());
-    for (index, build) in planned.builds.iter().enumerate() {
-        let (workload, competitor) = planned
-            .plan
-            .first_cell_of(u32::try_from(index).unwrap_or(u32::MAX))
-            .map_or((0, 0), |(w, c)| (w as usize, c as usize));
+    for (index, build) in phase.failed() {
+        let (workload, competitor) = first_cell(planned, index);
         let recipe = planned.grid.recipes[workload][competitor];
-        let commit = &planned.revisions.commits[build.commit];
-        // A live build is of HEAD as resolved for the invocation: once a
-        // preflight or an earlier build may have moved it, it is read again
-        // before this build starts, as after it.
-        if let Err(error) = admit_build(
-            console,
-            planned.names,
-            run.detection,
-            commit,
-            planned.revisions.live,
-        ) {
-            not_run(console, planned.names, &["every cell".to_owned()]);
-            return Err(error);
-        }
-        let workload_label = &planned.grid.workloads[workload];
-        console.bench_msg(&format!(
-            "build {}/{}: {} for {}{}",
-            index + 1,
-            planned.builds.len(),
-            run.bench_name(&recipe),
-            planned.grid.competitors[competitor],
-            if workload_label.is_empty() {
-                String::new()
-            } else {
-                format!(" [{workload_label}]")
-            }
-        ));
-        let attempt = run.attempt(&recipe);
-        let uuid = crate::uuid::generate_uuid()?;
-        let started = Instant::now();
-        let mut document = attempt.document(console, commit, &uuid)?;
-        if let Some(program) = attempt.build_into(console, commit, tree, keep, &mut document) {
-            made.push(Some(Built {
-                program,
-                build: document.build,
-                dirty: document.dirty,
-            }));
-            continue;
-        }
+        let schedule = run.schedule(
+            run.slot(workload, competitor, 0),
+            store::Phase::Build {
+                build: u32::try_from(index).unwrap_or(u32::MAX),
+            },
+        );
+        let mut document = run
+            .shared
+            .failed_build(console, &recipe, build, Some(schedule))?;
         // The first cell's attempt named its own `before` entry, if any;
         // every other selection this shared build served is named too, so
         // a blocked bench's entry is never lost to the order of the cells.
@@ -680,22 +639,19 @@ fn build_all(
                 others.join(", ")
             ));
         }
-        // Stored once, as the build it was: every slot of it is blocked.
-        document.schedule = Some(run.schedule(
-            run.slot(workload, competitor, 0),
-            store::Phase::Build {
-                build: u32::try_from(index).unwrap_or(u32::MAX),
-            },
-        ));
         let shown = format!("{} (build {})", run.bench_name(&recipe), index + 1);
-        if let Err(error) = publish_arm(console, destination, &document, &shown, started) {
-            not_run(console, planned.names, &["every cell".to_owned()]);
-            return Err(error);
+        match publish_arm(console, destination, &document, &shown, build.took) {
+            Ok(()) => {}
+            // The phase says so, once every failure is published.
+            Err(DevError::Interrupted) if build.interrupted() => {}
+            Err(error) => {
+                not_run(console, planned.names, &["every cell".to_owned()]);
+                return Err(error);
+            }
         }
         failed.push(format!("build {}", index + 1));
-        made.push(None);
     }
-    Ok(made)
+    Ok(())
 }
 
 /// The `before` entries, other than `first`'s own, whose recipe is build
@@ -726,13 +682,12 @@ fn shared_origins(planned: &Planned<'_>, index: usize, first: &Recipe) -> Vec<St
 fn run_cells(
     console: &ConsoleSession,
     run: &Run<'_, '_>,
-    made: &[Option<Built>],
-    sinces: &[host::Since],
+    phase: &Phase,
     destination: &mut Destination,
     failed: &mut Vec<String>,
 ) -> Result<(), DevError> {
     let planned = run.planned;
-    if made.iter().all(Option::is_none) {
+    if phase.failed().count() == phase.made.len() {
         return Ok(());
     }
     let grid = &planned.grid;
@@ -749,7 +704,7 @@ fn run_cells(
                 let c = store::position(position, count, round) as usize;
                 let recipe = row[c];
                 done += 1;
-                let Some(built) = made[planned.plan.builds[w][c] as usize].as_ref() else {
+                let Some(built) = phase.ready(planned.plan.builds[w][c] as usize) else {
                     continue;
                 };
                 let label = cell_label(grid, w, c, round, rounds);
@@ -762,10 +717,14 @@ fn run_cells(
                     return Err(DevError::Interrupted);
                 }
                 console.bench_msg(&format!("cell {done}/{total}: {label}"));
-                let started = Instant::now();
-                let document = cell(console, run, &recipe, built, run.slot(w, c, round), sinces)?;
+                let clock = Instant::now();
+                let schedule = run.schedule(run.slot(w, c, round), store::Phase::Measure);
+                let document = run
+                    .shared
+                    .measure(console, &recipe, built, Some(schedule))?;
                 let shown = format!("{} ({label})", run.bench_name(&recipe));
-                if let Err(error) = publish_arm(console, destination, &document, &shown, started)
+                let took = clock.elapsed();
+                if let Err(error) = publish_arm(console, destination, &document, &shown, took)
                     .and_then(|()| super::reap_confirmed(&document))
                 {
                     if done < total {
@@ -800,32 +759,4 @@ fn cell_label(grid: &Grid, w: usize, c: usize, round: u32, rounds: u32) -> Strin
         },
         round + 1
     )
-}
-
-/// One cell's run: its document started now under its own uuid, the build
-/// it runs recorded as built, its iterations against that snapshot.
-fn cell(
-    console: &ConsoleSession,
-    run: &Run<'_, '_>,
-    recipe: &Recipe,
-    built: &Built,
-    slot: store::Slot,
-    sinces: &[host::Since],
-) -> Result<store::RunDocument, DevError> {
-    let attempt = run.attempt(recipe);
-    let commit = &run.planned.revisions.commits[recipe.commit];
-    let uuid = crate::uuid::generate_uuid()?;
-    let mut document = attempt.document(console, commit, &uuid)?;
-    document.build = built.build.clone();
-    document.dirty = built.dirty;
-    document.schedule = Some(run.schedule(slot, store::Phase::Measure));
-    let mut asked = attempt.preflight_modules.clone();
-    attempt.iterate(
-        console,
-        &built.program,
-        &mut document,
-        &mut asked,
-        sinces[recipe.commit].clone(),
-    )?;
-    Ok(document)
 }

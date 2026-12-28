@@ -270,10 +270,11 @@ reach a config file only through a bound param.
 ## The run's inputs
 
 An iteration's owner lease reserves the inputs only while the iteration
-lives, and their digests are taken before the build, so the run itself
-holds them too. Once its params are bound, before hashing, the runner takes
-a **read hold**: an untied lease reserving for reading every bound input of
-every arm (`docs/brokkr.toml.bench.md`, Binding params), each path once.
+lives, and their digests are taken before the build, so the invocation
+itself holds them too. Once its params are bound, before hashing, the runner
+takes a **read hold**: an untied lease reserving for reading every bound
+input of every arm (`docs/brokkr.toml.bench.md`, Binding params), each path
+once.
 The read hold is refused:
 
 - like a launch, when any reservation writes an overlapping path
@@ -342,6 +343,14 @@ A preflight child can write an input because preflight accepts paths as
 strings and the child opens them directly. An iteration child can also
 access files through strings outside its declared resources.
 
+A preflight's children run before the digest, so what they wrote is what
+gets recorded. `validate_built()`'s run after it, and take the same path
+strings. Once any of them has run, the runner digests every arm's inputs
+again through the read hold and refuses the invocation if a digest moved,
+pinned or not. The first digests stay the recorded ones. The second check
+compares two observations: it doesn't see a change made and undone, and it
+isn't repeated for what a build script or an independent writer does later.
+
 ## Preflight children
 
 A preflight runs before any build and outside any iteration. Each child
@@ -358,6 +367,36 @@ a borrow's is: a descendant still holding the lease past the release window
 fails the call. That's cooperative, as a borrow is: a child that closes the
 descriptor escapes it. brokkr captures a preflight child's output through
 pipes, bounded as a result's preview is, and stores none of it.
+
+A `validate_built()` child is reserved, supervised and captured the same way
+(`src/bench/runner/probe.rs`). It differs in what it runs: the snapshot and
+recorded environment of the build its arm measures, as an iteration's call
+runs them, with no marker FIFO. The snapshot is a path, and its runtime
+libraries stay in Cargo's output directories, so the guarantee is that the
+hook and the iterations run the same selected file and environment, not that
+nothing changed them between.
+
+## Builds and validation
+
+Both runners make every distinct build before measuring anything
+(`src/bench/runner/builds.rs`), in this order:
+
+1. Build each distinct cargo request once.
+2. Run `validate_built()` for every planned bench, commit and arm whose
+   build was made.
+3. Digest the inputs again, if step 2 ran a child.
+4. Publish the failed builds.
+5. Measure.
+
+Nothing reaches the store or the outbox before step 4, so a refusal leaves
+no trace of an invocation whose params were wrong. A stop is checked after
+step 3 as well as inside it, and wins over any refusal. When the build phase
+itself ends early, by a stop or by HEAD being off the commit when a live
+build is due, steps 2, 3 and 5 are skipped and step 4 still runs. An
+interrupted build is published for the first arm it serves only.
+
+A single lifecycle serves scripts with and without the hook, so declaring
+one adds a stage and changes neither what is built nor when.
 
 ## Spools
 

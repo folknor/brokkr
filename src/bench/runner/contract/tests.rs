@@ -24,8 +24,13 @@ function preflight(params)
     binary_with({program = "probe", deadline = 2, measured = false, cold = {}, warm = {}}):ok()
   end
 end
+function validate_built(params)
+  if params.mode == "judged" then
+    binary("check", {mode = params.mode}):ok()
+  end
+end
 function bench(params, keys)
-  if params.mode == "probe" then return end
+  if params.mode == "probe" or params.mode == "judged" then return end
   if params.mode == "capture" then
     local r = binary_with({hotpath = "main", deadline = 2}):ok()
     record.status = r.hotpath_status
@@ -336,4 +341,48 @@ fn a_file_without_cases_or_failing_outside_them_is_a_finding() {
         found.len() == 1 && found[0].contains("attempt to call a nil value"),
         "{found:#?}"
     );
+}
+
+/// `validate_built()` runs the build between preflight and `bench()`, its
+/// responses and calls apart from theirs; a start error is no answer to it.
+#[test]
+fn validate_built_answers_from_its_own_fixtures() {
+    let source = format!(
+        "{SPEC}{}",
+        r#"
+local function judged(responses)
+  return run(spec({params = {"--mode", "judged"}, calls = {}, validate_built_calls = responses}))
+end
+test("passes on to bench", function()
+  local r = judged({{exit = 0}})
+  assert(r.stage == "bench" and r.outcome == "completed", r.reason)
+  local c = r.validate_built_calls[1]
+  assert(c.program == nil and c.argv[1] == "check" and c.argv[3] == "judged")
+  assert(#r.calls == 0 and #r.preflight_calls == 0)
+end)
+test("refuses", function()
+  local r = judged({{exit = 2, stderr = "no engine takes it\n"}})
+  assert(r.stage == "validate_built" and r.outcome == "refused", r.stage)
+  assert(string.find(r.reason, "tool exited 2: no engine takes it", 1, true), r.reason)
+end)
+test("undeclared", function() judged({}) end)
+test("unasked", function() judged({{}, {}}) end)
+test("start error", function()
+  judged({{start_error = {operation = "resolve", message = "gone"}}})
+end)
+"#
+    );
+    let found = findings(&ConsoleSession::new(), "built", &source);
+    let expect = [
+        ("undeclared", "validate_built_calls declares only 0"),
+        ("unasked", "every declared response must be asked for"),
+        ("start error", "gives start_error"),
+    ];
+    assert_eq!(found.len(), expect.len(), "{found:#?}");
+    for ((case, says), finding) in expect.iter().zip(&found) {
+        assert!(
+            finding.contains(case) && finding.contains(says),
+            "{finding}"
+        );
+    }
 }

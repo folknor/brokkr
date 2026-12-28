@@ -13,10 +13,11 @@ reads is defined, run `brokkr check` (`brokkr man bench-config
 validating-a-script`).
 
 This page covers the options and refusals, the script's hooks (Validate,
-Trimming scratch, Preflight), Modules, Dry run and Contract tests, then how a run proceeds
-(Arms, Rounds, Build, Iteration), the reference for the script's builtins
-(Builtins, binary, binary_with, Hotpath capture, Files, Page cache, JSON),
-and what a run leaves behind (Interrupts, Iteration directory, Stored runs).
+Trimming scratch, Preflight, Validate built), Modules, Dry run and Contract
+tests, then how a run proceeds (Arms, Rounds, Build, Iteration), the
+reference for the script's builtins (Builtins, binary, binary_with, Hotpath
+capture, Files, Page cache, JSON), and what a run leaves behind (Interrupts,
+Iteration directory, Stored runs).
 
 These are the forms the command takes:
 
@@ -134,9 +135,11 @@ brokkr refuses the invocation and stores nothing for any of these reasons.
 - `before` entries brokkr can't order, or a picked recipe that names no
   features for `--hotpath` or `--alloc` (`brokkr man bench-config before`)
 - a preflight that refuses any arm (see Preflight)
+- a `validate_built()` that refuses any arm, or whose children changed a
+  bound input (see Validate built)
 
-From there on brokkr stores every attempt, a worktree that couldn't be set
-up included.
+All but the last come before anything is built. From there on brokkr stores
+every attempt, a worktree that couldn't be set up included.
 
 A `script_file` is not refused for leading through a symlink or for naming a
 stream, such as a FIFO, that supplies the Lua.
@@ -173,6 +176,11 @@ function validate(params)
     if not ROWS[params.row] then fail("unknown --row " .. params.row) end
 end
 ```
+
+A rule the bench's own program enforces doesn't need a second copy here:
+`validate_built()` asks the program itself, once it's built (see Validate
+built). A dry run builds nothing, so only what `validate()` holds is checked
+there.
 
 These rules apply:
 
@@ -346,6 +354,72 @@ argument space, descriptors) is brokkr's failure too. `r.start_error` is the
 message, `r.start_operation` is `resolve` or `execute`, and `r.start_errno`
 is the OS error number when there was one.
 
+## Validate built
+
+A script that assigns the global `validate_built` anywhere (`function
+validate_built(params, keys) ... end`) asks the program it measures whether
+it takes these params. The program's own checks then decide, with no copy of
+them in Lua:
+
+```lua
+local function flags(params)
+    return { engine = params.engine, prompt = params.prompt }
+end
+
+function validate_built(params)
+    binary("transcribe", "--check", flags(params)):ok()
+end
+
+function bench(params)
+    binary_with({ measured = true }, "transcribe", flags(params)):ok()
+end
+```
+
+The program must have such a check, one that judges its arguments and exits
+without doing the work. An exit code refuses nothing by itself, so call
+`r:ok()`, or read the result and `fail(reason)`. A commit whose program
+predates the check needs a branch on `since()`.
+
+brokkr runs it once every build is made, before it measures or stores
+anything: for every arm, and under `--rounds` once for each bench, commit
+and arm its cells run. It runs in a fresh Lua state: the chunk's top level,
+then `validate_built(params, keys)`. Returning nothing passes. Anything else
+refuses the invocation whole, naming every refusing arm. An arm whose build
+failed isn't asked. That build's failure is stored only once every other arm
+has passed, so a refused invocation leaves nothing in the store, and brokkr
+prints the failure instead. A stop during it ends the invocation as an
+interrupt, with nothing stored. `--dry-run` builds nothing, so it doesn't
+run it.
+
+These rules apply:
+
+- Its children are the arm's own build only: `binary()`, and
+  `binary_with()` with `env` and `deadline`. They run the snapshot and the
+  launch environment the arm's iterations run (see Build). A call with
+  `program` is refused; an external program belongs in `preflight()`.
+- brokkr adds `HOTPATH_METRICS_SERVER_OFF=true` and
+  `HOTPATH_OUTPUT_FORMAT=none` to every call, whatever the run measures, so
+  a build instrumented for `--hotpath` or `--alloc` prints no report into
+  the output the script reads. A script's own `env` wins over both.
+- Everything else about its children, arguments, builtins and declaration is
+  a preflight's (see Preflight): the live project root as working directory,
+  a launch lease, piped output, nothing stored, `params` with path strings,
+  no handle, `hotpath`, `stop_at`, `measured`, `cold` or `warm`.
+  `page_cache()` doesn't work here.
+- A build that can't start is `validate_built could not run`, never a
+  `start_error`. A refusal is otherwise worded `validate_built refused` or
+  `validate_built script error`.
+- It's a check, not a preparation, as a preflight is. It isn't timed, but
+  what its children read can stay in the page cache. A bench that needs a
+  cache state asks for it (see Page cache).
+- The inputs were hashed before the builds. If it ran any child, brokkr
+  checks every bound input again and refuses the invocation when one
+  changed, since its runs would record a digest of other bytes.
+- It isn't told whether the run is `--hotpath` or `--alloc`, as no script
+  is.
+- A `validated = true` param still needs `validate()`. Declare one only the
+  program judges `free = true`.
+
 ## Modules
 
 Code that many benches share lives once, in the project's `bench_lib`
@@ -392,8 +466,8 @@ These rules apply to modules:
   loading it launches nothing and makes no handle even inside `bench()`
   (see Builtins). A function it exports runs in the phase that calls it.
   Its export is cached for every later `require` in that state. Each
-  validate, each preflight and each iteration is a fresh state, so each
-  loads its modules afresh.
+  validate, preflight, built validation and iteration is a fresh state, so
+  each loads its modules afresh.
 - A module returns exactly one non-nil value, its export; anything else is
   refused. brokkr refuses a module requiring itself, directly or through
   others, naming the chain. A module's own error comes back as it is, at
@@ -402,10 +476,10 @@ These rules apply to modules:
   bench-config`, Validating a script). What it shares is what it returns.
   Mutating a shared table (`record`, `string`) is still possible, and is
   the module's own business.
-- For each module a run's validate, preflight or iteration asks for, brokkr
-  stores the file and exact source when it read the complete source within
-  dellingr's limit (see Stored runs). `brokkr results --compare` then names
-  a changed helper as `modules.NAME.source`.
+- For each module a run's hooks or iterations ask for, brokkr stores the file
+  and exact source when it read the complete source within dellingr's limit
+  (see Stored runs). `brokkr results --compare` then names a changed helper
+  as `modules.NAME.source`.
 
 ## Dry run
 
@@ -425,13 +499,14 @@ the recipe if one did, each arm's params and any resolved `rustflags`
 tokens, then prints `ok`. Picking the recipe reads git, so a dry run refuses
 what the run would (`brokkr man bench-config before`).
 
-It opens no results store, reserves no input, builds and stores nothing,
-and takes no lock, so you can check a queue while a bench runs. It can use
+It opens no results store, reserves no input, builds and stores nothing, and
+takes no lock, so you can check a queue while a bench runs. It can use
 existing hash cache entries and leaves the cache untouched. An input can
 change while the dry run checks it. Without `--rounds`, `preflight not run`
-marks a declared preflight that the dry run skips. The real run checks the
-destination, runs preflight, builds and checks lease admission. A dry run's
-`ok` covers the checks above.
+marks a declared preflight that the dry run skips, and `validate_built not
+run` a declared `validate_built()`. The real run checks the destination, runs
+preflight, builds, runs `validate_built()` and checks lease admission. A dry
+run's `ok` covers the checks above.
 
 ## Contract tests
 
@@ -482,8 +557,8 @@ the default host data directory below it. It also holds three functions:
   file.
 - **`assert(v [, message])`**: returns `v`, or the case fails with
   `message`. dellingr has no `assert` of its own, nor `pcall`.
-- **`run(spec)`**: one arm of a bench, through the lifecycle a run takes up
-  to the build, and its result as a table.
+- **`run(spec)`**: one arm of a bench, through the lifecycle a run takes
+  without its build, and its result as a table.
 
 None of a bench script's own builtins (`binary`, `output`, `config`,
 `fail`, `record`, ...) is in a test file's state: a test reaches them only
@@ -525,6 +600,8 @@ so a misspelt one fails the case rather than test less:
   `release_error`, `stdout` and `stderr` as above. To simulate a program
   that never started, give `start_error = {operation = "resolve" |
   "execute", message = ...}` on its own.
+- **`validate_built_calls`**: one response per call `validate_built()`
+  makes, as for `preflight_calls` but with no `start_error`.
 - **`since`**: `since(sha)`'s answer for each sha, `true` or `false`.
 - **`files`**: each input's contents, by its path as the script sees it.
   Only a bound input may be given; outputs, scratch and spools start empty,
@@ -538,13 +615,13 @@ always is.
 
 The result has these fields:
 
-- **`stage`**: how far it got: `bind`, `validate`, `fstrim`, `preflight`
-  or `bench`. A contract test asks `fstrim()` as a run does but never
-  trims.
-- **`outcome`**: at `bind`, `validate`, `fstrim` or `preflight`, `refused`
-  or `broken`; at `bench`, `completed` or `failed`. `refused` is a param or
-  default the binder refuses, a `validated` param with no `validate()`, a
-  `fail()` or a failed `r:ok()`. `broken` is a script error in a hook.
+- **`stage`**: how far it got: `bind`, `validate`, `fstrim`, `preflight`,
+  `validate_built` or `bench`. A contract test asks `fstrim()` as a run does
+  but never trims.
+- **`outcome`**: at `bench`, `completed` or `failed`; at any earlier stage,
+  `refused` or `broken`. `refused` is a param or default the binder refuses,
+  a `validated` param with no `validate()`, a `fail()` or a failed `r:ok()`.
+  `broken` is a script error in a hook.
 - **`reason`**: why, when it didn't complete.
 - **`verdict`**: what `bench()` returned, when it completed and returned
   one.
@@ -556,11 +633,12 @@ The result has these fields:
   (seconds) when it gave them.
 - **`preflight_calls`**: every call `preflight()` made: `program`, `argv`,
   `env`, and `deadline` (seconds) when it gave one.
+- **`validate_built_calls`**: every call `validate_built()` made: the same,
+  with no `program`.
 - **`modules`**: every `bench_lib` module the run asked `require` for.
-- **`printed`**: every `print` the script made in `validate()`,
-  `preflight()` and `bench()`, one string per call, in order. A run's
-  prints go here and never reach the check output; the test file's own
-  prints still do.
+- **`printed`**: every `print` the script made in its hooks and `bench()`,
+  one string per call, in order. A run's prints go here and never reach the
+  check output; the test file's own prints still do.
 
 A refusal or a failure is the script's, and is a result the test asserts. A
 fixture that the script's behaviour contradicts is the test's fault, and
@@ -618,36 +696,44 @@ doesn't prove:
 A param that isn't a collection, given several values, fans out. Each value,
 and each combination of several fanned params, is an arm, run as a run of
 its own, one after another in the order Binding params gives. Each arm has
-its own uuid, worktree setup, build and iterations, and is stored on its
-own. After the first arm's build, cargo finds nothing to do and the snapshot
-already exists. All arms share the script read once, the store opened once,
-the inputs reserved and hashed once, and the commit resolved once.
+its own uuid and iterations, and is stored on its own. All arms share the
+script read once, the store opened once, the inputs reserved and hashed
+before the builds, and the commit resolved once.
+
+brokkr makes every distinct build once, before the first arm is measured.
+Arms asking cargo the same share a build; only a param spliced into
+`rustflags` gives arms builds of their own. With more than one, each starts
+with a `build I/N` line. Then `validate_built()` runs for every arm (see
+Validate built), then the arms are measured.
 
 With several arms, each starts with an `arm I/N` line naming the params that
 vary, and its result and failure lines name them (`bench cat
 (dataset=denmark)`).
 
-An arm that fails, at its worktree, its build, the check after its build
-(see Build) or an iteration, doesn't stop the rest. brokkr prints the arm's
-cause when it fails. After a run with several arms, brokkr lists the ones
-that failed and exits 1. With one arm, its failure report supplies the cause
-and the command exits 1.
+An arm that fails, at its worktree, its build, the check after its build (see
+Build) or an iteration, doesn't stop the rest. A build that fails fails every
+arm it serves, and brokkr stores each of those runs before it measures the
+others. They carry the build's own start time and conditions. brokkr prints
+an arm's cause when it stores it. After a run with several arms, brokkr lists
+the ones that failed and exits 1. With one arm, its failure report supplies
+the cause and the command exits 1.
 
 These end the invocation after the arm in flight is stored, the arms after
 it named but not run and not stored:
 
 - a stop, Ctrl-C or `brokkr kill`
 - a run that can't be stored
-- without `--commit`, the checkout's HEAD having moved off the commit
-  resolved for the invocation, since the arms left would build the live tree
+- without `--commit`, the checkout's HEAD being off the commit resolved for
+  the invocation when a build is due, since brokkr would build the live tree
   under a sha it no longer is
 
-HEAD moving during an arm's own build fails that arm (see Build). Without
-`--commit` the invocation then ends the same way, unless the live HEAD is
-back at that commit by the next arm. HEAD moving while an arm iterates
-changes nothing it measured, since its children run the snapshot already
-built. A stop that arrives while the last arm is being stored ends nothing:
-every arm ran and was stored.
+The arm in flight can be a build. A stop during one stores one interrupted
+run, for the first arm that build serves. When a stop or a moved HEAD ends
+the builds, brokkr stores the ones that had already failed and measures
+nothing. HEAD moving during a build fails the arms that build serves (see
+Build). HEAD moving once the builds are made ends nothing, since each arm
+runs the snapshot already built. A stop that arrives while the last arm is
+being stored ends nothing: every arm ran and was stored.
 
 ## Rounds
 
@@ -707,7 +793,8 @@ Before anything is built, brokkr prepares everything once, as for arms:
   commit's cells
 
 Each hook runs for every bench and commit before its refusals end the
-invocation. With several commits, a preflight refusal names its commit.
+invocation. With several commits, a refusal of `preflight()` or
+`validate_built()` names its commit.
 
 Then brokkr makes each distinct build once, in the order the cells first
 need them, workload by workload and competitors in order. A build is
@@ -722,17 +809,20 @@ two builds per layout.
 Without `--commit`, brokkr reads the live HEAD before each build, and it
 must still be the commit resolved for the invocation, else brokkr refuses
 the rest, not run and not stored. The check after the build (see Build)
-applies too. Every cell of a build runs its snapshot, so no cell follows a
-build, and HEAD moving once the builds are made changes nothing measured.
+applies too. Once every build is made, `validate_built()` runs for each
+bench, commit and arm the cells run, whatever the number of rounds (see
+Validate built). Every cell of a build runs its snapshot, so no cell follows
+a build, and HEAD moving once the builds are made ends nothing.
 
-A build that fails is stored once, as a run of its own whose schedule marks
-it a build (see Stored runs), attributed to the first cell it serves in that
-order. Its cells are blocked, never run and never stored, and the rest still
-run. A failed cell doesn't stop the rest either. The command fails once
-everything ran, naming the failed builds and cells. A stop, or a run that
-can't be stored, ends the invocation after the run in flight is stored,
-naming how many cells were left. The last line gives the full invocation ID
-for `brokkr results --invocation ID`.
+A build that fails is stored once, after `validate_built()` has passed for
+the others, as a run of its own whose schedule marks it a build (see Stored
+runs), attributed to the first cell it serves in that order. Its cells are
+blocked, never run and never stored, and the rest still run. A failed cell
+doesn't stop the rest either. The command fails once everything ran, naming
+the failed builds and cells. A stop, or a run that can't be stored, ends the
+invocation after the run in flight is stored, naming how many cells were
+left. The last line gives the full invocation ID for `brokkr results
+--invocation ID`.
 
 `--dry-run` prints the plan and stops as for arms (see Dry run). The plan
 shows each competitor, each workload, with its builds when they differ by
@@ -750,8 +840,8 @@ picked recipe's; `rustflags` is always the table's.
 brokkr resolves the recipe's `target` (else `[bin] default`, else the
 workspace's only runnable) by cargo metadata in the tree being built, the
 worktree under `--commit`. A target that moved between crates is found by
-name on both sides. Each arm resolves afresh, so a failed resolution fails
-only its arm, and every arm resolves against the tree as it then stands.
+name on both sides. Each distinct build resolves afresh, so a failed
+resolution fails only the arms that build serves.
 
 The profile is the recipe's `profile`, else `[bin] profile` or `[bin]
 debug`, else release. The features are the host section's `features`
@@ -787,10 +877,10 @@ Each recipe, the empty one too, keeps its own cache. `--hotpath` and
 `--alloc` builds take the same recipe.
 
 brokkr snapshots the built executable into `.brokkr/artifacts/XXH128/NAME`
-as `brokkr build` does. Once per arm, it probes the build with `cargo run`
+as `brokkr build` does. Once per build, it probes the result with `cargo run`
 to record the launch environment (see How a program is launched in
 `brokkr man run`). A rebuild during the probe, an executable mismatch or a configured
-runner fails the arm before any iteration.
+runner fails the arms it serves before any iteration.
 The run records:
 
 - what was asked for
@@ -799,23 +889,23 @@ The run records:
 - for a bench with `rustflags`, the resolved tokens and how they were
   injected
 
-Calls run the snapshot directly with the arm's recorded environment and
+Calls run the snapshot directly with the build's recorded environment and
 the additions for that call. A `program` call runs another executable
 with the inherited environment and the call's additions (see binary_with).
 
 Once the build, snapshot and probe have succeeded, brokkr checks the tree
 built again, the worktree under `--commit`. A pending stop interrupts the
-arm before any iteration. If the tree's HEAD is no longer
+build before any iteration. If the tree's HEAD is no longer
 the commit resolved for the invocation, the build may have read either
-tree, so the arm fails there, stored with what it built and no iteration.
+tree, so its arms fail there, stored with what it built and no iteration.
 Otherwise, without `--commit`, brokkr reads the live tree's state again,
 and the run is dirty if the tree was dirty before the build or is now (see
 Stored runs). Each live dirt reading, the first just before the build and
 this one, sits between two HEAD reads and is recorded only if both are
-still the commit; a move fails the arm the same way, since the reading
+still the commit; a move fails the arms the same way, since the reading
 could belong to another commit, the first before anything builds.
 
-An arm whose build, snapshot or probe fails gets neither second reading.
+A build whose compile, snapshot or probe fails gets neither second reading.
 The check compares two observations, so it doesn't see a change present at neither,
 such as a checkout moved and moved back, or an edit undone before the
 check.
@@ -885,11 +975,12 @@ The builtins are:
 - **`require(name)`**: the export of the `bench_lib` module `name` (see
   Modules). Allowed at top level too, and anywhere after it.
 - **`binary(...)`**: run the built executable once and wait for it. Only
-  inside `bench()`. `binary_with`'s `program` runs another executable
-  instead.
+  inside `bench()` and `validate_built()`. `binary_with`'s `program` runs
+  another executable instead.
 - **`binary_with(options, ...)`**: `binary()` with call options (see
-  binary_with). Only inside `bench()`, and inside `preflight()` with
-  `program` (see Preflight).
+  binary_with). Only inside `bench()`, inside `preflight()` with `program`
+  (see Preflight), and inside `validate_built()` without it (see Validate
+  built).
 - **`output(name)`**: a handle on a fresh path under the iteration's `out/`,
   not created. Only inside `bench()`.
 - **`scratch(name)`**: a handle on a fresh empty directory under the
@@ -901,12 +992,13 @@ The builtins are:
 - **`json.encode(v)`, `json.decode(s)`, `json.null`**: JSON (see JSON).
   Allowed at top level too.
 - **`since(sha)`**: whether the commit under test, the `--commit` one else
-  the checkout's HEAD, is `sha` or descends from it. A sha git can't
-  resolve fails the iteration. Only inside `bench()` and `preflight()`,
-  never at top level or in `validate()`. brokkr uses the revision identities
-  it resolved to plan the invocation. Other spellings resolve on first use
-  and keep that identity through preflight and measurement. Each commit
-  under test checks ancestry once per resolved commit.
+  the checkout's HEAD, is `sha` or descends from it. A sha git can't resolve
+  fails the iteration. Only inside `bench()`, `preflight()` and
+  `validate_built()`, never at top level or in `validate()`. brokkr uses the
+  revision identities it resolved to plan the invocation. Other spellings
+  resolve on first use and keep that identity through preflight and
+  measurement. Each commit under test checks ancestry once per resolved
+  commit.
 - **`config()`**: a fresh copy of the resolved config (`brokkr man
   bench-config`, The resolved view): this host's datasets, `data`, `host`
   and every other table as composed, file paths absolute. Allowed at top
@@ -988,10 +1080,10 @@ directory. The result is a table:
 - **`r:ok()`**: returns `r` when the child exited 0 or was stopped at its
   `stop_at` marker (see binary_with). Otherwise it fails the iteration,
   naming how the child ended and its last non-empty stderr line within
-  `stderr_tail`, or within `stderr` for a preflight's result (see
-  Preflight). brokkr escapes control characters and shows at most 2000
-  characters, including escapes and `...` when it cuts the line.
-  Cleanup after an error can write the line brokkr quotes.
+  `stderr_tail`, or within `stderr` for a hook's result (see Preflight).
+  brokkr escapes control characters and shows at most 2000 characters,
+  including escapes and `...` when it cuts the line. Cleanup after an error
+  can write the line brokkr quotes.
 
 The spools go with the iteration. The store keeps a child's stderr size and
 its last 64 KiB (see Stored runs).
@@ -1157,8 +1249,8 @@ A call marked `hotpath = STAGE` gets three variables, in every run,
 
 An instrumented build then never starts hotpath's metrics server or prints
 its table. The script never holds the report's path as a handle.
-An unmarked call uses the `HOTPATH_*` values from its base environment or
-its `env` option.
+An unmarked call of `bench()` uses the `HOTPATH_*` values from its base
+environment or its `env` option.
 
 Once the call has finished, its child reaped and nothing it started still
 holding its reservation, brokkr judges the report whatever the exit, and
@@ -1354,7 +1446,8 @@ What Ctrl-C does depends on where it arrives:
 - **During a preflight**: it stops the preflight's child and ends the
   invocation as an interrupt, with nothing stored, since no arm was
   attempted.
-- **During a child**: it stops the child and ends the iteration
+- **During `validate_built()`**: the same, a failed build's run included.
+- **During an iteration's child**: it stops the child and ends the iteration
   interrupted. brokkr stores the run as interrupted, and the command exits
   as an interrupt.
 - **During Lua**: brokkr polls for a stop at 10 ms intervals. The VM sees it
@@ -1420,9 +1513,10 @@ after you unmount it.
 
 ## Stored runs
 
-brokkr stores every attempted run, a failed build or an interrupted
-iteration included: one per arm, or under `--rounds` one per cell and per
-failed build. A run stores:
+brokkr stores every attempted run, a failed build or an interrupted iteration
+included, unless `validate_built()` ends the invocation (see Validate built):
+one per arm, or under `--rounds` one per cell and per failed build. A run
+stores:
 
 - its bound params: each key, its `from` path and a file's digest
 - what it measured: timing, `--hotpath` or `--alloc`

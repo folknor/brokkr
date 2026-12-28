@@ -5,18 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Entry;
+use super::builds::{Recipe, intern};
 use crate::bench::params;
 use crate::config::bench::Bench;
 use crate::error::DevError;
 use brokkr_bench_store as store;
-
-/// One planned cell's recipe: which bench, which of its arms, which commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Recipe {
-    pub(super) bench: usize,
-    pub(super) arm: usize,
-    pub(super) commit: usize,
-}
 
 /// A bound arm's params as a matching key: each param's name, shape and
 /// keys in bound order, over the params `keep` admits.
@@ -75,15 +68,6 @@ pub(super) struct Grid {
     pub(super) competitors: Vec<String>,
     pub(super) workloads: Vec<String>,
     pub(super) recipes: Vec<Vec<Recipe>>,
-}
-
-/// Index of `key` in `keys`, appended when new.
-pub(super) fn intern<T: PartialEq>(keys: &mut Vec<T>, key: T) -> usize {
-    if let Some(at) = keys.iter().position(|k| *k == key) {
-        return at;
-    }
-    keys.push(key);
-    keys.len() - 1
 }
 
 /// Check the axis using only the declaration and the command line.
