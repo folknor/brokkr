@@ -65,10 +65,6 @@ brokkr_policy::declare! {
         "Nextest test ceiling termination grace";
         const NEXTEST_MAX_FAILURES: Count(usize) = 1;
         "Nextest failures before a fail-fast lane stops";
-        /// Held in memory until the verdict, where the run log and the
-        /// live report have every byte already.
-        pub(super) const FAILED_TEST_OUTPUT_BYTES: Bytes = 32 * 1024 * 1024;
-        "Failed test output kept for the closing report";
     }
 }
 

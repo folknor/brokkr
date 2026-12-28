@@ -149,17 +149,15 @@ impl ConsoleSession {
 
     /// An error for the run log only, with an error's retention priority. It
     /// takes no renderer lock, so a stalled terminal cannot hold up a thread
-    /// that must keep going. Pair it with [`Self::error_on_screen`]. Returns
-    /// whether a log took it.
-    pub(crate) fn error_in_log(&self, msg: &str) -> bool {
+    /// that must keep going. Pair it with [`Self::error_on_screen`]: a log
+    /// may be missing, and one at its cap drops its middle.
+    pub(crate) fn error_in_log(&self, msg: &str) {
         let text = Message::Tagged(Tag::Error, msg).frame();
         let logged = self.append_log(&text, LogPriority::Error, MutexWait::Block);
-        let taken = matches!(logged, Ok(true));
         self.report_log_failure(None, logged);
-        taken
     }
 
-    /// An error for the console only: one whose text the run log already holds.
+    /// An error for the console only: one whose text already went to the run log.
     pub(crate) fn error_on_screen(&self, msg: &str) {
         self.emit(ConsoleEvent::ScreenOnlyError(msg));
     }

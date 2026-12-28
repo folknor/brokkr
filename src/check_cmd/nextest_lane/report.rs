@@ -11,7 +11,7 @@
 //! A pass goes to the run log only. A failure's whole output goes to the run
 //! log as it happens, beside a one-line headline on the console, and prints on
 //! the console at the very end of the check
-//! (`check_cmd::report::note_failed_test`), where a reader who keeps only the
+//! (`check_cmd::report::hold_failed_test`), where a reader who keeps only the
 //! last lines still finds it.
 
 use std::error::Error;
@@ -27,30 +27,17 @@ use nextest_runner::{
 };
 
 use crate::check_cmd::TestTiming;
-use crate::check_cmd::report::{FailedTest, note_failed_test};
+use crate::check_cmd::report::{FailedTest, hold_failed_test};
 use crate::output::{self, ConsoleSession};
-use crate::test_runner::{TestResult, strip_ansi};
+use crate::test_runner::{TestResult, printable};
 
 /// The console's share of one engine event.
 pub(super) enum Shown {
-    Started {
-        test: String,
-    },
-    Finished {
-        test: String,
-        took: Duration,
-    },
-    Interrupted {
-        test: String,
-    },
-    Leaked {
-        line: String,
-    },
-    /// `logged` is whether the run log took the output.
-    Failed {
-        failed: FailedTest,
-        logged: bool,
-    },
+    Started { test: String },
+    Finished { test: String, took: Duration },
+    Interrupted { test: String },
+    Leaked { line: String },
+    Failed(FailedTest),
 }
 
 /// The engine thread's half. A send fails only once the presenter is gone,
@@ -92,10 +79,8 @@ impl Narrator<'_> {
                 ),
                 output: captured_output(&status.output),
             };
-            let logged = self
-                .console
-                .error_in_log(&format!("{}\n{}", failed.heading, failed.output));
-            self.send(Shown::Failed { failed, logged });
+            self.console.error_in_log(&failed.text());
+            self.send(Shown::Failed(failed));
         } else if matches!(status.result, ExecutionResultDescription::Leak { .. }) {
             self.send(Shown::Leaked {
                 line: format!(
@@ -184,15 +169,12 @@ impl<'a> Presenter<'a> {
                 self.interrupted += 1;
             }
             Shown::Leaked { line } => self.console.warn(&line),
-            Shown::Failed { failed, logged } => {
+            Shown::Failed(failed) => {
                 self.failed += 1;
                 self.console.error_on_screen(&failed.heading);
-                // The closing report may leave output to the run log, so
-                // output no log took prints now.
-                if !logged {
+                if let Some(failed) = hold_failed_test(self.console, failed) {
                     self.console.error_on_screen(&failed.output);
                 }
-                note_failed_test(self.console, failed);
             }
         }
     }
@@ -298,37 +280,4 @@ pub(super) fn error_chain(error: &dyn Error) -> String {
         source = cause.source();
     }
     text
-}
-
-/// `text` with nothing left that a terminal acts on: colour and cursor
-/// sequences are dropped, and any other control character but a newline or tab
-/// is spelled out, so a test cannot overwrite its own diagnosis.
-pub(super) fn printable(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in strip_ansi(&text.replace("\r\n", "\n")).chars() {
-        if c.is_control() && c != '\n' && c != '\t' {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::printable;
-
-    #[test]
-    fn a_test_cannot_drive_the_terminal() {
-        assert_eq!(
-            printable("\u{1b}[31mred\u{1b}[0m\r\nnext\tcol"),
-            "red\nnext\tcol"
-        );
-        assert_eq!(
-            printable("50%\r100%\u{0}\u{7}\u{1b}]0;title"),
-            "50%\\r100%\\u{0}\\u{7}\\u{1b}]0;title"
-        );
-        assert_eq!(printable("plain \u{e6}\n"), "plain \u{e6}\n");
-    }
 }

@@ -31,7 +31,7 @@ use nextest_runner::{
     signal::SignalHandlerKind,
 };
 
-use super::report::{Narrator, Presenter, error_chain, printable};
+use super::report::{Narrator, Presenter, error_chain};
 use super::{NEXTEST_MAX_FAILURES, NextestPrepared};
 use crate::check_cmd::{
     ChargedTo, ExecutionEnd, JournalRecord, LaneTap, StreamOrigin, Termination, TerminationCause,
@@ -41,6 +41,7 @@ use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 use crate::test_runner::{
     ExecutionOutcome, LaneVerdict, ObsEvent, StreamEnd, TestResult, lane_verdict, next_stream_id,
+    printable,
 };
 
 /// How the lane schedules its tests, from its `LaneExec`.
@@ -409,13 +410,9 @@ fn execute(
     configure_handle_inheritance(false)
         .map_err(|e| DevError::Build(format!("nextest handle setup: {e}")))?;
 
-    // The binary is part of a test's name here: names repeat across targets.
     let display_name = |test: &TestInstanceId<'_>| {
         let name = match np.by_id.get(test.binary_id.as_str()) {
-            Some(unit) => format!(
-                "{} [{} {}]::{}",
-                unit.package, unit.kind, unit.target, test.test_name
-            ),
+            Some(unit) => unit.test_name(test.test_name.as_ref()),
             None => format!("{}::{}", test.binary_id, test.test_name),
         };
         printable(&name)

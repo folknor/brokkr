@@ -92,6 +92,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::report::report_uncaptured_stderr;
 use super::selection::{Attempt, ReproLine, ResolutionRun};
 use super::{
     AllocInput, DirectRuntime, JournalRecord, LaneTap, Observed, PreparedBinary, PreparedLane,
@@ -120,6 +121,8 @@ struct BinaryRun {
     /// What the run's observed events reduce to; the counts come from here.
     outcome: test_runner::ExecutionOutcome,
     completed: Vec<(String, Duration)>,
+    /// `LibtestRun::uncaptured_failure`.
+    uncaptured_failure: bool,
     /// Wall time for this binary. Used for the summary's critical-path line -
     /// and NOT for the next run's allocation, because wall time is a function
     /// of the slots this run granted, so feeding it back oscillates. See
@@ -152,6 +155,7 @@ impl BinaryRun {
             outcome: test_runner::ExecutionOutcome::default(),
             completed: Vec::new(),
             elapsed: Duration::ZERO,
+            uncaptured_failure: false,
             finished_at: None,
             slots: 0,
             skipped: true,
@@ -362,6 +366,7 @@ fn run_one_binary(
         outcome: finished.outcome,
         completed: finished.completed,
         elapsed: finished_at.duration_since(started),
+        uncaptured_failure: finished.uncaptured_failure,
         finished_at: Some(finished_at),
         slots,
         skipped: false,
@@ -832,6 +837,10 @@ fn report_runs(
         let stdout = String::from_utf8_lossy(&run.captured.stdout);
         let stderr = String::from_utf8_lossy(&run.captured.stderr);
 
+        if run.uncaptured_failure {
+            report_uncaptured_stderr(console, &sweep.label, &run.label, &stderr);
+        }
+
         let verdict = if deciding.is_some() {
             LaneVerdict::BudgetBlown
         } else {
@@ -871,9 +880,11 @@ fn report_runs(
                 // filter above drops stderr beside a named roster; a binary
                 // ended by a signal (an abort guard, a destructor panic) said
                 // why at its end. A report that replayed all of stderr has
-                // the tail already.
+                // the tail already, as does the one above for a failure with
+                // no captured output.
                 if run.outcome.signalled()
                     && !report.replays_stderr
+                    && !run.uncaptured_failure
                     && let Some(tail) =
                         test_runner::signal_stderr_tail(&stderr, SIGNAL_STDERR_LINES)
                 {

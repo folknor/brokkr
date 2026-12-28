@@ -155,6 +155,7 @@ use nextest_lane::{
     NextestAssembly, NextestBuilt, NextestPrepared, assemble_nextest_lane, build_nextest,
     prepare_nextest, report_certifying_failure,
 };
+pub(crate) use report::CHECK_REPORT_POLICIES;
 mod watchdog;
 pub(crate) use watchdog::{
     CHECK_CEILING, CheckWatchdog, WATCHDOG_EXIT_CODE, WATCHDOG_POLICIES, WatchdogDeadline,

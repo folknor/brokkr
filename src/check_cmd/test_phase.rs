@@ -241,6 +241,9 @@ pub(super) fn run_test_phase(
             timings.as_deref_mut(),
             &mut allow_notes,
         );
+        // The parallel lane's failures, and any whose own report an error cut
+        // short.
+        tap.report_failures(console);
         // A failed finish vetoes accounting even if the observation stream
         // happened to contain passing terminals for all planned tests.
         tap.finish(matches!(lane, Ok(true)));

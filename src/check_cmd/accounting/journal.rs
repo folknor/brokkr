@@ -8,11 +8,14 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use super::super::report::{FailedTest, report_failed_test};
 use super::super::{CheckRun, Resolution, active_check_run};
 use super::plan::{AccountingPlan, BinaryUnit};
 use crate::error::DevError;
 use crate::output;
-use crate::test_runner::{KillCause, ObsEvent, Observation, ObservationSink, StreamSource};
+use crate::test_runner::{
+    KillCause, ObsEvent, Observation, ObservationSink, StreamSource, printable,
+};
 use brokkr_lock::RunToken;
 
 // ----- the journal -----
@@ -1169,6 +1172,9 @@ pub(crate) struct LaneTap {
     run: Weak<CheckRun>,
     state: Arc<Mutex<TapState>>,
     runtime: Option<Arc<super::super::runtime_budget::LaneTiming>>,
+    /// The sweep a check lane reports its failed tests under. `None` collects
+    /// none: `brokkr test` shows its output as it streams.
+    sweep: Option<Arc<str>>,
 }
 
 #[derive(Default)]
@@ -1177,6 +1183,44 @@ struct TapState {
     failed_builds: BTreeSet<Resolution>,
     /// Bounded by the lane's planned binaries: only attributed streams add.
     seen_units: BTreeSet<BinaryUnit>,
+    /// Failed tests since the last [`LaneTap::report_failures`].
+    failures: Vec<ObservedFailure>,
+}
+
+/// One failed test as a libtest stream reported it.
+struct ObservedFailure {
+    origin: StreamOrigin,
+    name: String,
+    text: Arc<str>,
+}
+
+impl ObservedFailure {
+    fn describe(&self, sweep: &str) -> FailedTest {
+        let name = &self.name;
+        let (resolution, what) = match &self.origin {
+            StreamOrigin::Binary {
+                resolution, unit, ..
+            }
+            | StreamOrigin::Engine { resolution, unit } => {
+                (resolution.as_deref(), unit.test_name(name))
+            }
+            StreamOrigin::Doctest { resolution } => {
+                (resolution.as_deref(), format!("doctest {name}"))
+            }
+            StreamOrigin::Unattributed { detail } => (None, format!("{name} (on {detail})")),
+        };
+        let resolution = resolution.map_or_else(String::new, |r| format!(" ({r})"));
+        let text = printable(&self.text);
+        let text = text.trim_end();
+        FailedTest {
+            heading: printable(&format!("FAIL {sweep}{resolution}: {what}")),
+            output: if text.is_empty() {
+                "(its record carried no output)".into()
+            } else {
+                text.to_owned()
+            },
+        }
+    }
 }
 
 impl LaneTap {
@@ -1192,6 +1236,7 @@ impl LaneTap {
             run: run.map(Arc::downgrade).unwrap_or_default(),
             state: Arc::default(),
             runtime: None,
+            sweep: None,
         }
     }
 
@@ -1200,7 +1245,32 @@ impl LaneTap {
         tap.runtime = Some(Arc::new(super::super::runtime_budget::LaneTiming::new(
             label,
         )));
+        tap.sweep = Some(label.into());
         tap
+    }
+
+    /// Report every failed test observed since the last call, whole. For the
+    /// check's own thread, after each run that ended, however it ended: the
+    /// sink only collects, because it runs on the thread that reads the test's
+    /// output, and a slow console or log there would age the tests still
+    /// running. Sorted, so concurrent binaries report in one order.
+    pub(crate) fn report_failures(&self, console: &ConsoleSession) {
+        let Some(sweep) = &self.sweep else {
+            return;
+        };
+        let observed = self
+            .state
+            .lock()
+            .map(|mut state| std::mem::take(&mut state.failures))
+            .unwrap_or_default();
+        let mut failures: Vec<FailedTest> = observed
+            .iter()
+            .map(|failure| failure.describe(sweep))
+            .collect();
+        failures.sort_by(|a, b| a.heading.cmp(&b.heading));
+        for failed in failures {
+            report_failed_test(console, failed);
+        }
     }
 
     pub(crate) fn collect_runtime(&self) {
@@ -1311,6 +1381,18 @@ impl LaneTap {
         let tap = self.clone();
         std::sync::Arc::new(move |o: Observation| {
             let origin = origin(&o.source);
+            // Ahead of the journal, whose write can block past the point
+            // where the lane collects.
+            if let (Some(_), Some(failure), ObsEvent::Finished { name, .. }) =
+                (&tap.sweep, o.failure, &o.event)
+                && let Ok(mut state) = tap.state.lock()
+            {
+                state.failures.push(ObservedFailure {
+                    origin: origin.clone(),
+                    name: name.clone(),
+                    text: failure.text,
+                });
+            }
             let rec = match o.event {
                 ObsEvent::Killed { cause, test } => {
                     let one_test = match &origin {
@@ -1456,6 +1538,79 @@ mod journal_tests {
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
+    }
+
+    /// A check lane's tap reports a failure whole, with a timeout after it,
+    /// and says where it came from. `uncaptured_failure` is the runner's.
+    #[test]
+    fn a_failure_before_a_timeout_is_reported_whole() {
+        use crate::test_runner::{
+            Ceilings, LaneVerdict, Launch, LibtestArgs, LibtestEnv, LibtestInvocation, Observe,
+            RunContext, StopSignal, lane_verdict, run_libtest,
+        };
+        let root = crate::test_scratch::SCRATCH.dir("accounting", "failure_then_timeout");
+        std::fs::write(
+            root.join("harness.sh"),
+            r#"printf '%s\n' \
+  '{"type":"suite","event":"started","test_count":3}' \
+  '{"type":"test","event":"started","name":"bad"}' \
+  '{"type":"test","event":"failed","name":"bad","stdout":"first line\nsecond line\nlast line\n"}' \
+  '{"type":"test","event":"started","name":"quiet"}' \
+  '{"type":"test","event":"failed","name":"quiet"}' \
+  '{"type":"test","event":"started","name":"hangs"}'
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        let console = &crate::output::ConsoleSession::new();
+        let log = root.join("run.log");
+        console.open_run_log(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&log)
+                .unwrap(),
+        );
+        let tap = LaneTap::for_check(0, "serial");
+        let detail = "cargo's shared stream";
+        let sink = tap.sink(
+            move |_| StreamOrigin::Unattributed {
+                detail: detail.into(),
+            },
+            false,
+        );
+        let launch = Launch::Direct { program: "/bin/sh" };
+        let run = run_libtest(
+            console,
+            launch,
+            LibtestInvocation {
+                args: LibtestArgs::from_argv(launch, &["harness.sh"]).unwrap(),
+                cwd: &root,
+                state_root: &root,
+                env: LibtestEnv::Direct(&[]),
+                context: RunContext::new(StopSignal::new(|| false), |_| {}),
+                abort: None,
+            },
+            Ceilings::shared_harness_with(std::time::Duration::from_secs(1)),
+            &Observe {
+                sink: Some(sink),
+                ..Observe::default()
+            },
+            |_| {},
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(lane_verdict(&run.outcome), LaneVerdict::BudgetBlown);
+        assert!(run.uncaptured_failure, "quiet's record carried no output");
+        tap.report_failures(console);
+        tap.report_failures(console);
+        let log = std::fs::read_to_string(&log).unwrap();
+        let whole = "[error]   FAIL serial: bad (on cargo's shared stream)\n\
+                     [error]   first line\n[error]   second line\n[error]   last line\n";
+        assert_eq!(log.matches(whole).count(), 1, "{log}");
+        assert!(log.contains("FAIL serial: quiet (on"), "{log}");
     }
 
     #[test]

@@ -117,6 +117,9 @@ pub(crate) struct LibtestRun {
     /// The stdout drain returned on its own at EOF with no unframed tail:
     /// every line the run wrote was forwarded.
     pub(crate) stdout_clean_eof: bool,
+    /// A failed test's record carried no captured output, so whatever it said
+    /// is on this run's stderr.
+    pub(crate) uncaptured_failure: bool,
 }
 
 /// What a run's stdout drain hands its caller.
@@ -401,11 +404,16 @@ where
     let done = Arc::new(Doorbell::default());
     let hung = Arc::new(Mutex::new(None::<HungTest>));
     let outcome = Arc::new(Mutex::new(ExecutionOutcome::default()));
+    let uncaptured_failure = Arc::new(AtomicBool::new(false));
+    let uncaptured_sink = Arc::clone(&uncaptured_failure);
     let downstream = observe.sink.clone();
     let outcome_sink = Arc::clone(&outcome);
     let sink: ObservationSink = Arc::new(move |observation: Observation| {
         if let Ok(mut reduced) = outcome_sink.lock() {
             reduced.observe(&observation);
+        }
+        if observation.failure.as_ref().is_some_and(|f| !f.captured) {
+            uncaptured_sink.store(true, Ordering::Release);
         }
         downstream
             .as_ref()
@@ -812,6 +820,7 @@ where
         completed,
         in_flight,
         stdout_clean_eof,
+        uncaptured_failure: uncaptured_failure.load(Ordering::Acquire),
     })
 }
 

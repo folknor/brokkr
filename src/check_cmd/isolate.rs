@@ -15,6 +15,7 @@
 
 use std::path::Path;
 
+use super::report::report_uncaptured_stderr;
 use super::selection::Attempt;
 use super::{
     BinaryUnit, ChargedTo, DirectRuntime, JournalRecord, LaneTap, PreparedLane, StreamOrigin,
@@ -387,12 +388,18 @@ fn run_one_isolated_test(
             detail: error.to_string(),
         });
     }
+    tap.report_failures(console);
     let run = run?;
 
     // A wall kill, or a hung test: this process has exactly one selected test,
     // so the kill is attributed from the selection even if its output hid a
     // JSON event.
     let stdout = String::from_utf8_lossy(&run.captured.stdout);
+    let stderr = String::from_utf8_lossy(&run.captured.stderr);
+    if run.uncaptured_failure {
+        let process = format!("{} running {name}", case.unit.id());
+        report_uncaptured_stderr(console, sweep_label, &process, &stderr);
+    }
     match test_runner::lane_verdict(&run.outcome) {
         test_runner::LaneVerdict::BudgetBlown => {
             let mut lines = vec![format!(
@@ -409,7 +416,6 @@ fn run_one_isolated_test(
         test_runner::LaneVerdict::Fail => {
             console.error(&format!("FAIL {name}"));
             console.error(&format!("failing command: {command}"));
-            let stderr = String::from_utf8_lossy(&run.captured.stderr);
             console.error(&test_runner::filter_test(&stdout, &stderr).text);
             run.outcome
                 .structural_reasons()

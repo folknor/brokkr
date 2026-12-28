@@ -112,6 +112,7 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::bench::PUBLICATION_POLICIES,
     crate::config::bench::BENCH_POLICIES,
     crate::check_cmd::NEXTEST_LANE_POLICIES,
+    crate::check_cmd::CHECK_REPORT_POLICIES,
     brokkr_lock::auth::AUTH_POLICIES,
     brokkr_server_policy::limits::SERVER_LIMITS_POLICIES,
     brokkr_server_policy::deploy::SERVER_DEPLOY_POLICIES,

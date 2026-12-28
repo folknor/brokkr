@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use super::{
-    BuildGate, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource, StreamTap,
-    TestResult, TestTracker,
+    BuildGate, FailureText, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource,
+    StreamTap, TestResult, TestTracker,
 };
 use crate::process::pipe_capture::{self, PipeRead};
 use serde_json::Value;
@@ -112,9 +112,9 @@ where
 /// as it does from a serial run.
 #[derive(Default)]
 pub(super) struct JsonReconstructor {
-    /// (test name, captured stdout) for failures seen since the last suite
+    /// (test name, failure text) for failures seen since the last suite
     /// summary, held back so they render as one block in libtest order.
-    pub(super) failures: Vec<(String, Option<String>)>,
+    pub(super) failures: Vec<(String, FailureText)>,
     /// Where each recognised record is reported as a typed observation, when
     /// the caller asked for them. Only records parsed off the stream are
     /// reported - text this reconstructor synthesizes (a dead suite's closure)
@@ -191,7 +191,8 @@ impl SuiteSummary {
 
 struct Record {
     event: ObsEvent,
-    captured: Option<String>,
+    /// Set when the event is a failed test.
+    failure: Option<FailureText>,
     summary: Option<SuiteSummary>,
 }
 
@@ -220,7 +221,7 @@ impl Record {
         };
         let kind = value["type"].as_str();
         let event = value.get("event").and_then(Value::as_str);
-        let mut captured = None;
+        let mut failure = None;
         let mut summary = None;
         let event = match (kind, event) {
             (Some("suite"), Some("started")) => ObsEvent::SuiteStarted {
@@ -261,7 +262,7 @@ impl Record {
                     "ignored" => TestResult::Ignored,
                     _ => TestResult::Failed,
                 };
-                captured = value
+                let captured = value
                     .get("stdout")
                     .map(|stdout| {
                         stdout
@@ -270,6 +271,9 @@ impl Record {
                             .ok_or_else(|| field("stdout"))
                     })
                     .transpose()?;
+                if result == TestResult::Failed {
+                    failure = Some(failure_text(value, captured.unwrap_or_default()));
+                }
                 ObsEvent::Finished {
                     name: name()?,
                     result,
@@ -284,9 +288,30 @@ impl Record {
         };
         Ok(Self {
             event,
-            captured,
+            failure,
             summary,
         })
+    }
+}
+
+/// A failed record's output with libtest's own verdict after it. A
+/// `should_panic` mismatch arrives as `message` and an overrun time limit as
+/// `reason`, both beside `stdout`; libtest's console output appends the first
+/// as a note, and so does this.
+fn failure_text(value: &Value, mut text: String) -> FailureText {
+    let captured = !text.trim().is_empty();
+    for key in ["message", "reason"] {
+        if let Some(note) = value.get(key).and_then(Value::as_str) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str("note: ");
+            text.push_str(note);
+        }
+    }
+    FailureText {
+        text: text.into(),
+        captured,
     }
 }
 
@@ -381,6 +406,11 @@ impl JsonReconstructor {
 
     fn apply(&mut self, record: Record, tracker: &Mutex<TestTracker>, out: &mut Vec<String>) {
         let event = record.event;
+        if let ObsEvent::Finished { name, .. } = &event
+            && let Some(failure) = &record.failure
+        {
+            self.failures.push((name.clone(), failure.clone()));
+        }
         match &event {
             ObsEvent::SuiteStarted { test_count } => {
                 self.failures.clear();
@@ -406,10 +436,7 @@ impl JsonReconstructor {
                 let label = match result {
                     TestResult::Ok => "ok",
                     TestResult::Ignored => "ignored",
-                    _ => {
-                        self.failures.push((name.clone(), record.captured));
-                        "FAILED"
-                    }
+                    _ => "FAILED",
                 };
                 out.push(format!("test {name} ... {label}"));
             }
@@ -420,7 +447,10 @@ impl JsonReconstructor {
             }
             _ => {}
         }
-        self.report(event);
+        match (&self.tap, record.failure) {
+            (Some(tap), Some(failure)) => tap.emit_failure(event, failure),
+            _ => self.report(event),
+        }
     }
 
     fn report(&self, event: ObsEvent) {
@@ -444,14 +474,19 @@ impl JsonReconstructor {
         if !self.failures.is_empty() {
             out.push(String::new());
             out.push("failures:".to_owned());
-            for (name, captured) in &self.failures {
-                if let Some(cap) = captured
-                    && !cap.is_empty()
-                {
+            for (name, failure) in &self.failures {
+                if !failure.text.is_empty() {
                     out.push(String::new());
                     out.push(format!("---- {name} stdout ----"));
-                    for l in cap.lines() {
-                        out.push(l.to_owned());
+                    // Indented, because the check's summary parser reads this
+                    // block's structure at column 0 and a message can carry
+                    // another test run's whole output.
+                    for l in failure.text.lines() {
+                        out.push(if l.is_empty() {
+                            String::new()
+                        } else {
+                            format!("    {l}")
+                        });
                     }
                 }
             }

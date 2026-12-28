@@ -207,6 +207,12 @@ impl BinaryUnit {
         }
     }
 
+    /// A test of this binary as every lane reports it. The binary is part of
+    /// the name, since names repeat across targets.
+    pub(crate) fn test_name(&self, test: &str) -> String {
+        format!("{} [{} {}]::{test}", self.package, self.kind, self.target)
+    }
+
     /// nextest's `RustBinaryId` rendering - the display form, and the key the
     /// engine's events are mapped back onto units by.
     pub(crate) fn id(&self) -> String {

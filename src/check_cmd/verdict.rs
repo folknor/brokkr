@@ -390,10 +390,9 @@ pub(super) fn finish_check(
                 console.error(&render_continuation(continuation).join("\n"));
             }
             // Last, because a reader who keeps only the end of a long output
-            // must still find the cause. The run log has each one already,
-            // where it happened, and its size is capped.
+            // must still find the cause.
             for failed in take_failed_tests(console) {
-                console.error_on_screen(&format!("{}\n{}", failed.heading, failed.output));
+                console.error_on_screen(&failed.text());
             }
             if json {
                 emit_json_summary(

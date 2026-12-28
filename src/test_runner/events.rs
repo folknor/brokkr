@@ -286,12 +286,26 @@ pub(crate) enum ObsEvent {
     },
 }
 
+/// What a failed test's own record said about the failure. It travels beside
+/// the event rather than in it, since the journal stores the event and a
+/// message can carry a program's whole output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailureText {
+    /// The captured output, then libtest's own verdict on it as notes.
+    pub(crate) text: Arc<str>,
+    /// Whether the record carried captured output. Without it (under
+    /// `--nocapture`) the panic message went to the process's stderr.
+    pub(crate) captured: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Observation {
     /// Unique within this brokkr process; one per stream the runner reads.
     pub(crate) stream: u64,
     pub(crate) source: StreamSource,
     pub(crate) event: ObsEvent,
+    /// Set on an accepted failed libtest record, and on nothing else.
+    pub(crate) failure: Option<FailureText>,
 }
 
 /// Returns whether the sink accepted the observation. A journal sink accepts
@@ -332,10 +346,19 @@ impl StreamTap {
     }
 
     pub(super) fn emit_acknowledged(&self, event: ObsEvent) -> bool {
+        self.send(event, None)
+    }
+
+    pub(super) fn emit_failure(&self, event: ObsEvent, failure: FailureText) {
+        self.send(event, Some(failure));
+    }
+
+    fn send(&self, event: ObsEvent, failure: Option<FailureText>) -> bool {
         (self.sink)(Observation {
             stream: self.stream,
             source: self.source.clone(),
             event,
+            failure,
         })
     }
 }

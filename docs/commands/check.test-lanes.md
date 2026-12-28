@@ -115,6 +115,37 @@ stale dependency crate as `PKG`; touching any file in the stale crate also
 forces the rebuild. No hint fires, because an E0599 is usually a real error
 and brokkr can't tell the two apart.
 
+### Failing tests
+
+Each failing sweep lists its failed tests, one line each. At the very end of
+the check, after the verdict and the diagnostic continuation and before a
+`--json` trailer, every failed test prints again with its whole message:
+
+```text
+[error]   FAIL default: installer [test cli]::installs_twice
+[error]   thread 'installs_twice' panicked at tests/cli.rs:LINE:COL:
+[error]   the installer failed. Its output follows.
+[error]   ...
+```
+
+On the libtest lanes that is everything libtest captured from the test, plus
+libtest's own note for a `should_panic` mismatch. The nextest lane shows all
+the process wrote. A failure followed by a timeout or an interrupt in the same
+run is still reported.
+
+The end of the check repeats up to 32 MiB of output. A failure past that
+prints whole when its lane reports it, and its closing entry says so. The run
+log gets every failure as well, within the log's own size cap.
+
+Colour and cursor sequences are removed and other control characters are
+spelled out.
+
+libtest captures what a test prints with Rust's print macros and its panics. It
+doesn't capture a child process that inherits the test's output, so assert on
+the child's collected output to see it in the report. Under a forwarded
+`--nocapture` nothing is captured, and the report shows the stderr of the
+whole binary, or of the whole cargo run on the serial lane.
+
 ### test_threads
 
 By default the test phase runs each sweep serially (`--test-threads=1`)
@@ -196,7 +227,8 @@ since a passing run's reader pays for every line. The lane's tests fold into
 the grouped test line with its ignored and pkg-skipped totals. On a terminal
 the status line names the test in flight, which is what the printed roll-call
 was for; this is the slowest-per-test lane in the run. A failing test still
-prints `FAIL NAME` with its command and output as it happens.
+prints `FAIL NAME` with its command and panic location as it happens; see
+"Failing tests" for its whole message.
 
 The lane works without a `brokkr.toml`, in any Rust and git repo. When a
 `brokkr.toml` is present its host config still applies (nidhogg's
@@ -322,7 +354,8 @@ binaries each claim the whole budget (budget above 1), they couldn't overlap,
 and that prints as a warning.
 
 A passing binary prints nothing of its own. A failing one prints its label,
-its output and a Cargo repro command with the libtest arguments it ran with.
+its failed tests and a Cargo repro command with the libtest arguments it ran
+with. See "Failing tests" for their whole messages.
 Run the command from the project root with the sweep's environment set.
 brokkr reports failures after the join in plan order, so concurrent failures
 never interleave. When a signal ends a binary, brokkr also prints the last
@@ -415,14 +448,11 @@ stdout gets:
   output open
 - after a failure, a line counting the tests that failed, were interrupted or
   never ran
-- at the very end of the check, after the verdict and the diagnostic
-  continuation and before a `--json` trailer, every failure again with
-  everything the test wrote
+- at the very end of the check, every failure again with everything the test
+  wrote; see "Failing tests"
 
 The run log holds each failure's full output where it happened, within the
-log's own size cap. The end of stdout repeats up to 32 MiB of output across
-the run; a failure past that keeps its line and points at the log. Colour and
-cursor sequences are removed and other control characters are spelled out.
+log's own size cap.
 
 A test killed because the lane was stopping isn't a failure. The run log
 names it as `INTERRUPTED`, and the continuation lists it with the stop that

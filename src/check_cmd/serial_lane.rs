@@ -18,7 +18,9 @@ use super::diagnostics::{
     stderr_without_manifest_lints,
 };
 use super::phase_type::Phase;
-use super::report::{UnitCounts, announce_sweep, close_passing_unit, unit_label};
+use super::report::{
+    UnitCounts, announce_sweep, close_passing_unit, report_uncaptured_stderr, unit_label,
+};
 use super::reporter::describe_sweep;
 use super::runtime_budget;
 use super::selection::{CargoTargetSelector, ForwardedArgs, Resolution, ResolutionRun};
@@ -989,7 +991,9 @@ pub(super) fn run_one_test_sweep(
             let console = console.clone();
             move |elapsed| built_line(&console, &unit, elapsed, built_suffix)
         },
-    )?;
+    );
+    observe.tap.report_failures(console);
+    let libtest_run = libtest_run?;
     // A typed pass is required even when cargo exits successfully.
     let verdict = test_runner::lane_verdict(&libtest_run.outcome);
     if verdict == test_runner::LaneVerdict::Stopped {
@@ -1002,6 +1006,7 @@ pub(super) fn run_one_test_sweep(
         outcome,
         stdout_clean_eof,
         build_elapsed,
+        uncaptured_failure,
         ..
     } = libtest_run;
     runtime_budget::cargo(&captured, Some(Phase::Test), build_elapsed, true);
@@ -1039,6 +1044,9 @@ pub(super) fn run_one_test_sweep(
 
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
+    if uncaptured_failure {
+        report_uncaptured_stderr(console, &unit, "this cargo test run", &stderr);
+    }
 
     if !captured.success() && cargo_build_status(stdout.lines()) == Some(Ok(false)) {
         // A lane can run several resolutions. Remember the build failure
@@ -1878,6 +1886,7 @@ mod serial_observe_tests {
                 executable: executable.into(),
             },
             event: ObsEvent::Started { name: "t".into() },
+            failure: None,
         });
     }
 

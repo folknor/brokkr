@@ -21,12 +21,21 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::nextest_lane::FAILED_TEST_OUTPUT_BYTES;
 use super::phase_type::Phase;
 use super::selection::{Provenance, Selection};
 use super::watchdog::{CheckRun, active_check_run};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
+use crate::test_runner::printable;
+
+brokkr_policy::declare! {
+    pub(crate) CHECK_REPORT_POLICIES in "src/check_cmd/report.rs" {
+        /// Held in memory until the verdict. Output past it prints as its
+        /// lane reports it instead.
+        const FAILED_TEST_OUTPUT_BYTES: Bytes = 32 * 1024 * 1024;
+        "Failed test output kept for the closing report";
+    }
+}
 
 /// One convention phase's green result: its name and, where it has them,
 /// the counts that make the line falsifiable (a rule whose glob stopped
@@ -57,6 +66,12 @@ pub(super) struct FailedTest {
     pub(super) output: String,
 }
 
+impl FailedTest {
+    pub(super) fn text(&self) -> String {
+        format!("{}\n{}", self.heading, self.output)
+    }
+}
+
 /// The failures held for the closing report, and how much of the output
 /// budget they have used.
 #[derive(Default)]
@@ -66,16 +81,21 @@ struct FailedTests {
 }
 
 impl FailedTests {
-    /// Hold one failure. Every heading is kept; output that would pass
-    /// `budget` is left to the run log, which has it already.
-    fn hold(&mut self, mut failed: FailedTest, budget: usize) {
+    /// Hold one failure. Every heading is kept. A failure whose output would
+    /// pass `budget` comes back for the caller to print now. The run log is
+    /// no substitute: it has a cap of its own and drops its middle there.
+    fn hold(&mut self, failed: FailedTest, budget: usize) -> Option<FailedTest> {
         let total = self.output_bytes.saturating_add(failed.output.len());
         if total <= budget {
             self.output_bytes = total;
-        } else {
-            failed.output = "its output is in the run log".into();
+            self.held.push(failed);
+            return None;
         }
-        self.held.push(failed);
+        self.held.push(FailedTest {
+            heading: failed.heading.clone(),
+            output: "its output printed earlier in this run".into(),
+        });
+        Some(failed)
     }
 }
 
@@ -245,12 +265,51 @@ pub(super) fn note_empty_unit(console: &ConsoleSession, label: String) {
     with_report(console, |r| r.test.empty_units.push(label));
 }
 
-/// Hold a failed test for the run's closing report. Does nothing when no
-/// report is active.
-pub(super) fn note_failed_test(console: &ConsoleSession, failed: FailedTest) {
+/// Hold a failed test for the run's closing report. A failure that comes back
+/// will not print there, being past the budget or having no active report, and
+/// its caller must print it now: each failure prints whole once.
+pub(super) fn hold_failed_test(console: &ConsoleSession, failed: FailedTest) -> Option<FailedTest> {
+    let mut pending = Some(failed);
     with_report(console, |r| {
-        r.failed_tests.hold(failed, FAILED_TEST_OUTPUT_BYTES);
+        pending = pending
+            .take()
+            .and_then(|failed| r.failed_tests.hold(failed, FAILED_TEST_OUTPUT_BYTES));
     });
+    pending
+}
+
+/// Report one failure of a libtest lane: whole into the run log now, and
+/// whole on the console, at the end of the check or now.
+pub(super) fn report_failed_test(console: &ConsoleSession, failed: FailedTest) {
+    console.error_in_log(&failed.text());
+    if let Some(failed) = hold_failed_test(console, failed) {
+        console.error_on_screen(&failed.text());
+    }
+}
+
+/// Report the stderr of a run in which a failed test's record carried no
+/// output (`LibtestRun::uncaptured_failure`), since the test's message can
+/// only be there. The tests of `process` share it, so it names none.
+pub(super) fn report_uncaptured_stderr(
+    console: &ConsoleSession,
+    sweep: &str,
+    process: &str,
+    stderr: &str,
+) {
+    let output = printable(stderr);
+    let output = output.trim_end();
+    if output.is_empty() {
+        return;
+    }
+    report_failed_test(
+        console,
+        FailedTest {
+            heading: printable(&format!(
+                "FAIL {sweep}: stderr of {process}, where a failed test had no captured output"
+            )),
+            output: output.to_owned(),
+        },
+    );
 }
 
 /// Take every failed test held so far, in the order they were noted.
@@ -500,17 +559,23 @@ mod tests {
         }
     }
 
-    /// Past the budget a failure keeps its heading, and a later one that
-    /// still fits keeps its output.
+    /// Past the budget a failure keeps its heading and comes back whole to
+    /// print now, and a later one that still fits is held.
     #[test]
-    fn failed_output_past_the_budget_is_left_to_the_run_log() {
+    fn failed_output_past_the_budget_comes_back_to_print_now() {
         let mut tests = FailedTests::default();
-        tests.hold(failed("a", "12345"), 8);
-        tests.hold(failed("b", "6789"), 8);
-        tests.hold(failed("c", "678"), 8);
+        assert_eq!(tests.hold(failed("a", "12345"), 8), None);
+        assert_eq!(
+            tests.hold(failed("b", "6789"), 8),
+            Some(failed("b", "6789"))
+        );
+        assert_eq!(tests.hold(failed("c", "678"), 8), None);
         assert_eq!(tests.held[0], failed("a", "12345"));
         assert_eq!(tests.held[1].heading, "b");
-        assert_eq!(tests.held[1].output, "its output is in the run log");
+        assert_eq!(
+            tests.held[1].output,
+            "its output printed earlier in this run"
+        );
         assert_eq!(tests.held[2], failed("c", "678"));
         assert_eq!(tests.output_bytes, 8);
     }

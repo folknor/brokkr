@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use super::cargo_stderr::{CargoEvidence, CargoLine, cargo_evidence};
+use super::cargo_stderr::{CargoEvidence, CargoLine, cargo_evidence, printable};
 
 // --- Shared test output parser ---
 
@@ -149,6 +149,8 @@ pub(crate) fn parse_test_output_with_stderr(
     let mut current_name = String::new();
     let mut current_panic_loc = String::new();
     let mut current_panic_msg = String::new();
+    // The location so far came from a panic on the test's own thread.
+    let mut own_panic = false;
     // Under --nocapture there are no `---- name stdout ----` blocks (the
     // failure detail section is empty), so the loop below never collects
     // anything. The panic instead streams inline as
@@ -277,8 +279,18 @@ pub(crate) fn parse_test_output_with_stderr(
                     .to_string();
                 current_panic_loc.clear();
                 current_panic_msg.clear();
+                own_panic = false;
             } else if line.contains("panicked at ") {
-                if let Some(idx) = line.find("panicked at ") {
+                // A message can quote another program's panic, which names
+                // another thread. The one-liner stays a guess among panics
+                // under the test's own name; the whole output is reported
+                // from the record.
+                let own = parse_inline_panic_line(line.trim_start())
+                    .is_some_and(|(thread, _, _)| thread == current_name);
+                if (own || !own_panic)
+                    && let Some(idx) = line.find("panicked at ")
+                {
+                    own_panic = own;
                     let (loc, msg) = parse_panicked_at(&line[idx + "panicked at ".len()..]);
                     current_panic_loc = loc;
                     current_panic_msg = msg.unwrap_or_default();
@@ -888,16 +900,12 @@ fn format_test_failures(parsed: &ParsedTestResults, stderr: &str, shortfall: Sho
         if count == 1 { "" } else { "s" }
     );
     for f in &parsed.failures {
-        result.push_str("  FAILED ");
-        result.push_str(&f.name);
-        if let Some(loc) = &f.location {
-            result.push(' ');
-            result.push_str(loc);
+        let mut line = format!("  FAILED {}", f.name);
+        for part in [&f.location, &f.message].into_iter().flatten() {
+            line.push(' ');
+            line.push_str(part);
         }
-        if let Some(msg) = &f.message {
-            result.push(' ');
-            result.push_str(msg);
-        }
+        result.push_str(&printable(&line));
         result.push('\n');
     }
 

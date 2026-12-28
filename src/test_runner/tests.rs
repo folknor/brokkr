@@ -1298,6 +1298,73 @@ fn recon_failure_renders_failures_block_with_panic() {
     );
 }
 
+/// The whole of what a failed record said reaches the sink beside its event,
+/// libtest's own verdict included, and `captured` speaks for the output alone.
+#[test]
+fn a_failed_record_carries_its_whole_text_to_the_sink() {
+    let (sink, seen) = collecting_sink();
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::new(Some(StreamTap::new(&sink, StreamSource::Process)));
+    recon.observe(
+        r#"{"type":"suite","event":"started","test_count":4}"#,
+        &tracker,
+    );
+    for (name, fields, text, captured) in [
+        (
+            "whole",
+            r#","stdout":"thread panicked\nline two\n\nlast line\n""#,
+            "thread panicked\nline two\n\nlast line\n",
+            true,
+        ),
+        (
+            "both",
+            r#","stdout":"boom","message":"wrong panic","reason":"time limit exceeded""#,
+            "boom\nnote: wrong panic\nnote: time limit exceeded",
+            true,
+        ),
+        (
+            "nocapture",
+            r#","message":"wrong panic""#,
+            "note: wrong panic",
+            false,
+        ),
+        ("silent", "", "", false),
+    ] {
+        let start = format!(r#"{{"type":"test","event":"started","name":"{name}"}}"#);
+        recon.observe(&start, &tracker);
+        let failed = format!(r#"{{"type":"test","event":"failed","name":"{name}"{fields}}}"#);
+        recon.observe(&failed, &tracker);
+        let seen = seen.lock().unwrap();
+        let failure = seen.last().and_then(|o| o.failure.clone()).expect(name);
+        assert_eq!((&*failure.text, failure.captured), (text, captured));
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|o| o.failure.is_some()).count(), 4);
+}
+
+/// A message holding another test run's whole output adds no failure to the
+/// summary, ends no block, and does not take the test's own location.
+#[test]
+fn a_quoted_test_run_is_not_read_as_the_summarys_own() {
+    let quoted = "thread 'install' panicked at tests/install.rs:81:5:\\ninstaller failed\\n\
+        running 1 test\\ntest other ... FAILED\\nfailures:\\n---- other stdout ----\\n\
+        thread 'other' panicked at src/x.rs:1:1:\\nmissing\\nfailures:\\n    other\\n\\n\
+        test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\\n";
+    let failed =
+        format!(r#"{{"type":"test","name":"install","event":"failed","stdout":"{quoted}"}}"#);
+    let (lines, _) = drive_recon(&[
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        r#"{"type":"test","event":"started","name":"install"}"#,
+        &failed,
+        r#"{"type":"suite","event":"failed","passed":0,"failed":1,"ignored":0,"measured":0,"filtered_out":0,"exec_time":0.02}"#,
+    ]);
+    let report = crate::test_runner::filter_test(&lines.join("\n"), "").text;
+    assert_eq!(
+        report,
+        "cargo test: 1 failure\n  FAILED install tests/install.rs:81:5 installer failed"
+    );
+}
+
 /// libtest emits `started` for an `#[ignore]`d test, then `ignored`. The
 /// test leaves the in-flight set but must not land in `completed`, which
 /// the parallel lane sums as its pass count: counting it reported ignored

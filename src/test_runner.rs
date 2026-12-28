@@ -38,7 +38,7 @@ mod harness_shim;
 pub(crate) use harness_shim::HARNESS_SHIM_POLICIES;
 
 pub(crate) use budget::{Budget, BudgetPermit};
-pub(crate) use cargo_stderr::{CargoLine, strip_ansi};
+pub(crate) use cargo_stderr::{CargoLine, printable, strip_ansi};
 pub(crate) use context::RunContext;
 #[cfg(test)]
 pub(crate) use context::StopSignal;
@@ -46,8 +46,9 @@ pub(crate) use deadline::{
     Attribution, Ceilings, HungTest, IDLE_TIMEOUT, TEST_TIMEOUT, TimeoutReason, WallShape,
 };
 pub(crate) use events::{
-    AttributionRefusal, ExecutionFailure, KillCause, ObsEvent, Observation, ObservationSink,
-    StderrCaptureLoss, StreamEnd, StreamSource, StreamTap, TestResult, next_stream_id,
+    AttributionRefusal, ExecutionFailure, FailureText, KillCause, ObsEvent, Observation,
+    ObservationSink, StderrCaptureLoss, StreamEnd, StreamSource, StreamTap, TestResult,
+    next_stream_id,
 };
 #[cfg(test)]
 pub(crate) use harness_shim::is_session_dir_name;
