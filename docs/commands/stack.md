@@ -283,8 +283,9 @@ Each peer a once step takes gets a stable copy for the stack instance's life,
 under `.brokkr/stack/STACK/INSTANCE/MEMBER/peer-N/` in the state root.
 `{peer:TARGET}` and `BROKKR_WITH_ARTIFACT` name that copy, so a config the
 step writes can keep naming it. `BROKKR_WITH_EXE` is a launcher that lives
-only while the step runs. With several peers the keys get a `_N` suffix, as
-for `brokkr run`.
+only while the step runs. The step also gets the variables that say how each
+peer was built (`brokkr man run with`). Members that share a build get the
+same facts. With several peers the keys get a `_N` suffix, as for `brokkr run`.
 
 Every process of a once step has `BROKKR_STACK_OP` set to the operation's
 ID. A step that exits 0 still fails if any process carrying it survives

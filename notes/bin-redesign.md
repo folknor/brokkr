@@ -26,9 +26,9 @@ These were the use cases when the redesign was proposed.
   `brokkr run corpus --all` should append `--all` after that, giving
   `... corpus -- run --all`. Today nobody types the long form the same way
   twice, and a forgotten piece is the #203 failure.
-- **A consumer knows what it was handed** (brokkr#200). `run --with` passes
-  the peer's executable paths. The consuming program wants the resolved
-  profile, commit, dirty state and feature selection as well.
+- **A consumer knows what it was handed.** The program gets each peer's
+  paths, profile, commit, dirty state and features ("How the peer was
+  built" in `docs/commands/run.md`).
 - **Any commit can be built and run** (brokkr#199). Bisecting a piners
   divergence needed a `src/bin` diagnostic at an older commit.
   `run --commit` builds a target from that commit. A named run uses the
@@ -127,10 +127,7 @@ measurement. No general target graph where one step depends on another; once
 
 ## Open questions
 
-- How a program could select a package and declare build features or
-  rustflags. Those fields are still proposals.
-- How features enter provenance and any key that groups runs by build (piners'
-  schedule estimates key on profile alone).
+- How a program could select a package.
 - Whether to keep all install actions in the existing `[[install]]`
   steps or add an opt-in Lua action. A Lua action would need defined
   builtins, filesystem access and failure semantics.

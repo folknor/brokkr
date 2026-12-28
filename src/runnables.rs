@@ -513,6 +513,7 @@ fn finish_run(
 pub(crate) struct PendingLaunch {
     path: PathBuf,
     built: crate::build::BuiltArtifact,
+    provenance: crate::launch::peers::Provenance,
 }
 
 impl PendingLaunch {
@@ -520,11 +521,14 @@ impl PendingLaunch {
         self,
         console: &ConsoleSession,
         lock: &LockGuard,
-    ) -> Result<crate::launch::probed::Program, DevError> {
+    ) -> Result<crate::launch::peers::BuiltProgram, DevError> {
         let env = self.built.probe(console, lock, &self.path)?;
-        Ok(crate::launch::probed::Program {
-            path: self.path,
-            env,
+        Ok(crate::launch::peers::BuiltProgram {
+            program: crate::launch::probed::Program {
+                path: self.path,
+                env,
+            },
+            provenance: self.provenance,
         })
     }
 }
@@ -548,6 +552,9 @@ pub(crate) fn cmd_build_probed(
     let config = build_config(target, build_profile(console, cfg, choice), feat);
     let ledger = crate::build_ledger::dir_beside(store);
     let flags = crate::rustflags::program_env(console, build_root, &feat.rustflags)?;
+    // Every build, whatever its role: a stack launches one build both as a
+    // server and as another member's peer.
+    let checkout = crate::git::observe_checkout(console, build_root)?;
     let mut built = crate::build::cargo_build_probed(
         console,
         lock,
@@ -558,7 +565,22 @@ pub(crate) fn cmd_build_probed(
     )?;
     let (path, _) = built.snapshot(console, lock, build_root, store)?;
     let path = std::path::absolute(path)?;
-    Ok(Some(PendingLaunch { path, built }))
+    let provenance = crate::launch::peers::Provenance {
+        checkout,
+        profile: config.profile.label().to_owned(),
+        features: built.unit_features.clone(),
+        feature_flags: crate::build_purpose::Features::values(
+            &feat.features,
+            feat.all,
+            feat.no_default,
+        )
+        .into_args(),
+    };
+    Ok(Some(PendingLaunch {
+        path,
+        built,
+        provenance,
+    }))
 }
 
 /// Run an argv command directly from the project root.
@@ -590,35 +612,27 @@ pub(crate) fn cmd_run_built(
     args: &[String],
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
-    use crate::launch::probed::{PeerLauncher, peer_additions};
+    use crate::launch::{peers::bind_peers, probed::PeerLauncher};
 
     let name = outer.built.target.clone();
-    let peers = peers
+    let mut peers = peers
         .into_iter()
         .map(|peer| peer.probe(console, lock))
         .collect::<Result<Vec<_>, _>>()?;
-    let outer = outer.probe(console, lock)?;
+    let mut outer = outer.probe(console, lock)?.program;
     let launchers = peers
         .iter()
         .map(|_| PeerLauncher::new(console))
         .collect::<Result<Vec<_>, _>>()?;
-    let additions =
-        launchers
-            .iter()
-            .zip(&peers)
-            .enumerate()
-            .flat_map(|(index, (launcher, peer))| {
-                peer_additions(&launcher.path, &peer.path).map(|(mut key, value)| {
-                    if peers.len() > 1 {
-                        key.push(format!("_{}", index + 1));
-                    }
-                    (key, value)
-                })
-            });
-    let env = outer.env.with_additions(additions);
+    let bindings = bind_peers(
+        &mut outer.env,
+        &mut peers,
+        launchers.iter().map(|launcher| launcher.path.as_path()),
+    )?;
+    let env = outer.env.with_additions(bindings);
     // The same map the outer program starts with is each peer plan's base.
     for (launcher, peer) in launchers.iter().zip(&peers) {
-        launcher.install(console, peer, &env)?;
+        launcher.install(console, &peer.program, &env)?;
     }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let ended = output::child::run_passthrough_full_env(

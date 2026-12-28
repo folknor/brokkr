@@ -987,7 +987,7 @@ impl<'r> MemberStart<'r> {
     fn request(
         &self,
         program: serve::Launch,
-        with: Vec<crate::launch::probed::Program>,
+        with: Vec<crate::launch::peers::BuiltProgram>,
         cwd: &'r std::path::Path,
         args: serve::Args<'r>,
     ) -> serve::StartRequest<'r> {

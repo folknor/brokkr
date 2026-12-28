@@ -446,6 +446,8 @@ program receives two absolute paths:
 - `BROKKR_WITH_ARTIFACT` names the raw peer snapshot, for inspecting its
   bytes or launching it with an environment you supply yourself.
 
+It also receives how the peer was built (see How the peer was built).
+
 The peer launcher forwards its arguments and keeps the caller's working
 directory. It starts from the peer's recorded environment and applies what
 its caller changed relative to the environment brokkr started the outer
@@ -456,8 +458,9 @@ program with:
 - A starting variable the caller removed is absent for the peer.
 - A variable the caller left as it started has the peer's recorded value,
   or is absent if the peer's record lacks it. So the outer program's own
-  values for its cargo variables, library search path and the two peer
-  paths reach the peer only where the caller changed them.
+  values for its cargo variables, library search path and the
+  `BROKKR_WITH_` variables brokkr set reach the peer only where the caller
+  changed them.
 
 A variable the caller set to exactly its starting value reads as
 untouched. Removing a variable only the peer's record holds is not
@@ -491,8 +494,53 @@ program second. It then probes the peer and the outer program in that
 order. Any worktree stays active through its probe.
 
 brokkr launches the outer snapshot from the directory where you invoked
-`brokkr run`. It adds the two peer paths only to that launch. Values for
-those names that you already exported remain ordinary build inputs.
+`brokkr run`. It adds the peer variables only to that launch. Values for
+those names that you already exported, numbered ones included, remain
+ordinary build inputs. brokkr removes them from the environment the program
+starts with and from the peer's recorded one, so a variable brokkr didn't
+set is absent.
+
+### How the peer was built
+
+These variables tell the program how brokkr built the peer:
+
+- **`BROKKR_WITH_PROFILE`**: the name of the selected cargo profile, such as
+  `dev`, `release` or a custom profile's name.
+- **`BROKKR_WITH_COMMIT`**: the full commit ID at HEAD of the checkout the
+  peer was built in. Under `--with-commit` that is the worktree's.
+- **`BROKKR_WITH_DIRTY`**: `1` if that checkout had changes, else `0`.
+- **`BROKKR_WITH_FEATURES`**: the features cargo resolved for the peer's own
+  target, comma-separated. It is empty when there are none.
+- **`BROKKR_WITH_FEATURE_FLAGS`**: the feature flags brokkr passed to cargo,
+  separated by spaces. It is empty when there were none.
+
+They describe the build this invocation ran, including one where cargo
+reused an executable it had built earlier.
+
+brokkr samples the commit and the changes once per peer, under the lock and
+before that peer's build starts. The checkout is the one containing the
+build's directory. Changes count as they do for `install` (see Build stamp),
+so prose, config files and untracked files count. An untracked `Cargo.lock`
+in a `--with-commit` worktree counts too, unless Git ignores it. If brokkr
+can't confirm that a change is its own edit, it counts.
+
+An absent variable means brokkr doesn't know:
+
+- The commit and the changes are both absent outside a Git checkout, before
+  its first commit, when Git can't read HEAD and when HEAD differs before
+  and after brokkr reads the changes.
+- Only `BROKKR_WITH_DIRTY` is absent when Git fails to report the changes.
+- Either feature variable is absent when its text is over 16,384 bytes.
+
+A failed sample doesn't stop the run. brokkr writes the reason to the run
+log when one is open. A program that needs a clean commit has to check for
+`BROKKR_WITH_COMMIT` and for `BROKKR_WITH_DIRTY=0` itself.
+
+The sample has the limits the build stamp's has (see Build stamp). It
+doesn't see an edit made while the peer builds. The feature variables don't
+identify the executable. A request such as `dep/feat` can change it without
+changing `BROKKR_WITH_FEATURES`, and neither variable has the features cargo
+resolved for the dependencies.
 
 ## Programs
 
@@ -532,10 +580,11 @@ A declared `with` list owns the peer selection. An explicit
 `--with TARGET` must match the declared single peer. An empty list clears
 inherited peers and refuses `--with`. With no list at either level, the
 invocation may supply `--with`. A single peer uses the environment
-variables in "--with". Multiple peers use `BROKKR_WITH_EXE_1` and
-`BROKKR_WITH_ARTIFACT_1`, then the same pair with `_2` and so on in list
-order. Each peer uses the effective program profile and the same
-`--with-commit` and peer feature flags.
+variables in "--with". With multiple peers, every one of those names has a
+suffix: `BROKKR_WITH_EXE_1`, `BROKKR_WITH_COMMIT_1` and the rest describe
+the first peer, then `_2` and so on in list order. Each peer uses the
+effective program profile and the same `--with-commit` and peer feature
+flags.
 
 Cargo programs accept the usual `--commit` and feature flags. The current
 project config declares the program even for historical builds. brokkr

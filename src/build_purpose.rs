@@ -250,6 +250,10 @@ impl Features {
         }
         Self(args)
     }
+
+    pub(crate) fn into_args(self) -> Vec<String> {
+        self.0
+    }
 }
 
 pub(crate) struct Request {

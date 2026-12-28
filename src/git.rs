@@ -299,6 +299,87 @@ pub(crate) fn observe_measurement(
     }
 }
 
+/// The checkout a build is about to read, for a record of how it was built.
+/// An absent field is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CheckoutObservation {
+    pub(crate) commit: Option<Commit>,
+    /// Any change Git reports, brokkr's own state and verified edits aside
+    /// ([`TreeState::for_install`]).
+    pub(crate) dirty: Option<bool>,
+}
+
+/// Observe the checkout containing `build_root`. A failed read goes to the
+/// run log and leaves its fact unknown; only a stop is an error.
+///
+/// Unlike [`observe_measurement`], a dirty checkout needs a stable HEAD too:
+/// the commit is reported beside the change, not discarded because of it.
+pub(crate) fn observe_checkout(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<CheckoutObservation, DevError> {
+    // The status exemptions answer a failed read, an interrupted one
+    // included, with "dirty". Without a guard over all the reads, the request
+    // would be cleared when that one read's guard left.
+    let interrupts = crate::shutdown::SigtermGuard::install(console);
+    let read_head = || head(console, build_root, ReadDeadline::Standard);
+    let observed = settle_checkout(console, read_head, || {
+        let root = checkout_root(console, build_root)?;
+        let state = TreeState::read_for_install(console, &root, build_root)?;
+        Ok(state.for_install(console))
+    });
+    if interrupts.leave() {
+        return Err(DevError::Interrupted);
+    }
+    observed
+}
+
+fn settle_checkout(
+    console: &ConsoleSession,
+    mut head: impl FnMut() -> Result<Commit, DevError>,
+    dirty: impl FnOnce() -> Result<bool, DevError>,
+) -> Result<CheckoutObservation, DevError> {
+    let unknown = |what: &str, error: DevError| match error {
+        DevError::Interrupted => Err(DevError::Interrupted),
+        error => {
+            console.detail(&format!("build provenance: {what} is unknown: {error}"));
+            Ok(())
+        }
+    };
+    let commit = match head() {
+        Ok(commit) => commit,
+        Err(error) => {
+            unknown("the commit", error)?;
+            return Ok(CheckoutObservation::default());
+        }
+    };
+    let dirty = match dirty() {
+        Ok(dirty) => Some(dirty),
+        Err(error) => {
+            unknown("whether the checkout has changes", error)?;
+            None
+        }
+    };
+    // If the two reads disagree, neither fact describes the tree cargo reads.
+    match head() {
+        Ok(closing) if closing == commit => Ok(CheckoutObservation {
+            commit: Some(commit),
+            dirty,
+        }),
+        Ok(closing) => {
+            console.detail(&format!(
+                "build provenance: the commit is unknown: HEAD moved from {commit} to {closing} \
+                 while it was read"
+            ));
+            Ok(CheckoutObservation::default())
+        }
+        Err(error) => {
+            unknown("the commit", error)?;
+            Ok(CheckoutObservation::default())
+        }
+    }
+}
+
 /// Collect git information using the already-resolved paths of included
 /// brokkr configuration files. Paths are absolute as recorded by config
 /// composition. Callers with a `Detection` should pass its composition
@@ -322,4 +403,92 @@ pub(crate) fn collect_with_config_paths(
         commit,
         is_clean: matches!(cleanliness, Cleanliness::Clean),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_checkout_is_described_only_while_its_head_holds() {
+        let console = &ConsoleSession::new();
+        let id = |digit: &str| digit.repeat(40).parse::<Commit>().unwrap();
+        let failed = || DevError::Build("no answer".into());
+        let facts = |commit: Option<Commit>, dirty| CheckoutObservation { commit, dirty };
+        let settle = |first, dirty, closing| {
+            let mut heads = [first, closing].into_iter();
+            settle_checkout(console, || heads.next().unwrap(), || dirty)
+        };
+
+        for dirty in [true, false] {
+            assert_eq!(
+                settle(Ok(id("a")), Ok(dirty), Ok(id("a"))).unwrap(),
+                facts(Some(id("a")), Some(dirty))
+            );
+            // A dirty answer does not vouch for the commit beside it.
+            for closing in [Ok(id("b")), Err(failed())] {
+                assert_eq!(
+                    settle(Ok(id("a")), Ok(dirty), closing).unwrap(),
+                    facts(None, None)
+                );
+            }
+        }
+        assert_eq!(
+            settle(Ok(id("a")), Err(failed()), Ok(id("a"))).unwrap(),
+            facts(Some(id("a")), None)
+        );
+        assert_eq!(
+            settle(Err(failed()), Ok(false), Ok(id("a"))).unwrap(),
+            facts(None, None)
+        );
+        for stopped in [
+            settle(Err(DevError::Interrupted), Ok(false), Ok(id("a"))),
+            settle(Ok(id("a")), Err(DevError::Interrupted), Ok(id("a"))),
+            settle(Ok(id("a")), Ok(false), Err(DevError::Interrupted)),
+        ] {
+            assert!(matches!(stopped, Err(DevError::Interrupted)));
+        }
+    }
+
+    #[test]
+    fn a_checkout_observation_follows_the_tree() {
+        let console = &ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "git", "observe_checkout");
+        assert_eq!(
+            observe_checkout(console, &root).unwrap(),
+            CheckoutObservation::default(),
+            "an unborn checkout has no commit to name"
+        );
+
+        let member = root.join("member");
+        std::fs::create_dir(&member).unwrap();
+        std::fs::write(member.join("notes.md"), b"one").unwrap();
+        run(console, &root, "add", ["add", "--all"]).unwrap();
+        let commit = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "fixture",
+        ];
+        run(console, &root, "commit", commit).unwrap();
+        let clean = observe_checkout(console, &member).unwrap();
+        assert_eq!(
+            clean.commit,
+            Some(head(console, &root, ReadDeadline::Standard).unwrap())
+        );
+        assert_eq!(clean.dirty, Some(false));
+
+        // Prose counts, and so does a change outside the build root.
+        std::fs::write(root.join("todo.md"), b"new").unwrap();
+        let dirty = observe_checkout(console, &member).unwrap();
+        assert_eq!((dirty.commit, dirty.dirty), (clean.commit, Some(true)));
+    }
 }

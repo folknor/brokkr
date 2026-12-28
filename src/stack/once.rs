@@ -43,7 +43,8 @@ use super::state::{Guard, StateError};
 use super::{Launch, Plan, PlannedMember};
 use crate::config::{MemberKind, Segment, peer_template};
 use crate::error::DevError;
-use crate::launch::probed::{FrozenEnv, PeerLauncher, Program, peer_additions};
+use crate::launch::peers::{BuiltProgram, bind_peers};
+use crate::launch::probed::{FrozenEnv, PeerLauncher};
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
 use crate::output::child::{Ending, Wake};
@@ -63,7 +64,7 @@ brokkr_policy::declare! {
 /// pins and launches its own copy.
 #[derive(Default)]
 pub(crate) struct Builds {
-    built: HashMap<(String, String, crate::runnables::BuildArgs), Program>,
+    built: HashMap<(String, String, crate::runnables::BuildArgs), BuiltProgram>,
 }
 
 impl Builds {
@@ -76,7 +77,7 @@ impl Builds {
         bin: &str,
         profile: &crate::build::RustProfile,
         build: &crate::runnables::BuildArgs,
-    ) -> Result<Program, DevError> {
+    ) -> Result<BuiltProgram, DevError> {
         let key = (bin.to_owned(), profile.label().to_owned(), build.clone());
         if let Some(program) = self.built.get(&key) {
             return Ok(program.clone());
@@ -251,9 +252,10 @@ impl Steps<'_> {
                 peers,
                 build,
             } => {
-                let outer =
-                    self.builds
-                        .get(self.console, self.lock, detection, bin, profile, build)?;
+                let mut outer = self
+                    .builds
+                    .get(self.console, self.lock, detection, bin, profile, build)?
+                    .program;
                 let mut built = Vec::with_capacity(peers.len());
                 for peer in peers {
                     built.push(self.builds.get(
@@ -271,36 +273,28 @@ impl Steps<'_> {
                         pins.sweep_others(self.console);
                     }
                     for (slot, peer) in built.iter_mut().enumerate() {
-                        peer.path = pins.pin(member, slot, &peer.path)?;
+                        peer.program.path = pins.pin(member, slot, &peer.program.path)?;
                     }
                 }
                 let by_target: BTreeMap<&str, PathBuf> = peers
                     .iter()
                     .zip(&built)
                     .rev()
-                    .map(|(name, peer)| (name.as_str(), peer.path.clone()))
+                    .map(|(name, peer)| (name.as_str(), peer.program.path.clone()))
                     .collect();
                 let launchers = built
                     .iter()
                     .map(|_| PeerLauncher::new(self.console))
                     .collect::<Result<Vec<_>, _>>()?;
-                let bindings: Vec<(OsString, OsString)> = launchers
-                    .iter()
-                    .zip(&built)
-                    .enumerate()
-                    .flat_map(|(index, (launcher, peer))| {
-                        peer_additions(&launcher.path, &peer.path).map(|(mut key, value)| {
-                            if built.len() > 1 {
-                                key.push(format!("_{}", index + 1));
-                            }
-                            (key, value)
-                        })
-                    })
-                    .collect();
+                let bindings = bind_peers(
+                    &mut outer.env,
+                    &mut built,
+                    launchers.iter().map(|launcher| launcher.path.as_path()),
+                )?;
                 let env = launch_env(&outer.env, planned, &by_target, bindings, op)?;
                 for (launcher, peer) in launchers.iter().zip(&mut built) {
-                    peer_env(&mut peer.env, planned, &by_target, op)?;
-                    launcher.install(self.console, peer, &env)?;
+                    peer_env(&mut peer.program.env, planned, &by_target, op)?;
+                    launcher.install(self.console, &peer.program, &env)?;
                 }
                 Ok(Prepared {
                     exe: outer.path.clone(),

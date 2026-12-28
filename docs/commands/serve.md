@@ -33,8 +33,8 @@ from the serving stage, which doesn't.
 - `--features`, `--all-features` and `--no-default-features`
 - `--commit REF`
 - the `--with TARGET` family, which passes the peer launcher in
-  `BROKKR_WITH_EXE` and its raw snapshot in `BROKKR_WITH_ARTIFACT` (see
-  `brokkr man run`)
+  `BROKKR_WITH_EXE`, its raw snapshot in `BROKKR_WITH_ARTIFACT` and how it
+  was built in the other `BROKKR_WITH_` variables (see `brokkr man run with`)
 
 `TARGET` can name a `[program.NAME]` table, which resolves as it does for
 `run`: its bin, its `args` ahead of the ones after `--`, and the build

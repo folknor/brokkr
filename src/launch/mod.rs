@@ -9,7 +9,8 @@
 //! place. The helper changes to the plan's directory, writes a receipt and
 //! execs the user's runner, if any, then the program, under the same PID.
 //! Direct launches use cargo's recorded environment with explicit additions
-//! (see [`probed`]).
+//! (see [`probed`]), which describe the peers built for the program
+//! ([`peers`]).
 //!
 //! - [`helper`]: the embedded static helper and its copy on disk.
 //! - [`runner`]: the preflight that proves the runner override wins.
@@ -34,6 +35,7 @@ use crate::maintenance::{Candidate, Location, Scan};
 use self::protocol::PLAN_MAX;
 
 pub(crate) mod helper;
+pub(crate) mod peers;
 pub(crate) mod probed;
 pub(crate) mod protocol;
 pub(crate) mod runner;

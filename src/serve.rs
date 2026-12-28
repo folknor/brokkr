@@ -43,7 +43,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::error::DevError;
-use crate::launch::probed::{self, Program};
+use crate::launch::peers::{BuiltProgram, bind_peers};
+use crate::launch::probed;
 use crate::lockfile::schema::Scope;
 use crate::output;
 use crate::process::HostScope;
@@ -1225,7 +1226,7 @@ pub(crate) struct StartRequest<'a> {
     pub(crate) program: Launch,
     /// Built peers, in the artifact store with their validated cargo
     /// records, in slot order.
-    pub(crate) with: Vec<Program>,
+    pub(crate) with: Vec<BuiltProgram>,
     /// The `--commit` worktree slots the program and peer were built in
     /// ([`Intent::worktrees`]).
     pub(crate) worktrees: Vec<PathBuf>,
@@ -1263,7 +1264,7 @@ pub(crate) struct Bound {
 pub(crate) enum Launch {
     /// A snapshot in the artifact store with its validated cargo record,
     /// linked into the generation so it outlives the store.
-    Built(Program),
+    Built(BuiltProgram),
     /// A command program's executable, resolved to an absolute path and run
     /// in place with the invoking environment, as `run` would.
     Command {
@@ -1383,7 +1384,7 @@ pub(crate) fn prepare(
         DevError::Internal("a serve started without holding the brokkr lock".into())
     })?;
     let (path, exec) = match &req.program {
-        Launch::Built(program) => (&program.path, None),
+        Launch::Built(built) => (&built.program.path, None),
         Launch::Command { exe, .. } => (exe, Some(exe.clone())),
     };
     let target = path
@@ -1652,9 +1653,9 @@ fn prepare_generation(
     req: &mut StartRequest<'_>,
 ) -> Result<Vec<String>, DevError> {
     let program_env = match &mut req.program {
-        Launch::Built(program) => {
-            place(&program.path, &generation.join(PROGRAM_SLOT))?;
-            &mut program.env
+        Launch::Built(built) => {
+            place(&built.program.path, &generation.join(PROGRAM_SLOT))?;
+            &mut built.program.env
         }
         // Run where it is installed: a copy could break an interpreter or a
         // program that finds its files relative to its own path.
@@ -1666,8 +1667,8 @@ fn prepare_generation(
     // Peer slot N is `with/N/`, pinned for the generation's life: a path a
     // member template names dies only with the generation.
     let mut peers = std::mem::take(&mut req.with);
-    let several = peers.len() > 1;
-    for (index, peer) in peers.iter_mut().enumerate() {
+    for (index, built) in peers.iter_mut().enumerate() {
+        let peer = &mut built.program;
         let slot = generation.join(WITH_SLOT).join((index + 1).to_string());
         peer.path = place(&peer.path, &slot)?;
         peer.env.detach();
@@ -1675,7 +1676,7 @@ fn prepare_generation(
         // filtering only the base would let them bring a variable back.
         peer.env.remove_all(&req.env_excluded);
     }
-    let paths: Vec<PathBuf> = peers.iter().map(|peer| peer.path.clone()).collect();
+    let paths: Vec<PathBuf> = peers.iter().map(|peer| peer.program.path.clone()).collect();
     let bound = match req.args {
         Args::Literal(args) => Bound {
             args: args.to_vec(),
@@ -1683,28 +1684,29 @@ fn prepare_generation(
         },
         Args::Bound(bind) => bind(&paths)?,
     };
-    let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
-    let mut dirs = Vec::with_capacity(peers.len());
-    for (index, peer) in peers.iter_mut().enumerate() {
+    let dirs = paths
+        .iter()
+        .map(|path| probed::peer_directory(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let launchers: Vec<PathBuf> = dirs
+        .iter()
+        .map(|dir| probed::peer_launcher_path(dir))
+        .collect();
+    let bindings = bind_peers(
+        program_env,
+        &mut peers,
+        launchers.iter().map(PathBuf::as_path),
+    )?;
+    for peer in &mut peers {
         // The member's env is the peer's own launch environment too: the
         // peer launcher applies only what the server's base changed.
         for (key, value) in &bound.env {
-            peer.env.set(key.clone(), value.clone());
+            peer.program.env.set(key.clone(), value.clone());
         }
-        peer.env.set(SERVE_ENV, token.as_str());
-        let dir = probed::peer_directory(&peer.path)?;
-        additions.extend(
-            probed::peer_additions(&probed::peer_launcher_path(&dir), &peer.path).map(
-                |(mut key, value)| {
-                    if several {
-                        key.push(format!("_{}", index + 1));
-                    }
-                    (key, value)
-                },
-            ),
-        );
-        dirs.push(dir);
+        peer.program.env.set(SERVE_ENV, token.as_str());
     }
+    let mut additions = vec![(SERVE_ENV.into(), token.as_str().into())];
+    additions.extend(bindings);
     additions.extend(bound.env);
     // Detached composition adds no jobserver variables: the server outlives
     // the make job whose tokens they name, so neither the saved server
@@ -1726,7 +1728,7 @@ fn prepare_generation(
     // OS assignments. The supervisor uses it as the entire server environment
     // and the peer plan uses it as its base.
     for (peer, dir) in peers.iter().zip(&dirs) {
-        probed::place_peer(console, peer, dir, &env)?;
+        probed::place_peer(console, &peer.program, dir, &env)?;
     }
     probed::save_env(&generation.join(LAUNCH_ENV_FILE), &env)?;
     Ok(bound.args)

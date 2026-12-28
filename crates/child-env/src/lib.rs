@@ -82,11 +82,29 @@ pub const HARNESS_EXEC_UNSET: &[&str] = &[
 ];
 
 // The check pipeline supplies the resolved directory to test and build
-// processes. Peer launches set the launcher and artifact paths on the
-// outer program. These are paths with no special empty-value handling.
+// processes. A path with no special empty-value handling.
 pub const TEST_BIN_DIR_ENV: &str = "BROKKR_TEST_BIN_DIR";
+
+// A peer launch describes each peer to the outer program: its launcher and
+// artifact paths, and how it was built. Several peers number the names from
+// `_1`. An absent fact is unknown, so a launch with peers drops the inherited
+// names first. Empty features or flags mean there were none.
 pub const WITH_EXE_ENV: &str = "BROKKR_WITH_EXE";
 pub const WITH_ARTIFACT_ENV: &str = "BROKKR_WITH_ARTIFACT";
+pub const WITH_PROFILE_ENV: &str = "BROKKR_WITH_PROFILE";
+pub const WITH_COMMIT_ENV: &str = "BROKKR_WITH_COMMIT";
+pub const WITH_DIRTY_ENV: &str = "BROKKR_WITH_DIRTY";
+pub const WITH_FEATURES_ENV: &str = "BROKKR_WITH_FEATURES";
+pub const WITH_FEATURE_FLAGS_ENV: &str = "BROKKR_WITH_FEATURE_FLAGS";
+pub const WITH_KEYS: [&str; 7] = [
+    WITH_EXE_ENV,
+    WITH_ARTIFACT_ENV,
+    WITH_PROFILE_ENV,
+    WITH_COMMIT_ENV,
+    WITH_DIRTY_ENV,
+    WITH_FEATURES_ENV,
+    WITH_FEATURE_FLAGS_ENV,
+];
 
 // Measured calls with a hotpath stage override these in either launch base.
 // Unmarked calls treat them like ordinary environment, including empty.

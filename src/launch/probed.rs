@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::error::DevError;
 use crate::maintenance::{Candidate, Location, Scan};
 use crate::process::spawn::FullEnv;
-use brokkr_child_env::{JOBSERVER_KEYS, WITH_ARTIFACT_ENV, WITH_EXE_ENV, detached_keys};
+use brokkr_child_env::{JOBSERVER_KEYS, detached_keys};
 
 use super::{protocol, runner::Preflight};
 
@@ -118,6 +118,10 @@ impl FrozenEnv {
         for name in names {
             self.env.remove(OsStr::new(name));
         }
+    }
+
+    pub(super) fn remove_where(&mut self, drop: impl Fn(&OsStr) -> bool) {
+        self.env.retain(|key, _| !drop(key));
     }
 }
 
@@ -469,13 +473,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), DevError> {
         .write_all(bytes)
         .map_err(|e| DevError::io_at("cannot write private launch file", path, e))?;
     Ok(())
-}
-
-pub(crate) fn peer_additions(launcher: &Path, artifact: &Path) -> [(OsString, OsString); 2] {
-    [
-        (WITH_EXE_ENV.into(), launcher.as_os_str().to_owned()),
-        (WITH_ARTIFACT_ENV.into(), artifact.as_os_str().to_owned()),
-    ]
 }
 
 /// `base` is the exact environment the outer program starts with: the peer
