@@ -10,18 +10,25 @@
 //! resident, and nothing here keeps the cache as it was found once the
 //! child runs.
 //!
-//! Residency is believed only where the kernel reports it truthfully. It
-//! does to a process that owns the file or is capable over it, or that may
-//! write it, and reports every page resident to anyone else, which would
-//! pass a warm check on a fabricated answer. brokkr asks the one condition
-//! it can establish on the descriptor, that its effective credentials may
-//! write the file, and refuses the rest: conservative, since an owner of a
-//! read-only file is refused although the kernel would answer it. It is
-//! asked before and again after the scan, so eligibility lost at either end
-//! is caught; that permissions stay as they are in between is assumed.
-//! A UID from fstat alone cannot add an ownership proof. Mount and user
-//! mappings affect the comparison, and a stacked filesystem can map a
-//! backing file distinct from the descriptor passed to mmap.
+//! Residency is believed only where the kernel discloses it. To a process
+//! that neither owns the file, is capable over it nor may write it, Linux
+//! reports every page resident, which would pass a warm check on a
+//! fabricated answer. brokkr reconstructs none of those conditions: user
+//! namespaces and mapped mounts can make unequal owners compare equal, a
+//! read-only mount refuses a write the kernel's own check would allow, and a
+//! stacked filesystem can map a backing file whose owner differs from the
+//! descriptor's. It asks `mincore` itself about a page of the same open file
+//! far beyond ordinary inputs. The withheld answer is never "not resident",
+//! so that answer shows residency disclosed, for the file actually mapped and
+//! by whichever condition; any other answer is a refusal, including a page
+//! really cached there.
+//!
+//! It is asked before the preparation and again after the scan. The kernel
+//! decides anew for each stretch of a scan, and hides an error met in
+//! deciding as it hides a refusal, so this rests on two assumptions: that its
+//! decision, and the file a mapping of the descriptor reaches, stay the same
+//! between the two askings. An empty file has no residency to disclose and is
+//! never mapped.
 
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
@@ -39,6 +46,12 @@ brokkr_policy::declare! {
         "Page cache warm-read window";
     }
 }
+
+/// Where in a file the disclosure probe looks: a multiple of any page size,
+/// far beyond ordinary inputs, within what 64-bit Linux maps of a regular
+/// file unless its filesystem refuses.
+/// A page really cached there is only a refusal.
+const PROBE_OFFSET: u64 = 1 << 62;
 
 /// Why a preparation or a check did not hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,7 +76,7 @@ enum State {
     Failed(String),
 }
 
-/// Prepare every target, then scan each, then check eligibility and sizes
+/// Prepare every target, then scan each, then check sizes and disclosure
 /// again. `stop` is asked between windows. Returns each file's account and
 /// the scan interval as instants, or a failure whose reason accounts for
 /// every file.
@@ -75,15 +88,14 @@ pub(crate) fn prepare(
     let account = |states: &[State], why: String| account(targets, states, &why);
     let mut sizes = Vec::with_capacity(targets.len());
     for (idx, target) in targets.iter().enumerate() {
-        let step = observable(&target.file)
-            .and_then(|()| size(&target.file))
-            .and_then(|size| {
-                match target.mode {
-                    CacheMode::Cold => evict(&target.file),
-                    CacheMode::Warm => warm(&target.file, size, stop),
-                }
-                .map(|()| size)
-            });
+        let step = size(&target.file).and_then(|size| {
+            observable(&target.file, size)?;
+            match target.mode {
+                CacheMode::Cold => evict(&target.file)?,
+                CacheMode::Warm => warm(&target.file, size, stop)?,
+            }
+            Ok(size)
+        });
         match step {
             Ok(size) => {
                 sizes.push(size);
@@ -113,23 +125,28 @@ pub(crate) fn prepare(
     }
     let scan_to = std::time::Instant::now();
     for (idx, target) in targets.iter().enumerate() {
-        let after = observable(&target.file).and_then(|()| size(&target.file));
-        match after {
-            Ok(now) if now == sizes[idx] => {}
-            Ok(now) => {
-                states[idx] = State::Failed(format!(
+        // The size it was scanned at decides whether its residency needed
+        // disclosing; one that changed fails either way.
+        let (what, step) = match size(&target.file) {
+            Ok(now) if now == sizes[idx] => (
+                "a file's residency could not be established again",
+                observable(&target.file, now),
+            ),
+            Ok(now) => (
+                "a file changed",
+                Err(Failure::Failed(format!(
                     "its size changed from {} to {now} bytes during preparation",
                     sizes[idx]
-                ));
-                return Err(account(&states, "a file changed".to_owned()));
-            }
+                ))),
+            ),
+            Err(failure) => ("a file could not be inspected again", Err(failure)),
+        };
+        match step {
+            Ok(()) => {}
             Err(Failure::Interrupted) => return Err(Failure::Interrupted),
             Err(Failure::Failed(why)) => {
                 states[idx] = State::Failed(format!("after the scan, {why}"));
-                return Err(account(
-                    &states,
-                    "a file's residency stopped being observable".to_owned(),
-                ));
+                return Err(account(&states, what.to_owned()));
             }
         }
     }
@@ -194,8 +211,8 @@ fn unestablished(mode: CacheMode, bytes: u64, found: u64) -> Option<String> {
 /// scan decides cold or warm. A filesystem type alone cannot rule out a
 /// cold file with no data pages, such as an empty or sparse tmpfs file.
 pub(crate) fn prerequisites(file: &File, _mode: CacheMode) -> Result<(), String> {
-    observable(file).map_err(reason)?;
     let len = size(file).map_err(reason)?;
+    observable(file, len).map_err(reason)?;
     let page = page_size().map_err(reason)?;
     if len > 0 {
         scan_window(file, 0, len.min(page), page).map_err(reason)?;
@@ -210,39 +227,54 @@ fn reason(failure: Failure) -> String {
     }
 }
 
-/// Whether the kernel reports `file`'s residency to brokkr truthfully, as
-/// far as brokkr can establish it: its effective credentials may write it.
-fn observable(file: &File) -> Result<(), Failure> {
-    // SAFETY: a valid descriptor and a NUL-terminated empty path, which
-    // AT_EMPTY_PATH makes name the descriptor itself.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_faccessat2,
-            file.as_raw_fd(),
-            c"".as_ptr(),
-            libc::W_OK,
-            libc::AT_EMPTY_PATH | libc::AT_EACCESS,
-        )
-    };
-    if rc == 0 {
+/// Whether the kernel discloses the residency of `file`, of `size` bytes, to
+/// brokkr: it answers for a far page that it is not resident, which it never
+/// does while withholding (module doc).
+fn observable(file: &File, size: u64) -> Result<(), Failure> {
+    if size == 0 {
         return Ok(());
     }
-    let error = std::io::Error::last_os_error();
-    match error.raw_os_error() {
-        Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ETXTBSY) => {
-            Err(Failure::Failed(format!(
-                "brokkr cannot establish that its page-cache residency is observable: it believes \
-                 a residency only where it may write the file, and may not ({error}); the kernel \
-                 reports every page resident to a process that neither owns the file, is capable \
-                 over it nor may write it, so making it writable by brokkr's user lets brokkr \
-                 observe it"
-            )))
-        }
-        _ => Err(Failure::Failed(format!(
-            "brokkr could not establish that its page-cache residency is observable: \
-             faccessat2: {error}"
-        ))),
+    pages_are_cached(file)?;
+    let page = page_size()?;
+    let probed = scan_window(file, PROBE_OFFSET, page, page).map_err(|failure| match failure {
+        Failure::Interrupted => Failure::Interrupted,
+        Failure::Failed(why) => Failure::Failed(format!(
+            "brokkr cannot establish that its page-cache residency is observable: {why}"
+        )),
+    })?;
+    if probed.iter().all(|held| held & 1 == 0) {
+        return Ok(());
     }
+    Err(Failure::Failed(
+        "brokkr cannot establish that its page-cache residency is observable: the probe page \
+         is reported resident, as the kernel reports every page when it withholds a file's \
+         residency; it discloses one to a process that owns the file, is capable over it or may \
+         write it"
+            .to_owned(),
+    ))
+}
+
+/// Refuse a file directly on hugetlbfs: `mincore` answers there from the
+/// mapping's own huge pages, not from what the file holds, and a mapping of
+/// it cannot be released by the page. One behind a stacked filesystem is not
+/// seen here.
+fn pages_are_cached(file: &File) -> Result<(), Failure> {
+    // SAFETY: an all-zero statfs is a valid out-struct.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor and a live out-struct.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } != 0 {
+        return Err(Failure::Failed(format!(
+            "cannot inspect its filesystem: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    if stat.f_type == libc::HUGETLBFS_MAGIC {
+        return Err(Failure::Failed(
+            "it is on hugetlbfs, where the kernel does not report what a file keeps in memory"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn size(file: &File) -> Result<u64, Failure> {
@@ -328,7 +360,7 @@ fn resident_bytes(file: &File, size: u64, stop: &dyn Fn() -> bool) -> Result<u64
 }
 
 /// One window's residency vector: a byte per page of `span` bytes at
-/// `offset`, a page-aligned offset.
+/// `offset`, a page-aligned offset, which need not be inside the file.
 fn scan_window(file: &File, offset: u64, span: u64, page: u64) -> Result<Vec<u8>, Failure> {
     let fail = |why: String| Failure::Failed(why);
     let map_len =
@@ -337,8 +369,8 @@ fn scan_window(file: &File, offset: u64, span: u64, page: u64) -> Result<Vec<u8>
         .map_err(|_| fail("a scan window does not fit memory".to_owned()))?;
     let map_offset = libc::off_t::try_from(offset)
         .map_err(|_| fail(format!("offset {offset} is out of range")))?;
-    // SAFETY: a read-only shared mapping of a range inside the file, never
-    // touched, unmapped below.
+    // SAFETY: a new read-only shared mapping, unmapped below. It is never
+    // touched, so a range past the file's end cannot fault.
     let addr = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
@@ -360,10 +392,16 @@ fn scan_window(file: &File, offset: u64, span: u64, page: u64) -> Result<Vec<u8>
     let rc = unsafe { libc::mincore(addr, map_len, vec.as_mut_ptr()) };
     let error = std::io::Error::last_os_error();
     // SAFETY: the mapping made above, unmapped once.
-    unsafe { libc::munmap(addr, map_len) };
+    let unmapped = unsafe { libc::munmap(addr, map_len) };
+    let unmap_error = std::io::Error::last_os_error();
     if rc != 0 {
         return Err(fail(format!(
             "cannot read its page-cache residency: {error}"
+        )));
+    }
+    if unmapped != 0 {
+        return Err(fail(format!(
+            "cannot unmap it after reading its residency: {unmap_error}"
         )));
     }
     Ok(vec)
