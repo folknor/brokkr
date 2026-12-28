@@ -276,7 +276,7 @@ In depth: `brokkr man clippy`."
     /// In depth: `brokkr man deps`.
     #[command(display_order = 0)]
     Deps(DepsCmd),
-    /// Show environment information
+    /// Show the brokkr.toml path, project name and environment information
     #[command(display_order = 1)]
     Env(EnvCmd),
     /// Query benchmark results

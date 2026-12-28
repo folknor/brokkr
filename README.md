@@ -13,7 +13,7 @@ cargo install --path ~/Programs/brokkr
 
 ## How it works
 
-Run `brokkr` from any project root. It reads `./brokkr.toml` to detect the project and resolve datasets, paths, and host-specific configuration. Project-specific commands are gated by that detected project, so a litehtml command such as `prepare` from pbfhogg's root produces a clear error. Shared Rust tooling such as `check` also works in any Rust+git repo, with or without `brokkr.toml`.
+Run `brokkr` from any project root. It looks for `brokkr.toml` in the working directory and then its immediate parent to detect the project and resolve datasets, paths, and host-specific configuration. Project-specific commands are gated by that detected project, so a litehtml command such as `prepare` from pbfhogg's root produces a clear error. Shared Rust tooling such as `check` also works in any Rust+git repo, with or without `brokkr.toml`.
 
 ```
 cd ~/Programs/pbfhogg
@@ -36,7 +36,7 @@ Every project measures through script benches: `brokkr bench NAME` runs a bench 
 |---------|-------------|
 | `check` | Run configured conventions, rustdoc and clippy checks, and test sweeps (extra cargo arguments are forwarded) |
 | `test [-p <PKG>] <NAME>` | Run matching cargo tests with ignored tests included; profile comes from CLI flags, the selected sweep, and `[test] debug`. Package selection uses `-p`, `[test] default_package`, then the project's built-in default. `-N` repeats; `-j` sets cargo's compile parallelism. |
-| `env` | Show hostname, kernel, governor, memory, drives, the free space of the data, scratch and target filesystems (never walked for size), tool versions, dataset status, and brokkr's own state: each store's allocated size, the free space of each filesystem holding one, and any filesystem under 10% free |
+| `env` | Show the selected `brokkr.toml` path and its `project` value, hostname, kernel, governor, memory, drives, the free space of the data, scratch and target filesystems (never walked for size), tool versions, dataset status, and brokkr's own state: each store's allocated size, the free space of each filesystem holding one, and any filesystem under 10% free |
 | `results` | Query this project's script-bench runs in the bench store (the configured results server, else the per-user `bench.db`), and mark runs after the fact |
 | `sidecar <uuid>` | Read a script-bench child's samples, markers and counters from the same store |
 | `clean [--worktrees]` | Remove scratch/temp files; `--worktrees` also purges persistent benchmark worktrees |
@@ -202,6 +202,11 @@ filters, the views and the marks.
 For a one-off run with no storage, use `brokkr run NAME -- <args>`.
 
 ## Configuration
+
+Run `brokkr env` to check which configuration applies. The `project cfg:` row
+shows the path and the project name, for example `../brokkr.toml (project = "pbfhogg")`.
+If neither directory has a `brokkr.toml`, the command reports the missing file
+and exits with an error.
 
 Each project has a `brokkr.toml` in its root:
 
