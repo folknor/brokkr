@@ -276,8 +276,7 @@ doctests unchecked unless it sets the key or selects them explicitly.
 No CLI switch overrides `[test] doctests`, and `--skip` can't stand in for
 one. Doctests share libtest's filter namespace with unit tests, so skipping
 them by pattern would also skip legitimate module tests. `brokkr test NAME`
-runs the full `cargo test` default, so a deliberately named doctest still
-runs; within a doc-only sweep it runs `--doc NAME`.
+runs a named doctest only in a `doc_only` sweep, with `cargo test --doc NAME`.
 
 With `brokkr check -p`, brokkr applies the sweep's `packages` or
 `test_exclude_packages` rules first. For a `doc_only` sweep, it then skips

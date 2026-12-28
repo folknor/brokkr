@@ -1,7 +1,7 @@
 # Measurement and the sidecar
 
-This page covers the sidecar profiler brokkr attaches to every child a
-script bench (`brokkr man bench`) launches, the marker FIFO the child writes
+This page covers the sidecar profiler brokkr attaches to each child a script
+bench iteration launches (`brokkr man bench`), the marker FIFO the child writes
 phase markers and counters to, and `brokkr sidecar`, which reads what the
 sidecar captured back out of the bench store. "Sidecar" through "Hotpath
 JSON" are the reference for captured data and `brokkr sidecar` queries, and

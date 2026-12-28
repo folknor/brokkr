@@ -31,14 +31,3 @@ raw line is passed through.
 
 It takes a harness that breaks libtest's lifecycle, such as a custom harness,
 or a test that prints a libtest-shaped failed record.
-
-## TST-023 - The test lanes page says `brokkr test NAME` runs doctests
-
-Reported from: work on doc-only sweeps over packages without a library.
-
-`docs/commands/check.test-lanes.md`, section Doctests, says "`brokkr test NAME`
-runs the full `cargo test` default, so a deliberately named doctest still
-runs". Outside a doc-only sweep a focused run builds `--tests` and launches the
-harnesses directly, so it reaches no doctest, as `docs/commands/test.md`
-(Search and execution) says. Every `brokkr test` run without a `doc_only` sweep
-shows it. The fix is to say a named doctest runs only in a `doc_only` sweep.

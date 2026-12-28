@@ -685,13 +685,13 @@ leader exits or the grace expires. Group members also stop when the
 leader exits normally. Commands that need input can read it from a pipe
 or redirected file.
 
-For `brokkr bench`, preflight children included, the same stop sends
-SIGTERM to the child's process group and waits up to 1.5 seconds for the
-group leader to exit. As soon as the leader exits, or the grace expires,
-brokkr sends SIGKILL to the group to stop the remaining members. This
-interruption grace is separate from a bench's `stop_at` marker grace and
-wall deadline. `brokkr kill --hard` skips the grace and cleanup and sends
-SIGKILL to brokkr and its descendants.
+For `brokkr bench`, including children of `preflight()` and
+`validate_built()`, the same stop sends SIGTERM to the child's process group
+and waits up to 1.5 seconds for the group leader to exit. As soon as the
+leader exits, or the grace expires, brokkr sends SIGKILL to the group to
+stop the remaining members. This interruption grace is separate from a
+bench's `stop_at` marker grace and wall deadline. `brokkr kill --hard` skips
+the grace and cleanup and sends SIGKILL to brokkr and its descendants.
 
 brokkr stops a server started by `brokkr serve` differently. Once its start
 has returned it holds no lock, so `kill` doesn't stop it, and lists the
