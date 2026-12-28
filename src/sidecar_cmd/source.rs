@@ -5,7 +5,7 @@
 use super::bench::BenchRun;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
-use crate::sidecar::{CallSpan, Counter, Marker, Sample, StoredSinkEnd};
+use crate::sidecar::{Counter, Marker, Sample, StoredSinkEnd};
 use crate::sidecar_fmt::Process;
 
 pub(super) struct Source(pub(super) Box<BenchRun>);
@@ -37,12 +37,6 @@ impl Source {
 
     pub(super) fn counters(&self, run: Option<usize>) -> Result<Vec<Counter>, DevError> {
         Ok(self.0.counters(run))
-    }
-
-    /// Call boundaries: only a library call document supplies them, and a
-    /// script bench parses none.
-    pub(super) fn calls(&self, _run: Option<usize>) -> Result<Vec<CallSpan>, DevError> {
-        Ok(Vec::new())
     }
 
     pub(super) fn sink_ends(&self, run: Option<usize>) -> Result<Vec<StoredSinkEnd>, DevError> {

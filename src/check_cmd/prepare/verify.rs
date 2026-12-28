@@ -587,14 +587,14 @@ mod verify_tests {
         assert!(err.contains("launch envelope"), "{err}");
     }
 
-    /// The re-verification holds out exactly the binaries the prepared lane
-    /// left out; otherwise a rebuild reads an excluded target as drift.
     fn bin(package: &str, target: &str, kind: &str, exe: &str) -> TestBinary {
         let mut binary = test_binary_for_tests(package, kind, target);
         binary.executable = exe.into();
         binary
     }
 
+    /// Re-verification excludes the same binaries as the prepared lane.
+    /// Otherwise a rebuild would report an excluded target as drift.
     #[test]
     fn re_verification_holds_out_excluded_binaries() {
         let root = crate::test_scratch::SCRATCH.dir("binaries", "drift_exclusion");

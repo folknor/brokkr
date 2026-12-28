@@ -5,7 +5,7 @@
 
 use std::num::NonZeroUsize;
 
-use super::{Process, split_call, stream_markers};
+use super::{Process, stream_markers};
 use crate::error::DevError;
 use crate::sidecar::{self, PhaseKind, PhaseLookup, PhaseMatch};
 
@@ -39,11 +39,7 @@ impl PhaseSelection {
     /// Resolve inside one stream of one run: the process stream, or `call`'s.
     /// The name rules are [`sidecar::Timeline::resolve_phase`]'s.
     ///
-    /// A call with known boundaries (`span`, from a library harness's call
-    /// document) resolves in its phases, the markers up to its return, and
-    /// its last phase ends there; a marker after the return is the call's
-    /// tail, not timed work, and is refused as a phase. Without boundaries a
-    /// call's final marker has no known end. A selection that includes it is
+    /// A call's final marker has no known end. A selection that includes it is
     /// an error, never an interval borrowed from the process end and never an
     /// aggregate that silently leaves the occurrence out.
     pub(crate) fn resolve(
@@ -51,16 +47,13 @@ impl PhaseSelection {
         markers: &[sidecar::Marker],
         samples: &[sidecar::Sample],
         call: Option<&str>,
-        span: Option<&sidecar::CallSpan>,
         process: Process,
     ) -> Result<Self, DevError> {
         let phase = query.name;
         let stream = stream_markers(markers, call);
-        let (phases, tail) = split_call(&stream, span);
-        let timeline = match (call, span) {
-            (None, _) => process.timeline(&stream, samples),
-            (Some(_), Some(span)) => sidecar::Timeline::closed(&phases, span.return_us),
-            (Some(_), None) => sidecar::Timeline::open(&stream),
+        let timeline = match call {
+            None => process.timeline(&stream, samples),
+            Some(_) => sidecar::Timeline::open(&stream),
         };
         let refuse = |why: String| Err(DevError::Config(format!("--phase: {why}")));
         match timeline.resolve_phase(phase) {
@@ -72,18 +65,6 @@ impl PhaseSelection {
                 "'{phase}' has {phase}_END markers and no {phase}_START; pass {phase}_END for \
                  what follows them"
             )),
-            PhaseLookup::Missing
-                if !matches!(
-                    sidecar::Timeline::open(&tail).resolve_phase(phase),
-                    PhaseLookup::Missing
-                ) =>
-            {
-                refuse(format!(
-                    "'{phase}' matches only markers call '{}' emitted after it returned, its \
-                     tail, which is not timed call work",
-                    call.unwrap_or_default()
-                ))
-            }
             PhaseLookup::Missing => refuse(format!(
                 "no marker matching '{phase}'. Available: markers {:?}, spans {:?}",
                 timeline.marker_names(),
@@ -282,7 +263,6 @@ pub(super) mod tests {
             &stream(None, markers),
             &[],
             None,
-            None,
             CHILD,
         )
     }
@@ -400,32 +380,24 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_call_with_boundaries_closes_its_last_phase_at_return_and_refuses_its_tail() {
-        let markers = stream(Some("a"), &[(10, "READ"), (40, "WRITE"), (90, "CLEANUP")]);
-        let span = sidecar::CallSpan {
-            call: "a".to_owned(),
-            entry_us: 5,
-            return_us: 60,
-            seal_us: 100,
-            stream_state: "sealed".to_owned(),
-            stream_drops: 0,
-            run_idx: 0,
-        };
-        let resolve = |name, span| {
+    fn a_call_phase_ends_at_the_next_call_marker_even_with_a_known_child_wall() {
+        let mut markers = stream(Some("a"), &[(40, "WRITE"), (90, "CLEANUP")]);
+        markers.extend(stream(None, &[(60, "EXIT")]));
+        markers.extend(stream(Some("b"), &[(70, "WRITE")]));
+        let resolve = |name| {
             let query = PhaseQuery {
                 name,
                 occurrence: None,
             };
-            PhaseSelection::resolve(query, &markers, &[], Some("a"), span, CHILD)
-                .map(|selected| selected.windows)
+            PhaseSelection::resolve(query, &markers, &[], Some("a"), CHILD)
         };
-        assert_eq!(resolve("WRITE", Some(&span)).unwrap(), [(40, 60)]);
-        let tail = resolve("CLEANUP", Some(&span)).unwrap_err().to_string();
-        assert!(tail.contains("after it returned"), "{tail}");
-        assert_eq!(resolve("WRITE", None).unwrap(), [(40, 90)]);
-        // Without boundaries the last marker has no known end, and a known
-        // child wall bounds no call stream.
-        assert!(resolve("CLEANUP", None).is_err());
+        assert_eq!(resolve("WRITE").unwrap().windows, [(40, 90)]);
+        assert!(
+            resolve("CLEANUP")
+                .unwrap_err()
+                .to_string()
+                .contains("no known end")
+        );
     }
 
     #[test]
@@ -436,7 +408,7 @@ pub(super) mod tests {
                 name: "WORK",
                 occurrence: NonZeroUsize::new(occurrence),
             };
-            PhaseSelection::resolve(query, &markers, &[], Some("a"), None, CHILD)
+            PhaseSelection::resolve(query, &markers, &[], Some("a"), CHILD)
         };
         for open in [0, 3] {
             let error = resolve(open).unwrap_err().to_string();

@@ -31,3 +31,33 @@ directory during the wait, such a command runs without that config but puts
 its artifacts in the parent's `.brokkr`, while its lock record and run log use
 the working directory. Dispatch and check's startup use
 `project::unconfigured_roots()`, which does not search again.
+
+## CFG-019 - A locked command queries cargo and rustup before the tree policy applies
+
+Reported from: work on listing workspace metadata and package files from deps.
+
+Dispatch takes the lock with no tree and applies the tree policy afterwards,
+through `edit_tree`. Two queries run in between.
+
+- Maintenance inside the acquisition calls `guard::warn_if_guard_stale`
+  (`src/lock/hold_protocol.rs`), which builds a `CargoProbe` for the build
+  root, and `target_platform::cargo_program` runs `rustup which cargo` there.
+  With `disable_toolchain = true` and a pin that is not installed, rustup is
+  asked under the pin. That fails, or may install the toolchain, depending on
+  rustup's version and auto-install setting. The probe falls back to the
+  `PATH` hit, so the visible harm is a wrong or missing guard warning.
+- `stray::reap_after_lock` runs before `edit_tree` in `src/main_parts/dispatch.rs`.
+  From inside a `--commit` worktree, `worktree::isolated_target_dir` can run
+  `cargo metadata` in the checkout the worktree was cut from, under that
+  checkout's own pin and Cargo config.
+
+## CFG-020 - Unlocked Cargo readers recover a tree edit only when a config is found
+
+Reported from: work on listing workspace metadata and package files from deps.
+
+`install --names`, `env`, `fmt` and `deps --metadata` read Cargo without the
+lock. Dispatch computes the tree to recover from `detection`, so an interrupted
+tree policy edit is recovered only when a `brokkr.toml` is found. If a command
+was killed while a checkout's Cargo config was moved aside, and the
+`brokkr.toml` is removed afterwards, these commands run without that config.
+With `build.target-dir` in it, `target_directory` in the answer is wrong.

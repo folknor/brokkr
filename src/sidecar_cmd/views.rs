@@ -31,17 +31,11 @@ pub(super) fn phase_summary(
     let run = one_run(run_filter, "the per-phase summary")?;
     src.check_call(console, run_filter, q.call.as_deref())?;
     let markers = src.markers(run_filter)?;
-    let calls = src.calls(run_filter)?;
     let sink_ends = src.sink_ends(run_filter)?;
     let process = src.process(console, run);
     if let Some(call) = q.call.as_deref() {
         let streams = CallStreams {
             markers: &stream_markers(&markers, Some(call)),
-            calls: &calls
-                .iter()
-                .filter(|s| s.call == call)
-                .cloned()
-                .collect::<Vec<_>>(),
             sink_ends: &sink_ends
                 .iter()
                 .filter(|s| s.call == call)
@@ -71,7 +65,6 @@ pub(super) fn phase_summary(
     print_call_timelines(
         &CallStreams {
             markers: &markers,
-            calls: &calls,
             sink_ends: &sink_ends,
         },
         process,
@@ -95,11 +88,6 @@ fn phase_selection(
     };
     let run = one_run(run_filter, "--phase")?;
     let markers = src.markers(run_filter)?;
-    let calls = src.calls(run_filter)?;
-    let span = q
-        .call
-        .as_deref()
-        .and_then(|call| calls.iter().find(|s| s.call == call));
     let selection = PhaseSelection::resolve(
         PhaseQuery {
             name,
@@ -108,7 +96,6 @@ fn phase_selection(
         &markers,
         samples,
         q.call.as_deref(),
-        span,
         src.process(console, run),
     )?;
     console.sidecar_msg(&selection.notice());
@@ -215,10 +202,7 @@ pub(super) fn markers(
     Ok(())
 }
 
-/// START/END spans per stream. A library call's stored boundaries are not
-/// read here, deliberately: a span names its own two ends, so it needs no
-/// return to close it, and one that crosses the return is what the harness
-/// marked (`docs/commands/measure.md`, Marker and counter rules).
+/// Pair START/END markers within each stream.
 pub(super) fn durations(
     console: &ConsoleSession,
     src: &Source,
@@ -258,8 +242,7 @@ pub(super) fn stalls(
     } else {
         None
     };
-    let calls = src.calls(run_filter)?;
-    crate::sidecar_fmt::print_stalls(console, &counters, wall_us, &calls, q.human);
+    crate::sidecar_fmt::print_stalls(console, &counters, wall_us, q.human);
     Ok(())
 }
 

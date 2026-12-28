@@ -12,8 +12,8 @@
 //! it saw. [`ClockOutliers`] counts records stamped outside the run interval;
 //! it is stored and repeated on every query, and never rebases a stamp.
 //! [`Timeline`] is the per-stream chronological projection every marker view
-//! reads; a stored library call's stream closes at its return when its
-//! [`CallSpan`] is known.
+//! reads. Call streams have no recorded return time, so their last phase
+//! stays open.
 //!
 //! Each FIFO drain is bounded in bytes, so a child writing without pause
 //! can't starve the supervisor's deadline and shutdown checks.
@@ -380,16 +380,6 @@ impl<'a> Timeline<'a> {
         Self {
             markers: chronological(markers),
             final_us: None,
-            first_sample_us: None,
-        }
-    }
-
-    /// A call stream whose return is known: its final segment ends at
-    /// `final_us`.
-    pub(crate) fn closed(markers: &'a [Marker], final_us: i64) -> Self {
-        Self {
-            markers: chronological(markers),
-            final_us: Some(final_us),
             first_sample_us: None,
         }
     }
@@ -869,24 +859,6 @@ impl SidecarData {
             },
         }
     }
-}
-
-/// A stored library call's boundaries and sink outcome come from its call
-/// document. The times are `MarkerFifo::now_us()` readings on the same clock
-/// as the call's records. The call stream closes its last phase at
-/// `return_us`. Later markers belong to the call's tail.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CallSpan {
-    pub call: String,
-    pub entry_us: i64,
-    pub return_us: i64,
-    pub seal_us: i64,
-    /// The artefact `stream.state`: `sealed`, `failed` or `open`.
-    pub stream_state: String,
-    /// The artefact `stream.drops`, exact.
-    pub stream_drops: u64,
-    /// As on [`Marker`]: 0 at capture, filled on read.
-    pub run_idx: usize,
 }
 
 /// A sealing emission or terminal record as stored, with the run it came

@@ -147,28 +147,9 @@ fn host_human((w, capped): &HostWindow) -> String {
 // Timeline query helpers
 // ---------------------------------------------------------------------------
 
-/// A call stream's markers split at its return: the phases (stamped up to
-/// `return_us`) and the tail (after it). Without boundaries every marker is
-/// a phase, as before boundaries were known.
-fn split_call(
-    stream: &[sidecar::Marker],
-    span: Option<&sidecar::CallSpan>,
-) -> (Vec<sidecar::Marker>, Vec<sidecar::Marker>) {
-    match span {
-        Some(span) => stream
-            .iter()
-            .cloned()
-            .partition(|m| m.timestamp_us <= span.return_us),
-        None => (stream.to_vec(), Vec::new()),
-    }
-}
-
-/// What the default summary shows of the call streams of the selected
-/// runs: their markers, the boundaries and sink accounts the call documents
-/// gave, and the sealing and terminal records that arrived.
+/// Call markers and sink records retained for the selected runs.
 pub(crate) struct CallStreams<'a> {
     pub(crate) markers: &'a [sidecar::Marker],
-    pub(crate) calls: &'a [sidecar::CallSpan],
     pub(crate) sink_ends: &'a [sidecar::StoredSinkEnd],
 }
 
@@ -184,7 +165,7 @@ pub(crate) fn stream_markers(
         .collect()
 }
 
-/// Stream keys in first-appearance order across the call document and FIFO.
+/// Stream keys in first-appearance order among markers, then sink records.
 fn stream_keys<'a>(
     calls: impl Iterator<Item = (usize, Option<&'a str>)>,
 ) -> Vec<(usize, Option<&'a str>)> {
@@ -370,35 +351,17 @@ pub(crate) fn sidecar_marker_json(m: &sidecar::Marker) -> String {
     )
 }
 
-/// Each call stream of the selected runs (any call that has boundaries,
-/// markers or sink records), by time. No resource columns: the samples are
-/// process-wide and say nothing a call owns. With boundaries (a library
-/// call document's), a `call` record first gives them, the call's wall, its
-/// sink's own account and the terminal record that arrived (or none), and
-/// the phases are the markers up to the return, the last ending there; the
-/// markers after it are the tail, points. Without boundaries a call's final
-/// interval has no known end (`end_us: null`, `-` in the table). For a
-/// script-bench child ([`Process::Child`]) a call without boundaries whose
-/// sink ends arrived also gets a `call_sink` record (the terminal that
-/// arrived, or `null`, and the sealing count), since its drop account is
-/// evidence no boundary is needed to report.
-#[allow(clippy::print_stdout, clippy::too_many_lines)] // Data output; preserve its bytes and stdout stream.
+/// Print each call's phases in time order, leaving the final interval open.
+/// A child's sink records give a sealing count and any observed terminal
+/// record. They establish no return time. Resource samples are process-wide.
+#[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, human: bool) {
-    let CallStreams {
-        markers,
-        calls,
-        sink_ends,
-    } = streams;
+    let CallStreams { markers, sink_ends } = streams;
     let keys = stream_keys(
-        calls
+        markers
             .iter()
-            .map(|s| (s.run_idx, Some(s.call.as_str())))
-            .chain(
-                markers
-                    .iter()
-                    .filter(|m| m.call.is_some())
-                    .map(|m| (m.run_idx, m.call.as_deref())),
-            )
+            .filter(|m| m.call.is_some())
+            .map(|m| (m.run_idx, m.call.as_deref()))
             .chain(sink_ends.iter().map(|s| (s.run_idx, Some(s.call.as_str())))),
     );
     for (run_idx, call) in keys {
@@ -407,9 +370,6 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
             .filter(|m| m.run_idx == run_idx && m.call.as_deref() == call)
             .cloned()
             .collect();
-        let span = calls
-            .iter()
-            .find(|s| s.run_idx == run_idx && Some(s.call.as_str()) == call);
         let ends: Vec<&sidecar::StoredSinkEnd> = sink_ends
             .iter()
             .filter(|s| s.run_idx == run_idx && Some(s.call.as_str()) == call)
@@ -422,31 +382,16 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
             sidecar::SinkEndKind::Terminal { end, drops } => Some((end.name(), *drops)),
             sidecar::SinkEndKind::Sealing { .. } => None,
         });
-        let (phases, tail) = split_call(&stream, span);
-        let segments = match span {
-            Some(span) => sidecar::Timeline::closed(&phases, span.return_us).segments(),
-            None => sidecar::Timeline::open(&stream).segments(),
-        };
+        let segments = sidecar::Timeline::open(&stream).segments();
         let observed = terminal.map_or_else(
             || "none observed".to_owned(),
             |(end, drops)| format!("{end} drops={drops}"),
         );
-        let sink_without_span = span.is_none() && !ends.is_empty() && process.is_child();
+        let show_sink = !ends.is_empty() && process.is_child();
         if human {
             println!();
             println!("{}", stream_heading(run_idx, call));
-            if let Some(span) = span {
-                println!(
-                    "  wall {}ms (entry {}ms, return {}ms, sealed {}ms); stream {} drops={} by \
-                     its account, terminal {observed}, {sealing} sealing emissions",
-                    span.return_us.saturating_sub(span.entry_us) / 1_000,
-                    span.entry_us / 1_000,
-                    span.return_us / 1_000,
-                    span.seal_us / 1_000,
-                    span.stream_state,
-                    span.stream_drops,
-                );
-            } else if sink_without_span {
+            if show_sink {
                 println!("  no boundaries; terminal {observed}, {sealing} sealing emissions");
             }
             for s in &segments {
@@ -463,42 +408,15 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                     s.start_us / 1_000
                 );
             }
-            for m in &tail {
-                println!("  {:<30} {:>9}ms (tail)", m.name, m.timestamp_us / 1_000);
-            }
             continue;
         }
-        if let Some(span) = span {
-            let mut obj = serde_json::json!({
-                "type": "call",
-                "entry_us": span.entry_us,
-                "return_us": span.return_us,
-                "seal_us": span.seal_us,
-                "wall_us": span.return_us.saturating_sub(span.entry_us),
-                "stream": {"state": span.stream_state, "drops": span.stream_drops.to_string()},
-                "terminal": terminal.map(|(end, drops)| {
-                    serde_json::json!({"state": end, "drops": drops.to_string()})
-                }),
-                "sealing": sealing,
-            });
-            stream_fields(&mut obj, run_idx, call);
-            println!("{obj}");
-        } else if sink_without_span {
+        if show_sink {
             let mut obj = serde_json::json!({
                 "type": "call_sink",
                 "terminal": terminal.map(|(end, drops)| {
                     serde_json::json!({"state": end, "drops": drops.to_string()})
                 }),
                 "sealing": sealing,
-            });
-            stream_fields(&mut obj, run_idx, call);
-            println!("{obj}");
-        }
-        for m in &tail {
-            let mut obj = serde_json::json!({
-                "type": "call_tail",
-                "name": m.name,
-                "t_us": m.timestamp_us,
             });
             stream_fields(&mut obj, run_idx, call);
             println!("{obj}");
@@ -517,14 +435,6 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
     }
 }
 
-/// Print per-phase summary table from sidecar samples and markers.
-///
-/// Each marker defines a phase boundary. The phase runs from the marker's
-/// timestamp up to (but not including) the next marker's timestamp. The
-/// last phase runs to the final sample. Shows duration, peak RSS, peak
-/// anon RSS, and disk I/O deltas per phase.
-///
-/// If there are no markers, treats the entire run as a single phase.
 /// Aggregated metrics for a single phase. Computed once by
 /// `compute_phase_summary`, consumed by both the JSONL and human-table
 /// renderers so the two paths stay in lockstep.
@@ -683,7 +593,11 @@ fn compute_phase_summary(
     }
 }
 
-/// Print the per-phase summary. `human = true` renders the fixed-width
+/// Print resource readings for each process phase. Each marker opens a
+/// phase until the next marker or the end of the process timeline. With
+/// no markers the whole run forms one phase.
+///
+/// `human = true` renders the fixed-width
 /// table; the default is JSONL - one summary object then one phase object
 /// per line - designed for machine/LLM consumption.
 pub(crate) fn print_phase_summary(
@@ -1191,25 +1105,6 @@ fn build_phases(
         .collect()
 }
 
-/// Roll up cumulative `*_wait_ns` counters into per-category blocking time and
-/// render as total ms and a fraction when the run wall is known.
-/// `*_wait_ns` counters are the stall-accounting channel; markers are reserved for the small set of
-/// true phase boundaries (a stall span in the marker stream breaks every
-/// phase-oriented view at once, since each marker is treated as a boundary).
-///
-/// Each `*_wait_ns` counter is strictly monotonic (an atomic add per blocking
-/// event), so the category total is the MAX observed value per name - the same
-/// clamp-on-regress reasoning used for cumulative `/proc` counters. The
-/// category is the name with `_wait_ns` stripped.
-///
-/// The `% of wall` column can and does exceed 100%: for a counter accumulated
-/// across concurrent threads, `wait_ns / wall` is the average number of threads
-/// blocked in that category at any instant (e.g. 430% ~= 4.3 threads parked in
-/// decode-send). Single-threaded waits (a reader parked on a channel) read as
-/// clean sub-100% fractions.
-///
-/// Runs with no `*_wait_ns` counters print a pointer to the conventions
-/// section so users don't confuse "nothing instrumented" with "no stalls."
 /// Reduce raw `*_wait_ns` counter points to per-category totals. Each counter
 /// is strictly monotonic, so the total is the MAX value observed per name
 /// (robust to a final partial read the same way cumulative `/proc` deltas are
@@ -1229,16 +1124,15 @@ fn stall_totals_ns(counters: &[sidecar::Counter]) -> std::collections::BTreeMap<
     totals_ns
 }
 
-/// Stalls of one run, one table per stream. Process rows with a recorded wall
-/// carry `% of wall`. A call with known boundaries uses its own wall (return
-/// minus entry); any other call row prints the observed total only, since the
-/// process wall would understate a short call. The observed maximum is a
-/// best-effort reading of the stream, not the call's authoritative total.
+/// Roll up cumulative `*_wait_ns` counters by category, one table per stream.
+/// Only process rows can show a percentage of wall time. Concurrent waits
+/// can exceed 100% because the counter sums time across threads. Call rows
+/// show only observed totals since the process wall can dwarf a short call.
+/// If no waits were recorded, point to the instrumentation conventions.
 pub(crate) fn print_stalls(
     console: &ConsoleSession,
     counters: &[sidecar::Counter],
     wall_us: Option<i64>,
-    calls: &[sidecar::CallSpan],
     human: bool,
 ) {
     let streams: Vec<_> = streams_by_key(counters, |c| (c.run_idx, c.call.as_deref()))
@@ -1259,13 +1153,7 @@ pub(crate) fn print_stalls(
 
     let headed = streams.len() > 1 || streams.iter().any(|(_, call, _)| call.is_some());
     for (n, (run_idx, call, totals_ns)) in streams.iter().enumerate() {
-        let wall = match call {
-            None => wall_us,
-            Some(call) => calls
-                .iter()
-                .find(|s| s.run_idx == *run_idx && s.call == *call)
-                .and_then(|s| s.return_us.checked_sub(s.entry_us)),
-        };
+        let wall = if call.is_none() { wall_us } else { None };
         if human {
             if headed {
                 if n > 0 {
@@ -1358,7 +1246,6 @@ fn wall_pct(total_ns: i64, wall_us: i64) -> Option<f64> {
     Some(total_ns as f64 / wall_ns * 100.0)
 }
 
-/// Print START/END marker pairs with duration + peak RSS and majflt from samples.
 /// Print counters as a simple list.
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
 pub(crate) fn print_counters(counters: &[sidecar::Counter], human: bool) {

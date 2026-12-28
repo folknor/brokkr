@@ -26,6 +26,14 @@ A two-competitor invocation with two independent 300-key scalar fans creates 180
 
 `brokkr results UUID` prints no invocation ID, slot or phase for a run that `brokkr bench --rounds` stored, and neither does the table. `brokkr bench` prints the ID in its last line, and `--compare` names the invocations that measured both of its commits under a row's key; otherwise the way from a stored run to `brokkr results --invocation ID` is to read `document` in the output of `--json`. One field in the view would do, with the full ID, the round, the competitor and the workload, or the build for a build-phase run. The run in hand holds all of it. Sites: `format_single` in `src/bench/results/single.rs`, `docs/commands/results.md`.
 
+## Combining several rounds invocations
+
+No view combines several `brokkr bench --rounds` invocations, and none lists them. `brokkr results --invocation ID` summarizes one, and `--compare` only names the invocations that measured both of its commits under a row's key. A combined view would take the invocations the operator names, match competitors by full commit and cells by workload, show each invocation's contribution and missing cells, compute paired differences only within one invocation's round, and say when hosts, configs or builds differ. A plain pooled median would mislead: with a fast host giving A 100, 100, 100 and B 110, and a slow host A 200 and B 210, 210, 210, every round has B 10 slower and the pooled medians say 110% slower. A listing of a project's invocations is the smaller half. Sites: `src/bench/results/rounds.rs`, `BenchReader::invocation` in `src/bench/results/mod.rs`, `ResultsCmd` in `src/cli/schema.rs`, `docs/commands/results.md`.
+
+## Refusing to build a program's peers from a changed tree
+
+`run --with` and a named program's `with` list hand the program the commit and dirty state of each peer's checkout, so the program can refuse after the builds. It cannot make brokkr refuse before building, which natle asked for on its release bundle. That needs an opt-in key on `[program.NAME]` and answers to what an unknown state does, whether every peer is admitted before the first build starts, whether an untracked seeded `Cargo.lock` in a `--with-commit` worktree counts, and what a stack that reuses one build does. Sites: `src/launch/peers.rs`, `src/main_parts/bootstrap.rs`, `src/stack/once.rs`, `src/serve.rs`.
+
 ## Non-UTF-8 paths in lease records
 
 FIFO creation and the child environment carry native filesystem bytes, but `Resource` in `src/reservations/store.rs` serializes `PathBuf` fields as JSON. A UTF-8 scratch alias resolving to a non-UTF-8 directory therefore fails record serialization before the FIFO is created, and so does a mutation claim on a non-UTF-8 entry. A lossless native path representation would support them end to end, and would need to keep reading the existing records.
