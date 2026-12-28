@@ -1,7 +1,8 @@
-//! Comparison selection at one revision. Keep only the newest identifier
-//! and multiplicity per context until the displayed keys are known.
+//! Comparison selection at one revision. Keep only the newest identifier,
+//! the multiplicity and the `--rounds` cells' places per context until the
+//! displayed keys are known.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{BenchReader, Comparison, StoredRun};
 use crate::error::DevError;
@@ -23,35 +24,80 @@ struct Context {
 }
 
 type Id = (i64, String);
-type Side = BTreeMap<Context, (Id, usize)>;
+type Side = BTreeMap<Context, Arm>;
+
+/// One side's runs of one context under a key.
+struct Arm {
+    newest: Id,
+    runs: usize,
+    cells: Cells,
+}
+
+/// By invocation and workload: the newest cell, and the commits the cells
+/// ran.
+type Cells = BTreeMap<(String, u32), (Id, BTreeSet<String>)>;
+
+/// The runs one side selected under a key, of which its newest is shown.
+#[derive(Default)]
+pub(super) struct Runs {
+    /// Zero for a side the key has no run on.
+    pub total: usize,
+    /// Those whose context differs from the shown run's.
+    pub other: usize,
+    /// The newest of `other`.
+    pub newest_other: Option<String>,
+}
 
 #[derive(Default)]
 pub(super) struct Row {
     pub a: Option<usize>,
     pub b: Option<usize>,
-    pub collapsed: Option<String>,
+    pub runs: [Runs; 2],
+    /// The `--rounds` invocations with results on both sides, newest first.
+    pub invocations: Vec<String>,
     pub pointer: Option<(StoredRun, StoredRun)>,
     /// A one-sided run, then the other side's latest whose key differs only
     /// in how a stopped wall was ended, else its latest of the bench.
     pub opposite: Option<(RunSummary, RunSummary)>,
 }
 
-fn newest(side: &Side) -> Option<(&Context, &Id)> {
-    side.iter()
-        .map(|(context, (id, _))| (context, id))
-        .max_by_key(|(_, id)| *id)
+fn newest(side: &Side) -> Option<(&Context, &Arm)> {
+    side.iter().max_by_key(|(_, arm)| &arm.newest)
 }
 
-fn others(side: &Side, shown: &Context) -> (usize, Option<String>) {
-    let mut count = 0;
+fn runs(side: &Side, shown: Option<&Context>) -> Runs {
+    let mut runs = Runs::default();
     let mut newest = None;
-    for (context, (id, n)) in side {
-        if context != shown {
-            count += n;
-            newest = newest.max(Some(id));
+    for (context, arm) in side {
+        runs.total += arm.runs;
+        if Some(context) != shown {
+            runs.other += arm.runs;
+            newest = newest.max(Some(&arm.newest));
         }
     }
-    (count, newest.map(|id| id.1.chars().take(8).collect()))
+    runs.newest_other = newest.map(|id| id.1.clone());
+    runs
+}
+
+/// The invocations that measured one commit's cells for `a` and another's
+/// for `b` in one workload. Two sides whose prefixes meet in one commit can
+/// share an invocation that compares no commits. Whether an invocation's runs
+/// make a summary is for `--invocation` to judge: only selected runs are seen
+/// here.
+fn invocations(a: &Cells, b: &Cells) -> Vec<String> {
+    let mut found: BTreeMap<&str, &Id> = BTreeMap::new();
+    for (place, (x, ran_a)) in a {
+        let Some((y, ran_b)) = b.get(place) else {
+            continue;
+        };
+        if ran_a.union(ran_b).nth(1).is_some() {
+            let newest = found.entry(&place.0).or_insert(x);
+            *newest = (*newest).max(x).max(y);
+        }
+    }
+    let mut found: Vec<_> = found.into_iter().map(|(id, at)| (at, id)).collect();
+    found.sort_unstable_by(|x, y| y.cmp(x));
+    found.into_iter().map(|(_, id)| id.to_owned()).collect()
 }
 
 // For a fixed context replacing either member by a newer one can only
@@ -59,7 +105,7 @@ fn others(side: &Side, shown: &Context) -> (usize, Option<String>) {
 // scan of A, then B.
 fn pointer<'a>(a: &'a Side, b: &'a Side) -> Option<(&'a Id, &'a Id)> {
     a.iter()
-        .filter_map(|(context, (x, _))| Some((x, &b.get(context)?.0)))
+        .filter_map(|(context, arm)| Some((&arm.newest, &b.get(context)?.newest)))
         .max_by_key(|&(x, y)| (x.min(y), x, y))
 }
 
@@ -108,10 +154,24 @@ pub(super) fn select(
                     .unwrap_or_default(),
             };
             let arms = &mut groups.entry((name, key)).or_default()[side];
-            let (head, count) = arms.entry(context).or_insert_with(|| (id.clone(), 0));
-            *count += 1;
-            if id > *head {
-                *head = id;
+            let arm = arms.entry(context).or_insert_with(|| Arm {
+                newest: id.clone(),
+                runs: 0,
+                cells: Cells::new(),
+            });
+            arm.runs += 1;
+            if let Some(cell) = run.scheduled {
+                let (newest, commits) = arm
+                    .cells
+                    .entry((cell.invocation, cell.slot.workload))
+                    .or_insert_with(|| (id.clone(), BTreeSet::new()));
+                if id > *newest {
+                    *newest = id.clone();
+                }
+                commits.insert(run.commit);
+            }
+            if id > arm.newest {
+                arm.newest = id;
             }
         })?;
     }
@@ -120,16 +180,20 @@ pub(super) fn select(
         let mut row = Row::default();
         let left = newest(&a);
         let right = newest(&b);
-        if let Some((_, id)) = left {
+        row.runs = [
+            runs(&a, left.map(|(context, _)| context)),
+            runs(&b, right.map(|(context, _)| context)),
+        ];
+        if let Some((_, arm)) = left {
             row.a = Some(result.a.len());
-            result.a.push(reader.whole(&id.1)?);
+            result.a.push(reader.whole(&arm.newest.1)?);
         }
-        if let Some((_, id)) = right {
+        if let Some((_, arm)) = right {
             row.b = Some(result.b.len());
-            result.b.push(reader.whole(&id.1)?);
+            result.b.push(reader.whole(&arm.newest.1)?);
         }
-        if let (Some((x, _)), Some((y, _))) = (left, right) {
-            row.collapsed = super::compare::collapsed_line(others(&a, x), others(&b, y));
+        if let (Some((x, own)), Some((y, others))) = (left, right) {
+            row.invocations = invocations(&own.cells, &others.cells);
             if x != y
                 && let Some((u, v)) = pointer(&a, &b)
             {
@@ -143,7 +207,7 @@ pub(super) fn select(
                 .or_else(|| latest[other].get(&name));
             if let Some(id) = nearest {
                 let mut pair = reader
-                    .summarized(&[own.1.clone(), id.1.clone()], None)?
+                    .summarized(&[own.newest.1.clone(), id.1.clone()], None)?
                     .into_iter();
                 row.opposite = pair.next().zip(pair.next());
             }

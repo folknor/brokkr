@@ -734,7 +734,16 @@ fn compare_pairs_the_latest_result_per_key_and_names_what_the_key_leaves_out() {
         "dirty and failed runs never stand for a commit"
     );
     let out = compare(&c, "aaaa", "bbbb");
-    assert!(out.contains("1.000 ms  0.900 ms  -10.0%"), "{out}");
+    // Three completed runs of `cat`, two of them at A: the walls are single
+    // runs, and the rows with one run a side say nothing of it.
+    assert!(
+        out.contains(
+            "1.000 ms  0.900 ms  -10.0%\n  newest single run under this key: A 1 of 2, B 1 of 1\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(out.matches("newest single run").count(), 1, "{out}");
+    assert!(!out.contains("--invocation"), "{out}");
     assert!(
         out.contains("config differs: datasets.denmark.bbox \"1,2,3,4\" -> \"1,2,3,5\""),
         "{out}"
@@ -1502,6 +1511,126 @@ fn metric_summary_keeps_wide_integer_signs_and_reports_float_overflow() {
         "{huge}"
     );
     assert!(!huge.contains("NaN"), "{huge}");
+}
+
+/// A row says how many runs its newest was picked from, on one side or both,
+/// and names the invocations that measured both sides' commits in the shown
+/// runs' contexts, by their newest cell.
+#[test]
+fn compare_says_its_walls_are_single_runs_and_names_the_invocations_behind_them() {
+    use brokkr_bench_store::Axis;
+    // Competitor 0 is commit a, competitor 1 commit b with a feature a lacks.
+    let cell = |tail: u8, invocation: char, workload: u32, competitor: u32, start, wall| {
+        let id = invocation.to_string().repeat(32);
+        let mut doc = rounds_cell(tail, &id, competitor, 0, wall);
+        doc.started_unix_ms = start;
+        let schedule = doc.schedule.as_mut().unwrap();
+        schedule.slot.workload = workload;
+        schedule.plan.axis = Axis::Build;
+        schedule.plan.competitors = vec!["left".into(), "right".into()];
+        schedule.plan.workloads = vec!["one".into(), "two".into()];
+        schedule.plan.builds = vec![vec![0, 1]; 2];
+        if competitor == 1 {
+            doc.commit = "b".repeat(40);
+            doc.build.features.push("fast".into());
+        }
+        doc
+    };
+    let env = |mut doc: RunDocument| {
+        doc.conditions
+            .captured_env
+            .insert("FEATURE".into(), "1".into());
+        doc
+    };
+    let path = scratch("single_runs");
+    publish(
+        &path,
+        &[
+            cell(1, 'c', 0, 0, 100, 1_000),
+            cell(2, 'c', 0, 1, 500, 3_000),
+            // Only the commit a cell of this one was stored.
+            cell(3, 'd', 0, 0, 200, 1_000),
+            // Another arm's invocation.
+            env(cell(4, 'e', 0, 0, 150, 1_000)),
+            env(cell(5, 'e', 0, 1, 160, 1_000)),
+            // Its cells are of two workloads.
+            cell(6, '9', 0, 0, 110, 1_000),
+            cell(7, '9', 1, 1, 120, 1_000),
+            // Named once for its two workloads, and after `c`, whose newest
+            // cell is newer though its oldest is older.
+            cell(8, 'f', 0, 0, 300, 1_000),
+            cell(9, 'f', 0, 1, 400, 1_000),
+            cell(10, 'f', 1, 0, 310, 1_500),
+            cell(11, 'f', 1, 1, 320, 1_000),
+        ],
+    );
+    let (out, _) = compared(&path);
+    assert!(
+        out.contains(
+            "  1.500 ms  3.000 ms  +100.0%\n  newest single run under this key: A 1 of 6, B 1 \
+             of 5\n  recent --rounds invocations with results on both sides (brokkr results \
+             --invocation ID): cccccccc, ffffffff\n"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("build or origin: A 1 (newest"), "{out}");
+
+    // What the line names is a summary with the medians.
+    let listing = reader(&path).invocation("cccccccc", None).unwrap();
+    let summary = super::format_rounds("cccccccc", &listing);
+    for median in ["left: median 1.000 ms of 1", "right: median 3.000 ms of 1"] {
+        assert!(summary.contains(median), "{summary}");
+    }
+
+    // One commit on both sides is no comparison an invocation made.
+    let same = reader(&path).compare_sides("a", "aa", &filter()).unwrap();
+    let out = compare(&same, "a", "aa");
+    assert!(out.contains("A 1 of 6, B 1 of 6"), "{out}");
+    assert!(!out.contains("--invocation"), "{out}");
+
+    // Both disclosures hold for a side with nothing to pair with.
+    for (a, b, count, others) in [
+        ("a", "f", "A 1 of 6", "A 1 (newest"),
+        ("f", "b", "B 1 of 5", "B 1 (newest"),
+    ] {
+        let alone = reader(&path).compare_sides(a, b, &filter()).unwrap();
+        let out = compare(&alone, a, b);
+        assert!(
+            out.contains(&format!("\n  newest single run under this key: {count}\n")),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("env, build or origin: {others}")),
+            "{out}"
+        );
+        assert!(!out.contains("--invocation"), "{out}");
+    }
+
+    // One run a side has no others to mention. More invocations than the
+    // line names are counted.
+    let path = scratch("many_invocations");
+    let docs: Vec<RunDocument> = "76543210"
+        .chars()
+        .zip(0u8..)
+        .flat_map(|(id, n)| {
+            let start = i64::from(n) * 10;
+            [
+                cell(2 * n, id, 0, 0, start, 1_000),
+                cell(2 * n + 1, id, 0, 1, start + 1, 1_000),
+            ]
+        })
+        .collect();
+    publish(&path, &docs[..2]);
+    let (out, _) = compared(&path);
+    assert!(!out.contains("newest single run"), "{out}");
+    assert!(!out.contains("--invocation"), "{out}");
+    publish(&path, &docs[2..]);
+    let (out, _) = compared(&path);
+    let line = out.lines().find(|l| l.contains("--invocation")).unwrap();
+    assert!(
+        line.ends_with("ID): 00000000, 11111111, 22222222, 33333333, 44444444, 55555555, +2 more"),
+        "{line}"
+    );
 }
 
 /// A `--rounds` invocation's summary: each competitor's median, the

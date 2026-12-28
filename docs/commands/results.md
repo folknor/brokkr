@@ -294,6 +294,28 @@ After `--rename cat concat`, runs stored as `cat` and as `concat` are one
 history. A `stored as: A cat, B concat` line names the stored names whenever
 either compared run's differs from the one shown.
 
+Each wall in the table is one run's, never a median. When either side has
+more than one run under the key, a line under the row says how many each
+side's newest was picked from:
+
+```text
+  newest single run under this key: A 1 of 6, B 1 of 6
+  recent --rounds invocations with results on both sides (brokkr results --invocation ID): 16c3a395, 7be01d22
+```
+
+The count is of the runs the comparison selected, so filters and marks
+apply. The second line names the `--rounds` invocations with results under
+the key from a commit on side A and a different one on side B, in one
+workload. Each side's cells have the captured env, requested build and origin
+of the run shown on that side. The line names up to six, those with the
+newest such cells first, and counts the rest.
+
+`--invocation` summarizes the whole invocation, with the runs this
+comparison's filters left out (see Invocation for the medians and paired
+differences it gives, and when it gives none). brokkr pools no median across
+invocations, since a median of runs from different sessions or hosts can
+show a change that no round measured.
+
 Pairs are ordered by resolved bench and formed before `--limit` applies, and
 brokkr announces the cap. What the key leaves out is named under the pair
 rather than splitting it:
@@ -370,7 +392,8 @@ rather than splitting it:
 - **`other runs under this key with a different env, build or origin:`**:
   how many runs each side holds under the key whose captured env, requested
   build or origin (imported, or a script bench's) differ from the compared
-  one, naming the newest: an arm the pair collapsed. Two brokkr versions of
+  one, naming the newest: an arm the row collapsed. A run on one side only
+  gets this line too. Two brokkr versions of
   script runs are one origin. The requested build includes the resolved
   `rustflags` additions in order. An empty recipe adds the same flags as a
   plain build. The comparison reports placement differences separately.

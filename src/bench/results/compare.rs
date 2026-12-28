@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::config_snapshot::{Snapshot, Table};
 use super::changes::{Policy, Summary, between};
+use super::selection::Runs;
 use super::{
     config_diff, imported_record, ms, params_summary, result_record, result_verdict, result_wall,
     stored_as, verdict,
@@ -571,24 +572,64 @@ fn partial_line(a: &StoredRun, b: &StoredRun) -> String {
     )
 }
 
+/// What each side the key has runs on says of them.
+fn by_side(runs: &[Runs; 2], say: impl Fn(&Runs) -> String) -> String {
+    ["A", "B"]
+        .into_iter()
+        .zip(runs)
+        .filter(|(_, runs)| runs.total > 0)
+        .map(|(side, runs)| format!("{side} {}", say(runs)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The `--rounds` invocations named under a row before the rest are counted.
+const INVOCATIONS_SHOWN: usize = 6;
+
+/// That a wall above is one run's, when its side has more under the key, and
+/// where medians of them may be. No median is pooled here: runs of several
+/// invocations, hosts or configs can share a key, and a median across them
+/// can show a change that no round of any of them measured.
+fn single_run_lines(runs: &[Runs; 2], invocations: &[String]) -> Vec<String> {
+    if runs.iter().all(|side| side.total < 2) {
+        return Vec::new();
+    }
+    let mut lines = vec![format!(
+        "  newest single run under this key: {}",
+        by_side(runs, |side| format!("1 of {}", side.total))
+    )];
+    if !invocations.is_empty() {
+        let mut shown: Vec<String> = invocations
+            .iter()
+            .take(INVOCATIONS_SHOWN)
+            .map(|id| crate::uuid::short_uuid(id))
+            .collect();
+        let rest = invocations.len() - shown.len();
+        if rest > 0 {
+            shown.push(format!("+{rest} more"));
+        }
+        lines.push(format!(
+            "  recent --rounds invocations with results on both sides (brokkr results \
+             --invocation ID): {}",
+            shown.join(", ")
+        ));
+    }
+    lines
+}
+
 /// Runs under the key other than the shown one whose captured environment,
 /// requested build or origin (imported or a script bench's) differ from it:
-/// arms the pair collapsed.
-pub(super) fn collapsed_line(
-    (na, newest_a): (usize, Option<String>),
-    (nb, newest_b): (usize, Option<String>),
-) -> Option<String> {
-    if na + nb == 0 {
+/// arms the row collapsed.
+fn collapsed_line(runs: &[Runs; 2]) -> Option<String> {
+    if runs.iter().all(|side| side.other == 0) {
         return None;
     }
-    let side = |n: usize, newest: Option<String>| match newest {
-        Some(uuid) => format!("{n} (newest {uuid})"),
+    let shown = by_side(runs, |side| match &side.newest_other {
+        Some(uuid) => format!("{} (newest {})", side.other, crate::uuid::short_uuid(uuid)),
         None => "0".to_owned(),
-    };
+    });
     Some(format!(
-        "  other runs under this key with a different env, build or origin: A {}, B {}",
-        side(na, newest_a),
-        side(nb, newest_b)
+        "  other runs under this key with a different env, build or origin: {shown}"
     ))
 }
 
@@ -840,7 +881,8 @@ pub(crate) fn format_compare(
     for (i, (row, x, y)) in rows.enumerate() {
         out.push_str(render(&table[i + 1]).trim_end());
         out.push('\n');
-        let mut lines = hidden_lines(marks, x, "A");
+        let mut lines = single_run_lines(&row.runs, &row.invocations);
+        lines.extend(hidden_lines(marks, x, "A"));
         lines.extend(hidden_lines(marks, y, "B"));
         lines.extend(stored_line(marks, x, y));
         lines.extend(unresolved_line(x, "A"));
@@ -879,7 +921,7 @@ pub(crate) fn format_compare(
                 lines.extend(verdict_line(x, y));
                 lines.extend(record.map(|line| line.text));
                 lines.extend(partial.then(|| partial_line(x, y)));
-                lines.extend(row.collapsed.clone());
+                lines.extend(collapsed_line(&row.runs));
                 lines.extend(row.pointer.as_ref().map(|p| pointer_line(p, [x, y])));
                 let heading = format!(
                     "{} {} - {commit_a} vs {commit_b}",
@@ -888,8 +930,14 @@ pub(crate) fn format_compare(
                 );
                 hotpath_diffs(x, y, &heading, top, &mut lines, &mut diffs);
             }
-            (Some(_), None) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B")),
-            (None, Some(_)) => lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A")),
+            (Some(_), None) => {
+                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "B"));
+                lines.extend(collapsed_line(&row.runs));
+            }
+            (None, Some(_)) => {
+                lines.extend(unpaired_line(marks, row.opposite.as_ref(), "A"));
+                lines.extend(collapsed_line(&row.runs));
+            }
             (None, None) => {}
         }
         for line in lines {
