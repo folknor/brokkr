@@ -464,7 +464,25 @@ pub(crate) fn warn_if_live(console: &ConsoleSession) {
     }
 }
 
-/// The outstanding generations as `brokkr lock` reports them, one line each.
+/// The outstanding generations in one line, for a bare `brokkr lock`.
+pub(crate) fn lock_summary() -> Option<String> {
+    let dir = registry::dir()?;
+    match inspect(&dir) {
+        Ok(live) if live.is_empty() => None,
+        Ok(live) => {
+            let names: Vec<_> = live.iter().map(Outstanding::name).collect();
+            Some(format!(
+                "{}: {}",
+                output::count(live.len(), "serve"),
+                names.join(", ")
+            ))
+        }
+        Err(e) => Some(format!("serves: {e}")),
+    }
+}
+
+/// The outstanding generations as `brokkr lock --full` reports them, one line
+/// each.
 pub(crate) fn lock_report(_console: &ConsoleSession) -> Vec<String> {
     let Some(dir) = registry::dir() else {
         return Vec::new();

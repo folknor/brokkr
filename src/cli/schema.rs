@@ -378,8 +378,8 @@ In depth: `brokkr man measure`.",
     Clean(CleanCmd),
     /// Show lock status, or run any command under the lock (`lock run -- COMMAND`)
     ///
-    /// Bare lists the holder, its processes, the queue and the live serves.
-    /// `--json` prints the holder and the queue as one JSON object. `--live`
+    /// Bare sums up the holder, the queue and the live serves. `--full` adds
+    /// the holder's processes and a row per queued command. `--json` prints the holder and the queue as one JSON object. `--live`
     /// keeps running and prints a JSON line for each change.
     ///
     /// In depth: `brokkr man lock-run`, and `brokkr man hygiene lock`.
@@ -1661,6 +1661,10 @@ pub(crate) struct GuardCmd {
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct LockCmd {
+    /// List the holder's root, nested steps and processes, each queued command
+    /// and each live serve.
+    #[arg(long, conflicts_with_all = ["json", "live"])]
+    pub(crate) full: bool,
     /// Print the holder and the queue as one JSON object on stdout.
     #[arg(long)]
     pub(crate) json: bool,

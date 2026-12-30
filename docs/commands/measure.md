@@ -267,8 +267,8 @@ microseconds (see "The clock"):
 
 - **Marker**: `US NAME`. Each gets a monotonic `marker_idx` in arrival order.
   The last name seen is also recorded, with the time it was seen, on the live
-  hold's in-memory observation table. So `brokkr lock` shows it as `last
-  marker: NAME (12s ago)` over the holder's control socket. The display uses
+  hold's in-memory observation table. So `brokkr lock --full` shows it as
+  `last marker: NAME (12s ago)` over the holder's control socket. The display uses
   the latest observed marker from any open capture in the hold. Closing a
   capture removes its own marker from the display. Markers are
   point-in-time bookmarks: the protocol itself knows nothing about spans or
@@ -818,7 +818,8 @@ stop also has to claim the same live acquisition before it can signal.
 
 `brokkr lock` asks the same socket for the holder's own account of itself:
 invocation, how long it has held, run progress, its open activities, its
-processes and the last sidecar marker (see `brokkr man hygiene lock`). Both it and the lock wait print an advisory line when the
+processes and the last sidecar marker. `--full` prints all of it (see `brokkr
+man hygiene lock`). Both it and the lock wait print an advisory line when the
 holder recorded the caller's own `CODEX_THREAD_ID`.
 
 ### Interrupts

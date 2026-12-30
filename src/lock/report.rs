@@ -625,6 +625,35 @@ fn bytes(n: u64) -> String {
     }
 }
 
+/// The holder's CPU rate and memory, for a bare `brokkr lock`. Empty without a
+/// sample that saw a process.
+pub(crate) fn brief_load(ext: &Extension) -> Vec<String> {
+    let Some(sample) = ext
+        .sample
+        .as_ref()
+        .filter(|s| s.inventory != Inventory::Unavailable && s.observed > 0)
+    else {
+        return Vec::new();
+    };
+    let mut facts = load_facts(sample);
+    facts.extend(sample_age(sample));
+    facts
+}
+
+/// The holder's outermost activities, for a bare `brokkr lock`.
+pub(crate) fn brief_activities(ext: &Extension) -> Vec<String> {
+    let rows = ext.activities.as_deref().unwrap_or_default();
+    let ids: std::collections::HashSet<u64> = rows.iter().map(|a| a.id).collect();
+    let outermost: Vec<ActivityRow> = rows
+        .iter()
+        .filter(|a| a.parent.is_none_or(|parent| !ids.contains(&parent)))
+        .cloned()
+        .collect();
+    let mut out = Vec::new();
+    render_activities(&outermost, &mut out);
+    out
+}
+
 /// What the holder is doing and its last marker, then the process table.
 /// Shared by the socket path and the reader-side fallback. `width` is the
 /// terminal's, which the tables are cut to.
@@ -753,37 +782,47 @@ fn tree_order<'a>(rows: &[&'a ProcRow]) -> Vec<(&'a ProcRow, usize)> {
     out
 }
 
+/// The summed CPU rate and RSS of a sample that observed a process.
+fn load_facts(s: &SampleView) -> Vec<String> {
+    let rate = match s.counts {
+        Some(counts) if counts.cpu_rated == 0 => "CPU rate n/a".into(),
+        Some(counts) if counts.cpu_rated < s.observed => format!(
+            "{} cores ({}/{} CPU rates available)",
+            cores(s.cpu_milli_total),
+            counts.cpu_rated,
+            s.observed,
+        ),
+        _ => format!("{} cores", cores(s.cpu_milli_total)),
+    };
+    let rss = bytes(s.rss_kb_total.saturating_mul(1024));
+    let memory = if s.rss_missing >= s.observed {
+        "RSS n/a".into()
+    } else if s.rss_missing > 0 {
+        format!(
+            "RSS {rss} ({}/{} RSS values available)",
+            s.observed - s.rss_missing,
+            s.observed
+        )
+    } else {
+        format!("RSS {rss}")
+    };
+    vec![rate, memory]
+}
+
+/// How old a sample is, once it is too old to pass for current.
+fn sample_age(s: &SampleView) -> Option<String> {
+    (s.age_ms > STATUS_MAX_AGE_MS).then(|| format!("sampled {} ago", dur_ms(s.age_ms)))
+}
+
 /// The totals, with a note for each thing that makes them less than whole.
 fn sample_heading(s: &SampleView, zombies: usize) -> String {
-    let mut facts = Vec::new();
-    if s.inventory == Inventory::Unavailable {
-        facts.push("procfs unavailable".to_owned());
+    let mut facts = if s.inventory == Inventory::Unavailable {
+        vec!["procfs unavailable".to_owned()]
     } else if s.observed == 0 {
-        facts.push("none observed".to_owned());
+        vec!["none observed".to_owned()]
     } else {
-        facts.push(match s.counts {
-            Some(counts) if counts.cpu_rated == 0 => "CPU rate n/a".into(),
-            Some(counts) if counts.cpu_rated < s.observed => format!(
-                "{} cores ({}/{} CPU rates available)",
-                cores(s.cpu_milli_total),
-                counts.cpu_rated,
-                s.observed,
-            ),
-            _ => format!("{} cores", cores(s.cpu_milli_total)),
-        });
-        let rss = bytes(s.rss_kb_total.saturating_mul(1024));
-        facts.push(if s.rss_missing >= s.observed {
-            "RSS n/a".into()
-        } else if s.rss_missing > 0 {
-            format!(
-                "RSS {rss} ({}/{} RSS values available)",
-                s.observed - s.rss_missing,
-                s.observed
-            )
-        } else {
-            format!("RSS {rss}")
-        });
-    }
+        load_facts(s)
+    };
     if let Some(cgroup) = &s.cgroup {
         facts.push(format!(
             "hold CPU {}",
@@ -796,9 +835,7 @@ fn sample_heading(s: &SampleView, zombies: usize) -> String {
     if zombies > 0 {
         facts.push(format!("{zombies} exited awaiting reap"));
     }
-    if s.age_ms > STATUS_MAX_AGE_MS {
-        facts.push(format!("sampled {} ago", dur_ms(s.age_ms)));
-    }
+    facts.extend(sample_age(s));
     format!("processes: {}", facts.join(", "))
 }
 
@@ -1201,6 +1238,25 @@ mod tests {
         assert!(!all.contains("LAUNCHED"), "{all}");
         let hidden = render(&sample_ext(), false, None).join("\n");
         assert!(!hidden.contains("PID"), "{hidden}");
+    }
+
+    #[test]
+    fn the_brief_report_has_the_load_and_the_outermost_activity() {
+        let mut ext = sample_ext();
+        assert_eq!(brief_load(&ext), ["0.98 cores", "RSS 4 MB"]);
+        assert_eq!(brief_activities(&ext), ["doing: verify merge (1m00s)"]);
+
+        let sample = ext.sample.as_mut().unwrap();
+        sample.age_ms = 5_000;
+        assert_eq!(
+            brief_load(&ext).last().map(String::as_str),
+            Some("sampled 5.0s ago")
+        );
+        ext.sample.as_mut().unwrap().observed = 0;
+        assert!(brief_load(&ext).is_empty());
+        // The holder left the outer activity out of its reply.
+        ext.activities.as_mut().unwrap().remove(0);
+        assert_eq!(brief_activities(&ext).len(), 1);
     }
 
     #[test]

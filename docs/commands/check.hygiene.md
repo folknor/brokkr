@@ -355,7 +355,32 @@ namespaces when both commands can reach it. The global lock lives at
 A locked command makes `$HOME/.brokkr` private to its owner. Keep the lock
 files and their directory in place while brokkr or its compilers run.
 
-A typical report looks like this:
+Bare `brokkr lock` prints a summary:
+
+```text
+[lock]    elivagar: brokkr bench tilegen
+[lock]      held 29m24s, 0.98 cores, RSS 4.1 GB
+[lock]      doing: bench tilegen (29m10s)
+[lock]    queue: 2, longest wait 12m03s
+[lock]      nidhogg 1, piners 1
+[lock]    1 serve: nidhogg/server
+```
+
+The summary has these parts:
+
+- **Holder**: its project and invocation, how long it has held the lock, its
+  processes' CPU rate and memory, and its outermost activities.
+- **Queue**: the number of waiting commands, how many of them are cancelled,
+  the longest wait, and the number per project, largest first.
+- **Serves**: the live `brokkr serve` servers by project and name.
+
+brokkr cuts the invocation and the activities to 100 characters, or to the
+window's width if that is less. Problems, such as a holder that doesn't
+answer, are in the summary too.
+
+`brokkr lock --full` prints everything brokkr knows, and the rest of this
+section describes it. It can't be combined with `--json` or `--live`. A full
+report looks like this:
 
 ```text
 [lock]    elivagar: brokkr bench tilegen
@@ -519,9 +544,9 @@ A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
 and cancel waiters.
 
-After the holder's lines, or `no active lock`, `brokkr lock` prints a `queue:`
-line with the number of brokkr commands waiting for the lock, and a row for
-each in admission order. A row has how long the command has waited, its
+After the holder's lines, or `no active lock`, `brokkr lock --full` prints a
+`queue:` line with the number of brokkr commands waiting for the lock, and a
+row for each in admission order. A row has how long the command has waited, its
 project and invocation, and its PID where that means the same thing to you. A
 command with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a
 project, the holder too. A `ROOT` column gives the state roots when a waiter
@@ -533,7 +558,7 @@ An unreadable waiter record shows its token in a warning. brokkr reads
 up to 32 MiB per record and 64 MiB across the listing. It also warns if
 it can't read the admission order.
 
-Then `brokkr lock` prints one `serve:` line per live `brokkr serve` server,
+Then `brokkr lock --full` prints one `serve:` line per live `brokkr serve` server,
 since a serve holds no lock but makes every measurement refuse. It only
 looks: the commands that act on them clean what a dead waiter or a stopped
 serve left (`brokkr man serve`).

@@ -2254,6 +2254,7 @@ caps, and script budgets at call sites covered by the index.
 | Lock event stream unreadable holder retries | 3 | Fixed | `src/lock/live.rs` |
 | Lock event stream unreadable holder retry interval | 100 ms | Fixed | `src/lock/live.rs` |
 | Pending lock artifact grace | 60s | Fixed | `src/pending_lock.rs` |
+| Lock summary line width | 100 chars | Fixed | `src/lock_cmd.rs` |
 | Waiter cancellation confirmation budget | 2s | Fixed | `src/lock_cmd.rs` |
 | Unreadable lock record retries | 3 | Fixed | `src/lock_cmd.rs` |
 | Unreadable lock record retry interval | 100 ms | Fixed | `src/lock_cmd.rs` |

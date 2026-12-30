@@ -243,7 +243,7 @@ pub(super) fn run(
         }) => run_man(console, topic.as_deref(), sections, *full, detection),
         Command::Lock(cli::LockCmd { json: true, .. }) => crate::lock_cmd::cmd_lock_json(console),
         Command::Lock(cli::LockCmd { live: true, .. }) => crate::lockfile::live::follow(console),
-        Command::Lock(_) => cmd_lock(console),
+        Command::Lock(cli::LockCmd { full, .. }) => cmd_lock(console, *full),
         Command::CheckHistory(query) => {
             let root = state_root
                 .ok_or_else(|| DevError::Internal("check history resolves a state root".into()))?;

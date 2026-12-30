@@ -1,8 +1,8 @@
 //! `brokkr lock` and `brokkr kill`: presentation and orchestration over
 //! `lockfile`, `lock_service` and the lock queue.
 //!
-//! `brokkr lock` lists the holder, the queue and the live serves. `brokkr
-//! kill` cancels its [`KillScope`]'s queued commands, then stops the holder
+//! `brokkr lock` sums up the holder, the queue and the live serves, and
+//! `--full` lists them. `brokkr kill` cancels its [`KillScope`]'s queued commands, then stops the holder
 //! when it is in scope, and lists the scope's serves as left running.
 
 use crate::output::ConsoleSession;
@@ -15,19 +15,48 @@ use crate::lock_service::termination::Permit;
 use crate::lockfile;
 use crate::lockfile::schema::{Identity, RecordedProcess, Scope};
 use crate::output;
-use crate::output::table::{Align, table};
+use crate::output::table::{Align, cut, table};
 use crate::process::pidfd::{GroupDelivery, ProcessGroup};
 
-pub(crate) fn cmd_lock(console: &ConsoleSession) -> Result<(), DevError> {
-    let width = output::message_columns();
+/// How much of the lock's state to print, and in how many columns.
+#[derive(Clone, Copy)]
+struct View {
+    full: bool,
+    /// The terminal's width, `None` when stdout is not one.
+    width: Option<usize>,
+}
+
+impl View {
+    /// A line of the summary, cut so that no command fills the screen. The
+    /// full view keeps it whole.
+    fn line(self, text: &str) -> String {
+        if self.full {
+            return text.to_owned();
+        }
+        let room = self.width.map_or(BRIEF_LINE, |width| width.min(BRIEF_LINE));
+        cut(text, Some(room))
+    }
+}
+
+pub(crate) fn cmd_lock(console: &ConsoleSession, full: bool) -> Result<(), DevError> {
+    let view = View {
+        full,
+        width: output::message_columns(),
+    };
     let status = lockfile::status();
     let info = status.as_ref().ok().and_then(Option::as_ref);
     if status.is_ok() {
-        holder_status(console, info, width);
+        holder_status(console, info, view);
     }
-    queue_status(console, info.map(|info| &info.identity.scope), width);
+    queue_status(console, info.map(|info| &info.identity.scope), view);
     // The serves hold no lock but are the other thing a measurement waits
     // on: they make it refuse (`crate::serve`).
+    if !full {
+        if let Some(line) = crate::serve::lock_summary() {
+            console.lock_msg(&line);
+        }
+        return status.map(drop);
+    }
     let serves = crate::serve::lock_report(console);
     if !serves.is_empty() {
         console.lock_msg("");
@@ -160,9 +189,51 @@ fn unreadable_waiter(token: &brokkr_lock::RunToken, why: &str) -> String {
     )
 }
 
-/// `brokkr lock`'s queue table, in admission order. Reads only: a dead
-/// waiter's leftover is not listed. The next waiter sweeps it.
-fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<usize>) {
+/// The queue in two lines: its length and longest wait, then how many commands
+/// each project has in it. An unreadable waiter counts in the length alone.
+fn queue_summary(entries: &[lockfile::queue::Entry], now: SystemTime) -> Vec<String> {
+    let cancelling =
+        |entry: &lockfile::queue::Entry| entry.standing == lockfile::queue::Standing::Cancelling;
+    let mut head = format!("queue: {}", entries.len());
+    let cancelled = entries.iter().filter(|entry| cancelling(entry)).count();
+    if cancelled > 0 {
+        head.push_str(&format!(" ({cancelled} cancelled)"));
+    }
+    let longest = entries
+        .iter()
+        .filter(|entry| !cancelling(entry))
+        .filter_map(|entry| entry.record.as_ref().ok())
+        .filter_map(|record| wait_duration(record.joined_ms, now))
+        .max();
+    if let Some(longest) = longest {
+        head.push_str(&format!(
+            ", longest wait {}",
+            output::format_duration(longest)
+        ));
+    }
+    let mut projects: BTreeMap<&str, usize> = BTreeMap::new();
+    for record in entries.iter().filter_map(|e| e.record.as_ref().ok()) {
+        *projects
+            .entry(project_label(&record.identity.scope))
+            .or_default() += 1;
+    }
+    let mut projects: Vec<_> = projects.into_iter().collect();
+    projects.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    let mut lines = vec![head];
+    if !projects.is_empty() {
+        let counts: Vec<_> = projects
+            .iter()
+            .map(|(project, count)| format!("{project} {count}"))
+            .collect();
+        lines.push(format!("  {}", counts.join(", ")));
+    }
+    lines
+}
+
+/// `brokkr lock`'s queue: a summary, or with `--full` a table in admission
+/// order. Reads only: a dead waiter's leftover is not listed. The next waiter
+/// sweeps it.
+fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, view: View) {
     let directory = match lockfile::queue_dir() {
         Ok(Some(dir)) => dir,
         Ok(None) => return,
@@ -185,6 +256,35 @@ fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<
     if entries.is_empty() {
         return;
     }
+    if view.full {
+        queue_table(console, holder, &entries, view.width);
+    } else {
+        for line in queue_summary(&entries, SystemTime::now()) {
+            console.lock_msg(&line);
+        }
+    }
+    for entry in &entries {
+        if let Err(why) = &entry.record {
+            let state = if entry.standing == lockfile::queue::Standing::Cancelling {
+                "queued, cancelled"
+            } else {
+                "queued"
+            };
+            console.warn(&format!(
+                "{state}: {}",
+                unreadable_waiter(&entry.token, why)
+            ));
+        }
+    }
+}
+
+/// The queue's readable records, a row each.
+fn queue_table(
+    console: &ConsoleSession,
+    holder: Option<&Scope>,
+    entries: &[lockfile::queue::Entry],
+    width: Option<usize>,
+) {
     console.lock_msg("");
     console.lock_msg(&format!("queue: {}", entries.len()));
     let waiters = || {
@@ -199,38 +299,27 @@ fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<
     );
     let now = SystemTime::now();
     let mut rows = Vec::new();
-    let mut unreadable = Vec::new();
-    for entry in &entries {
+    for entry in entries {
+        let Ok(record) = &entry.record else {
+            continue;
+        };
         let cancelled = entry.standing == lockfile::queue::Standing::Cancelling;
-        match &entry.record {
-            Ok(record) => {
-                let identity = &record.identity;
-                rows.push(vec![
-                    wait_duration(record.joined_ms, now)
-                        .map_or_else(|| "n/a".into(), output::format_duration),
-                    if cancelled { "cancelled" } else { "" }.to_owned(),
-                    waiter_pid(identity)
-                        .map(|pid| pid.to_string())
-                        .unwrap_or_default(),
-                    project_label(&identity.scope).to_owned(),
-                    if roots {
-                        output::path(&identity.scope.root).to_string()
-                    } else {
-                        String::new()
-                    },
-                    format!("brokkr {}", invocation(identity)),
-                ]);
-            }
-            Err(why) => unreadable.push(format!(
-                "{}: {}",
-                if cancelled {
-                    "queued, cancelled"
-                } else {
-                    "queued"
-                },
-                unreadable_waiter(&entry.token, why)
-            )),
-        }
+        let identity = &record.identity;
+        rows.push(vec![
+            wait_duration(record.joined_ms, now)
+                .map_or_else(|| "n/a".into(), output::format_duration),
+            if cancelled { "cancelled" } else { "" }.to_owned(),
+            waiter_pid(identity)
+                .map(|pid| pid.to_string())
+                .unwrap_or_default(),
+            project_label(&identity.scope).to_owned(),
+            if roots {
+                output::path(&identity.scope.root).to_string()
+            } else {
+                String::new()
+            },
+            format!("brokkr {}", invocation(identity)),
+        ]);
     }
     let columns = [
         ("WAITING", Align::Right),
@@ -242,9 +331,6 @@ fn queue_status(console: &ConsoleSession, holder: Option<&Scope>, width: Option<
     ];
     for line in table(&columns, &rows, width.map(|w| w.saturating_sub(2))) {
         console.lock_msg(&format!("  {line}"));
-    }
-    for line in unreadable {
-        console.warn(&line);
     }
 }
 
@@ -258,11 +344,7 @@ fn roots_differ<'a>(scopes: impl IntoIterator<Item = &'a Scope>) -> bool {
     })
 }
 
-fn holder_status(
-    console: &ConsoleSession,
-    info: Option<&lockfile::LockInfo>,
-    width: Option<usize>,
-) {
+fn holder_status(console: &ConsoleSession, info: Option<&lockfile::LockInfo>, view: View) {
     let Some(info) = info else {
         console.lock_msg("no active lock");
         return;
@@ -272,8 +354,13 @@ fn holder_status(
         return;
     }
 
-    let invocation = invocation_label(&info.identity);
-    let root = &info.identity.scope.root;
+    let invocation = view.line(&invocation_label(&info.identity));
+    let print_root = || {
+        if view.full {
+            let root = output::path(&info.identity.scope.root);
+            console.lock_msg(&format!("  root: {root}"));
+        }
+    };
 
     // First ask the holder itself, over its control socket. It answers about
     // its own process, so no PID crosses a namespace boundary - this works
@@ -283,13 +370,13 @@ fn holder_status(
         match crate::lock_service::request_status(info) {
             crate::lock_service::Reply::Status(s) => {
                 let s = fresher_status(info, s);
-                print_holder_status(console, info, &s, width);
+                print_holder_status(console, info, &s, view);
                 return;
             }
             crate::lock_service::Reply::Busy => {
                 console.lock_msg(&invocation);
                 console.lock_msg("the holder was mid-update; run `brokkr lock` again for details");
-                console.lock_msg(&format!("  root: {}", output::path(root)));
+                print_root();
                 return;
             }
             crate::lock_service::Reply::InvalidStatus(reason) => {
@@ -331,7 +418,7 @@ fn holder_status(
                 "a PID or time namespace this process cannot verify"
             }
         ));
-        console.lock_msg(&format!("  root: {}", output::path(root)));
+        print_root();
         return;
     }
     let holder_identity = info.process_identity();
@@ -365,14 +452,14 @@ fn holder_status(
             "process details unavailable - holder identity could not be verified from this namespace",
         );
     }
-    console.lock_msg(&format!("  root: {}", output::path(root)));
+    print_root();
 
     if let Some((r, t)) = info.progress {
         console.lock_msg(&format!("  run {r}/{t}"));
     }
 
     if let Some((identity, _)) = verified_holder {
-        print_observed_processes(console, info, identity, width);
+        print_observed_processes(console, info, identity, view);
     }
 }
 
@@ -385,7 +472,7 @@ fn print_observed_processes(
     console: &ConsoleSession,
     info: &lockfile::LockInfo,
     holder: crate::process::ProcIdentity,
-    width: Option<usize>,
+    view: View,
 ) {
     let acq = info.acq_id.as_ref().map(brokkr_lock::AcqId::as_str);
     // The holder's start: nothing carrying its token is older, so an
@@ -409,7 +496,14 @@ fn print_observed_processes(
         sample: Some(sample),
         ..Default::default()
     };
-    for line in lockfile::report::render(&ext, true, width) {
+    if !view.full {
+        let load = lockfile::report::brief_load(&ext);
+        if !load.is_empty() {
+            console.lock_msg(&format!("  {}", load.join(", ")));
+        }
+        return;
+    }
+    for line in lockfile::report::render(&ext, true, view.width) {
         console.lock_msg(&line);
     }
 }
@@ -451,9 +545,9 @@ fn print_holder_status(
     console: &ConsoleSession,
     info: &lockfile::LockInfo,
     s: &crate::lock_service::HolderStatus,
-    width: Option<usize>,
+    view: View,
 ) {
-    let invocation = invocation_label(&s.identity);
+    let invocation = view.line(&invocation_label(&s.identity));
     console.lock_msg(&invocation);
     let mut work = vec![format!("held {}", output::format_duration(s.held))];
     if s.snapshot.draining {
@@ -469,21 +563,32 @@ fn print_holder_status(
     if s.snapshot.mocks > 0 {
         work.push(output::count(s.snapshot.mocks, "mock server"));
     }
-    console.lock_msg(&format!("  {}", work.join(", ")));
-    console.lock_msg(&format!("  root: {}", output::path(&s.identity.scope.root)));
-    if let Some(ext) = &s.ext {
-        let same_ns = info.identity.host.shares_namespace();
-        for line in lockfile::report::render(ext, same_ns, width) {
-            console.lock_msg(&line);
+    if view.full {
+        console.lock_msg(&format!("  {}", work.join(", ")));
+        console.lock_msg(&format!("  root: {}", output::path(&s.identity.scope.root)));
+        if let Some(ext) = &s.ext {
+            let same_ns = info.identity.host.shares_namespace();
+            for line in lockfile::report::render(ext, same_ns, view.width) {
+                console.lock_msg(&line);
+            }
         }
-    }
-
-    if info.identity.host.foreign_pid_namespace().is_some() {
-        console.lock_msg(
-            "the holder runs in another PID namespace than this command (one of them is \
-             sandboxed), so its PIDs are not shown; `brokkr kill` in its scope asks \
-             it to stop over its control socket, `brokkr kill --hard` cannot reach it from here",
-        );
+        if info.identity.host.foreign_pid_namespace().is_some() {
+            console.lock_msg(
+                "the holder runs in another PID namespace than this command (one of them is \
+                 sandboxed), so its PIDs are not shown; `brokkr kill` in its scope asks \
+                 it to stop over its control socket, `brokkr kill --hard` cannot reach it from here",
+            );
+        }
+    } else {
+        let mut doing = Vec::new();
+        if let Some(ext) = &s.ext {
+            work.extend(lockfile::report::brief_load(ext));
+            doing = lockfile::report::brief_activities(ext);
+        }
+        console.lock_msg(&format!("  {}", work.join(", ")));
+        for line in doing {
+            console.lock_msg(&view.line(&format!("  {line}")));
+        }
     }
     if let Some(hint) = lockfile::same_agent_hint(info) {
         console.lock_msg(&hint);
@@ -566,6 +671,8 @@ fn reaching_form(scope: &Scope) -> String {
 
 brokkr_policy::declare! {
     pub(crate) LOCK_CMD_POLICIES in "src/lock_cmd.rs" {
+        const BRIEF_LINE: Chars(usize) = 100;
+        "Lock summary line width";
         /// How long a kill waits, once, for its cancelled waiters to let go.
         const CANCEL_CONFIRM: Seconds = 2;
         "Waiter cancellation confirmation budget";
@@ -1717,6 +1824,64 @@ mod tests {
         assert!(held["holder"].is_null());
         assert_eq!(held["queue"][0]["cancelled"], false);
         assert!(held["queue"][0]["waiter"].is_null());
+    }
+
+    #[test]
+    fn the_queue_summary_counts_commands_per_project() {
+        use super::{lockfile, queue_summary};
+        use lockfile::queue::Standing::{Cancelling, Waiting};
+        let entry = |standing, project: Option<&str>, joined_ms| lockfile::queue::Entry {
+            token: brokkr_lock::RunToken::parse("0123456789abcdef0123456789abcdef")
+                .unwrap_or_else(|| panic!("a well-formed token")),
+            standing,
+            record: Ok(lockfile::queue::WaiterRecord {
+                identity: super::Identity {
+                    scope: Scope::new(project, Path::new("/a")),
+                    ..super::Identity::default()
+                },
+                joined_ms,
+            }),
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(100);
+        let mut entries = vec![
+            entry(Waiting, Some("bifrost"), 90_000),
+            entry(Waiting, Some("straumr"), 40_000),
+            entry(Waiting, Some("straumr"), 95_000),
+            entry(Waiting, None, 95_000),
+        ];
+        assert_eq!(
+            queue_summary(&entries, now),
+            [
+                "queue: 4, longest wait 1m00s",
+                "  straumr 2, (no brokkr.toml) 1, bifrost 1"
+            ]
+        );
+
+        // Neither a cancelled wait nor an unreadable record is timed.
+        entries.truncate(1);
+        entries.push(entry(Cancelling, Some("bifrost"), 0));
+        entries.push(lockfile::queue::Entry {
+            record: Err("unreadable".into()),
+            ..entry(Waiting, None, 0)
+        });
+        assert_eq!(
+            queue_summary(&entries, now),
+            ["queue: 3 (1 cancelled), longest wait 10.0s", "  bifrost 2"]
+        );
+    }
+
+    #[test]
+    fn only_the_summary_cuts_a_long_line() {
+        use super::View;
+        let long = "x".repeat(300);
+        for (full, width, length) in [
+            (false, None, super::BRIEF_LINE),
+            (false, Some(40), 40),
+            (false, Some(500), super::BRIEF_LINE),
+            (true, Some(40), 300),
+        ] {
+            assert_eq!(View { full, width }.line(&long).len(), length);
+        }
     }
 
     #[test]

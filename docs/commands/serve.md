@@ -176,8 +176,8 @@ as `brokkr stack` shows them, then the plain serves. Each serve shows:
   wall-clock readings are available
 - the state root and the log
 
-`brokkr lock` prints the same liveness summary after the lock holder's.
-Both commands inspect the registry and carriers without taking the global
+`brokkr lock` names the live serves after the lock holder and the queue, and
+`brokkr lock --full` prints the same liveness summary for each. They inspect the registry and carriers without taking the global
 lock, signalling processes or retiring entries.
 
 `brokkr serve --stop` stops the current project's one live serve. It refuses,
