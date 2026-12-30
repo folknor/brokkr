@@ -20,9 +20,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::Phase;
 use super::conventions::{print_script_notes, report_script_stage, run_script_entry};
 use super::runtime_budget;
+use super::{Phase, ScriptLedger};
 use crate::build_purpose::environment::isolated_target_dir;
 use crate::config::{ScriptCheck, Stage};
 use crate::error::DevError;
@@ -291,7 +291,7 @@ pub(super) struct BackgroundScripts {
     state: std::cell::RefCell<BackgroundState>,
 }
 
-type BackgroundWorker = std::thread::JoinHandle<Result<crate::script_check::Outcome, DevError>>;
+type BackgroundWorker = std::thread::JoinHandle<Result<crate::script_check::Run, DevError>>;
 
 #[derive(Default)]
 enum BackgroundState {
@@ -351,7 +351,12 @@ impl BackgroundScripts {
     /// Wait for every entry and report the stage once: its green line, or its
     /// failure block. Later calls return the same verdict without printing.
     /// The caller uses this result for both failure selection and attribution.
-    pub(super) fn join(&self, console: &ConsoleSession) -> Result<(), DevError> {
+    /// Entries the kernel refused go to `ledger`, by the call that joins them.
+    pub(super) fn join(
+        &self,
+        console: &ConsoleSession,
+        ledger: &ScriptLedger,
+    ) -> Result<(), DevError> {
         let verdict = match self.state.replace(BackgroundState::Inert) {
             BackgroundState::Inert => return Ok(()),
             BackgroundState::Joined(verdict) => verdict,
@@ -361,7 +366,7 @@ impl BackgroundScripts {
                     Phase::ScriptCheck,
                     "background join",
                 );
-                join_background(console, running).map_err(std::sync::Arc::new)
+                join_background(console, running, ledger).map_err(std::sync::Arc::new)
             }
         };
         let result = verdict.as_ref().copied().map_err(DevError::from_shared);
@@ -373,8 +378,8 @@ impl BackgroundScripts {
 fn join_background(
     console: &ConsoleSession,
     running: Vec<(ScriptCheck, std::io::Result<BackgroundWorker>)>,
+    ledger: &ScriptLedger,
 ) -> Result<(), DevError> {
-    let total = running.len();
     let mut checks: Vec<ScriptCheck> = Vec::new();
     let mut outcomes: Vec<crate::script_check::Outcome> = Vec::new();
     // Entries that could not be run at all (a spawn failure, a panic),
@@ -393,9 +398,11 @@ fn join_background(
             }
         };
         match handle.join() {
-            Ok(Ok(outcome)) => {
-                checks.push(check);
-                outcomes.push(outcome);
+            Ok(Ok(run)) => {
+                if let Some(outcome) = ledger.observe(console, &check, run) {
+                    checks.push(check);
+                    outcomes.push(outcome);
+                }
             }
             Ok(Err(DevError::Interrupted)) => interrupted = true,
             Ok(Err(e)) => unrun.push(format!("{}: could not be run: {e}", check.name)),
@@ -415,17 +422,18 @@ fn join_background(
         }
         // Every entry that ran is reported, failures with their output,
         // whatever happened to the others.
+        let ran = checks.len();
         let failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = checks
             .iter()
             .zip(outcomes)
             .filter(|(_, o)| !o.passed)
             .collect();
         let (_, mut diagnostics) = console.capture_errors(|| {
-            if unrun.is_empty() || !failures.is_empty() {
+            if ran > 0 && (unrun.is_empty() || !failures.is_empty()) {
                 // This capture retains the same report that the stage returns.
                 drop(report_script_stage(
                     console,
-                    total - unrun.len(),
+                    ran,
                     &failures,
                     "background check",
                 ));
@@ -555,12 +563,32 @@ mod tests {
                 Err(std::io::Error::other("injected start failure")),
             )])),
         };
-        let first = background.join(console).unwrap_err();
-        let second = background.join(console).unwrap_err();
+        let ledger = ScriptLedger::default();
+        let first = background.join(console, &ledger).unwrap_err();
+        let second = background.join(console, &ledger).unwrap_err();
         assert!(
             matches!(first.original(), DevError::ReportedDiagnostic(report)
             if report.message().trim_end() == "script-check: gate: could not start its runner: injected start failure")
         );
         assert!(std::ptr::eq(first.original(), second.original()));
+    }
+
+    /// A refused entry fails nothing, and a second join doesn't record it again.
+    #[test]
+    fn a_refused_background_entry_is_recorded_once_and_fails_nothing() {
+        let console = &crate::output::ConsoleSession::new();
+        let check = toml::from_str("name = 'gate'\ncommand = 'true'\nexpect = 'ok'").unwrap();
+        let worker = std::thread::spawn(|| {
+            Ok(crate::script_check::Run::Refused(vec![
+                "no namespaces".into(),
+            ]))
+        });
+        let background = BackgroundScripts {
+            state: std::cell::RefCell::new(BackgroundState::Running(vec![(check, Ok(worker))])),
+        };
+        let ledger = ScriptLedger::default();
+        background.join(console, &ledger).unwrap();
+        background.join(console, &ledger).unwrap();
+        assert_eq!(ledger.take_gaps().not_run.len(), 1);
     }
 }

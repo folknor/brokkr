@@ -14,8 +14,11 @@
 //! (`config_parts/script_check.rs`). And an entry that doesn't declare
 //! `writes = true` can't write a file: [`run_one`] starts it in a read-only
 //! view the kernel enforces (`crate::process::read_only`), at every stage.
-//! There is no fallback: where the kernel refuses the view, the entry doesn't
-//! run. A cargo build started from inside a script file fails there too,
+//! Where the kernel refuses the view, as inside an agent's sandbox, the entry
+//! runs under `crate::process::landlocked`, which refuses the same writes.
+//! Where that is refused too the entry doesn't run, which is an answer of its
+//! own ([`Run::Refused`]) and no failure. It never runs unrestricted. A cargo
+//! build started from inside a script file fails there too,
 //! since it can't open its build directory's lock. With `writes = true` the
 //! rustc guard refuses it, by the marker `spawn_script_check` sets.
 //!
@@ -57,8 +60,19 @@ brokkr_policy::declare! {
     }
 }
 
+/// What became of one script-check.
+pub enum Run {
+    Judged(Outcome),
+    /// The kernel allowed no restriction, so the command never started. Why,
+    /// one reason per restriction tried.
+    Refused(Vec<String>),
+}
+
 /// The captured result of running one script-check.
 pub struct Outcome {
+    /// It ran under `crate::process::landlocked` because the kernel refused
+    /// the mount view.
+    pub fallback: bool,
     /// Whether the output matched the `expect` sentinel. Always false for a
     /// run killed on its deadline, whatever it printed before the kill.
     pub passed: bool,
@@ -113,8 +127,7 @@ fn selected_stream_has(stream: Stream, stdout: bool, stderr: bool) -> bool {
 /// Every path that runs an entry comes through here, so this is where its
 /// file access is decided: read-only unless the entry declares `writes`. A
 /// refused write is the command's own error, `Read-only file system`; it
-/// doesn't fail the entry by itself, the sentinel still decides. The kernel
-/// refusing the view is an `Err` that names the entry and the key.
+/// doesn't fail the entry by itself, the sentinel still decides.
 ///
 /// `deadline` bounds the command's wall time. The shell runs in its own
 /// process group, so a deadline kill takes the whole pipeline down, not just
@@ -132,9 +145,25 @@ pub fn run_one(
     check: &ScriptCheck,
     cwd: &Path,
     deadline: Duration,
-) -> Result<Outcome, DevError> {
+) -> Result<Run, DevError> {
+    let access: &[FileAccess] = if check.may_write() {
+        &[FileAccess::ReadWrite]
+    } else {
+        &[FileAccess::ReadOnly, FileAccess::Landlocked]
+    };
+    run_with(console, check, cwd, deadline, access)
+}
+
+/// [`run_one`] under the first of `access` the kernel allows.
+fn run_with(
+    console: &ConsoleSession,
+    check: &ScriptCheck,
+    cwd: &Path,
+    deadline: Duration,
+    access: &[FileAccess],
+) -> Result<Run, DevError> {
     if !early::active() {
-        return supervise_one(console, check, cwd, deadline);
+        return supervise_one(console, check, cwd, deadline, access);
     }
     let refused = |error: std::io::Error| {
         if crate::shutdown::should_unwind() {
@@ -146,7 +175,7 @@ pub fn run_one(
         ))
     };
     early::adopt_orphans().map_err(refused)?;
-    let outcome = supervise_one(console, check, cwd, deadline);
+    let outcome = supervise_one(console, check, cwd, deadline, access);
     // Also after an error, which can come with the script still running.
     let cleaned = early::end_descendants().map_err(refused);
     let outcome = outcome?;
@@ -159,28 +188,29 @@ fn supervise_one(
     check: &ScriptCheck,
     cwd: &Path,
     deadline: Duration,
-) -> Result<Outcome, DevError> {
+    access: &[FileAccess],
+) -> Result<Run, DevError> {
     let signal_guard = crate::shutdown::SigtermGuard::install(console);
     let isolation = crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard);
-    // Gates deliberately use the host shell and inherit its ordinary
-    // environment; only their file access is confined.
-    let mut command = ChildPolicy::plain().command(
-        console,
-        "sh",
-        &["-c", &check.command],
-        Some(cwd),
-        &[],
-        isolation,
-    )?;
     let start = Instant::now();
-    spawn::capture_stdio(&mut command);
-    let access = if check.may_write() {
-        FileAccess::ReadWrite
-    } else {
-        FileAccess::ReadOnly
+    let launch = |access| {
+        // Gates deliberately use the host shell and inherit its ordinary
+        // environment; only their file access is confined.
+        let mut command = ChildPolicy::plain().command(
+            console,
+            "sh",
+            &["-c", &check.command],
+            Some(cwd),
+            &[],
+            isolation,
+        )?;
+        spawn::capture_stdio(&mut command);
+        spawn::spawn_script_check(console, command, access)
     };
-    let child = spawn::spawn_script_check(console, command, access)
-        .map_err(|error| name_refused_view(check, error))?;
+    let (child, fallback) = match first_allowed(access, launch)? {
+        Launch::Started(child, access) => (child, access == FileAccess::Landlocked),
+        Launch::Refused(reasons) => return Ok(Run::Refused(reasons)),
+    };
     let options = ChildOptions {
         capture_cap: CaptureCap {
             stdout: CAPTURE_LIMIT + 1,
@@ -210,6 +240,7 @@ fn supervise_one(
         _ => {}
     }
     let mut outcome = Outcome {
+        fallback,
         passed: false,
         notes: Vec::new(),
         timed_out: run.ending.is_deadline().then_some(deadline),
@@ -250,27 +281,43 @@ fn supervise_one(
             ],
         );
     }
-    Ok(outcome)
+    Ok(Run::Judged(outcome))
 }
 
-/// Say which entry could not run read-only, and what would let it run. Any
-/// other launch error is returned as it is.
-fn name_refused_view(check: &ScriptCheck, error: DevError) -> DevError {
-    let DevError::Spawn { error: source, .. } = &error else {
-        return error;
-    };
-    let Some(refused) = source
-        .get_ref()
-        .and_then(|source| source.downcast_ref::<ViewRefused>())
-    else {
-        return error;
-    };
-    DevError::Refused(format!(
-        "script-check {:?} was not run: it may not write files, and {refused}. Running it needs \
-         unprivileged user namespaces on this host. `writes = true` on the entry runs it \
-         without the restriction (`brokkr man conventions script_check-writes`).",
-        check.name
-    ))
+enum Launch<C> {
+    Started(C, FileAccess),
+    Refused(Vec<String>),
+}
+
+/// Launch under the first of `access` the kernel allows, each in a child of
+/// its own: a view refused halfway leaves its process in a namespace. Only a
+/// refusal the child itself reported moves on to the next, since after any
+/// other launch error the command may have been at fault.
+fn first_allowed<C>(
+    access: &[FileAccess],
+    launch: impl Fn(FileAccess) -> Result<C, DevError>,
+) -> Result<Launch<C>, DevError> {
+    let mut reasons = Vec::new();
+    for access in access {
+        let error = match launch(*access) {
+            Ok(child) => return Ok(Launch::Started(child, *access)),
+            Err(error) => error,
+        };
+        let refused = match &error {
+            DevError::Spawn { error: source, .. } => source
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<ViewRefused>()),
+            _ => None,
+        };
+        let Some(refused) = refused else {
+            return Err(error);
+        };
+        reasons.push(refused.to_string());
+        if !refused.is_of_the_mounts() {
+            break;
+        }
+    }
+    Ok(Launch::Refused(reasons))
 }
 
 /// Decide whether captured output matches `expect`. Pure - no process spawn -
@@ -414,9 +461,25 @@ fn last_non_empty_line(text: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{collect_notes, evaluate, render_note, run_one};
+    use super::{FileAccess, Outcome, Run, collect_notes, evaluate, render_note};
     use crate::config::{Diagnostics, MatchMode, ScriptCheck, Stage, Stream};
     use crate::rustc_text::{Level, rustc_blocks};
+
+    fn judged(run: Run) -> Outcome {
+        match run {
+            Run::Judged(outcome) => outcome,
+            Run::Refused(reasons) => panic!("the kernel refused: {reasons:?}"),
+        }
+    }
+
+    fn run_one(
+        console: &crate::output::ConsoleSession,
+        check: &ScriptCheck,
+        cwd: &std::path::Path,
+        deadline: std::time::Duration,
+    ) -> Result<Outcome, crate::error::DevError> {
+        super::run_one(console, check, cwd, deadline).map(judged)
+    }
 
     /// A hung script fails as its own entry at its deadline - pipeline and all,
     /// since the shell runs in its own process group - instead of holding the
@@ -606,24 +669,144 @@ mod tests {
         assert_eq!(text, b"up\n");
     }
 
-    #[test]
-    fn a_refused_view_names_the_entry_and_the_key() {
-        let mut bytes = [0; crate::process::read_only::REFUSAL_BYTES];
+    /// What a refused step of the restriction arrives as: its number, then the
+    /// error.
+    fn refused_step(step: u8) -> crate::error::DevError {
+        let mut bytes = [step; crate::process::read_only::REFUSAL_BYTES];
         bytes[1..].copy_from_slice(&libc::EPERM.to_ne_bytes());
-        let launch = |error| crate::error::DevError::Spawn {
+        crate::error::DevError::Spawn {
             program: "sh".into(),
-            error,
-        };
-        let refused = super::ViewRefused::from_bytes(bytes);
-        let check = entry("true", false);
-        let error = super::name_refused_view(&check, launch(std::io::Error::other(refused)));
-        let message = error.to_string();
-        for part in ["\"access\"", "user and mount namespace", "writes = true"] {
-            assert!(message.contains(part), "{message}");
+            error: std::io::Error::other(super::ViewRefused::from_bytes(bytes)),
         }
-        let plain = launch(std::io::Error::from_raw_os_error(libc::ENOENT));
-        let message = super::name_refused_view(&check, plain).to_string();
-        assert!(!message.contains("writes = true"), "{message}");
+    }
+
+    const NAMESPACE: u8 = 0;
+    const DESCRIPTORS: u8 = 5;
+    const LANDLOCK: u8 = 6;
+
+    #[test]
+    fn only_a_refused_mount_view_tries_the_fallback() {
+        let read_only = [FileAccess::ReadOnly, FileAccess::Landlocked];
+        let tried = std::cell::RefCell::new(Vec::new());
+        let run = |answers: [Option<u8>; 2]| {
+            tried.borrow_mut().clear();
+            super::first_allowed(&read_only, |access| {
+                let at = tried.borrow().len();
+                tried.borrow_mut().push(access);
+                answers[at].map_or(Ok(()), |step| Err(refused_step(step)))
+            })
+        };
+        assert!(matches!(
+            run([None, None]),
+            Ok(super::Launch::Started((), FileAccess::ReadOnly))
+        ));
+        assert!(matches!(
+            run([Some(NAMESPACE), None]),
+            Ok(super::Launch::Started((), FileAccess::Landlocked))
+        ));
+        let Ok(super::Launch::Refused(reasons)) = run([Some(NAMESPACE), Some(LANDLOCK)]) else {
+            panic!("a launch");
+        };
+        assert!(reasons[0].contains("user and mount namespace"));
+        assert!(reasons[1].contains("Landlock"));
+        // Neither restriction would hold with a descriptor left open.
+        assert!(matches!(
+            run([Some(DESCRIPTORS), None]),
+            Ok(super::Launch::Refused(reasons)) if reasons.len() == 1
+        ));
+        assert_eq!(tried.borrow().len(), 1);
+
+        // Any other launch error can be the command's own.
+        let broken = super::first_allowed(&read_only, |_| -> Result<(), _> {
+            Err(crate::error::DevError::Spawn {
+                program: "sh".into(),
+                error: std::io::Error::from_raw_os_error(libc::EPERM),
+            })
+        });
+        assert!(broken.is_err());
+    }
+
+    #[test]
+    fn an_entry_no_restriction_is_allowed_for_never_starts() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("script_check", "refused");
+        let deadline = std::time::Duration::from_secs(10);
+        let check = entry("echo ran > ran", false);
+        let run = super::run_with(console, &check, &dir, deadline, &[]).expect("an answer");
+        assert!(matches!(run, super::Run::Refused(_)));
+        assert!(!dir.join("ran").exists());
+    }
+
+    /// The fallback refuses what the mount view refuses, the changes Landlock
+    /// alone would miss included, and says so in either of two errors.
+    #[test]
+    fn the_fallback_refuses_the_same_writes() {
+        let console = &crate::output::ConsoleSession::new();
+        let dir = crate::test_scratch::SCRATCH.dir("script_check", "fallback");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "text").expect("victim");
+        std::fs::create_dir(dir.join("empty")).expect("directory");
+        let before = std::fs::metadata(&victim).expect("metadata");
+        let deadline = std::time::Duration::from_secs(10);
+        let run = |command: &str| {
+            let command = format!("export LC_ALL=C; {command}");
+            let fallback = [FileAccess::Landlocked];
+            super::run_with(console, &entry(&command, false), &dir, deadline, &fallback)
+                .map(judged)
+                .expect("spawned")
+        };
+        for change in [
+            "touch victim",
+            "touch new",
+            "chmod 600 victim",
+            "chown \"$(id -u)\" victim",
+            "echo x >> victim",
+            "true > victim",
+            "truncate -s 0 victim",
+            "mv victim moved",
+            "ln victim linked",
+            "ln -s victim linked",
+            "rm -f victim",
+            "rmdir empty",
+            "mkdir made",
+            "mkfifo pipe",
+            "sh -c 'echo x > victim'",
+        ] {
+            let outcome = run(&format!("{change} && echo changed; echo ok"));
+            assert!(outcome.passed && outcome.fallback, "{change}");
+            assert_eq!(outcome.stdout, b"ok\n", "{change}");
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            assert!(
+                stderr.contains("Permission denied") || stderr.contains("Read-only file system"),
+                "{change}: {stderr}"
+            );
+        }
+        let after = std::fs::metadata(&victim).expect("metadata");
+        assert_eq!(
+            before.modified().expect("mtime"),
+            after.modified().expect("mtime")
+        );
+        assert_eq!(before.permissions(), after.permissions());
+        assert_eq!(std::fs::read(&victim).expect("text"), b"text");
+        assert_eq!(std::fs::read_dir(&dir).expect("scratch").count(), 2);
+
+        for works in [
+            "test ! -w victim && test -r victim && echo ok",
+            "echo noise > /dev/null && printf 'b\\nok\\n' | sort | tail -n 1",
+            "ls /missing 2> /dev/null; echo ok > /dev/stdout",
+            "test -z \"$(cat)\" && echo ok",
+            "test -O victim && echo ok",
+            "grep -q 'NoNewPrivs:.1' /proc/self/status && echo ok",
+            "test \"$(ls /proc/self/fd | wc -l)\" -le 4 && echo ok",
+        ] {
+            let outcome = run(works);
+            assert!(
+                outcome.passed,
+                "{works}: {} {}",
+                String::from_utf8_lossy(&outcome.stdout),
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+        }
     }
 
     #[test]

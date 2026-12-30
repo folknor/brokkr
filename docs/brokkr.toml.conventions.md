@@ -753,10 +753,8 @@ A refused write is the command's own error. It doesn't fail the entry by
 itself: a script that prints its sentinel anyway still passes. Let the sentinel
 depend on every step.
 
-The restriction needs Linux 5.12 and unprivileged user namespaces. Where the
-kernel refuses it, brokkr doesn't run the entry and says which step was
-refused. It never runs the entry unrestricted instead. Allow user namespaces
-on the host, or set `writes = true`.
+The restriction needs Linux 5.12 and unprivileged user namespaces. The next
+section says what happens where the kernel refuses it.
 
 The restriction covers what the command writes itself. It doesn't stop a
 running daemon the command asks to write, a lock the command takes on a file
@@ -764,6 +762,36 @@ it reads, or a process that leaves the entry's process group and keeps
 reading.
 
 `writes = true` doesn't allow `cargo` or `rustc`.
+
+### sandboxes
+
+A sandbox around brokkr, such as the one codex runs its commands in, can
+refuse the read-only file system view. A read-only entry then runs under a
+Landlock ruleset and a system call filter instead. They refuse the same
+writes. This needs Linux 6.2, on x86-64 or AArch64.
+
+A script can notice these differences under the fallback:
+
+- A file it may not open for writing fails with `Permission denied`, not
+  `Read-only file system`.
+- Files show their real owners.
+- It can't write to a named pipe in the tree, or to a device other than
+  `/dev/null`, `/dev/zero`, `/dev/full` and `/dev/tty`.
+- Reading a file can update its access time.
+
+The check names the entries that ran this way. A pass counts in an ordinary
+check. Under a profile that certifies `complete` it leaves the check
+`incomplete`, since a certificate stands for the environment the gate was
+written for. A failure is a failure either way.
+
+Where the kernel refuses the fallback too, brokkr doesn't run the entry. It
+never runs the entry unrestricted. The check carries on through its other
+phases and ends `incomplete` with exit 11, never as a pass (`brokkr man check
+exit-codes`).
+
+The sandbox is the cause of an entry that didn't run, not the project. Don't
+edit `brokkr.toml` for it, and don't run the script or its work another way.
+If you are an agent, stop and tell the user which script checks could not run.
 
 ### needs_lock
 

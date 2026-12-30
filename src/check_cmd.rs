@@ -20,6 +20,8 @@ mod conventions;
 pub(crate) use conventions::CONVENTIONS_POLICIES;
 mod reporter;
 pub(crate) mod runtime_budget;
+mod script_ledger;
+use script_ledger::ScriptLedger;
 mod verdict;
 pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 

@@ -1740,7 +1740,8 @@ A script check has to stay cheap, and one that doesn't need the lock
   inode flags as well as content. Landlock leaves those alone, and `touch` on
   a source file is enough to make cargo rebuild. A step the kernel refuses
   goes back through the launch marker pipe, and the entry doesn't start. There
-  is no unrestricted fallback.
+  is no unrestricted fallback. "Script checks inside a sandbox" has the
+  restricted one.
 - **No compiles.** Config loading refuses a command that names `cargo` or
   `rustc` (`src/config_parts/command_words.rs`). That is a diagnostic: it
   answers only where the command position is certain, since a wrong hit is a
@@ -1761,6 +1762,48 @@ a read-only entry it can use processor time but has nowhere to put its output.
 The process group is killed once an entry's output settles. A process that left
 the group can outlive the entry, and with `writes = true` the lock too. The
 early pass cleans up differently (see "The early pass").
+
+### Script checks inside a sandbox
+
+An agent's sandbox can refuse a new mount namespace with a system call filter
+of its own. An entry that then couldn't run used to end the check, and agents
+worked around brokkr to get past it. Two mechanisms answer that.
+
+**The fallback** (`src/process/landlocked.rs`) pairs a Landlock ruleset with a
+system call filter. Landlock covers opening for writing, truncation and names.
+The filter covers what Landlock has no say over: modes, owners, times,
+attributes, `access` asking for write permission, and ioctls. Its rules:
+
+- Ioctls pass by name. A list of refused ones would miss the requests each
+  filesystem adds, such as btrfs's subvolume flags.
+- Calls numbered above the last one the file has judged, and the unassigned
+  numbers below it, get `ENOSYS`, which programs take for an older kernel.
+  Raise that number only after reading what the new calls do.
+- `io_uring` is refused, since a ring runs file operations no filter sees.
+- brokkr doesn't retry the refused `unshare` in another form. That would evade a
+  limit someone else chose. The fallback only gives things up.
+
+Each restriction is tried in a child of its own, since a view refused halfway
+leaves its process in a namespace. Only a refusal the child reported through
+the marker pipe moves on to the fallback. A bare spawn error can be the
+command's own fault, and a failure to close the inherited descriptors would
+undo either restriction.
+
+**The ledger** (`src/check_cmd/script_ledger.rs`) records an entry that never
+ran, or that ran under the fallback, when its answer is known. Stages don't
+fail over it and don't return it, so a later error, a failing sibling or the
+second background join can't lose or repeat it. The verdict orders the
+outcomes: a stop, a failure, a runtime budget overrun, `incomplete`, then the
+claim. An incomplete run is held to the runtime budget and never becomes a
+baseline. The early pass leaves an entry it couldn't run to the locked run.
+
+Under a complete claim a pass under the fallback still leaves the check
+incomplete. The fallback protects the tree as well as the view does, but a
+script can tell them apart by an error number or an owner, and a certificate
+shouldn't rest on which branch it took.
+
+`scripts/sandbox-probe.py` prints which of these calls the surrounding sandbox
+allows. Run it on the host and inside the sandbox, and compare.
 
 ### The spawn choke point
 

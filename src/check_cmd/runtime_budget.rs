@@ -387,7 +387,11 @@ pub(super) struct Recording<'a> {
 pub(super) struct Outcome<'a> {
     pub(super) profile: Option<&'a str>,
     pub(super) scope: Scope,
+    /// Every phase that ran passed, so the budget applies.
     pub(super) passed: bool,
+    /// Nothing the run owed was left out. One with a gap is held to the budget
+    /// and never becomes a baseline.
+    pub(super) whole: bool,
     pub(super) elapsed: Duration,
     pub(super) policy: CheckRuntimeConfig,
 }
@@ -422,7 +426,10 @@ impl<'a> Recording<'a> {
                 measurements.rebuilt += 1;
             }
         }
-        let clean = if self.git.clean == Some(true) && outcome.passed {
+        let clean = if !outcome.whole {
+            // Only a run known to be clean is a baseline candidate.
+            None
+        } else if self.git.clean == Some(true) && outcome.passed {
             let end = GitSample::capture(console, self.build_root);
             Some(end.clean == Some(true) && end.head == self.git.head)
         } else {

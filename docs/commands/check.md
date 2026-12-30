@@ -460,7 +460,8 @@ object. This is the result contract. Its fields:
 - **`schema`**: currently 2.
 - **`certifies`**: the resolved profile's claim, `null` for unclaimed
   profiles.
-- **`verdict`**: `"passed"`, `"complete"`, `"partial"` or `"failed"`.
+- **`verdict`**: `"passed"`, `"complete"`, `"partial"`, `"incomplete"` or
+  `"failed"`.
 - **`profile`**: the profile that drove sweep selection, `null` for ad-hoc
   and legacy runs.
 - **`sweeps`**: the labels of the sweeps clippy, rustdoc or the test phase
@@ -484,6 +485,10 @@ object. This is the result contract. Its fields:
   executions unresolved (see `brokkr man test-lanes diagnostic-continuation`).
 - **`runtime_budget_failed`** is `true` when an enforced runtime budget fails
   an otherwise successful check. The field is absent on other runs.
+- **`scripts_not_run`**: the script checks the kernel kept brokkr from running,
+  each with its `name`, `stage` and `reasons`. Present on every verdict.
+- **`scripts_under_fallback`**: the script checks that ran under the fallback
+  restriction, each with its `name`, `stage` and `passed`.
 - **`elapsed_ms`**: the run's wall time.
 
 The object is versioned and additive within a version. Fields are only ever
@@ -1156,7 +1161,8 @@ say it skipped an optional part without failing.
 An entry can't run `cargo` or `rustc`, and it runs with a read-only file system
 unless it sets `writes = true` (`brokkr man conventions script_check-writes`).
 A failing read-only entry says so below its output, since the failure can be a
-refused write.
+refused write. Inside a sandbox an entry can run under another restriction, or
+not at all (`brokkr man conventions script_check-sandboxes`).
 
 `post-test` entries are skipped when the test phase failed. The test phase
 fails fast, so its later lanes never ran and a sentinel gate has no
@@ -1529,6 +1535,11 @@ plan, which brokkr builds from the sweeps' own filters.
 The other exit codes:
 
 - **2**: a clap usage error
+- **11**: `check incomplete`. All checks that ran passed, but the environment
+  kept a script check from running, or from counting under a `complete`
+  profile (`brokkr man conventions script_check-sandboxes`). A `--script`
+  selection exits 11 too. This is not a pass. Tell the user which entries the
+  check names.
 - **124**: a time ceiling fired
 - **130**: an interrupt
 

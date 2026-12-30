@@ -10,6 +10,7 @@ brokkr_policy::declare! {
 }
 
 use super::report::take_failed_tests;
+use super::script_ledger::{Fallback, NotRun, ScriptGaps};
 use super::{
     AccountingBlocks, ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase,
     PolicyCoverage, SummaryScope, TerminationCause, TerminationSummary, WATCHDOG_EXIT_CODE,
@@ -23,6 +24,11 @@ use crate::output;
 
 /// A successful partial certification must still fail a shell gate.
 const PARTIAL_CHECK_EXIT_CODE: i32 = 10;
+
+/// Everything that ran passed, and a script check could not run (or could not
+/// count towards a certificate) in this environment. Not a pass, and told
+/// apart from a failure so that nobody goes looking for one in the tree.
+pub(super) const INCOMPLETE_CHECK_EXIT_CODE: i32 = 11;
 
 /// What a run reports beyond its verdict, for the `--json` trailer.
 ///
@@ -45,9 +51,15 @@ pub(super) struct RunReport {
     /// What the run left unresolved. Built from the plan and journal of ANY
     /// run that has an inventory; reported when the run failed.
     continuation: Option<ContinuationReport>,
+    /// The script checks this environment kept from an ordinary run.
+    scripts: ScriptGaps,
 }
 
 impl RunReport {
+    pub(super) fn record_scripts(&mut self, gaps: ScriptGaps) {
+        self.scripts = gaps;
+    }
+
     pub(super) fn note_repaired(&mut self, files: usize) {
         self.repaired_files = files;
     }
@@ -160,9 +172,15 @@ enum FailureKind {
 /// The human, JSON and exit-code forms of one completed check invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Verdict {
-    Passed { prose_only: bool },
+    Passed {
+        prose_only: bool,
+    },
     Complete,
-    Partial { narrowed: Vec<String> },
+    Partial {
+        narrowed: Vec<String>,
+    },
+    /// No failure, and script checks left open (`super::script_ledger`).
+    Incomplete,
     Failed(FailureKind),
 }
 
@@ -170,12 +188,16 @@ impl Verdict {
     fn decide(
         certifies: Option<Certifies>,
         failure: Option<FailureKind>,
+        scripts: &ScriptGaps,
         skip_phases: &[String],
         prose_only: bool,
         package: Option<&str>,
     ) -> Self {
         if let Some(failure) = failure {
             return Self::Failed(failure);
+        }
+        if scripts.leave_incomplete(certifies == Some(Certifies::Complete)) {
+            return Self::Incomplete;
         }
         match certifies {
             None => Self::Passed { prose_only },
@@ -198,6 +220,7 @@ impl Verdict {
             Self::Passed { .. } => "passed",
             Self::Complete => "complete",
             Self::Partial { .. } => "partial",
+            Self::Incomplete => "incomplete",
             Self::Failed(FailureKind::Error) => "failed",
             Self::Failed(FailureKind::Deadline) => "stopped by its time ceiling",
             Self::Failed(FailureKind::Interrupt) => "interrupted",
@@ -226,6 +249,7 @@ impl Verdict {
         match self {
             Self::Passed { .. } | Self::Complete => Ok(()),
             Self::Partial { .. } => Err(DevError::ExitCode(PARTIAL_CHECK_EXIT_CODE)),
+            Self::Incomplete => Err(DevError::ExitCode(INCOMPLETE_CHECK_EXIT_CODE)),
             Self::Failed(FailureKind::Error) => Err(DevError::ExitCode(EXIT_FAILURE)),
             Self::Failed(FailureKind::Deadline) => Err(DevError::ExitCode(WATCHDOG_EXIT_CODE)),
             Self::Failed(FailureKind::Interrupt) => Err(DevError::Interrupted),
@@ -298,8 +322,20 @@ pub(super) fn finish_check(
         Some(RunStop::Interrupt) => FailureKind::Interrupt,
         None => FailureKind::Error,
     });
-    let verdict = Verdict::decide(certifies, failure_kind, skip_phases, prose_only, package);
+    let verdict = Verdict::decide(
+        certifies,
+        failure_kind,
+        &report.scripts,
+        skip_phases,
+        prose_only,
+        package,
+    );
     report.disclose_repairs(console);
+    if verdict != Verdict::Incomplete
+        && let Some(line) = report.scripts.fallback_line()
+    {
+        console.run_msg(&line);
+    }
 
     match (&verdict, failure) {
         (Verdict::Passed { prose_only }, None) => {
@@ -368,6 +404,35 @@ pub(super) fn finish_check(
                     package,
                     None,
                     false,
+                    report,
+                    elapsed,
+                );
+            }
+            verdict.exit()
+        }
+        (Verdict::Incomplete, None) => {
+            let scope = if prose_only {
+                " (markdown only - build phases skipped)"
+            } else {
+                ""
+            };
+            console.error(&format!(
+                "check {}{scope} in {}{context}",
+                verdict.word(),
+                fmt_wall(elapsed)
+            ));
+            let complete_claim = certifies == Some(Certifies::Complete);
+            console.error(&report.scripts.explain(complete_claim).join("\n"));
+            if json {
+                emit_json_summary(
+                    console,
+                    &verdict,
+                    certifies,
+                    profile_label,
+                    sweep_labels,
+                    package,
+                    None,
+                    prose_only,
                     report,
                     elapsed,
                 );
@@ -539,8 +604,9 @@ impl serde::Serialize for Certifies {
 /// additive within a version: fields are only ever added, consumers must
 /// tolerate unknown ones, and a bump is reserved for renames or semantic
 /// changes. `certifies` mirrors the resolved profile's claim (`null` for
-/// unclaimed profiles); `verdict` is `passed`/`complete`/`partial`/`failed`,
-/// paired with exit codes 0/0/10/1 - except a cooperatively interrupted run,
+/// unclaimed profiles); `verdict` is
+/// `passed`/`complete`/`partial`/`incomplete`/`failed`, paired with exit codes
+/// 0/0/10/11/1 - except a cooperatively interrupted run,
 /// which reports `failed` and exits 130, and a run its time ceiling stopped,
 /// which reports `failed` and exits 124.
 #[derive(serde::Serialize)]
@@ -582,6 +648,11 @@ struct CheckSummary<'a> {
     runtime_budget_failed: bool,
     /// How many files the run rewrote before it judged the tree.
     repaired_files: usize,
+    /// Script checks the kernel let brokkr put under no restriction, on every
+    /// verdict.
+    scripts_not_run: Vec<NotRun>,
+    /// Script checks that ran under the fallback restriction.
+    scripts_under_fallback: Vec<Fallback>,
     elapsed_ms: u64,
 }
 
@@ -621,6 +692,8 @@ fn check_summary<'a>(
         diagnostic_continuation: report.continuation,
         runtime_budget_failed: report.runtime_budget_failed,
         repaired_files: report.repaired_files,
+        scripts_not_run: report.scripts.not_run,
+        scripts_under_fallback: report.scripts.fallback,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
     }
 }
@@ -832,17 +905,41 @@ mod json_summary_tests {
 #[cfg(test)]
 mod failure_exit_tests {
     use super::{
-        Certifies, FinishInput, Phase, PhaseFailure, RunReport, RunStop, Verdict, WatchdogDeadline,
-        finish_check, reported_failure_phase, run_stop,
+        Certifies, FailureKind, FinishInput, Phase, PhaseFailure, RunReport, RunStop, ScriptGaps,
+        Verdict, WatchdogDeadline, finish_check, reported_failure_phase, run_stop,
     };
+    use crate::check_cmd::ScriptLedger;
     use crate::error::{DevError, ProcessVerdict};
 
     #[test]
     fn a_partial_certification_reports_partial_and_exits_ten() {
-        let verdict = Verdict::decide(Some(Certifies::Partial), None, &[], false, None);
+        let gaps = ScriptGaps::default();
+        let verdict = Verdict::decide(Some(Certifies::Partial), None, &gaps, &[], false, None);
         assert_eq!(verdict.json_word(), "partial");
         let result = verdict.exit();
         assert_eq!(ProcessVerdict::from_result(&result).code(), 10);
+    }
+
+    /// A script check that could not run is no pass under any claim, and a
+    /// real failure still outranks it.
+    #[test]
+    fn a_script_check_that_could_not_run_makes_the_check_incomplete() {
+        let console = &crate::output::ConsoleSession::new();
+        let check =
+            toml::from_str("name = 'gate'\ncommand = 'true'\nexpect = 'ok'").expect("an entry");
+        let ledger = ScriptLedger::default();
+        let refused = crate::script_check::Run::Refused(vec!["no namespaces".into()]);
+        assert!(ledger.observe(console, &check, refused).is_none());
+        let gaps = ledger.take_gaps();
+        for certifies in [None, Some(Certifies::Partial), Some(Certifies::Complete)] {
+            let verdict = Verdict::decide(certifies, None, &gaps, &[], false, None);
+            assert_eq!(verdict.json_word(), "incomplete");
+            let result = verdict.exit();
+            assert_eq!(ProcessVerdict::from_result(&result).code(), 11);
+        }
+        let failure = Some(FailureKind::Error);
+        let failed = Verdict::decide(None, failure, &gaps, &[], false, None);
+        assert_eq!(failed, Verdict::Failed(FailureKind::Error));
     }
 
     fn finish(

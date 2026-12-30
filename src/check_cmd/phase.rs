@@ -33,8 +33,9 @@ use super::phase_type::{Phase, PhaseFailure};
 use super::prepare::UniverseSelectors;
 use super::report::{RunScope, conventions_close, conventions_open};
 use super::reporter::Reporter;
+use super::script_ledger::{ScriptGaps, ScriptLedger};
 use super::selection::{ForwardedArgs, GatedPhases, ReachLedger};
-use super::verdict::RunReport;
+use super::verdict::{INCOMPLETE_CHECK_EXIT_CODE, RunReport};
 use super::watchdog::{CheckRun, WATCHDOG_EXIT_CODE, active_check_run, phase_elapsed};
 use super::{
     BackgroundScripts, Benches, CargoPreparer, FinishInput, LaneInputs, LazyTree, ProfilePrep,
@@ -112,6 +113,7 @@ pub(crate) fn cmd_check(
                 profile: profile_name,
                 scope: runtime_budget::Scope::Planning,
                 passed: false,
+                whole: true,
                 elapsed: started.elapsed(),
                 policy: runtime_policy,
             },
@@ -147,6 +149,7 @@ pub(crate) fn cmd_check(
                     profile: invocation.profile_label.as_deref(),
                     scope: runtime_budget::Scope::Partial,
                     passed: false,
+                    whole: true,
                     elapsed,
                     policy: runtime_policy,
                 },
@@ -186,6 +189,7 @@ pub(crate) fn cmd_check(
     // Which sweeps any phase actually started work on, for the trailer's
     // `sweeps` list. Policy coverage never reads this - it reads the plan.
     let mut ledger = ReachLedger::default();
+    let scripts = ScriptLedger::default();
 
     let (background, conventions) = run_convention_phases(
         console,
@@ -198,6 +202,7 @@ pub(crate) fn cmd_check(
             manifest_cfg,
             benches,
             script_checks: &plan.owed_scripts,
+            scripts: &scripts,
             dependency_rules,
             check_entries,
             lint_sweeps,
@@ -215,6 +220,7 @@ pub(crate) fn cmd_check(
         rustdoc_cfg,
         commands,
         background: &background,
+        scripts: &scripts,
     };
     // Funnel every phase failure through the same join and verdict.
     let run_phases = || -> Result<(), CheckFailure> {
@@ -244,7 +250,7 @@ pub(crate) fn cmd_check(
     let (outcome, failing_phase) = resolve_phase_outcome(
         console,
         outcome,
-        background.join(console),
+        background.join(console, &scripts),
         crate::cargo_env::failure().map(|record| {
             let phase = record.phase;
             (DevError::CargoEnv(record), phase)
@@ -286,12 +292,15 @@ pub(crate) fn cmd_check(
     } else {
         runtime_budget::Scope::Full
     };
+    let gaps = scripts.take_gaps();
+    let complete_claim = certifies == Some(Certifies::Complete);
     let budget_failed = recording.finish(
         console,
         runtime_budget::Outcome {
             profile: plan.run.profile_label.as_deref(),
             scope: runtime_scope,
             passed: outcome.is_ok() && stop.is_none(),
+            whole: !gaps.leave_incomplete(complete_claim),
             elapsed,
             policy: runtime_policy,
         },
@@ -301,6 +310,7 @@ pub(crate) fn cmd_check(
     } else {
         outcome
     };
+    run_report.record_scripts(gaps);
     finish_check(
         console,
         FinishInput {
@@ -394,6 +404,7 @@ pub(crate) fn cmd_check_selected(
             profile: None,
             scope: runtime_budget::Scope::Selection,
             passed: result.is_ok(),
+            whole: true,
             elapsed: started.elapsed(),
             policy: crate::config::CheckRuntimeConfig::default(),
         },
@@ -413,6 +424,7 @@ fn run_selected_entries(
         select_entries(textlint_rules, script_checks, textlint_names, script_names)?;
     announce_selection(console);
     let started = std::time::Instant::now();
+    let ledger = ScriptLedger::default();
     let textlint = {
         let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::Textlint, "");
         run_textlint(console, &LazyTree::new(project_root), &rules)
@@ -427,7 +439,7 @@ fn run_selected_entries(
         for c in &mut checks {
             c.stage = Stage::PreClippy;
         }
-        run_script_checks(console, project_root, &checks, Stage::PreClippy)
+        run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
     };
     let elapsed = started.elapsed();
     if active_check_run()
@@ -448,7 +460,11 @@ fn run_selected_entries(
         .into_iter()
         .filter_map(Result::err)
         .collect();
-    finish_selection(console, &failed, elapsed)
+    let gaps = ledger.take_gaps();
+    if let Some(line) = gaps.fallback_line() {
+        console.run_msg(&line);
+    }
+    finish_selection(console, &failed, &gaps, elapsed)
 }
 
 pub(super) fn announce_selection(console: &ConsoleSession) {
@@ -460,8 +476,17 @@ pub(super) fn announce_selection(console: &ConsoleSession) {
 pub(super) fn finish_selection(
     console: &ConsoleSession,
     failed: &[DevError],
+    gaps: &ScriptGaps,
     elapsed: std::time::Duration,
 ) -> Result<(), DevError> {
+    if failed.is_empty() && gaps.leave_incomplete(false) {
+        console.error(&format!(
+            "selection incomplete ({})",
+            output::format_duration(elapsed)
+        ));
+        console.error(&gaps.explain(false).join("\n"));
+        return Err(DevError::ExitCode(INCOMPLETE_CHECK_EXIT_CODE));
+    }
     if failed.is_empty() {
         console.run_msg(&format!(
             "selection passed ({})",
@@ -576,6 +601,7 @@ struct ConventionPhaseArgs<'a> {
     manifest_cfg: Option<&'a ManifestConfig>,
     benches: Benches<'a>,
     script_checks: &'a [ScriptCheck],
+    scripts: &'a ScriptLedger,
     dependency_rules: &'a [DependencyRule],
     /// The sweep catalogue a resolved dependency rule names its sweep from,
     /// whichever sweeps this run selected.
@@ -639,7 +665,13 @@ fn run_convention_phases_inner(
         // Pre-clippy, pre-test and post-test each get their own advertised
         // five minutes under the same public phase name.
         convention(run, console, Phase::ScriptCheck, || {
-            run_script_checks(console, a.project_root, a.script_checks, Stage::PreClippy)
+            run_script_checks(
+                console,
+                a.project_root,
+                a.script_checks,
+                Stage::PreClippy,
+                a.scripts,
+            )
         })?;
     }
     if !schedule.skips(Phase::DependencyRules) {
@@ -683,6 +715,7 @@ struct BuildPhaseArgs<'a> {
     commands: bool,
     /// Joined before the prepare phase lists anything.
     background: &'a BackgroundScripts,
+    scripts: &'a ScriptLedger,
 }
 
 /// The prepared profile and where its record lives on disk.
@@ -717,8 +750,14 @@ fn run_build_phases<'a>(
 
     if !plan.schedule.skips(Phase::ScriptCheck) {
         in_phase(run, console, Phase::ScriptCheck, || {
-            run_script_checks(console, a.project_root, &plan.owed_scripts, Stage::PreTest)
-                .map_err(Into::into)
+            run_script_checks(
+                console,
+                a.project_root,
+                &plan.owed_scripts,
+                Stage::PreTest,
+                a.scripts,
+            )
+            .map_err(Into::into)
         })?;
     }
     // The diagnostics judged the tree as it stood. The tests run the lanes the
@@ -962,7 +1001,7 @@ fn run_prepare_phase(
         extra_args,
         serial_builds,
     );
-    a.background.join(console)?;
+    a.background.join(console, a.scripts)?;
     if certifying {
         plan.hold(console, a.inputs)?;
     }
@@ -1206,8 +1245,14 @@ fn finish_build_phases(
             }
         } else {
             in_phase(run, console, Phase::ScriptCheck, || {
-                run_script_checks(console, a.project_root, &plan.owed_scripts, Stage::PostTest)
-                    .map_err(Into::into)
+                run_script_checks(
+                    console,
+                    a.project_root,
+                    &plan.owed_scripts,
+                    Stage::PostTest,
+                    a.scripts,
+                )
+                .map_err(Into::into)
             })?;
         }
     }
@@ -1556,8 +1601,10 @@ mod select_named_tests {
             DevError::ReportedDiagnostic(held),
             DevError::Config("scan failed".into()),
         ];
-        let (result, diagnostics) = console
-            .capture_errors(|| finish_selection(console, &failures, std::time::Duration::ZERO));
+        let (result, diagnostics) = console.capture_errors(|| {
+            let gaps = super::ScriptGaps::default();
+            finish_selection(console, &failures, &gaps, std::time::Duration::ZERO)
+        });
         assert!(matches!(result, Err(DevError::ExitCode(1))));
         assert_eq!(
             diagnostics,

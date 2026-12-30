@@ -3,7 +3,7 @@
 //! selector hygiene only `check --audit` reports. The scanners live in their
 //! own crate modules. Cargo diagnostics live in `diagnostics.rs`.
 
-use super::{Phase, cargo_line, fmt_wall, phase_inert, phase_ok, phase_time_left};
+use super::{Phase, ScriptLedger, cargo_line, fmt_wall, phase_inert, phase_ok, phase_time_left};
 use crate::config::{
     DependencyRule, Diagnostics, GremlinsConfig, HeaderConfig, ManifestConfig, ScriptCheck, Stage,
     TextlintRule,
@@ -571,7 +571,7 @@ pub(super) fn run_script_entry(
     console: &ConsoleSession,
     check: &ScriptCheck,
     project_root: &Path,
-) -> Result<crate::script_check::Outcome, DevError> {
+) -> Result<crate::script_check::Run, DevError> {
     let ceiling = Phase::ScriptCheck.ceiling();
     let budget = if check.stage == Stage::Background {
         // Background peers can depend on starting together. Each has a wall
@@ -597,12 +597,15 @@ pub(super) fn run_script_entry(
 /// Inert when no entry sits at this stage. Every check runs (failures are
 /// collected, not fail-fast) so one `brokkr check` surfaces all broken gates at
 /// once. The shell must exit normally and its selected output must match.
-/// A spawn failure is a hard error. See [`crate::script_check`].
+/// A spawn failure is a hard error. An entry the kernel would not let brokkr
+/// restrict goes to `ledger` and doesn't fail the stage. See
+/// [`crate::script_check`].
 pub(super) fn run_script_checks(
     console: &ConsoleSession,
     project_root: &Path,
     checks: &[ScriptCheck],
     stage: Stage,
+    ledger: &ScriptLedger,
 ) -> Result<(), DevError> {
     let checks: Vec<&ScriptCheck> = checks.iter().filter(|c| c.stage == stage).collect();
     if checks.is_empty() {
@@ -610,7 +613,7 @@ pub(super) fn run_script_checks(
         return Ok(());
     }
 
-    let total = checks.len();
+    let mut ran = 0;
     let mut failures: Vec<(&ScriptCheck, crate::script_check::Outcome)> = Vec::new();
     for check in checks {
         let outcome = {
@@ -623,7 +626,10 @@ pub(super) fn run_script_checks(
         };
         // Whatever its result, the command may have written a manifest.
         crate::cargo::metadata::forget();
-        let outcome = outcome?;
+        let Some(outcome) = ledger.observe(console, check, outcome?) else {
+            continue;
+        };
+        ran += 1;
         // Printed as each entry finishes, so a later entry's spawn error or
         // the phase watchdog cannot swallow a disclosure already earned.
         print_script_notes(console, check, &outcome);
@@ -631,7 +637,11 @@ pub(super) fn run_script_checks(
             failures.push((check, outcome));
         }
     }
-    report_script_stage(console, total, &failures, "check")
+    if ran == 0 {
+        // Each said so itself, and `ok (0 checks)` would read as a pass.
+        return Ok(());
+    }
+    report_script_stage(console, ran, &failures, "check")
 }
 
 /// Print a passing entry's `note` lines, one `script-check: NAME: LINE` each.
@@ -666,6 +676,8 @@ pub(super) struct ScriptReport {
     pub(super) notes: Vec<String>,
     /// Each failed entry, rendered, in config order.
     pub(super) failures: Vec<String>,
+    /// The line about entries that ran under the fallback, if any did.
+    pub(super) fallback: Option<String>,
 }
 
 impl ScriptReport {
@@ -685,6 +697,9 @@ pub(super) fn show_scripts(
 ) -> Result<(), DevError> {
     for note in &report.notes {
         console.run_msg(note);
+    }
+    if let Some(line) = &report.fallback {
+        console.run_msg(line);
     }
     show_script_stage(console, report.total, &report.failures, "check")
 }
@@ -748,7 +763,12 @@ fn render_script_failure(check: &ScriptCheck, outcome: &crate::script_check::Out
     let reason = script_failure_reason(check, outcome);
     push_finding_line(&mut msg, format_args!("{}: {reason}", check.name));
     append_script_failure(&mut msg, check, outcome);
-    if !check.may_write() {
+    if outcome.fallback {
+        msg.push_str(
+            "    (ran under Landlock and a system call filter, since the kernel allows no \
+             read-only mount view here; a file it may not write fails with `Permission denied`)\n",
+        );
+    } else if !check.may_write() {
         // Always, since a script can word the error its own way.
         msg.push_str(
             "    (ran with a read-only file system; if it has to write, set \
@@ -1080,6 +1100,7 @@ mod script_failure_render_tests {
 
     fn outcome(stdout: &str, stderr: &str) -> Outcome {
         Outcome {
+            fallback: false,
             passed: false,
             notes: Vec::new(),
             timed_out: None,

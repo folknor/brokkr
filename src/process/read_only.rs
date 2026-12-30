@@ -5,9 +5,11 @@
 //! calls would have to enumerate: creating, writing, renaming, removing, and
 //! also modes, owners, times, extended attributes and inode flags. Landlock
 //! was passed over because it leaves those last ones alone, and `touch` on an
-//! existing file changes what cargo considers fresh. A refused write fails
-//! with `EROFS`, "Read-only file system". Writing to a pipe, a socket or a
-//! device such as `/dev/null` changes no file's contents, so it still works.
+//! existing file changes what cargo considers fresh. Where the kernel refuses
+//! the view, `super::landlocked` pairs it with a filter that covers those.
+//! A refused write fails with `EROFS`, "Read-only file system". Writing to a
+//! pipe, a socket or a device such as `/dev/null` changes no file's contents,
+//! so it still works.
 //!
 //! Descendants inherit the view and can't undo it: the capabilities the user
 //! namespace granted are gone before the exec, the bounding set with them.
@@ -29,23 +31,27 @@ use std::io;
 /// marker pipe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Step {
+pub(super) enum Step {
     Namespace,
     IdMap,
     Private,
     ReadOnly,
     Privileges,
     Descriptors,
+    Landlock,
+    Filter,
 }
 
 impl Step {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Namespace,
         Self::IdMap,
         Self::Private,
         Self::ReadOnly,
         Self::Privileges,
         Self::Descriptors,
+        Self::Landlock,
+        Self::Filter,
     ];
 
     fn describe(self) -> &'static str {
@@ -54,8 +60,10 @@ impl Step {
             Self::IdMap => "map the user and group ID in the namespace",
             Self::Private => "detach the namespace's mounts from the host's",
             Self::ReadOnly => "make the namespace's mounts read-only",
-            Self::Privileges => "drop the namespace's privileges",
+            Self::Privileges => "give up privileges",
             Self::Descriptors => "close the inherited descriptors",
+            Self::Landlock => "restrict writes with Landlock",
+            Self::Filter => "filter system calls",
         }
     }
 }
@@ -71,12 +79,25 @@ pub(crate) struct ViewRefused {
 pub(crate) const REFUSAL_BYTES: usize = 1 + size_of::<libc::c_int>();
 
 impl ViewRefused {
-    /// Async-signal-safe: no allocation.
-    fn last(step: Step) -> Self {
+    pub(super) fn of(step: Step, source: io::Error) -> Self {
         Self {
             step: Some(step),
-            source: io::Error::last_os_error(),
+            source,
         }
+    }
+
+    /// Async-signal-safe: no allocation.
+    fn last(step: Step) -> Self {
+        Self::of(step, io::Error::last_os_error())
+    }
+
+    /// Whether the mount view itself was refused, so that another restriction
+    /// may still work. A step this build doesn't know proves nothing.
+    pub(crate) fn is_of_the_mounts(&self) -> bool {
+        matches!(
+            self.step,
+            Some(Step::Namespace | Step::IdMap | Step::Private | Step::ReadOnly | Step::Privileges)
+        )
     }
 
     /// Async-signal-safe.
@@ -212,17 +233,22 @@ impl ReadOnlyView {
             )
         })?;
         drop_privileges()?;
-        // Close-on-exec, not closed: the launch markers are still in use.
-        // SAFETY: affects only this process's descriptor flags.
-        check_long(Step::Descriptors, unsafe {
-            libc::syscall(
-                libc::SYS_close_range,
-                3_u32,
-                libc::c_uint::MAX,
-                libc::CLOSE_RANGE_CLOEXEC,
-            )
-        })
+        inherit_streams_only()
     }
+}
+
+/// Mark every descriptor above stderr close-on-exec. Not closed here: the
+/// launch markers are still in use. Async-signal-safe.
+pub(super) fn inherit_streams_only() -> Result<(), ViewRefused> {
+    // SAFETY: affects only this process's descriptor flags.
+    check_long(Step::Descriptors, unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            3_u32,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    })
 }
 
 /// Give up what would let the command make a mount writable again. Most
@@ -255,7 +281,7 @@ fn drop_privileges() -> Result<(), ViewRefused> {
     })
 }
 
-fn check(step: Step, result: libc::c_int) -> Result<(), ViewRefused> {
+pub(super) fn check(step: Step, result: libc::c_int) -> Result<(), ViewRefused> {
     if result == 0 {
         Ok(())
     } else {
@@ -263,7 +289,7 @@ fn check(step: Step, result: libc::c_int) -> Result<(), ViewRefused> {
     }
 }
 
-fn check_long(step: Step, result: libc::c_long) -> Result<(), ViewRefused> {
+pub(super) fn check_long(step: Step, result: libc::c_long) -> Result<(), ViewRefused> {
     if result == 0 {
         Ok(())
     } else {

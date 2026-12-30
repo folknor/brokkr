@@ -56,10 +56,11 @@ use super::conventions::{
 };
 use super::phase::{announce_selection, finish_selection};
 use super::phase_type::Early;
+use super::script_ledger::ScriptGaps;
 use super::verdict::RunReport;
 use super::{
-    FinishInput, LazyTree, Phase, finish_check, run_dependency_rules, run_gremlins, run_header,
-    run_manifest, run_publish_cycle, run_textlint,
+    FinishInput, LazyTree, Phase, ScriptLedger, finish_check, run_dependency_rules, run_gremlins,
+    run_header, run_manifest, run_publish_cycle, run_textlint,
 };
 use crate::clean::layout::PROJECT_STATE_DIR;
 use crate::config::{
@@ -72,7 +73,7 @@ use crate::output::{self, ConsoleSession};
 use crate::process::early;
 use crate::process::spawn::{self, ChildPolicy};
 use crate::scope::TreeSnapshot;
-use crate::script_check::Outcome;
+use crate::script_check::{Outcome, Run};
 use crate::shutdown::{ChildIsolation, SigtermGuard};
 use crate::tree_policy::{self, TreePolicy};
 
@@ -263,15 +264,16 @@ fn judge_selection(
     if !checks.is_empty() {
         tree.observe_all()?;
         require_unedited(console, root, policy)?;
+        let ledger = ScriptLedger::default();
         for check in checks {
             send(
                 console,
                 &Line::Running(format!("script-check {:?}", check.name)),
             )?;
-            report
-                .scripts
-                .add(check, &judge_script(console, check, root)?);
+            let outcome = judge_script(console, check, root, &ledger)?;
+            report.scripts.add(check, &outcome);
         }
+        report.scripts.fallback = ledger.take_gaps().fallback_line();
         require_unedited(console, root, policy)?;
     }
     require_settled(console, &tree)?;
@@ -437,7 +439,9 @@ fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> 
                 }
                 for check in early_scripts(console, i, &scripts, &tree)? {
                     attempt(phase, &|| {
-                        let outcome = judge_script(console, check, root)?;
+                        // The locked run records it again if this passes.
+                        let ledger = ScriptLedger::default();
+                        let outcome = judge_script(console, check, root, &ledger)?;
                         let failed = if outcome.passed {
                             Vec::new()
                         } else {
@@ -520,13 +524,26 @@ fn unwired(phase: Phase) -> DevError {
 }
 
 /// Run one read-only entry. An entry that was cut off did not say what it
-/// thinks of the tree, so it is an error and not a finding.
+/// thinks of the tree, so it is an error and not a finding. The same goes for
+/// one the kernel let brokkr put under no restriction.
 fn judge_script(
     console: &ConsoleSession,
     check: &ScriptCheck,
     root: &Path,
+    ledger: &ScriptLedger,
 ) -> Result<Outcome, DevError> {
-    let outcome = run_script_entry(console, check, root)?;
+    let run = match run_script_entry(console, check, root)? {
+        Run::Refused(_) => {
+            return Err(DevError::Refused(format!(
+                "script-check {:?} could not run here",
+                check.name
+            )));
+        }
+        run => run,
+    };
+    let outcome = ledger
+        .observe(console, check, run)
+        .ok_or_else(|| DevError::Internal("a judged script check has an outcome".into()))?;
     let cut_off = outcome.timed_out.is_some()
         || outcome.signal.is_some()
         || outcome.selected_drain_failed(check.stream)
@@ -639,7 +656,8 @@ fn show_selection(
     if report.scripts.total > 0 {
         failed.extend(show_scripts(console, &report.scripts).err());
     }
-    finish_selection(console, &failed, started.elapsed())
+    // An entry that could not run left the whole selection to the locked run.
+    finish_selection(console, &failed, &ScriptGaps::default(), started.elapsed())
 }
 
 /// What the worker was asked. A check must never pass on a selection's answer,

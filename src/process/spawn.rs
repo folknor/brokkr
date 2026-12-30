@@ -35,6 +35,7 @@ use brokkr_child_env::{
     CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, SCRIPT_CHECK_ENV, detached_keys,
 };
 
+use super::landlocked::Landlocked;
 use super::read_only::{REFUSAL_BYTES, ReadOnlyView, ViewRefused};
 
 /// The capability's entries, replaced or removed as one unit.
@@ -609,6 +610,24 @@ pub(crate) enum FileAccess {
     /// Every mount is read-only to the child and its descendants, enforced by
     /// the kernel (`super::read_only`).
     ReadOnly,
+    /// The same writes refused where the kernel allows no mount view
+    /// (`super::landlocked`). Never for a child that could have had the view.
+    Landlocked,
+}
+
+/// What a child that may not write enters before its exec.
+enum Restriction {
+    Mounts(ReadOnlyView),
+    Landlock(Landlocked),
+}
+
+impl Restriction {
+    fn enter(&self) -> Result<(), ViewRefused> {
+        match self {
+            Self::Mounts(view) => view.enter(),
+            Self::Landlock(landlocked) => landlocked.enter(),
+        }
+    }
 }
 
 /// [`spawn`] for a `[[script_check]]` command (`crate::script_check`). Its file
@@ -634,14 +653,21 @@ pub(crate) fn spawn_script_check(
     } = command.into();
     let view = match access {
         FileAccess::ReadWrite => None,
-        FileAccess::ReadOnly => {
-            inner.stdin(Stdio::null());
-            for name in brokkr_child_env::JOBSERVER_KEYS {
-                inner.env_remove(name);
-            }
-            Some(ReadOnlyView::prepare())
+        FileAccess::ReadOnly => Some(Restriction::Mounts(ReadOnlyView::prepare())),
+        FileAccess::Landlocked => {
+            let landlocked = Landlocked::prepare().map_err(|refused| DevError::Spawn {
+                program: Program::Executable(inner.get_program().into()),
+                error: std::io::Error::other(refused),
+            })?;
+            Some(Restriction::Landlock(landlocked))
         }
     };
+    if view.is_some() {
+        inner.stdin(Stdio::null());
+        for name in brokkr_child_env::JOBSERVER_KEYS {
+            inner.env_remove(name);
+        }
+    }
     if super::early::active() {
         crate::startup::undo_probe_environment(&mut inner);
     }
@@ -666,7 +692,7 @@ fn spawn_command(
     mut command: Command,
     admission: &Admission,
     on_spawn: Option<&dyn Fn(u32)>,
-    view: Option<ReadOnlyView>,
+    view: Option<Restriction>,
 ) -> Result<std::process::Child, DevError> {
     // The one other child of the early checks is a read-only script check.
     if view.is_none() {
@@ -716,13 +742,13 @@ impl LaunchGuard {
         command: &mut Command,
         program: &Program,
         adjust_oom: bool,
-        view: Option<ReadOnlyView>,
+        view: Option<Restriction>,
     ) -> Result<Self, DevError> {
         use std::os::unix::process::CommandExt as _;
         let (permit, reader, writer) = gate_parts(program)?;
         let signal = writer.as_raw_fd();
         // SAFETY: the closure runs between fork and exec and calls only an
-        // OOM adjustment, the read-only view's system calls on memory
+        // OOM adjustment, the restriction's system calls on memory
         // rendered before the fork, and the gate's atomic load and writes to
         // a descriptor prepared before the fork. The close-on-exec writer is
         // dropped by the parent with the command, after the spawn.
@@ -808,8 +834,8 @@ fn check_launch_permit(allowed: bool, writer: std::os::fd::RawFd) -> std::io::Re
     Err(std::io::Error::from_raw_os_error(libc::ECANCELED))
 }
 
-/// Enter the child's read-only view, or say why not and refuse the launch.
-fn enter_view(view: &ReadOnlyView, writer: RawFd) -> std::io::Result<()> {
+/// Enter the child's restriction, or say why not and refuse the launch.
+fn enter_view(view: &Restriction, writer: RawFd) -> std::io::Result<()> {
     let Err(refused) = view.enter() else {
         return Ok(());
     };
@@ -1615,7 +1641,7 @@ mod exact_tests {
             command,
             &Admission::default(),
             None,
-            Some(ReadOnlyView::refused_for_test()),
+            Some(Restriction::Mounts(ReadOnlyView::refused_for_test())),
         )
         .unwrap_err();
         let DevError::Spawn { error, .. } = error else {
