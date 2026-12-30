@@ -130,9 +130,8 @@ pub(super) fn engine_cargo_configs(
     // before merging files. A generated merged table still leaves the original
     // files in the parser and changes their precedence. The isolated loader
     // can also rediscover parents if the build root has no `.cargo` directory.
-    // TargetRunner checks CLI options before CLI files, then process env.
-    // Child [env] entries never participate. Keep the string form so nextest
-    // splits arguments and anchors relative paths at the build root.
+    // Child [env] entries never decide the runner. Keep the string form so
+    // nextest splits arguments and anchors relative paths at the build root.
     let key = crate::rustflags::runner_env_var(host);
     if let Some(value) = effective.get_os(&key) {
         let runner = value
@@ -155,6 +154,9 @@ pub(super) fn engine_cargo_configs(
                 .to_owned(),
         );
     }
+    // Collected from the highest precedence down. Of several `--config`
+    // arguments the engine lets the last one win, as Cargo does.
+    overrides.reverse();
     let root = Utf8PathBuf::from_path_buf(project_root.canonicalize()?).map_err(|p| {
         DevError::Config(format!(
             "build root is not UTF-8: {}",
@@ -343,6 +345,38 @@ mod tests {
         assert_eq!(wrapper.binary(), "sweep-wrapper");
         assert_eq!(wrapper.args().collect::<Vec<_>>(), ["--marker"]);
         assert!(resolve(" ").is_err());
+    }
+
+    /// The sweep's environment beats every project file, and a nearer project
+    /// file beats one above it.
+    #[test]
+    fn the_sweep_env_beats_project_files_and_the_nearest_file_wins() {
+        use nextest_runner::cargo_config::EnvironmentMap;
+
+        let console = &ConsoleSession::new();
+        let parent = crate::test_scratch::SCRATCH.dir("nextest_lane", "env_precedence");
+        let root = parent.join("project");
+        for (dir, name) in [(&parent, "parent"), (&root, "project")] {
+            std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+            let entry = |key: &str| format!("{key} = {{ value = '{name}', force = true }}\n");
+            std::fs::write(
+                dir.join(".cargo/config.toml"),
+                format!("[env]\n{}{}", entry("FROM_FILES"), entry("FROM_SWEEP")),
+            )
+            .unwrap();
+        }
+        let platforms = BuildPlatforms::new_with_no_target().unwrap();
+        let host = platforms.host.platform.triple_str();
+        let configs =
+            engine_cargo_configs(console, &root, &root, &[("FROM_SWEEP", "sweep")], host).unwrap();
+        let rendered = format!("{:?}", EnvironmentMap::new(&configs));
+        let value_of = |key: &str| {
+            let entry = rendered.split_once(key).unwrap().1;
+            let value = entry.split_once("value: \"").unwrap().1;
+            value.split_once('"').unwrap().0.to_owned()
+        };
+        assert_eq!(value_of("FROM_SWEEP"), "sweep");
+        assert_eq!(value_of("FROM_FILES"), "project");
     }
 
     #[test]
