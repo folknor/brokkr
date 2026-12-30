@@ -237,7 +237,7 @@ fn refuse_compiler_command(check: &ScriptCheck) -> Result<(), DevError> {
             "A [[check]] or [[lint_sweep]] entry builds, lints or tests it as a phase"
         }
         (_, Some("tree" | "metadata")) => "A [[dependency_rule]] judges the dependency graph",
-        _ => "No check phase does this: run it by itself with `brokkr lock run -- COMMAND`",
+        _ => "No check phase does this, so it can't be part of the check",
     };
     let command = match subcommand {
         Some(subcommand) => format!("{} {subcommand}", found.tool),
@@ -375,8 +375,8 @@ stage = "post-test"
             ("cargo doc --no-deps", "[rustdoc]"),
             ("true && cargo nextest run", "[[check]]"),
             ("cargo tree -p app", "[[dependency_rule]]"),
-            ("cargo miri test", "brokkr lock run"),
-            ("rustc --version", "brokkr lock run"),
+            ("cargo miri test", "No check phase does this"),
+            ("rustc --version", "No check phase does this"),
         ] {
             for writes in ["", "writes = true\n"] {
                 let message = one_check("gate", command, writes).unwrap_err().to_string();

@@ -1753,6 +1753,14 @@ A script check has to stay cheap, and one that doesn't need the lock
 - **No lock.** A brokkr beneath a script check refuses a fresh acquisition by
   the same marker, before it opens the lock file.
 
+The command of a `brokkr lock run` gets the same treatment under a marker of its
+own, `BROKKR_LOCK_RUN`: no capability, no compiles and no lock for a brokkr
+beneath it. The marker has to decide the last one, since without the
+capability such a brokkr can't recognise its own ancestor's hold and would wait
+for it. `src/lock_run.rs` refuses an argv that names cargo before it queues,
+which is a diagnostic like the config rule. The guard can't see a cargo that
+starts no compiler, so a script running already built tests passes.
+
 The guard still admits the queries behind `cargo metadata` and `cargo tree`
 from a script file. In a read-only entry, cargo fails if it also has to
 download something or update the lockfile. A compiler that runs

@@ -582,6 +582,7 @@ pub(crate) fn early_pass_applies(check: &crate::cli::CheckCmd) -> bool {
         && crate::hold::inherited_capability_hash().is_none()
         && !crate::hold::inside_admitted_compilation()
         && !crate::hold::inside_script_check()
+        && !crate::hold::inside_lock_run()
         && crate::lockfile::live_hold().is_none()
         && crate::lockfile::contended(crate::cli::CommandId::Check)
 }
@@ -800,6 +801,7 @@ fn reject(
     finish_check(
         console,
         FinishInput {
+            what: "check",
             outcome: &Err(DevError::ExitCode(EXIT_FAILURE)),
             stop: None,
             certifies: finding.certifies.map(Into::into),

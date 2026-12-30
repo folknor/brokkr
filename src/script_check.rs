@@ -555,8 +555,10 @@ mod tests {
             assert!(outcome.passed, "{change}");
             assert_eq!(outcome.stdout, b"ok\n", "{change}");
             let stderr = String::from_utf8_lossy(&outcome.stderr);
+            // Inside a sandbox these run under the fallback, whose own test
+            // knows both of its errors.
             assert!(
-                stderr.contains("Read-only file system"),
+                outcome.fallback || stderr.contains("Read-only file system"),
                 "{change}: {stderr}"
             );
         }

@@ -35,7 +35,8 @@ struct Case<'a> {
     held: bool,
     capability: Option<&'static str>,
     override_value: Option<&'static str>,
-    script_check: bool,
+    /// The variable that marks a process as one that may not compile.
+    marker: Option<&'static str>,
     args: &'static [&'static str],
     state_dir: bool,
     relative_home: bool,
@@ -52,7 +53,7 @@ impl<'a> Case<'a> {
             held,
             capability: None,
             override_value: None,
-            script_check: false,
+            marker: None,
             args: COMPILE_ARGS,
             state_dir: true,
             relative_home: false,
@@ -86,13 +87,16 @@ pub(super) fn emit(out: impl io::Write) -> io::Result<()> {
     let active_record = record(nonce.auth_hash().as_str(), false);
     let draining_record = record("", true);
     let invalid_record = record("short", false);
-    let cases = cases(&active_record, &draining_record, &invalid_record);
+    let cases: Vec<Case<'_>> = cases(&active_record, &draining_record, &invalid_record)
+        .into_iter()
+        .chain(marked_cases(&active_record))
+        .collect();
     let plan = serde_json::json!({
         "home_env": protocol::HOME_ENV,
         "capability_env": child_env::CAPABILITY_ENV,
         "override_env": child_env::CARGO_OVERRIDE_ENV,
         "lease_env": child_env::LEASE_MARKER_ENV,
-        "script_env": child_env::SCRIPT_CHECK_ENV,
+        "marker_envs": [child_env::SCRIPT_CHECK_ENV, child_env::LOCK_RUN_ENV],
         "lock_file": paths.lock_file,
         "compile_lock": paths.compile_lock,
         "cases": cases,
@@ -107,7 +111,7 @@ fn record(auth: &str, draining: bool) -> String {
     )
 }
 
-fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 19] {
+fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>; 16] {
     [
         Case::compile("idle, unlocked record", Some(draining), false),
         Case::compile("idle, stale active record", Some(active), false),
@@ -178,9 +182,15 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
             lease: Some(false),
             ..Case::compile("active, manual override", Some(active), true)
         },
+    ]
+}
+
+/// Processes marked as ones that may not compile.
+fn marked_cases(active: &str) -> [Case<'_>; 5] {
+    [
         Case {
             held: false,
-            script_check: true,
+            marker: Some(child_env::SCRIPT_CHECK_ENV),
             ..Case::refuses(
                 "idle, script check",
                 active,
@@ -190,7 +200,7 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
         },
         Case {
             override_value: Some("1"),
-            script_check: true,
+            marker: Some(child_env::SCRIPT_CHECK_ENV),
             ..Case::refuses(
                 "active, script check with a capability and the override",
                 active,
@@ -201,8 +211,24 @@ fn cases<'a>(active: &'a str, draining: &'a str, invalid: &'a str) -> [Case<'a>;
         Case {
             args: VERSION_PROBE_ARGS,
             lease: Some(false),
-            script_check: true,
+            marker: Some(child_env::SCRIPT_CHECK_ENV),
             ..Case::compile("active, script check version query", Some(active), true)
+        },
+        Case {
+            override_value: Some("1"),
+            marker: Some(child_env::LOCK_RUN_ENV),
+            ..Case::refuses(
+                "active, lock run with a capability and the override",
+                active,
+                Some(MATCHING_NONCE),
+                "cargo may not run beneath",
+            )
+        },
+        Case {
+            args: VERSION_PROBE_ARGS,
+            lease: Some(false),
+            marker: Some(child_env::LOCK_RUN_ENV),
+            ..Case::compile("active, lock run version query", Some(active), true)
         },
     ]
 }

@@ -471,7 +471,7 @@ pub(super) fn plan_focused(
         return Err(DevError::Config(format!(
             "`{name}` matches all {} tests in package `{}` (sweep '{}'): brokkr test is for one \
              test or a few, and streams every match's output live. Run the whole suite with \
-             `brokkr check -p {}`, or narrow the name.",
+             `brokkr test -p {}` and no name, or narrow the name.",
             every.len(),
             shape.pkg(),
             shape.sweep.label,
@@ -996,7 +996,8 @@ brokkr_policy::declare! {
 /// `brokkr test` streams each test's output live under `--nocapture`; it is
 /// the tool for one test or a few. A substring every test name contains -
 /// `::`, `_`, a single letter - turns it into a whole-suite run that buries the
-/// verdicts under every test's prints, which is `brokkr check -p`'s job. The
+/// verdicts under every test's prints. Without a name `brokkr test -p` runs
+/// the whole suite as `brokkr check -p` does, its output captured. The
 /// parse-time blank check catches `""`; this catches every other spelling of
 /// it, judged by what the filter matches rather than how it looks. `listed` is
 /// what discovery found across the package's eligible harnesses, benchmarks

@@ -2,8 +2,9 @@
 
 `brokkr lock run` runs any command under the global brokkr lock. Other brokkr
 commands wait only when they need the lock. You can still run `brokkr lock`
-to see who holds it. This page covers how the command runs, exit statuses,
-stopping it, what the lock doesn't cover, and the refusals.
+to see who holds it. It doesn't run cargo. This page covers how the command
+runs, what to use for cargo, exit statuses, stopping it, what the lock doesn't
+cover, and the refusals.
 
 This example runs a script once it has the lock:
 
@@ -29,9 +30,6 @@ releases the lock when your command exits. No brokkr option limits the wait.
 - **Lookup**: a name without a slash is searched on `PATH` when the lock is
   won. brokkr runs the file itself, so a script needs a `#!` line. Use
   `sh -c` for shell syntax.
-- **Compiling**: the command may compile, as a program under `brokkr run`
-  may. The rustc guard refuses other compiles meanwhile (`brokkr man
-  hygiene guard`).
 - **brokkr inside it**: a brokkr command that takes the lock refuses at once
   when your command starts it, instead of waiting for its own parent.
 
@@ -45,6 +43,32 @@ still be running and returns your command's status as usual. Make a
 script wait for its background jobs, including one that is still writing
 output. A command that reads from a terminal stops, so give it input from a
 pipe or a file.
+
+## Cargo
+
+`brokkr lock run` refuses cargo. Use the command that runs it for you:
+
+| Instead of | Run |
+|---|---|
+| `cargo test -p PKG` | `brokkr test -p PKG`, or `brokkr test -p PKG NAME` for one test |
+| `cargo clippy`, `cargo check` | `brokkr check -p PKG`, or `brokkr clippy` |
+| `cargo build`, `cargo run` | `brokkr build`, `brokkr run` |
+| `cargo tree`, `cargo metadata` | `brokkr deps` |
+
+If none of these can do what you need, don't run cargo another way. If you are
+an agent, stop and tell the user what you could not run.
+
+The refusal has two parts:
+
+- **The command line**: brokkr refuses before it queues if the command is
+  cargo, whatever the subcommand. It also finds cargo behind `env`, `timeout`
+  and similar commands, and in the text of a `sh -c`. It goes by the words, so
+  a cargo the shell would never reach counts too.
+- **Scripts**: the rustc guard refuses each compile started beneath the
+  command, `BROKKR_CARGO` or not. A script can still ask `cargo metadata`.
+
+Two cases pass unseen: a host where the guard isn't installed (`brokkr man
+hygiene guard`), and a script that runs a cargo with nothing left to compile.
 
 ## Exit statuses
 
@@ -110,5 +134,6 @@ from `brokkr man hygiene refusals` can also appear there:
 | Message | Cause | Fix |
 |---|---|---|
 | `brokkr was stopped first` | A signal or `brokkr kill` ended the wait. | Rerun the command. |
+| `it runs cargo, which brokkr lock run doesn't do` | The command line names cargo (see "Cargo"). | Use the brokkr command for it, or tell the user. |
 | `NAME is not on PATH` | No executable file has that name. | Check the name, or give a path. |
 | `cannot execute PATH: REASON` | The file is missing, isn't executable, or has no usable `#!` line. | Fix the file, or run it through `sh`. |

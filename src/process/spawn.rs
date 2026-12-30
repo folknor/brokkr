@@ -32,7 +32,8 @@ use std::process::{Child, Command, Stdio};
 
 use crate::cargo_env::{self, Admission, Phase, SpawnProfile as CargoProfile};
 use brokkr_child_env::{
-    CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, SCRIPT_CHECK_ENV, detached_keys,
+    CAPABILITY_ENV, EXEC_ENV, HOLD_CWD_ENV, HOLD_HOME_ENV, LOCK_RUN_ENV, SCRIPT_CHECK_ENV,
+    detached_keys,
 };
 
 use super::landlocked::Landlocked;
@@ -1108,11 +1109,16 @@ pub(crate) fn spawn_reserved_for_test<L: SpawnLease>(
 /// still refused by a guard that can see the hold, since it has no capability.
 fn mark_script_check(command: &mut Command, launch: Option<LaunchContext>) {
     stamp_launch(command, launch);
-    // After the stamp, which would bring the capability back.
+    withhold_capability(command, SCRIPT_CHECK_ENV);
+}
+
+/// Give a stamped command `marker` instead of the hold's capability. After the
+/// stamp, which would bring the capability back.
+fn withhold_capability(command: &mut Command, marker: &str) {
     for name in CAPABILITY_KEYS {
         command.env_remove(name);
     }
-    command.env(SCRIPT_CHECK_ENV, "1");
+    command.env(marker, "1");
 }
 
 fn stamp_launch_context(command: &mut Command) {
@@ -1215,7 +1221,9 @@ pub(crate) fn spawn_exact(
     spawn_exact_inner(console, command, false)
 }
 
-/// Only the lock command commits the hangup policy at final admission.
+/// Only the lock command commits the hangup policy at final admission. It gets
+/// [`LOCK_RUN_ENV`] instead of the hold's capability: the rustc guard refuses
+/// its compiles on that marker, and a brokkr beneath it takes no lock.
 pub(crate) fn spawn_lock_command(
     console: &ConsoleSession,
     command: ExactCommand,
@@ -1252,6 +1260,9 @@ fn spawn_exact_inner(
         })
     };
     stamp_launch_context(&mut command);
+    if lock_command {
+        withhold_capability(&mut command, LOCK_RUN_ENV);
+    }
     inherited.apply(&command);
     let exact = Exact::of(&command, &inherited, arg0.as_deref()).map_err(setup)?;
     // The launch gate ([`LaunchGuard`]) shares this pipe: a refusal writes
@@ -1650,8 +1661,13 @@ mod exact_tests {
         let refused = error
             .get_ref()
             .and_then(|source| source.downcast_ref::<ViewRefused>());
+        // A sandbox around the tests refuses the step before the ID map.
+        let expected = ["map the user", "create a user and mount namespace"];
         assert!(
-            refused.is_some_and(|refused| refused.to_string().contains("map the user")),
+            refused.is_some_and(|refused| {
+                let refused = refused.to_string();
+                expected.iter().any(|step| refused.contains(step))
+            }),
             "{error}"
         );
         assert!(!marker.exists());

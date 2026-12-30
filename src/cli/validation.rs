@@ -46,7 +46,7 @@ pub(super) fn validate_test_name(s: &str) -> Result<String, String> {
     if s.trim().is_empty() {
         return Err(
             "test name must not be blank: an empty filter matches every test \
-             (run the whole suite with `brokkr check -p <pkg>`)"
+             (run the whole suite with `brokkr test -p <pkg>`, without a name)"
                 .to_owned(),
         );
     }
@@ -438,15 +438,33 @@ mod tests {
         }
     }
 
-    /// `test` needs a name; its selection flags parse beside it.
+    /// `test` needs a name or a package; its selection flags parse beside a
+    /// name, and are told apart from the ones a whole package takes.
     #[test]
-    fn test_requires_a_name() {
+    fn test_requires_a_name_or_a_package() {
         assert!(parse(["brokkr", "test"]).is_err());
+        assert!(parse(["brokkr", "test", "--timings"]).is_err());
+        assert!(parse(["brokkr", "test", "", "-p", "pkg"]).is_err());
+        for (flags, focused) in [
+            (&[][..], None),
+            (&["--timings"], None),
+            (&["-N", "3"], Some("-N")),
+            (&["--debug"], Some("--debug")),
+            (&["--timeout", "30"], Some("--timeout")),
+        ] {
+            let argv = ["brokkr", "test", "-p", "pkg"].into_iter();
+            let whole = parse(argv.chain(flags.iter().copied())).expect("parse");
+            let Command::Test(whole) = whole.command else {
+                panic!("expected Test")
+            };
+            assert!(whole.name.is_none());
+            assert_eq!(whole.focused_flag(), focused, "{flags:?}");
+        }
         let plain = parse(["brokkr", "test", "some_test", "-p", "pkg", "-N", "3"]).expect("parse");
         let Command::Test(crate::cli::TestCmd { name, repeat, .. }) = plain.command else {
             panic!("expected Test")
         };
-        assert_eq!(name, "some_test");
+        assert_eq!(name.as_deref(), Some("some_test"));
         assert_eq!(repeat.get(), 3);
     }
 

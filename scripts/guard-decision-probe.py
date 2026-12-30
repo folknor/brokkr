@@ -116,9 +116,10 @@ def run_case(guard, plan, case, home, owner):
         env = dict(os.environ)
         env[plan["home_env"]] = str(home)
         env.pop(plan["lease_env"], None)
-        env.pop(plan["script_env"], None)
-        if case["script_check"]:
-            env[plan["script_env"]] = "1"
+        for marker in plan["marker_envs"]:
+            env.pop(marker, None)
+        if case["marker"] is not None:
+            env[case["marker"]] = "1"
         cwd = ROOT
         if case["relative_home"]:
             # The relative spelling reaches the fixture from this cwd.

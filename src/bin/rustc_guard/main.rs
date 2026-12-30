@@ -17,15 +17,16 @@
 //! 2. The invocation classifies as a compiler-information query - exec, no
 //!    lease, no capability asked. Queries compile nothing, and refusing one
 //!    poisons cargo's persistent rustc-info cache (see [`classify`]).
-//! 3. `BROKKR_SCRIPT_CHECK` set and non-empty - refuse (exit 1). A script
-//!    check may not compile, whoever holds the lock.
+//! 3. `BROKKR_SCRIPT_CHECK` or `BROKKR_LOCK_RUN` set and non-empty - refuse
+//!    (exit 1). Neither a script check nor the command of a `brokkr lock run`
+//!    may compile, whoever holds the lock.
 //! 4. `BROKKR_CARGO` set and non-empty - exec. The manual escape hatch.
 //! 5. Take a shared compile lease, read the published capability hash under
 //!    it, then probe the brokkr lock (`$HOME/.brokkr/brokkr.lock`) last:
 //!    not held - exec while keeping the lease through the compiler; held -
 //!    exec only with a matching `BROKKR_HOLD_NONCE`, refuse (exit 1) otherwise.
 //!
-//! Beyond a script check, fail-open everywhere except a demonstrably held
+//! Beyond those two, fail-open everywhere except a demonstrably held
 //! flock. An unset, empty or
 //! relative `$HOME` leaves the guard without lock paths. A missing lock file
 //! or broken lease infrastructure also lets the compiler run. The
@@ -109,6 +110,14 @@ fn main() {
             diagnostic(format_args!(
                 "refusing to compile - a brokkr script check may not run cargo or rustc. \
                  `brokkr man conventions script_check-commands` says what runs it instead"
+            ));
+            std::process::exit(1);
+        }
+        Decision::LockRun => {
+            diagnostic(format_args!(
+                "refusing to compile - cargo may not run beneath `brokkr lock run`. Use brokkr's \
+                 own commands (`brokkr man lock-run`). If none of them can do what you \
+                 need, stop and tell the user"
             ));
             std::process::exit(1);
         }
@@ -615,6 +624,9 @@ enum Decision {
     /// have exported for good, and before any lease: a read-only script check
     /// can't open the lease file, and that failure would admit the compile.
     ScriptCheck,
+    /// Beneath the command of a `brokkr lock run`. Before the hatch too: this
+    /// is where agents went to compile once a check had stopped them.
+    LockRun,
     /// The human escape hatch. Outside the exclusion guarantee by design.
     Override,
     /// Leased, with a matching published capability and a held flock.
@@ -689,6 +701,9 @@ where
 {
     if env(child_env::SCRIPT_CHECK_ENV).is_some_and(|v| !v.is_empty()) {
         return Decision::ScriptCheck;
+    }
+    if env(child_env::LOCK_RUN_ENV).is_some_and(|v| !v.is_empty()) {
+        return Decision::LockRun;
     }
 
     // Before any lease: a hatch that needs working lock infrastructure is
@@ -1122,18 +1137,19 @@ mod decision_tests {
     }
 
     #[test]
-    fn a_script_check_is_refused_before_the_hatch_and_the_lock() {
-        let variables = vars(&[
-            (child_env::SCRIPT_CHECK_ENV, "1"),
-            (child_env::CARGO_OVERRIDE_ENV, "1"),
-        ]);
-        assert!(matches!(
+    fn a_marked_process_is_refused_before_the_hatch_and_the_lock() {
+        let decide = |marker: &str| {
+            let variables = vars(&[(marker, "1"), (child_env::CARGO_OVERRIDE_ENV, "1")]);
             decide_with(
-                || panic!("a script check must skip lock path resolution"),
-                |name| variables.get(name).cloned()
-            ),
+                || panic!("a marked process must skip lock path resolution"),
+                |name| variables.get(name).cloned(),
+            )
+        };
+        assert!(matches!(
+            decide(child_env::SCRIPT_CHECK_ENV),
             Decision::ScriptCheck
         ));
+        assert!(matches!(decide(child_env::LOCK_RUN_ENV), Decision::LockRun));
     }
 
     #[test]

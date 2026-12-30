@@ -139,6 +139,12 @@ pub fn inside_script_check() -> bool {
     crate::startup::var_os(brokkr_child_env::SCRIPT_CHECK_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// Whether this process runs beneath a `brokkr lock run`, whose command has no
+/// capability to recognise the hold by either.
+pub fn inside_lock_run() -> bool {
+    crate::startup::var_os(brokkr_child_env::LOCK_RUN_ENV).is_some_and(|v| !v.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]

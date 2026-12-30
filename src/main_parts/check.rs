@@ -18,6 +18,8 @@ use std::ffi::OsString;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CheckMode {
     Run,
+    /// The test phase alone.
+    Tests,
     Audit,
     /// The phases that need no lock, in their own process.
     Early,
@@ -239,7 +241,7 @@ pub(super) fn run_check(
     // A tree without a `[lints]` config allows nothing.
     let no_lints = config::LintsConfig::default();
     let lints = config.lints.as_ref().unwrap_or(&no_lints);
-    if mode != CheckMode::Run {
+    if matches!(mode, CheckMode::Audit | CheckMode::Early) {
         let policy = crate::tree_policy::TreePolicy::of(config);
         if mode == CheckMode::Early {
             if let Some(why) = policy.owed_edit(project_root) {
@@ -271,6 +273,7 @@ pub(super) fn run_check(
             gate: check.gate,
             force_rust: check.force_rust,
             extra_args: &check.args,
+            tests_only: false,
         };
         if mode == CheckMode::Early {
             return check_cmd::run_early(
@@ -350,5 +353,23 @@ pub(super) fn run_check(
         check.timings,
         check.commands,
         &check.args,
+        mode == CheckMode::Tests,
     )
+}
+
+/// `brokkr test -p PKG` without a name: what `check -p PKG` does in its test
+/// phase, and nothing else of it.
+pub(super) fn run_package_tests(
+    console: &ConsoleSession,
+    detection: &Detection,
+    package: &str,
+    timings: bool,
+) -> Result<(), DevError> {
+    let check = cli::CheckCmd {
+        package: vec![package.to_owned()],
+        timings,
+        ..cli::CheckCmd::default()
+    };
+    let config = CheckConfig::Project(detection);
+    run_check(console, &check, CheckMode::Tests, config.inputs())
 }

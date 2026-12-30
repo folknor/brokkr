@@ -694,7 +694,7 @@ runs that work instead:
 | `cargo doc` | The `[rustdoc]` table |
 | `cargo build`, `check`, `clippy`, `test`, `nextest` | A `[[check]]` or `[[lint_sweep]]` entry (`brokkr man sweeps`) |
 | `cargo tree`, `cargo metadata` | A `[[dependency_rule]]` entry |
-| Anything else, such as `cargo miri` | `brokkr lock run -- COMMAND`, run by itself |
+| Anything else, such as `cargo miri` | No check phase does this |
 
 brokkr looks for the name where the shell would run it:
 

@@ -8,6 +8,11 @@
 //! lock. The cost is that a brokkr SIGKILLed by itself releases the lock; the
 //! parent-death signal then takes the command down, but not what it started.
 //!
+//! It is no way to run cargo. An argv that names cargo is refused before it
+//! queues, and a compile started from a script gets no capability, so the
+//! rustc guard refuses it (`spawn::spawn_lock_command`). Agents used to compile
+//! here to get past a check that had stopped.
+//!
 //! A project's config, tree policy, state directory and run log have no part
 //! in it. Everything brokkr prints goes to stderr.
 
@@ -102,6 +107,7 @@ fn hold_and_run(
     detection: Option<&project::Detection>,
     signals: &CommandSignals,
 ) -> Result<Ending, NotStarted> {
+    refuse_cargo(argv)?;
     let fallback;
     let (project_root, build_root) = match detection {
         Some(d) => (&d.project_root, &d.build_root),
@@ -124,6 +130,22 @@ fn hold_and_run(
     )?;
     crate::stray::reap_after_lock(console, build_root.as_path());
     run_under(console, argv, cwd, &lock, signals)
+}
+
+/// Refuse cargo whatever its subcommand, by the words alone: a cargo that the
+/// shell would never reach counts too.
+fn refuse_cargo(argv: &[String]) -> Result<(), NotStarted> {
+    if !crate::config::argv_names_cargo(argv) {
+        return Ok(());
+    }
+    Err(NotStarted {
+        code: EXIT_BROKKR,
+        why: "it runs cargo, which `brokkr lock run` doesn't do. Use `brokkr check -p PKG`, \
+              `brokkr test -p PKG`, `brokkr clippy`, `brokkr build` or `brokkr run`. If none of \
+              them can do what you need, don't run cargo another way: stop, and tell the user \
+              what you could not run"
+            .into(),
+    })
 }
 
 /// Look the command up only now: a toolchain or `PATH` directory can change
@@ -277,6 +299,37 @@ mod tests {
         ] {
             assert_eq!(run(&[name], &dir).unwrap_err().code, code, "{name}");
         }
+    }
+
+    #[test]
+    fn cargo_is_refused_before_the_queue_and_told_what_to_do_instead() {
+        let argv =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|&word| word.to_owned()).collect() };
+        for words in [&["cargo", "test"][..], &["sh", "-c", "cd a && cargo tree"]] {
+            let refusal = refuse_cargo(&argv(words)).unwrap_err();
+            assert_eq!(refusal.code, EXIT_BROKKR);
+            assert!(refusal.why.contains("tell the user"), "{}", refusal.why);
+        }
+        refuse_cargo(&argv(&["./swap-toolchain.sh", "cargo"])).unwrap();
+    }
+
+    /// The guard goes by the marker, and nothing beneath the command can pass
+    /// for the hold itself.
+    #[test]
+    fn the_command_carries_the_marker_and_no_capability() {
+        if !isolated("the_command_carries_the_marker_and_no_capability") {
+            return;
+        }
+        let dir = crate::test_scratch::SCRATCH.dir("lock_run", "marker");
+        let script = format!(
+            "test \"${}\" = 1 && test -z \"${}\"",
+            brokkr_child_env::LOCK_RUN_ENV,
+            brokkr_child_env::CAPABILITY_ENV,
+        );
+        assert!(matches!(
+            run(&["sh", "-c", &script], &dir),
+            Ok(Ending::Exited(0))
+        ));
     }
 
     /// A stop reaches the command as one SIGTERM, and a command that finishes

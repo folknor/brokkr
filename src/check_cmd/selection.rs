@@ -3245,6 +3245,7 @@ mod tests {
             gate: false,
             force_rust: true,
             extra_args: &s(&["--bins"]),
+            tests_only: false,
         };
         let tree = LazyTree::new(&root);
         let mut plan = plan_check(console, &inputs, &tree, &Narrator::collecting()).unwrap();

@@ -78,6 +78,7 @@ pub(crate) fn cmd_check(
     timings: bool,
     commands: bool,
     extra_args: &[String],
+    tests_only: bool,
 ) -> Result<(), DevError> {
     let scope = RunScope::begin(console)?;
     let run = scope.run();
@@ -99,7 +100,9 @@ pub(crate) fn cmd_check(
         gate,
         force_rust,
         extra_args,
+        tests_only,
     };
+    let what = if tests_only { "tests" } else { "check" };
     // The summary/trailer scope label: the CLI `-p` set, comma-joined so the
     // `--json` `package` field stays a string.
     let package_label = (!packages.is_empty()).then(|| packages.join(","));
@@ -157,6 +160,7 @@ pub(crate) fn cmd_check(
             return finish_check(
                 console,
                 FinishInput {
+                    what,
                     outcome: &outcome,
                     stop,
                     certifies: invocation.certifies,
@@ -314,6 +318,7 @@ pub(crate) fn cmd_check(
     finish_check(
         console,
         FinishInput {
+            what,
             outcome: &outcome,
             stop,
             certifies,

@@ -258,6 +258,8 @@ impl Verdict {
 }
 
 pub(super) struct FinishInput<'a> {
+    /// What the verdict line names: `check`, or `tests` for the tests alone.
+    pub(super) what: &'static str,
     pub(super) outcome: &'a Result<(), DevError>,
     pub(super) stop: Option<RunStop>,
     pub(super) certifies: Option<Certifies>,
@@ -284,6 +286,7 @@ pub(super) fn finish_check(
     input: FinishInput<'_>,
 ) -> Result<(), DevError> {
     let FinishInput {
+        what,
         outcome,
         stop,
         certifies,
@@ -345,7 +348,7 @@ pub(super) fn finish_check(
                 ""
             };
             console.result_msg(&format!(
-                "check {}{scope} in {}{context}",
+                "{what} {}{scope} in {}{context}",
                 verdict.word(),
                 fmt_wall(elapsed)
             ));
@@ -367,7 +370,7 @@ pub(super) fn finish_check(
         }
         (Verdict::Complete, None) => {
             console.result_msg(&format!(
-                "check {} in {}{context}",
+                "{what} {} in {}{context}",
                 verdict.word(),
                 fmt_wall(elapsed)
             ));
@@ -389,7 +392,7 @@ pub(super) fn finish_check(
         }
         (Verdict::Partial { .. }, None) => {
             console.result_msg(&format!(
-                "check {} in {}{}{context}",
+                "{what} {} in {}{}{context}",
                 verdict.word(),
                 fmt_wall(elapsed),
                 verdict.partial_suffix()
@@ -417,7 +420,7 @@ pub(super) fn finish_check(
                 ""
             };
             console.error(&format!(
-                "check {}{scope} in {}{context}",
+                "{what} {}{scope} in {}{context}",
                 verdict.word(),
                 fmt_wall(elapsed)
             ));
@@ -447,7 +450,7 @@ pub(super) fn finish_check(
                 console.error(&error.to_string());
             }
             console.error(&format!(
-                "check {} in {}{context}",
+                "{what} {} in {}{context}",
                 verdict.word(),
                 fmt_wall(elapsed)
             ));
@@ -958,6 +961,7 @@ mod failure_exit_tests {
         finish_check(
             console,
             FinishInput {
+                what: "check",
                 outcome,
                 stop,
                 certifies,

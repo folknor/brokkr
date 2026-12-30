@@ -9,7 +9,7 @@
 )]
 
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -480,16 +480,15 @@ fn a_script_run_early_leaves_nothing_to_the_next() {
     let config = [
         script(
             "first",
+            // The substitution ends once sleep runs, in a session of its own.
             "exec 9< a.txt; flock 9; \
-             setsid sh -c \"echo > ready; exec sleep 60\" > /dev/null 2>&1 & \
-             read -r x < ready; echo fine",
+             x=$(setsid sh -c \"exec sleep 60 > /dev/null 2>&1\" &); echo fine",
             "",
         ),
         script("second", "exec 9< a.txt; flock -n 9 && echo fine", ""),
     ]
     .concat();
     let fixture = Fixture::new("script_leftover", &config, &[("a.txt", "done\n")]);
-    fixture.fifo("ready");
     let (stdout, status) = fixture.check(&["--script", "first,second"]);
     assert_eq!(status, Some(0), "{stdout}");
     assert!(stdout.contains("script-check: ok (2 checks)"), "{stdout}");
@@ -497,20 +496,24 @@ fn a_script_run_early_leaves_nothing_to_the_next() {
 
 /// A command that prints `says` once [`queues_after_edit`] has made its edit.
 fn edited_while_it_runs(says: &str) -> String {
-    format!("echo > started; read -r x < go; echo {says}")
+    format!("read -r x < go; echo {says}")
 }
 
 /// Run a check that has to queue, and write `file` while its script runs.
 fn queues_after_edit(fixture: &Fixture, args: &[&str], file: &str) -> String {
-    fixture.fifo("started");
     fixture.fifo("go");
     let project = fixture.project.clone();
     let edited = project.join(file);
     let (send, done) = mpsc::channel();
     std::thread::spawn(move || {
-        fs::read(project.join("started")).unwrap();
+        // Opens once the script has it open for reading, and only reading
+        // works there under every restriction.
+        let mut go = fs::File::options()
+            .write(true)
+            .open(project.join("go"))
+            .unwrap();
         fs::write(edited, "changed\n").unwrap();
-        fs::write(project.join("go"), "\n").unwrap();
+        go.write_all(b"\n").unwrap();
         send.send(()).ok();
     });
     let stdout = fixture.queues(args);

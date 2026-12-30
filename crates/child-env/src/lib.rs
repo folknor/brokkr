@@ -19,6 +19,10 @@ pub const LEASE_MARKER_ENV: &str = "BROKKR_COMPILE_LEASE";
 // compiles of a process that has it, and a brokkr that has it takes no lock.
 // Any nonempty value counts.
 pub const SCRIPT_CHECK_ENV: &str = "BROKKR_SCRIPT_CHECK";
+// The command of a `brokkr lock run` carries 1 in place of the hold's nonce,
+// under the same two rules: no compiles, and no lock for a brokkr beneath it.
+// Any nonempty value counts.
+pub const LOCK_RUN_ENV: &str = "BROKKR_LOCK_RUN";
 // The guard accepts any nonempty value as the operator's escape hatch.
 // brokkr never stamps the key. Normal environment inheritance applies.
 // Only the standalone guard reads it.

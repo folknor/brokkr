@@ -137,6 +137,7 @@ pub enum AcquireRefusal {
         marker: &'static str,
     },
     InsideScriptCheck,
+    InsideLockRun,
     DrainTimeout {
         waited: Duration,
     },
@@ -242,6 +243,10 @@ impl fmt::Display for AcquireRefusal {
                  has to stay cheap and may not wait for the lock. Run the brokkr command by \
                  itself.",
             ),
+            Self::InsideLockRun => f.write_str(
+                "refusing to take the brokkr lock beneath `brokkr lock run`, which holds it until \
+                 its command ends. Run the brokkr command before or after it.",
+            ),
             Self::DrainTimeout { waited } => write!(
                 f,
                 "compilation leases did not drain within {}s. A compiler started before this \
@@ -326,6 +331,7 @@ impl std::error::Error for AcquireRefusal {
             | Self::QueueBusy
             | Self::InsideCompilation { .. }
             | Self::InsideScriptCheck
+            | Self::InsideLockRun
             | Self::DrainTimeout { .. }
             | Self::Entropy { .. }
             | Self::SocketDirectory { .. } => None,

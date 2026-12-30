@@ -28,6 +28,7 @@ pub mod bench_annotations;
 pub mod check;
 #[path = "config_parts/command_words.rs"]
 mod command_words;
+pub(crate) use command_words::argv_names_cargo;
 #[path = "config_parts/compose.rs"]
 pub mod compose;
 #[path = "config_parts/dependency_rules.rs"]

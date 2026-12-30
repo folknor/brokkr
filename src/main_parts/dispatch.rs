@@ -4,7 +4,7 @@ use super::bootstrap::{
     ServeRequest, require_detection, run_build, run_clippy, run_deps, run_install, run_man,
     run_program, run_serve, run_wc,
 };
-use super::check::{CheckConfig, CheckMode, check_before_lock, run_check};
+use super::check::{CheckConfig, CheckMode, check_before_lock, run_check, run_package_tests};
 use super::run_programs::RunRequest;
 use crate::bench::runner::{BenchArgs, Request as BenchRequest};
 use crate::check_cmd::Next;
@@ -541,6 +541,17 @@ fn validate_before_dispatch(command: &Command) -> Result<(), DevError> {
         };
         return Err(DevError::Usage(message.into()));
     }
+    // A whole-package run is the check's test phase, whose builds, repeats and
+    // ceilings none of these shape.
+    if let Command::Test(test) = command
+        && test.name.is_none()
+        && let Some(flag) = test.focused_flag()
+    {
+        return Err(DevError::Usage(format!(
+            "{flag} needs the NAME of a test. Without one, `brokkr test -p PKG` runs the whole \
+             package as `brokkr check -p PKG` tests it"
+        )));
+    }
     // The hidden spellings keep the documented pointer to elivagar-devkit
     // for old invocations. They must never enter the clean handler.
     if let Command::Clean(clean) = command
@@ -800,6 +811,12 @@ fn run_project(
             sweep,
             timings,
         }) => {
+            let Some(name) = name else {
+                let package = package.ok_or_else(|| {
+                    DevError::Internal("a test run has a name or a package".into())
+                })?;
+                return run_package_tests(console, detection, &package, timings);
+            };
             let _lock = context::reenter_command_lock(console)?;
             // cargo runs in the code tree (build_root); brokkr's own
             // `.brokkr` state (hung-test snapshots) belongs under the

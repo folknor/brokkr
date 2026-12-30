@@ -164,6 +164,9 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) gate: bool,
     pub(crate) force_rust: bool,
     pub(crate) extra_args: &'a [String],
+    /// `brokkr test -p PKG` without a name: the test phase and what it needs,
+    /// over the lanes a check would run, and no claim.
+    pub(crate) tests_only: bool,
 }
 
 /// What the command line and the config settle about one run: read once, and
@@ -180,7 +183,12 @@ pub(super) struct Invocation<'a> {
     pub(super) claim: Claim,
     /// The profile's `skip_phases`.
     pub(super) skip_phases: &'a [String],
+    tests_only: bool,
 }
+
+/// The phases of a tests-only run. A claim's coverage audit is not one, since
+/// the run makes no claim.
+const TEST_PHASES: [Phase; 2] = [Phase::Prepare, Phase::Test];
 
 impl<'a> Invocation<'a> {
     /// Resolve the profile and its claim, and refuse what a complete claim
@@ -198,7 +206,13 @@ impl<'a> Invocation<'a> {
         } else {
             effective_profile_name(i.test_cfg, profile_name.as_deref())?
         };
-        let (certifies, skip_phases) = profile_claim(&profile_label, i.test_cfg);
+        // The tests alone certify nothing, so a complete profile lends them its
+        // lanes without its claim, and a phase it skips is not theirs.
+        let (certifies, skip_phases) = if i.tests_only {
+            (None, &[][..])
+        } else {
+            profile_claim(&profile_label, i.test_cfg)
+        };
         let claim = Claim::new(certifies);
         reject_scoped_complete(claim, i.packages)?;
         reject_extra_args_complete(claim, i.extra_args)?;
@@ -209,13 +223,15 @@ impl<'a> Invocation<'a> {
             certifies,
             claim,
             skip_phases,
+            tests_only: i.tests_only,
         })
     }
 
-    /// Whether the profile skips `phase`. The whole schedule also depends on
-    /// the tree and comes with the plan.
+    /// Whether the command or the profile skips `phase`. The whole schedule
+    /// also depends on the tree and comes with the plan.
     pub(super) fn skips(&self, phase: Phase) -> bool {
-        self.skip_phases.iter().any(|name| name == phase.as_str())
+        (self.tests_only && !TEST_PHASES.contains(&phase))
+            || self.skip_phases.iter().any(|name| name == phase.as_str())
     }
 }
 
@@ -459,6 +475,7 @@ fn serial_reason(phases: &str, builds: SerialBuilds) -> Option<String> {
 
 #[derive(Clone, Copy)]
 pub(super) enum PhaseSkip {
+    TestsOnly,
     Profile,
     ProseOnly,
     TestSkipped,
@@ -469,6 +486,7 @@ pub(super) enum PhaseSkip {
 impl PhaseSkip {
     fn description(self) -> &'static str {
         match self {
+            Self::TestsOnly => "skipped (tests only)",
             Self::Profile => "skipped (profile skip_phases)",
             Self::ProseOnly => "skipped (markdown-only tree)",
             Self::TestSkipped => "not run (test skipped)",
@@ -537,7 +555,15 @@ pub(super) fn plan_schedule(
     let shaped = run.adhoc || !i.packages.is_empty() || !i.extra_args.is_empty();
     let waived = i.force_rust || shaped || run.profile_label.is_some();
     let prose_skips = prose_only_skips(console, i.project_root, tree, waived, narrate)?;
-    Ok(PhaseSchedule::new(run.skip_phases, &prose_skips, run.claim))
+    let mut schedule = PhaseSchedule::new(run.skip_phases, &prose_skips, run.claim);
+    if run.tests_only {
+        for phase in Phase::ALL {
+            if !TEST_PHASES.contains(&phase) {
+                schedule.skips[phase as usize] = Some(PhaseSkip::TestsOnly);
+            }
+        }
+    }
+    Ok(schedule)
 }
 
 /// Plan one check run. Announcements are made through `narrate` in the order
@@ -556,7 +582,7 @@ pub(super) fn plan_check<'a>(
     // The `[[lint_sweep]]` lanes this run owes, planned like the tested ones
     // but never handed to the test machinery. An ad-hoc features run replaces
     // sweep selection wholesale, so it takes none.
-    let lint_lanes = if run.adhoc {
+    let lint_lanes = if run.adhoc || run.tests_only {
         Vec::new()
     } else {
         let invocation = (i.project_root, i.packages, i.extra_args);
@@ -2235,6 +2261,36 @@ mod replan_tests {
             gate: true,
             force_rust: false,
             extra_args: &[],
+            tests_only: false,
+        }
+    }
+
+    /// The lanes of the profile, for one package it would refuse to scope,
+    /// and no other phase.
+    #[test]
+    fn a_tests_only_run_borrows_a_complete_profiles_lanes_and_not_its_claim() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("tests-only", &[("a", true), ("b", false)]);
+        let (entries, cfg) = ([entry("default", &[])], complete(&["default"]));
+        let packages = ["a".to_owned()];
+        let scoped = PlanInputs {
+            packages: &packages,
+            ..inputs(&ws, &entries, &cfg)
+        };
+        assert!(Invocation::resolve(&scoped).is_err());
+
+        let only = PlanInputs {
+            tests_only: true,
+            ..scoped
+        };
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &only, &tree, &Narrator::collecting()).unwrap();
+        assert_eq!(tested(&plan), ["default"]);
+        assert!(plan.run.certifies.is_none());
+        for phase in Phase::ALL {
+            let runs = matches!(phase, Phase::Prepare | Phase::Test);
+            assert_eq!(!plan.schedule.skips(phase), runs, "{}", phase.as_str());
+            assert_eq!(!plan.run.skips(phase), runs, "{}", phase.as_str());
         }
     }
 

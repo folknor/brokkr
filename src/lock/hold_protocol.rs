@@ -400,6 +400,8 @@ fn refuse_marked_descendant() -> Result<(), DevError> {
         }
     } else if crate::hold::inside_script_check() {
         AcquireRefusal::InsideScriptCheck
+    } else if crate::hold::inside_lock_run() {
+        AcquireRefusal::InsideLockRun
     } else {
         return Ok(());
     };

@@ -1,16 +1,43 @@
 # brokkr test
 
 `brokkr test [-p PKG] NAME` runs the cargo tests whose names match `NAME`, in
-a cargo project with a `brokkr.toml`. Even with `-p`, brokkr requires project
-detection (see `brokkr man config`).
+a cargo project with a `brokkr.toml`. `brokkr test -p PKG` without a name runs
+every test of the package. Even with `-p`, brokkr requires project detection
+(see `brokkr man config`).
 
 It shares `brokkr check`'s sweeps and profiles (`brokkr man check`),
 its libtest runner and time ceilings (`brokkr man hygiene`),
 and its test lanes (`brokkr man test-lanes`). pbfhogg uses this generic
 command for its tests; its workload benchmarks run through `brokkr bench
-NAME`. This page covers the profile, refused names, how a name is searched
-and run, packages and sweeps, the output, failures and exit codes, the
-flags and the per-test timeout.
+NAME`. This page covers whole packages, then for a run with a name the
+profile, refused names, how a name is searched and run, packages and sweeps,
+the output, failures and exit codes, the flags and the per-test timeout.
+
+## Whole package
+
+`brokkr test -p PKG` runs what `brokkr check -p PKG` runs in its test phase,
+and none of check's other phases:
+
+- The sweeps, filters, build profile and parallel lanes are check's, so
+  ignored tests are left out unless a sweep includes them.
+- Output is captured, and shown for the tests that fail.
+- The exit codes are check's (`brokkr man check exit-codes`), and the closing
+  line reads `tests passed` or `tests failed`.
+
+This example tests one crate:
+
+```sh
+brokkr test -p calendar
+```
+
+`-p` takes a glob here, as it does for `check`. `--timings` works. The other
+flags need a `NAME`, and brokkr refuses them without one.
+
+A `complete` default profile lends the run its sweeps, not its claim, so the
+run certifies nothing. Script checks don't run either. If one of yours
+prepares files for the tests, run `brokkr check -p PKG` instead.
+
+The rest of this page is about runs with a `NAME`.
 
 ## Profile
 
@@ -49,8 +76,8 @@ any pinned sweep.
 brokkr refuses a `NAME` that matches every test in the package. As a
 substring filter, `""`, `_` or a single letter turns `brokkr test` into a
 whole-suite run under `--nocapture` that floods the terminal with every
-test's output. The whole suite is the job of `brokkr check -p PKG`. The
-refusal has two layers:
+test's output. Leave the name out to run the whole suite. The refusal has two
+layers:
 
 - **Blank names**: `""`, or whitespace only, is refused at parse time,
   before anything builds.

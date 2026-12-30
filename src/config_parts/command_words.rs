@@ -1,5 +1,6 @@
 //! Finds a `cargo` or `rustc` command in a shell command line, for the
-//! `[[script_check]]` load-time rule.
+//! `[[script_check]]` load-time rule, and `cargo` in the argv of a `brokkr
+//! lock run`.
 //!
 //! This is a diagnostic, not the enforcement, and a false hit is a config
 //! that won't load. So it answers only where the command position is certain:
@@ -111,42 +112,71 @@ const PREFIXES: &[Prefix] = &[
 
 /// The first `cargo` or `rustc` that `text` certainly runs.
 pub(super) fn compiler_command(text: &str) -> Option<CompilerCommand> {
-    scan(text, 0)
+    let mut found = Vec::new();
+    scan(text, 0, &mut found);
+    found.into_iter().next()
 }
 
-fn scan(text: &str, nesting: usize) -> Option<CompilerCommand> {
+/// Whether running `argv` as it is, without a shell around it, names a `cargo`
+/// that this file can place, anywhere in it: the program itself, one behind a
+/// prefix command, or one in the text of a `sh -c`. For `brokkr lock run`. An
+/// operand another program only reads is none, whatever it spells.
+pub(crate) fn argv_names_cargo(argv: &[String]) -> bool {
+    let mut found = Vec::new();
+    run_words(argv, 0, &mut found);
+    found.iter().any(|command| command.tool == "cargo")
+}
+
+/// Add every compiler command of `text` to `found`, in order.
+fn scan(text: &str, nesting: usize, found: &mut Vec<CompilerCommand>) {
     if nesting > MAX_NESTING {
-        return None;
+        return;
     }
     let mut lexer = Lexer::new(text);
     lexer.run();
     if lexer.unplaced {
-        return None;
+        return;
     }
-    lexer
-        .commands
-        .iter()
-        .find_map(|words| simple_command(words, nesting))
-        .or_else(|| {
-            lexer
-                .substitutions
-                .iter()
-                .find_map(|inner| scan(inner, nesting + 1))
-        })
+    for words in &lexer.commands {
+        simple_command(words, nesting, found);
+    }
+    for inner in &lexer.substitutions {
+        scan(inner, nesting + 1, found);
+    }
 }
 
-fn simple_command(words: &[String], nesting: usize) -> Option<CompilerCommand> {
+fn simple_command(words: &[String], nesting: usize, found: &mut Vec<CompilerCommand>) {
     let start = words
         .iter()
-        .position(|word| !OPENERS.contains(&word.as_str()) && !is_assignment(word))?;
-    run_words(&words[start..], nesting)
+        .position(|word| !OPENERS.contains(&word.as_str()) && !is_assignment(word));
+    if let Some(start) = start {
+        run_words(&words[start..], nesting, found);
+    }
+}
+
+fn run_words(words: &[String], nesting: usize, found: &mut Vec<CompilerCommand>) {
+    if nesting > MAX_NESTING {
+        return;
+    }
+    match placed(words) {
+        Some(Placed::Compiler(command)) => found.push(command),
+        Some(Placed::Words(words)) => run_words(words, nesting + 1, found),
+        Some(Placed::Script(text)) => scan(text, nesting + 1, found),
+        None => {}
+    }
+}
+
+/// What a command runs, as far as its words say.
+enum Placed<'a> {
+    Compiler(CompilerCommand),
+    /// Another command, given as operands.
+    Words(&'a [String]),
+    /// A shell's `-c` string.
+    Script(&'a str),
 }
 
 /// The command `words` run: the first is the program's name.
-fn run_words(words: &[String], nesting: usize) -> Option<CompilerCommand> {
-    if nesting > MAX_NESTING {
-        return None;
-    }
+fn placed(words: &[String]) -> Option<Placed<'_>> {
     let (program, args) = words.split_first()?;
     let (directory, name) = match program.rsplit_once('/') {
         Some((directory, name)) => (Some(directory), name),
@@ -154,14 +184,14 @@ fn run_words(words: &[String], nesting: usize) -> Option<CompilerCommand> {
     };
     let system = directory.is_none_or(|directory| SYSTEM_DIRECTORIES.contains(&directory));
     match name {
-        "cargo" => Some(CompilerCommand {
+        "cargo" => Some(Placed::Compiler(CompilerCommand {
             tool: "cargo",
             subcommand: cargo_subcommand(args),
-        }),
-        "rustc" => Some(CompilerCommand {
+        })),
+        "rustc" => Some(Placed::Compiler(CompilerCommand {
             tool: "rustc",
             subcommand: None,
-        }),
+        })),
         _ if !system => None,
         // `rustup run TOOLCHAIN COMMAND`. Its other commands run nothing.
         "rustup" => {
@@ -171,12 +201,12 @@ fn run_words(words: &[String], nesting: usize) -> Option<CompilerCommand> {
             if toolchain.starts_with('-') {
                 return None;
             }
-            run_words(&args[1..], nesting + 1)
+            Some(Placed::Words(&args[1..]))
         }
-        _ if SHELLS.contains(&name) => scan(shell_script(args)?, nesting + 1),
+        _ if SHELLS.contains(&name) => shell_script(args).map(Placed::Script),
         _ => {
             let prefix = PREFIXES.iter().find(|prefix| prefix.name == name)?;
-            run_words(prefix.command(args)?, nesting + 1)
+            prefix.command(args).map(Placed::Words)
         }
     }
 }
@@ -568,6 +598,35 @@ mod tests {
             ("/usr/bin/env cargo test", "cargo test"),
         ] {
             assert_eq!(found(text).as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn cargo_is_found_anywhere_in_an_argv_and_never_in_what_a_program_reads() {
+        let argv =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|&word| word.to_owned()).collect() };
+        for words in [
+            &["cargo", "test"][..],
+            &["cargo", "metadata"],
+            &["/opt/rust/bin/cargo", "+nightly", "miri", "test"],
+            &["env", "A=1", "timeout", "60", "cargo", "build"],
+            &["sh", "-c", "rustc --version; cd copy && cargo test"],
+            &["bash", "-ec", "for t in a b; do cargo run -- $t; done"],
+            &["env", "sh", "-c", "x=$(cargo tree)"],
+        ] {
+            assert!(argv_names_cargo(&argv(words)), "{words:?}");
+        }
+        for words in [
+            &["./swap-toolchain.sh", "nightly"][..],
+            &["python3", "scripts/check.py", "cargo"],
+            // One argument, which no shell reads.
+            &["printf", "%s\n", "x; cargo test"],
+            &["echo", "x;", "cargo", "test"],
+            &["rustc", "--version"],
+            &["sh", "build.sh"],
+            &[],
+        ] {
+            assert!(!argv_names_cargo(&argv(words)), "{words:?}");
         }
     }
 

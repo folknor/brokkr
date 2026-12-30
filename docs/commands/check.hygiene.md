@@ -764,7 +764,7 @@ compiler-information queries, such as `rustc -vV`, because cargo caches a
 refused probe, including one reached through a `rustc-workspace-wrapper`
 behind the guard. A `--print` request that requires compilation still needs
 compile admission. brokkr's own host probes run through the whole wrapper
-chain and need a guard of protocol 3 or later. `brokkr guard`, and the
+chain, so the guard has to match your brokkr. `brokkr guard`, and the
 first lock acquisition of each brokkr process, warn about an older guard
 enrolled in cargo's home config, or a home config they can't read. Each lock
 acquisition, `brokkr guard`, and every compiler query brokkr itself sends
@@ -777,6 +777,8 @@ The guard follows these rules:
 
 - `BROKKR_CARGO=1` is the human escape hatch for one invocation. The guard
   accepts any nonempty value. brokkr leaves the key to the caller.
+- The guard refuses every compile beneath a script check or the command of a
+  `brokkr lock run`, with or without the hatch (`brokkr man lock-run`).
 - A poisoned probe cache seen outside brokkr is cured by
   `CARGO_CACHE_RUSTC_INFO=0 BROKKR_CARGO=1 cargo ...`.
 - brokkr rejects `BROKKR_HOLD_NONCE`, `BROKKR_COMPILE_LEASE` and
@@ -834,7 +836,8 @@ capability and refuses at once, naming the holder.
 Run the inner command outside the outer one; for brokkr itself, invoke the
 built `target/debug/brokkr` directly. A brokkr started from inside an
 admitted compile (a proc macro shelling out to cargo) refuses the same way.
-So does one started from a script check, whether or not the lock is held.
+So does one started from a script check or beneath `brokkr lock run`, whether
+or not the lock is held.
 
 ## Refusals
 
@@ -856,6 +859,7 @@ fills in:
 | `lock: the lock is held, but its holder's record cannot be read` | brokkr couldn't read a live holder record within the 32 MiB limit, so kill couldn't determine its scope. | Wait a moment and rerun `brokkr kill`. |
 | `lock: cannot take the brokkr lock independently while the hold you were started under is active` | A locked brokkr was started beneath the command holding the lock (see "Descendant refusal"). | Run the inner command outside the outer one, or invoke `target/debug/brokkr` directly. |
 | `lock: refusing to take the brokkr lock from inside a compilation brokkr admitted` | A build script or proc macro ran brokkr inside a compile the guard admitted. | Run the brokkr command outside the build. |
+| `lock: refusing to take the brokkr lock beneath brokkr lock run` | The command of a `brokkr lock run` started a brokkr that needs the lock. | Run the brokkr command before or after it. |
 | `lock: compilation leases did not drain within Ns` | A compile admitted before this hold still holds its lease (see "guard"). | Run `brokkr strays` to find it, stop it, and rerun. |
 | `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |

@@ -561,7 +561,13 @@ Examples:
     ///     guessing via `cfg!(debug_assertions)` (which lies under
     ///     `[profile.test]` overrides). Tracks --debug.
     ///
+    /// Without a name, `brokkr test -p PKG` runs every test of the package
+    /// the way `brokkr check -p PKG` does, and none of check's other phases:
+    /// the same sweeps, filters and dev builds, ignored tests left out, and
+    /// output shown for failures only. Of the flags it takes --timings.
+    ///
     /// Example:
+    ///   brokkr test -p calendar
     ///   brokkr test merge_basic_create_modify_delete_uring
     ///   brokkr test -p calendar extract_tag_value_flattens_nested_text
     ///   brokkr test roundtrip_uring_tiny_output -N 5
@@ -601,7 +607,7 @@ Examples:
 // ---------------------------------------------------------------------------
 
 // `brokkr check`'s arguments; see `Command::Check`.
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(crate) struct CheckCmd {
     /// Cargo features to enable
     #[arg(long, value_delimiter = ',')]
@@ -1669,6 +1675,9 @@ pub(crate) struct LockCmd {
 pub(crate) enum LockAction {
     /// Wait for the lock, then run COMMAND and hold the lock until it exits.
     ///
+    /// COMMAND may not be cargo, and a script it runs may not compile. Use
+    /// `brokkr check`, `test`, `clippy`, `build` or `run` for that.
+    ///
     /// COMMAND keeps brokkr's stdin, stdout and stderr, and brokkr's own
     /// lines go to stderr. brokkr exits with COMMAND's status, 128+N when
     /// signal N killed it, 125 when brokkr failed or was stopped before
@@ -1757,10 +1766,10 @@ pub(crate) struct VisualCmd {
 #[derive(Args)]
 pub(crate) struct TestCmd {
     /// Exact test name to run (substring filter, case-sensitive).
-    /// A name matching every test in the package (blank, `_`, ...) is
-    /// refused - run the whole suite with `brokkr check -p`.
-    #[arg(value_parser = validate_test_name)]
-    pub(crate) name: String,
+    /// Leave it out, with -p, to run every test of the package. A name
+    /// matching every test in the package (blank, `_`, ...) is refused.
+    #[arg(value_parser = validate_test_name, required_unless_present = "package")]
+    pub(crate) name: Option<String>,
     /// Cargo package to test (`cargo test -p <pkg>`). Overrides the
     /// project default and any `[test] default_package` in brokkr.toml.
     #[arg(short = 'p', long = "package")]
@@ -1808,6 +1817,22 @@ pub(crate) struct TestCmd {
     /// marker. This includes doctests when rustdoc reports start and result events.
     #[arg(long)]
     pub(crate) timings: bool,
+}
+
+impl TestCmd {
+    /// The first flag given that only a run of named tests has a use for.
+    pub(crate) fn focused_flag(&self) -> Option<&'static str> {
+        [
+            ("-N", self.repeat.get() > 1),
+            ("-j", self.jobs.is_some()),
+            ("--debug", self.debug),
+            ("--release", self.release),
+            ("--timeout", self.timeout.is_some()),
+            ("--sweep", self.sweep.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(flag, given)| given.then_some(flag))
+    }
 }
 
 // `brokkr approve`'s arguments; see `Command::Approve`.
