@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use super::concurrency::{run_grouped, target_dir_key_with_env};
 use super::conventions::scope_order;
-use super::report::note_warning;
-use super::reporter::{Reporter, phase_sweep_tag};
+use super::failures::{FailedHow, Failure};
+use super::report::{describes_briefly, failing_command, note_failure, note_warning};
+use super::reporter::{Reporter, describe_sweep_briefly, phase_sweep_tag};
 use super::selection::{LaneEntry, PhaseSelection, ResolutionRun};
 use super::{
     CargoSelectionPurpose, LaneIdx, Phase, PhaseFailure, cargo_selection_args, describe_sweep,
@@ -166,7 +167,8 @@ fn diagnostic_environment(
 
 fn report_failed_command(console: &ConsoleSession, line_shape: &str, command: &str) {
     console.error(line_shape);
-    console.error(&format!("failing command: {command}"));
+    let command = format!("failing command: {command}");
+    console.error(&failing_command(console, &command, ""));
 }
 
 /// Render and launch from the same final arguments and environment.
@@ -297,8 +299,14 @@ fn run_one_diagnostic_cargo(
             .into_iter()
             .filter_map(|(block, diagnostic)| diagnostic.is_warning().then_some(block))
             .collect();
+    let shape = if describes_briefly(console) {
+        describe_sweep_briefly(sweep, false, selection, run.feature_args())
+    } else {
+        shape
+    };
     Ok(SweepResult {
         label: sweep.label.clone(),
+        resolution: run.resolution.clone(),
         shape,
         command,
         stdout,
@@ -579,6 +587,7 @@ fn report_diagnostic_phase(
     for r in results {
         if run_failed(r) {
             any_failed = true;
+            note_failed_run(console, phase, &r.label, r.resolution.as_ref());
             let line_shape = format!("{}: {}", phase_sweep_tag(phase, &r.label), r.shape);
             report_failed_command(console, &line_shape, &r.command);
         } else {
@@ -612,6 +621,24 @@ fn report_diagnostic_phase(
         keep,
     ));
     Err(PhaseFailure::Findings(phase))
+}
+
+fn note_failed_run(
+    console: &ConsoleSession,
+    phase: Phase,
+    sweep: &str,
+    resolution: Option<&String>,
+) {
+    note_failure(
+        console,
+        Failure {
+            phase,
+            sweep: sweep.to_owned(),
+            resolution: resolution.cloned(),
+            test: None,
+            how: FailedHow::Failed,
+        },
+    );
 }
 
 /// An interrupt bypasses phase rendering. Completed siblings still owe the
@@ -766,6 +793,8 @@ fn run_per_build_shape(
             // returned beside the results, any further one printed here.
             Err(error) => {
                 let (sweep_index, run) = jobs[j];
+                let label = &sweeps[sweep_index].label;
+                note_failed_run(console, phase, label, run.resolution.as_ref());
                 let error = diagnostic_job_error(console, phase, &sweeps[sweep_index], run, error);
                 if ran.error.is_none() {
                     ran.error = Some(error);
@@ -957,7 +986,10 @@ fn gated_diags(
 
 struct SweepResult {
     label: String,
-    /// The sweep's human shape ([`describe_sweep`]). A green run never prints
+    /// The package a per-package sweep ran for.
+    resolution: Option<String>,
+    /// The sweep's human shape ([`describe_sweep`], or
+    /// [`describe_sweep_briefly`] inside a check). A green run never prints
     /// it; a failing run reports each failing sweep with its own, because
     /// the diagnostic phases report after every sweep has run and no ambient
     /// "current sweep" can say which one a failure belongs to.
@@ -985,6 +1017,16 @@ struct SweepResult {
 }
 
 impl SweepResult {
+    /// The run's name among the phase's: a per-package sweep runs once per
+    /// package, and its label alone would name them all. The package is the
+    /// one selected, which need not own what the run reports.
+    fn name(&self) -> String {
+        match &self.resolution {
+            Some(package) => format!("{} ({package})", self.label),
+            None => self.label.clone(),
+        }
+    }
+
     /// Whether this run selected the package `id`.
     fn selects(&self, id: &str, info: &build::ProjectInfo) -> bool {
         info.workspace_members
@@ -1073,13 +1115,13 @@ fn coverage_tag(
     info: Option<&build::ProjectInfo>,
     active_sweep_count: usize,
 ) -> Option<String> {
-    let covering: Vec<&str> = results
+    let covering: Vec<String> = results
         .iter()
         .filter(|r| match (package, info) {
             (Some(id), Some(info)) => r.selects(id, info),
             _ => true,
         })
-        .map(|r| r.label.as_str())
+        .map(SweepResult::name)
         .collect();
     let reported_everywhere = !covering.is_empty()
         && covering
@@ -1107,7 +1149,8 @@ fn format_clippy_multi(
     active_sweep_count: usize,
     keep: &dyn Fn(&Diagnostic) -> bool,
 ) -> String {
-    let multi = active_sweep_count > 1;
+    // One sweep can be several runs, each with findings of its own.
+    let multi = active_sweep_count > 1 || results.len() > 1;
     // Each diagnostic's package, keyed as the merge keys it: identical
     // diagnostics from two runs come from the same source line, so the same
     // package.
@@ -1123,7 +1166,7 @@ fn format_clippy_multi(
                     package_of.entry(merge_key(d)).or_insert_with(|| id.clone());
                 }
             }
-            (r.label.clone(), parse)
+            (r.name(), parse)
         })
         .collect();
 
@@ -1142,7 +1185,7 @@ fn format_clippy_multi(
             if !streams.is_empty() {
                 streams.push('\n');
             }
-            streams.push_str(&format!("[{}]\n", r.label));
+            streams.push_str(&format!("[{}]\n", r.name()));
         }
         streams.push_str(&failed_run_streams(console, r, keep));
     }
@@ -1168,7 +1211,7 @@ fn format_clippy_multi(
     });
 
     let errors = output::count(total, "error");
-    let header = if multi {
+    let header = if active_sweep_count > 1 {
         format!("{tool}: {errors} ({active_sweep_count} sweeps)\n")
     } else {
         format!("{tool}: {errors}\n")
@@ -1183,7 +1226,7 @@ fn format_clippy_multi(
                 package_of.get(&merge_key(m.diag)).map(String::as_str),
                 results,
                 info,
-                active_sweep_count,
+                results.len(),
             )
         {
             out.push_str(&tag);
@@ -1787,6 +1830,7 @@ mod tests {
     fn run(label: &str, selected: Option<&[&str]>) -> SweepResult {
         SweepResult {
             label: label.into(),
+            resolution: None,
             shape: String::new(),
             command: String::new(),
             stdout: String::new(),
@@ -2248,6 +2292,35 @@ warning: `b` (manifest) generated 1 warning
                 ),
             ]
             .into(),
+        }
+    }
+
+    /// One per-package sweep whose runs fail in ways cargo reports only on
+    /// stderr: each stream says which package it was for.
+    #[test]
+    fn the_runs_of_one_sweep_keep_their_failures_apart() {
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("check-output", "package_runs");
+        let failed = |package: &str| SweepResult {
+            resolution: Some(package.into()),
+            success: false,
+            stderr: format!("error: the build script of {package} panicked\n"),
+            ..run("alone", Some(&[package]))
+        };
+        let results = [failed("core"), failed("daemon")];
+        let info = two_member_info();
+        let out = format_clippy_multi(
+            console,
+            "cargo clippy",
+            &results,
+            Some(&info),
+            &root,
+            1,
+            &|_| true,
+        );
+        for package in ["core", "daemon"] {
+            let stream = format!("[alone ({package})]\nerror: the build script of {package}");
+            assert!(out.contains(&stream), "{out}");
         }
     }
 

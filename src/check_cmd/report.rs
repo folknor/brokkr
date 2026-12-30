@@ -21,6 +21,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::failures::{Failure, Failures};
 use super::phase_type::Phase;
 use super::selection::{Provenance, Selection};
 use super::watchdog::{CheckRun, active_check_run};
@@ -111,6 +112,9 @@ struct Report {
     /// a diagnostic and splitting it would corrupt it.
     warnings: Vec<(String, Vec<String>)>,
     failed_tests: FailedTests,
+    failures: Failures,
+    /// `--commands`: cargo's commands belong on the screen.
+    commands: bool,
 }
 
 impl Report {
@@ -158,7 +162,7 @@ impl ReportState {
         }
     }
 
-    fn begin(&self) -> Result<(), DevError> {
+    fn begin(&self, commands: bool) -> Result<(), DevError> {
         let mut report = self
             .report
             .lock()
@@ -168,7 +172,10 @@ impl ReportState {
                 "a check report is already active in this process".into(),
             ));
         }
-        *report = Some(Report::default());
+        *report = Some(Report {
+            commands,
+            ..Report::default()
+        });
         Ok(())
     }
 
@@ -310,6 +317,41 @@ pub(super) fn report_uncaptured_stderr(
             output: output.to_owned(),
         },
     );
+}
+
+/// The line a failure shows for its command. `line` is the whole command as
+/// it would print, `instead` what names the failure without it, empty where a
+/// neighbouring line already does.
+///
+/// A check with many sweeps fails many times over one mistake, and each
+/// command can run to kilobytes that push the findings out of what a reader
+/// keeps. So a check sends it to the run log and shows `instead`. It shows
+/// the command itself under `--commands`, and whenever the log didn't take it.
+/// Everything without a check's report (`brokkr test`, `brokkr clippy`) shows
+/// it too.
+pub(super) fn failing_command(console: &ConsoleSession, line: &str, instead: &str) -> String {
+    let hidden = with_report(console, |r| !r.commands).unwrap_or(false);
+    if hidden && console.error_in_log(line) {
+        instead.to_owned()
+    } else {
+        line.to_owned()
+    }
+}
+
+/// Whether a failure describes its sweep in short on the screen.
+pub(super) fn describes_briefly(console: &ConsoleSession) -> bool {
+    with_report(console, |r| !r.commands).unwrap_or(false)
+}
+
+/// Add to the list the run closes with. Nothing outside a check has one.
+pub(super) fn note_failure(console: &ConsoleSession, failure: Failure) {
+    with_report(console, |r| r.failures.note(failure));
+}
+
+pub(super) fn take_failures(console: &ConsoleSession) -> Vec<Failure> {
+    with_report(console, |r| std::mem::take(&mut r.failures))
+        .unwrap_or_default()
+        .into_vec()
 }
 
 /// Take every failed test held so far, in the order they were noted.
@@ -524,10 +566,10 @@ pub(super) struct RunScope {
 }
 
 impl RunScope {
-    pub(super) fn begin(console: &ConsoleSession) -> Result<Self, DevError> {
+    pub(super) fn begin(console: &ConsoleSession, commands: bool) -> Result<Self, DevError> {
         let run = active_check_run()
             .ok_or_else(|| DevError::Internal("check started without its watchdog".into()))?;
-        run.report().begin()?;
+        run.report().begin(commands)?;
         console.enable_status_line();
         Ok(Self {
             console: console.clone(),

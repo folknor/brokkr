@@ -11,7 +11,7 @@ use super::diagnostics::{
     note_build_warnings, owned_build_diagnostics, render_build_diagnostics,
     stderr_without_manifest_lints,
 };
-use super::report::cargo_line;
+use super::report::{cargo_line, failing_command};
 use super::selection::support_selection_args;
 use crate::build_purpose::requests::SupportRequest;
 use crate::error::DevError;
@@ -292,7 +292,11 @@ fn pre_build_failure_report(
     owners: &crate::diagnostic::OwnerIndex,
 ) -> PreBuildFailure {
     let headline = format!("build failed for package '{package}' in sweep '{sweep_label}'");
-    let mut body = vec![format!("failing command: {command}")];
+    let command = failing_command(console, &format!("failing command: {command}"), "");
+    let mut body: Vec<String> = Some(command)
+        .filter(|line| !line.is_empty())
+        .into_iter()
+        .collect();
     let diagnostics = owned_build_diagnostics(console, stdout, stderr, owners);
     if let Some(rendered) = render_build_diagnostics("cargo build", &diagnostics, false) {
         body.push(rendered);

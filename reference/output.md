@@ -250,6 +250,13 @@ directory for Bash or zsh. The runner determines the libtest protocol
 options before rendering. A parallel binary's Cargo reproduction comes
 from the lane's selection.
 
+`failing_command` in `src/check_cmd/report.rs` decides where a failed
+command's line goes. While a check's report is open, the line goes to the run
+log with an error's retention, and the screen gets what names the failure
+instead. If the log didn't take the line, or under `--commands`, the screen
+gets it whole. `brokkr test`, `brokkr clippy` and a `--script` selection open no
+report, so they keep the full line at the same call sites.
+
 The history argv redactor replaces recognized credentials. Direct test
 invocations, harness listings and check phase commands can append a shell
 comment with the names of explicit environment overrides. A fixture

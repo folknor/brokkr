@@ -3068,6 +3068,14 @@ until the verdict, within a byte budget the nextest lane shares. One that
 doesn't fit prints at once. The run log gets every failure but is never the
 promised copy, since a log at its cap drops its middle.
 
+That output can be longer than what a reader keeps, so the names are held apart
+from it (`src/check_cmd/failures.rs`) and close the run. `LaneTap` notes each
+failed test from the record it is about to journal, before the write, so a
+blocked or failed journal loses none. A deadline and a result that describe one
+execution are one entry. A test some other failure stopped is none. The
+diagnostic phases note each failed run with its package. Every entry keeps the
+phase it was seen in, because a ceiling that ends the run can name another.
+
 A record with no captured output (`--nocapture`) leaves the message on the
 process's stderr. The run then reports that whole stream, headed as shared
 rather than charged to a test. That decision comes before the verdict, so a

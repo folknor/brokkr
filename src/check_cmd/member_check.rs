@@ -58,6 +58,7 @@
 
 use std::path::Path;
 
+use super::report::failing_command;
 use super::selection::MemberSelection;
 use super::{
     Phase, PhaseFailure, cargo_line, is_feature_unification_refusal, phase_elapsed, run_check_cargo,
@@ -568,7 +569,11 @@ fn probe_missing_bin(
         return Ok(BinVerdict::Ineligible);
     }
 
-    console.error(&format!("failing command: {command}"));
+    console.error(&failing_command(
+        console,
+        &format!("failing command: {command}"),
+        &format!("member-check {}: --bin {bin} failed", member.name),
+    ));
     if errors.is_empty() {
         console.error(&stderr);
     } else {
@@ -632,12 +637,16 @@ fn check_one_member(
     if !captured.success() {
         let events = cargo_json::parse_cargo_diagnostics(console, &stdout);
         let errors: Vec<_> = events.iter().filter(|d| d.is_error()).collect();
+        console.error(&failing_command(
+            console,
+            &format!("failing command: {command}"),
+            &format!("member-check {}: failed", member.name),
+        ));
         if is_feature_unification_refusal(&stderr, !errors.is_empty()) {
             // No silent fallback: running un-pinned would recreate the
             // workspace-unified graph this phase exists to leave. A hard
             // stop rather than a per-member failure - it would repeat
             // verbatim for every remaining member.
-            console.error(&format!("failing command: {command}"));
             console.error(&stderr);
             return Err(DevError::Build(
                 "this cargo does not support -Zfeature-unification's \
@@ -649,7 +658,6 @@ fn check_one_member(
                     .into(),
             ));
         }
-        console.error(&format!("failing command: {command}"));
         if errors.is_empty() {
             // Nothing structured to show - a spawn-level or resolve failure.
             // stderr carries cargo's own words.

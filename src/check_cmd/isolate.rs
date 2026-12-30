@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use super::report::report_uncaptured_stderr;
+use super::report::{failing_command, report_uncaptured_stderr};
 use super::selection::Attempt;
 use super::{
     BinaryUnit, ChargedTo, DirectRuntime, JournalRecord, LaneTap, PreparedLane, StreamOrigin,
@@ -400,6 +400,8 @@ fn run_one_isolated_test(
         let process = format!("{} running {name}", case.unit.id());
         report_uncaptured_stderr(console, sweep_label, &process, &stderr);
     }
+    let failing = format!("failing command: {command}");
+    let place = format!("in {}/{}", case.binary.package, case.binary.target);
     match test_runner::lane_verdict(&run.outcome) {
         test_runner::LaneVerdict::BudgetBlown => {
             let mut lines = vec![format!(
@@ -409,13 +411,13 @@ fn run_one_isolated_test(
             if let Some(hung) = &run.hung {
                 lines.push(test_runner::format_hung_test(hung, project_root));
             }
-            lines.push(format!("failing command: {command}"));
+            lines.push(failing_command(console, &failing, ""));
             return Ok(IsolatedOutcome::TimedOut(console.report_errors(lines)));
         }
         test_runner::LaneVerdict::Stopped => return Err(DevError::Interrupted),
         test_runner::LaneVerdict::Fail => {
             console.error(&format!("FAIL {name}"));
-            console.error(&format!("failing command: {command}"));
+            console.error(&failing_command(console, &failing, &place));
             console.error(&test_runner::filter_test(&stdout, &stderr).text);
             run.outcome
                 .structural_reasons()
@@ -428,13 +430,13 @@ fn run_one_isolated_test(
                 "FAIL {name}: the observation stream did not report a complete run. The test may \
                  have stopped talking before it reported a result."
             ));
-            console.error(&format!("failing command: {command}"));
+            console.error(&failing_command(console, &failing, &place));
             return Ok(IsolatedOutcome::Failed);
         }
         test_runner::LaneVerdict::Pass => {
             if let Err(reason) = selected_result(run.outcome.test_result(name)) {
                 console.error(&format!("FAIL {name}: {reason}"));
-                console.error(&format!("failing command: {command}"));
+                console.error(&failing_command(console, &failing, &place));
                 return Ok(IsolatedOutcome::Failed);
             }
         }

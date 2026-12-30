@@ -9,7 +9,8 @@ brokkr_policy::declare! {
     }
 }
 
-use super::report::take_failed_tests;
+use super::failures::{Failure, digest};
+use super::report::{take_failed_tests, take_failures};
 use super::script_ledger::{Fallback, NotRun, ScriptGaps};
 use super::{
     AccountingBlocks, ContinuationReport, DoctestAccounting, ExecutionAccounting, Phase,
@@ -53,6 +54,7 @@ pub(super) struct RunReport {
     continuation: Option<ContinuationReport>,
     /// The script checks this environment kept from an ordinary run.
     scripts: ScriptGaps,
+    failures: Vec<Failure>,
 }
 
 impl RunReport {
@@ -163,7 +165,7 @@ fn reported_failure_phase(stop: Option<RunStop>, phase: Option<Phase>) -> Option
 
 /// Why a check invocation failed after applying stop precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FailureKind {
+pub(super) enum FailureKind {
     Error,
     Deadline,
     Interrupt,
@@ -457,11 +459,21 @@ pub(super) fn finish_check(
             if let Some(continuation) = &report.continuation {
                 console.error(&render_continuation(continuation).join("\n"));
             }
-            // Last, because a reader who keeps only the end of a long output
+            // Late, because a reader who keeps only the end of a long output
             // must still find the cause.
             for failed in take_failed_tests(console) {
                 console.error_on_screen(&failed.text());
             }
+            // That output can be longer than what a reader keeps, so the names
+            // come once more after all of it.
+            report.failures = take_failures(console);
+            let digest = digest(
+                &report.failures,
+                *kind,
+                failing_phase,
+                report.runtime_budget_failed,
+            );
+            console.error(&digest.join("\n"));
             if json {
                 emit_json_summary(
                     console,
@@ -657,6 +669,9 @@ struct CheckSummary<'a> {
     /// Script checks that ran under the fallback restriction.
     scripts_under_fallback: Vec<Fallback>,
     elapsed_ms: u64,
+    /// What failed, by name. Last, so that a reader who keeps only the end of
+    /// a long line keeps this.
+    failures: Vec<Failure>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,6 +713,7 @@ fn check_summary<'a>(
         scripts_not_run: report.scripts.not_run,
         scripts_under_fallback: report.scripts.fallback,
         elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        failures: report.failures,
     }
 }
 
@@ -835,6 +851,8 @@ mod json_summary_tests {
         let line = serde_json::to_string(&s).unwrap();
         assert!(line.contains("\"verdict\":\"failed\""), "{line}");
         assert!(line.contains("\"failed_phase\":\"clippy\""), "{line}");
+        // The names a reader needs are the end of the line.
+        assert!(line.ends_with("\"failures\":[]}"), "{line}");
         assert!(line.contains("\"profile\":null"), "{line}");
         // The `-p` scope must be visible to consumers - a green that
         // covered one package may not be mistaken for a workspace green.

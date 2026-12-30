@@ -92,7 +92,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::report::report_uncaptured_stderr;
+use super::report::{failing_command, report_uncaptured_stderr};
 use super::selection::{Attempt, ReproLine, ResolutionRun};
 use super::{
     AllocInput, DirectRuntime, JournalRecord, LaneTap, Observed, PreparedBinary, PreparedLane,
@@ -856,7 +856,7 @@ fn report_runs(
                 let report = console.report_errors([
                     format!("sweep '{}' binary {}:", sweep.label, run.label),
                     detail,
-                    run.command,
+                    failing_command(console, &run.command, ""),
                 ]);
                 ok = false;
                 if deciding.is_some() || winner.is_none() {
@@ -870,7 +870,7 @@ fn report_runs(
                     "sweep '{}' binary {} failed:",
                     sweep.label, run.label
                 ));
-                console.error(&run.command);
+                console.error(&failing_command(console, &run.command, ""));
                 let report = test_runner::filter_test(&stdout, &stderr);
                 console.error(&report.text);
                 for reason in run.outcome.structural_reasons() {
@@ -900,7 +900,7 @@ fn report_runs(
                      has not shown its tests passed - treat as a wrong-run.",
                     sweep.label, run.label
                 ));
-                console.error(&run.command);
+                console.error(&failing_command(console, &run.command, ""));
                 ok = false;
                 continue;
             }

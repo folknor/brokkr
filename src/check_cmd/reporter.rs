@@ -88,11 +88,19 @@ pub(super) fn phase_sweep_tag(phase: Phase, label: &str) -> String {
     }
 }
 
+/// The longest list a failure's one-line shape spells out.
+const BRIEF_LIST: usize = 3;
+
 /// The feature-shape fragment of [`describe_sweep`], read back out of the
 /// feature argv a request hands cargo (its projection, not the configured
 /// list) so it can never drift from what cargo is actually handed.
-fn describe_features(args: &[String]) -> Option<String> {
+fn describe_features(args: &[String], most: usize) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
+    // One argument holds the whole comma-separated list.
+    let tokens = |list: &str| {
+        let tokens: Vec<String> = list.split(',').map(str::to_owned).collect();
+        format!("+{}", listed(&tokens, ",", "feature", most))
+    };
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -100,12 +108,12 @@ fn describe_features(args: &[String]) -> Option<String> {
             "--no-default-features" => parts.push("no-default".into()),
             "--features" => {
                 if let Some(list) = it.next() {
-                    parts.push(format!("+{list}"));
+                    parts.push(tokens(list));
                 }
             }
             other => {
                 if let Some(list) = other.strip_prefix("--features=") {
-                    parts.push(format!("+{list}"));
+                    parts.push(tokens(list));
                 }
             }
         }
@@ -140,12 +148,42 @@ pub(crate) fn describe_sweep(
     selection: &Selection,
     features: &[String],
 ) -> String {
+    describe(sweep, for_test, selection, features, usize::MAX)
+}
+
+/// [`describe_sweep`] for the screen beside a failure: a list longer than
+/// [`BRIEF_LIST`] is a count, so a sweep over fifty features stays one short
+/// line. The run log has the whole shape.
+pub(super) fn describe_sweep_briefly(
+    sweep: &PlannedSweep,
+    for_test: bool,
+    selection: &Selection,
+    features: &[String],
+) -> String {
+    describe(sweep, for_test, selection, features, BRIEF_LIST)
+}
+
+/// The items joined, or their count when there are more than `most`.
+fn listed(items: &[String], join: &str, noun: &str, most: usize) -> String {
+    if items.len() > most {
+        output::count(items.len(), noun)
+    } else {
+        items.join(join)
+    }
+}
+
+fn describe(
+    sweep: &PlannedSweep,
+    for_test: bool,
+    selection: &Selection,
+    features: &[String],
+    most: usize,
+) -> String {
     let mut parts: Vec<String> = vec![match selection {
-        Selection::Override { packages, .. } => packages
-            .iter()
-            .map(|pkg| format!("-p {pkg}"))
-            .collect::<Vec<_>>()
-            .join(" "),
+        Selection::Override { packages, .. } => {
+            let flags: Vec<String> = packages.iter().map(|pkg| format!("-p {pkg}")).collect();
+            listed(&flags, " ", "package", most)
+        }
         Selection::Explicit(packages) => match packages.as_slice() {
             [one] => format!("-p {one}"),
             _ => output::count(packages.len(), "package entry"),
@@ -162,13 +200,11 @@ pub(crate) fn describe_sweep(
     // Suppress a feature fragment that just restates the label: the legacy
     // no-`[[check]]` path synthesizes a sweep literally named `all-features`,
     // and `clippy all-features: default selection, all-features` is noise.
-    parts.extend(describe_features(features).filter(|feat| *feat != sweep.label));
+    parts.extend(describe_features(features, most).filter(|feat| *feat != sweep.label));
 
     if !sweep.rustflags.is_empty() {
-        parts.push(format!(
-            "rustflags {} (isolated target)",
-            sweep.rustflags.join(" ")
-        ));
+        let flags = listed(&sweep.rustflags, " ", "flag", most);
+        parts.push(format!("rustflags {flags} (isolated target)"));
     }
 
     // Surfaced for the same reason as `rustflags` below it: a pinned
@@ -211,14 +247,28 @@ pub(crate) fn describe_sweep(
         if filters.include_ignored {
             parts.push("include-ignored".into());
         }
-        for target in &filters.targets {
-            parts.push(target.describe());
-        }
-        for excluded in &filters.exclude {
-            parts.push(format!("exclude {}", excluded.as_str()));
-        }
-        for filter in filters.only() {
-            parts.push(format!("filter {}", filter.pattern));
+        let targets: Vec<String> = filters
+            .targets
+            .iter()
+            .map(crate::profile::TargetSelector::describe)
+            .collect();
+        let excluded: Vec<String> = filters
+            .exclude
+            .iter()
+            .map(|excluded| format!("exclude {}", excluded.as_str()))
+            .collect();
+        let only: Vec<String> = filters
+            .only()
+            .map(|filter| format!("filter {}", filter.pattern))
+            .collect();
+        for (items, noun) in [
+            (targets, "target"),
+            (excluded, "excluded target"),
+            (only, "name filter"),
+        ] {
+            if !items.is_empty() {
+                parts.push(listed(&items, ", ", noun, most));
+            }
         }
         parts.push(
             if matches!(execution, crate::profile::LaneExec::DocOnly { .. }) {
@@ -419,9 +469,27 @@ mod describe_sweep_tests {
 
         // The `--features=x,y` spelling is equivalent.
         assert_eq!(
-            describe_features(&s(&["--features=ffi,live"])).as_deref(),
+            describe_features(&s(&["--features=ffi,live"]), usize::MAX).as_deref(),
             Some("+ffi,live")
         );
+    }
+
+    /// Long lists become counts, and what tells two builds with the same
+    /// counts apart stays.
+    #[test]
+    fn the_brief_shape_counts_long_lists_and_keeps_the_feature_mode() {
+        let brief = |features: &[&str], packages: &[&str]| {
+            describe_sweep_briefly(&sweep("all"), false, &override_of(packages), &s(features))
+        };
+        assert_eq!(
+            brief(&["--no-default-features", "--features", "a,b,c,d"], &["x"]),
+            "-p x, no-default +4 features"
+        );
+        assert_eq!(
+            brief(&["--all-features"], &["v", "x", "y", "z"]),
+            "4 packages, all-features"
+        );
+        assert_eq!(brief(&["--features", "a,b,c"], &["x"]), "-p x, +a,b,c");
     }
 
     /// The line renders the features a run carries, not the configured list:

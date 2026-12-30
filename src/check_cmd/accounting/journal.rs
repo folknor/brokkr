@@ -8,13 +8,14 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
+use super::super::failures::FailedHow;
 use super::super::report::{FailedTest, report_failed_test};
 use super::super::{CheckRun, Resolution, active_check_run};
 use super::plan::{AccountingPlan, BinaryUnit};
 use crate::error::DevError;
 use crate::output;
 use crate::test_runner::{
-    KillCause, ObsEvent, Observation, ObservationSink, StreamSource, printable,
+    KillCause, ObsEvent, Observation, ObservationSink, StreamSource, TestResult, printable,
 };
 use brokkr_lock::RunToken;
 
@@ -47,6 +48,21 @@ pub(crate) enum StreamOrigin {
     },
     /// Nothing in the plan accounts for this stream.
     Unattributed { detail: String },
+}
+
+impl StreamOrigin {
+    /// The cargo resolution of test `name` of this stream, and its name with
+    /// where it ran.
+    fn identify(&self, name: &str) -> (Option<&str>, String) {
+        match self {
+            Self::Binary {
+                resolution, unit, ..
+            }
+            | Self::Engine { resolution, unit } => (resolution.as_deref(), unit.test_name(name)),
+            Self::Doctest { resolution } => (resolution.as_deref(), format!("doctest {name}")),
+            Self::Unattributed { detail } => (None, format!("{name} (on {detail})")),
+        }
+    }
 }
 
 /// Why something stopped.
@@ -1185,6 +1201,88 @@ struct TapState {
     seen_units: BTreeSet<BinaryUnit>,
     /// Failed tests since the last [`LaneTap::report_failures`].
     failures: Vec<ObservedFailure>,
+    /// Every test that failed or overran, by name alone.
+    failed: Vec<FailedName>,
+}
+
+/// One failed test as the run's closing list names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedName {
+    pub(crate) resolution: Option<String>,
+    /// With its binary, when the stream says which.
+    pub(crate) test: String,
+    pub(crate) how: FailedHow,
+    /// The test's own name, all that a deadline on a shared stream knows.
+    bare: String,
+    placed: bool,
+}
+
+impl FailedName {
+    /// What `rec` says failed. A test stopped by something else than its own
+    /// deadline did not.
+    fn of(rec: &JournalRecord) -> Option<Self> {
+        match rec {
+            JournalRecord::Observed { origin, event, .. }
+            | JournalRecord::ObservedEnd { origin, event, .. } => {
+                let ObsEvent::Finished { name, result } = event else {
+                    return None;
+                };
+                let how = match result {
+                    TestResult::Failed => FailedHow::Failed,
+                    TestResult::TimedOut => FailedHow::TimedOut,
+                    TestResult::Ok | TestResult::Ignored | TestResult::Interrupted => return None,
+                };
+                let (resolution, test) = origin.identify(name);
+                Some(Self {
+                    resolution: resolution.map(str::to_owned),
+                    test,
+                    how,
+                    bare: name.clone(),
+                    placed: true,
+                })
+            }
+            JournalRecord::Terminated(t) if t.cause == TerminationCause::PerTestDeadline => {
+                let bare = t.test.clone()?;
+                let (resolution, test) = match &t.charged {
+                    Some(charged) => (charged.resolution.clone(), charged.unit.test_name(&bare)),
+                    None => (None, bare.clone()),
+                };
+                Some(Self {
+                    resolution,
+                    test,
+                    how: FailedHow::TimedOut,
+                    bare,
+                    placed: t.charged.is_some(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Add to `known`, once per execution: a deadline and a result can both
+    /// describe one, and the deadline may not know its binary.
+    fn note(self, known: &mut Vec<Self>) {
+        let same = known.iter_mut().find(|other| {
+            if self.placed && other.placed {
+                (&self.resolution, &self.test) == (&other.resolution, &other.test)
+            } else {
+                self.bare == other.bare
+            }
+        });
+        let Some(other) = same else {
+            known.push(self);
+            return;
+        };
+        let how = if self.how == FailedHow::TimedOut {
+            self.how
+        } else {
+            other.how
+        };
+        if self.placed {
+            *other = self;
+        }
+        other.how = how;
+    }
 }
 
 /// One failed test as a libtest stream reported it.
@@ -1196,19 +1294,7 @@ struct ObservedFailure {
 
 impl ObservedFailure {
     fn describe(&self, sweep: &str) -> FailedTest {
-        let name = &self.name;
-        let (resolution, what) = match &self.origin {
-            StreamOrigin::Binary {
-                resolution, unit, ..
-            }
-            | StreamOrigin::Engine { resolution, unit } => {
-                (resolution.as_deref(), unit.test_name(name))
-            }
-            StreamOrigin::Doctest { resolution } => {
-                (resolution.as_deref(), format!("doctest {name}"))
-            }
-            StreamOrigin::Unattributed { detail } => (None, format!("{name} (on {detail})")),
-        };
+        let (resolution, what) = self.origin.identify(&self.name);
         let resolution = resolution.map_or_else(String::new, |r| format!(" ({r})"));
         let text = printable(&self.text);
         let text = text.trim_end();
@@ -1287,7 +1373,22 @@ impl LaneTap {
         self.record_acknowledged(rec);
     }
 
+    /// The tests that failed or overran so far, whatever became of the journal.
+    pub(crate) fn failed_tests(&self) -> Vec<FailedName> {
+        self.state
+            .lock()
+            .map(|state| state.failed.clone())
+            .unwrap_or_default()
+    }
+
     fn record_acknowledged(&self, rec: JournalRecord) -> bool {
+        // Ahead of the journal, whose write can block past the point where the
+        // lane collects.
+        if let Some(failed) = FailedName::of(&rec)
+            && let Ok(mut state) = self.state.lock()
+        {
+            failed.note(&mut state.failed);
+        }
         if let Some(runtime) = &self.runtime {
             runtime.observe(&rec);
         }
@@ -1538,6 +1639,71 @@ mod journal_tests {
         let (records, closed, errors) = read_journal(&paths.journal);
         assert!(!closed && errors.is_empty(), "{errors:?}");
         assert_eq!(records.last(), Some(&watchdog_record()));
+    }
+
+    /// One entry per execution, whichever records describe it, and none for a
+    /// test that something else stopped.
+    #[test]
+    fn failed_tests_are_named_once_and_collateral_kills_are_not() {
+        let unit = |target: &str| BinaryUnit {
+            package_id: "p".into(),
+            package: "p".into(),
+            kind: "test".into(),
+            target: target.into(),
+        };
+        let finished = |target: &str, name: &str, result| JournalRecord::Observed {
+            lane: 0,
+            stream: 1,
+            origin: StreamOrigin::Engine {
+                resolution: None,
+                unit: unit(target),
+            },
+            event: ObsEvent::Finished {
+                name: name.into(),
+                result,
+            },
+        };
+        let ended = |cause, name: &str, charged: Option<&str>| {
+            JournalRecord::Terminated(Termination {
+                scope: TerminationScope::Stream,
+                lane: Some(0),
+                stream: Some(1),
+                cause,
+                test: Some(name.into()),
+                charged: charged.map(|target| ChargedTo {
+                    resolution: None,
+                    unit: unit(target),
+                }),
+            })
+        };
+        let tap = LaneTap::for_run(0, None);
+        for record in [
+            finished("a", "passes", TestResult::Ok),
+            finished("a", "same", TestResult::Failed),
+            finished("b", "same", TestResult::Failed),
+            finished("a", "cut", TestResult::Interrupted),
+            ended(TerminationCause::PerTestDeadline, "slow", Some("a")),
+            finished("a", "slow", TestResult::Failed),
+            ended(TerminationCause::PerTestDeadline, "unplaced", None),
+            finished("b", "unplaced", TestResult::Failed),
+            ended(TerminationCause::SiblingTimeout, "sibling", Some("a")),
+        ] {
+            tap.record(record);
+        }
+        let named: Vec<(String, FailedHow)> = tap
+            .failed_tests()
+            .into_iter()
+            .map(|failed| (failed.test, failed.how))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("p [test a]::same".to_owned(), FailedHow::Failed),
+                ("p [test b]::same".to_owned(), FailedHow::Failed),
+                ("p [test a]::slow".to_owned(), FailedHow::TimedOut),
+                ("p [test b]::unplaced".to_owned(), FailedHow::TimedOut),
+            ]
+        );
     }
 
     /// A check lane's tap reports a failure whole, with a timeout after it,

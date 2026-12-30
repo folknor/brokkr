@@ -80,7 +80,7 @@ pub(crate) fn cmd_check(
     extra_args: &[String],
     tests_only: bool,
 ) -> Result<(), DevError> {
-    let scope = RunScope::begin(console)?;
+    let scope = RunScope::begin(console, commands)?;
     let run = scope.run();
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();

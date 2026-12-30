@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use super::failures::{FailedHow, Failure};
 use super::isolate::run_isolated_sweep;
 use super::nextest_lane::run_nextest_sweep;
 use super::parallel::run_parallel_sweep;
@@ -11,8 +12,8 @@ use super::prepare::{
     LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedLane, TestAllowPlacement, drift_error,
     lane_drift_of, lane_env, prepare_lane, refuse_target_sweep_args, snapshot_drift,
 };
-use super::report::{flush_warnings, print_test_line};
-use super::reporter::describe_sweep;
+use super::report::{describes_briefly, flush_warnings, note_failure, print_test_line};
+use super::reporter::{describe_sweep, describe_sweep_briefly};
 use super::selection::{
     Attempt, ForwardedArgs, LaneEntry, PhaseSelection, ReachLedger, Resolution, lane_kind,
 };
@@ -244,6 +245,21 @@ pub(super) fn run_test_phase(
         // The parallel lane's failures, and any whose own report an error cut
         // short.
         tap.report_failures(console);
+        let failure = |resolution, test, how| Failure {
+            phase: Phase::Test,
+            sweep: sweep.label.clone(),
+            resolution,
+            test,
+            how,
+        };
+        for failed in tap.failed_tests() {
+            let failed = failure(failed.resolution, Some(failed.test), failed.how);
+            note_failure(console, failed);
+        }
+        // A stop that ended the lane is no failure of its sweep.
+        if !matches!(lane, Ok(true) | Err(DevError::Interrupted)) {
+            note_failure(console, failure(None, None, FailedHow::Failed));
+        }
         // A failed finish vetoes accounting even if the observation stream
         // happened to contain passing terminals for all planned tests.
         tap.finish(matches!(lane, Ok(true)));
@@ -261,10 +277,15 @@ pub(super) fn run_test_phase(
         // does not advance to another sweep. Timeouts return `Err` so their
         // per-test stop reason survives instead of becoming a generic red run.
         if let Some(e) = failed {
+            let describe = if describes_briefly(console) {
+                describe_sweep_briefly
+            } else {
+                describe_sweep
+            };
             console.error(&format!(
                 "test {}: {}",
                 sweep.label,
-                describe_sweep(
+                describe(
                     sweep,
                     true,
                     attempt.selection(),

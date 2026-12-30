@@ -117,9 +117,10 @@ and brokkr can't tell the two apart.
 
 ### Failing tests
 
-Each failing sweep lists its failed tests, one line each. At the very end of
-the check, after the verdict and the diagnostic continuation and before a
-`--json` trailer, every failed test prints again with its whole message:
+Each failing sweep lists its failed tests, one line each. Near the end of the
+check, after the verdict and the diagnostic continuation, every failed test
+prints again with its whole message. The names alone then close the check
+(`brokkr man check output-failures`). A whole message looks like this:
 
 ```text
 [error]   FAIL default: installer [test cli]::installs_twice

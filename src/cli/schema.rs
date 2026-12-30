@@ -670,8 +670,9 @@ pub(crate) struct CheckCmd {
     /// Log the full `cargo clippy` / `cargo test` command for every
     /// sweep instead of the collapsed `<phase> <name>: <shape>` form.
     /// The default collapses because the command is mostly profile
-    /// boilerplate repeated identically per sweep; a *failing* sweep
-    /// reprints its command either way.
+    /// boilerplate repeated identically per sweep. A failing sweep's
+    /// command also prints beside its diagnostics; without the flag it
+    /// goes to the run log.
     #[arg(long)]
     pub(crate) commands: bool,
 

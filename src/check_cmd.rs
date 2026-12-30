@@ -18,6 +18,7 @@ mod selection;
 use crate::output::format_duration as fmt_wall;
 mod conventions;
 pub(crate) use conventions::CONVENTIONS_POLICIES;
+mod failures;
 mod reporter;
 pub(crate) mod runtime_budget;
 mod script_ledger;

@@ -54,6 +54,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
+use super::report::failing_command;
 use super::{BuildRuntimeIndex, TestBinary, current_phase};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
@@ -672,7 +673,14 @@ pub(super) fn binary_list(
         )
         .inspect_err(|error| {
             if !matches!(error, DevError::Interrupted) {
-                console.error(&format!("failing command: {}", command(args)));
+                console.error(&failing_command(
+                    console,
+                    &format!("failing command: {}", command(args)),
+                    &format!(
+                        "listing the tests of {} failed",
+                        output::path(Path::new(&binary.executable))
+                    ),
+                ));
             }
         })
     };
@@ -684,7 +692,7 @@ pub(super) fn binary_list(
     }
     let entries = run.decode(Format::JsonOrText).map_err(|reason| {
         DevError::ReportedDiagnostic(console.report_errors([
-            format!("failing command: {}", command(&args)),
+            failing_command(console, &format!("failing command: {}", command(&args)), ""),
             format!(
                 "{} did not produce a complete libtest listing: {reason}",
                 output::path(Path::new(&binary.executable))

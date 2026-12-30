@@ -19,7 +19,8 @@ use super::diagnostics::{
 };
 use super::phase_type::Phase;
 use super::report::{
-    UnitCounts, announce_sweep, close_passing_unit, report_uncaptured_stderr, unit_label,
+    UnitCounts, announce_sweep, close_passing_unit, failing_command, report_uncaptured_stderr,
+    unit_label,
 };
 use super::reporter::describe_sweep;
 use super::runtime_budget;
@@ -202,7 +203,11 @@ fn serial_sweep_end(
     if success && verdict == test_runner::LaneVerdict::Pass && gate.is_ok() {
         return SerialSweepEnd::Green(diagnostics);
     }
-    let mut errors = vec![full_command.to_owned()];
+    let mut errors = vec![failing_command(
+        console,
+        full_command,
+        &format!("test {unit}: failed"),
+    )];
     errors.extend(serial_failure_report(
         &streams,
         &diagnostics,
@@ -946,9 +951,9 @@ pub(super) fn run_one_test_sweep(
     }
     let unit = unit_label(&sweep.label, run.resolution.as_deref(), &run.selection);
 
-    // Reprinted on any failure below, `--commands` or not: when a sweep fails,
-    // the copy-pasteable cargo line is the most useful thing in the output, and
-    // one streamed earlier is neither beside the failure nor attributable.
+    // Reported again on any failure below: a line streamed earlier is neither
+    // beside the failure nor attributable. `failing_command` decides whether
+    // that is on the screen or in the run log.
     let full_command = format!("failing command: {command} # sweep {unit:?}");
 
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -1074,7 +1079,7 @@ pub(super) fn run_one_test_sweep(
                 sweep.label
             ),
             test_runner::format_hung_test(&hung, project_root),
-            full_command,
+            failing_command(console, &full_command, ""),
         ]);
         return Err(DevError::ReportedDiagnostic(report));
     }
@@ -1151,7 +1156,7 @@ pub(super) fn run_one_test_sweep(
              a profile/filter combo collected no work; treat as a wrong-run.",
             output::count(suites, "suite"),
         ));
-        console.error(&full_command);
+        console.error(&failing_command(console, &full_command, ""));
         return Ok(false);
     }
 

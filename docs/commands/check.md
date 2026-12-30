@@ -149,8 +149,9 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
   of stdout. Human output, warnings included, stays on stdout, except the
   `[dir]` line that `-C` adds and startup warnings. See "JSON summary".
 - **`--commands`**: print every sweep's full cargo command instead of the
-  collapsed shape line. A failing sweep prints its command either way (see
-  "Sweep log lines").
+  collapsed shape line, and a failing sweep's command beside its diagnostics.
+  Without the flag a failing sweep's command goes to the run log (see "Sweep
+  log lines").
 - **`--timings`**: after the check, print every test that ran, slowest
   first, by wall-clock time with build time excluded.
 - **`--audit`**: explain the run without running it (see "Audit").
@@ -297,13 +298,27 @@ Two more warnings fire on otherwise green runs:
 
 ### Failures
 
-The check ends with the whole message of every failed test (see
+A failed check closes with what failed, by name, after everything else. These
+are the last lines, before a `--json` trailer:
+
+```text
+[error]   failed: clippy in minimal
+[error]   failed: test in all, 2 tests
+[error]     straumr-proxy [test suite]::logins::digest_on_forwarded_requests
+[error]     straumr-time [lib straumr_time]::tests::waits (timed out)
+```
+
+A sweep that runs once per package has the package after its name. A test that
+was stopped because something else failed isn't listed. A run that a time
+ceiling ended names the phase of the ceiling on a line of its own. The list has
+no cap. The whole message of every failed test prints just above it (see
 `brokkr man test-lanes test-failing-tests`).
 
 A failure also prints what the green run left out. Each failing sweep prints
 its shape (`test threaded/default: default selection, unification workspace,
-parallel`) and its `failing command:` beside its diagnostics. The shape's
-package part describes the package flags for this run:
+parallel`) beside its diagnostics. On the screen a list of more than three
+packages, features or filters is a count. The full command goes to the run
+log. The shape's package part describes the package flags for this run:
 
 - `-p SPEC` for a single entry or once per entry in an override
 - `N package entries` for a sweep with two or more entries in `packages`
@@ -490,6 +505,11 @@ object. This is the result contract. Its fields:
 - **`scripts_under_fallback`**: the script checks that ran under the fallback
   restriction, each with its `name`, `stage` and `passed`.
 - **`elapsed_ms`**: the run's wall time.
+- **`failures`**: what failed, as the closing list names it. Each entry has its
+  `phase`, `sweep`, `resolution` (the package of a per-package sweep, or null),
+  `test` (null for a sweep that failed without a failed test) and `how`
+  (`"failed"` or `"timed_out"`). It's empty when no sweep failed. It is the
+  last field, so the end of a cut-off line still has the names.
 
 The object is versioned and additive within a version. Fields are only ever
 added, consumers must tolerate unknown fields, and a bump is reserved for
@@ -1580,8 +1600,7 @@ terminal:
 The package part of a shape is the phase's selection for that sweep (see
 "Invocation selection"). The default sweep's clippy line above passes no
 package flag, so it reads `default selection`, while its test line shows the
-`test_exclude_packages` exclusion. A failing sweep prints its shape beside its
-failing command.
+`test_exclude_packages` exclusion.
 
 Resolved facts the config doesn't spell out, such as
 `feature_unification = "auto"` promoting a lane or the topology-derived
@@ -1615,12 +1634,17 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
 
 ### On failure
 
-Failures print the shape and the command, as
-`[error] PHASE NAME: SHAPE` and `[error] failing command: COMMAND`. The command
-includes its working directory and shell-quoted arguments. When it names
-environment overrides, supply their values in your shell.
+Failures print the shape, as `[error] PHASE NAME: SHAPE`. The command goes to
+the run log, as `[error] failing command: COMMAND`. It includes its working
+directory and shell-quoted arguments. When it names environment overrides,
+supply their values in your shell.
 
-These lines appear for the following failures.
+One mistake can fail every sweep, and a command can run to kilobytes, so on the
+screen they would push the findings away. The command prints there under
+`--commands`, and whenever brokkr couldn't write it to the run log. `brokkr
+test` and `brokkr clippy` always print it.
+
+The command is reported for the following failures.
 
 - clippy and rustdoc failures, a Cargo that could not be launched included,
   and test failures
@@ -1632,9 +1656,9 @@ These lines appear for the following failures.
 A failure that has printed its full diagnosis (a blown time budget, a failed
 pre-build, a lane that couldn't be prepared) ends without the closing summary
 message. So every fact, including the package, sweep or test identity, must
-appear in the printed block itself. `--commands` doesn't suppress any of
-this: the line that flag streamed earlier is neither beside the failure nor
-attributable among several runs.
+appear in the printed block itself. `--commands` prints a failing command again
+beside its failure: the line it streamed earlier can't be attributed among
+several runs.
 
 ### commands
 

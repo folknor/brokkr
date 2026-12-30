@@ -13,7 +13,7 @@ use std::path::Path;
 
 use super::artifacts::{BuildRuntimeIndex, CargoRecord, TestBinary, parse_test_binaries};
 use super::diagnostics::note_build_warnings;
-use super::report::cargo_line;
+use super::report::{cargo_line, failing_command};
 use super::runtime_budget;
 use super::watchdog::current_phase;
 use crate::cargo_json;
@@ -76,7 +76,7 @@ pub(super) fn launch_failure(
     }
     DevError::ReportedDiagnostic(console.report_errors([
         format!("sweep '{sweep}' could not be prepared: {error}"),
-        format!("failing command: {command}"),
+        failing_command(console, &format!("failing command: {command}"), ""),
     ]))
 }
 
@@ -125,7 +125,11 @@ pub(super) fn run_test_build(
         .map(|sweep| format!("sweep '{sweep}' could not be prepared: build failed"))
         .into_iter()
         .collect();
-    report.push(format!("failing command: {command}"));
+    report.push(failing_command(
+        console,
+        &format!("failing command: {command}"),
+        "",
+    ));
     report.extend(crate::build::compiler_errors(console, &captured.stdout));
     // A deliberate hard stop, not a fallback: running the lane without the
     // unification pin recreates the mismatched-graph run it exists to
