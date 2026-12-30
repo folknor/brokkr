@@ -566,7 +566,7 @@ pub(crate) fn early_pass_applies(check: &crate::cli::CheckCmd) -> bool {
         && !crate::hold::inside_admitted_compilation()
         && !crate::hold::inside_script_check()
         && crate::lockfile::live_hold().is_none()
-        && crate::lockfile::contended()
+        && crate::lockfile::contended(crate::cli::CommandId::Check)
 }
 
 /// Run the early pass. `Err` is its verdict as the command's result, and

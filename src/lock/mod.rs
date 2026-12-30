@@ -561,8 +561,13 @@ pub(crate) fn set_queue_first(first: bool) {
     QUEUE_FIRST.set(first).ok();
 }
 
-fn queue_first() -> bool {
+/// Whether `command` waits ahead of the ordinary waiters: the environment asks
+/// for it, or the command catalogue gives the command that place.
+fn queue_first(command: crate::cli::CommandId) -> bool {
+    use crate::cli::{LockPolicy, QueuePlace};
+
     QUEUE_FIRST.get().copied().unwrap_or(false)
+        || command.spec().lock == LockPolicy::Blocking(QueuePlace::First)
 }
 
 /// Time this process spent queued for the global lock, summed over every
@@ -803,16 +808,18 @@ pub fn status() -> Result<Option<LockInfo>, DevError> {
     Ok(Some(records.read().unwrap_or_default()))
 }
 
-/// Whether an acquisition made now would have to wait: the lock is held, or a
-/// live waiter is ahead. An observation to save work by, never a permission.
-/// Anything that cannot be read answers no, and the acquisition decides.
-pub(crate) fn contended() -> bool {
+/// Whether an acquisition `command` made now would have to wait: the lock is
+/// held, or a live waiter is ahead. An observation to save work by, never a
+/// permission. Anything that cannot be read answers no, and the acquisition
+/// decides.
+pub(crate) fn contended(command: crate::cli::CommandId) -> bool {
     if matches!(status(), Ok(Some(_))) {
         return true;
     }
     matches!(
         queue_dir(),
-        Ok(Some(dir)) if queue::would_follow(&dir.fd_path(), queue_first()).unwrap_or(false)
+        Ok(Some(dir))
+            if queue::would_follow(&dir.fd_path(), queue_first(command)).unwrap_or(false)
     )
 }
 
@@ -890,6 +897,17 @@ mod tests {
     fn waiter(path: &Path) -> OwnedFd {
         let fd = open_lock_file(path);
         unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    /// Any other command added here can starve the ordinary waiters.
+    #[test]
+    fn only_clean_goes_first_without_being_asked_to() {
+        let first: Vec<&str> = crate::cli::COMMANDS
+            .iter()
+            .filter(|id| queue_first(**id))
+            .map(|id| id.spec().name)
+            .collect();
+        assert_eq!(first, ["clean"]);
     }
 
     #[test]

@@ -1832,8 +1832,9 @@ Nextest reads Cargo config files itself. It anchors relative values at the
 canonicalized config path and requires `value` in each `[env]` entry before
 merging. It looks for a runner in the process environment only after every
 config file, and never in the `[env]` table, so brokkr resolves the host's
-runner variable under the sweep's environment and passes it ahead of the
-files. `NextestPrepared::host_wrapper` hands the engine's answer to
+runner variable under the sweep's environment and passes it with precedence
+over the files. The engine takes everything as `--config` arguments, of which
+the last wins, so brokkr's own come after the project's. `NextestPrepared::host_wrapper` hands the engine's answer to
 brokkr's own listing of the lane's policy universe, which runs each host
 binary under it (`DirectRuntime::with_host_wrapper`). A target sweep's own
 binaries take no runner, since preparation refuses one that may apply.
@@ -1929,6 +1930,12 @@ record holds:
 - its project key, or that it has no `brokkr.toml`
 - its state root
 - its command line
+
+The command catalogue gives each locking command its place in the queue
+(`QueuePlace` in `src/cli/visibility.rs`). `clean` goes ahead of the ordinary
+waiters, so it can free the space the queued builds are refused for. Ordinary
+waiters have no bound on their wait against a steady supply of such commands,
+so a command that runs often must not get that place.
 
 The queue uses `src/pending_lock.rs` to flock and fill `TOKEN.pending`,
 then rename it to `TOKEN.queued`. The queued name's token is the ID of the

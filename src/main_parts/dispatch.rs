@@ -127,7 +127,7 @@ pub(super) fn run(
     };
     let mut lock = match lock_policy {
         cli::LockPolicy::None => None,
-        cli::LockPolicy::Blocking => {
+        cli::LockPolicy::Blocking(_) => {
             let Some(project_root) = state_root else {
                 return Err(DevError::Internal(
                     "locking commands resolve a state root".to_owned(),
@@ -1143,7 +1143,8 @@ with = ["helper"]
         let spec = cli::CommandId::Install.spec();
         let reads_only = cli::CommandSpec::reads_only(&install);
         assert!(!cli::CommandSpec::uses_conditional_tree_lock(&install));
-        assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
+        let ordinary = cli::LockPolicy::Blocking(cli::QueuePlace::Ordinary);
+        assert!(spec.lock_for(reads_only) == ordinary);
 
         // Listing a package's files resolves, so it holds the lock, with the
         // checkout left as the project has it.
@@ -1151,7 +1152,7 @@ with = ["helper"]
             let deps = Cli::try_parse_from(["brokkr"].into_iter().chain(args.iter().copied()))?;
             let reads_only = cli::CommandSpec::reads_only(&deps.command);
             let spec = cli::CommandId::Deps.spec();
-            assert!(spec.lock_for(reads_only) == cli::LockPolicy::Blocking);
+            assert!(spec.lock_for(reads_only) == ordinary);
             assert!(!cli::CommandSpec::uses_conditional_tree_lock(&deps.command));
             assert_eq!(
                 cli::CommandSpec::inspects_own_files(&deps.command),

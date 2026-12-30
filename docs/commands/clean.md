@@ -12,6 +12,9 @@ The command takes these flags:
 brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--dry-run]
 ```
 
+A clean takes the brokkr lock, and waits ahead of the other queued commands
+(`brokkr man hygiene queue`). With `--dry-run` it takes no lock.
+
 ## Disk gate
 
 Brokkr checks capacity before writes with planned destinations. It

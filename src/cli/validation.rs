@@ -240,7 +240,7 @@ mod tests {
         assert!(reads(&dry));
         assert!(bench.lock_for(true) == LockPolicy::None);
         assert_eq!(bench.run_log_for(true), None);
-        assert!(bench.lock_for(false) == LockPolicy::Blocking);
+        assert!(matches!(bench.lock_for(false), LockPolicy::Blocking(_)));
         assert!(bench.run_log_for(false).is_some());
         for argv in [
             vec!["brokkr", "bench"],

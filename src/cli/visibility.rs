@@ -32,7 +32,27 @@ pub(crate) enum ConfigNeed {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LockPolicy {
     None,
-    Blocking,
+    Blocking(QueuePlace),
+}
+
+/// Where a command that has to wait for the lock joins the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QueuePlace {
+    Ordinary,
+    /// Ahead of the ordinary waiters. The holder still finishes first.
+    First,
+}
+
+macro_rules! lock_policy {
+    (None) => {
+        LockPolicy::None
+    };
+    (Blocking) => {
+        LockPolicy::Blocking(QueuePlace::Ordinary)
+    };
+    (First) => {
+        LockPolicy::Blocking(QueuePlace::First)
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -72,14 +92,14 @@ pub(crate) struct CommandSpec {
 }
 
 macro_rules! commands {
-    ($($variant:ident => ($name:literal, $applies:expr, $config:ident, $lock:ident, $gate:literal, $log:expr, $tools:expr; $stdout:ident $(, $worktree:ident)?)),* $(,)?) => {
+    ($($variant:ident => ($name:literal, $applies:expr, $config:ident, $lock:tt, $gate:literal, $log:expr, $tools:expr; $stdout:ident $(, $worktree:ident)?)),* $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub(crate) enum CommandId { $($variant),* }
         impl CommandId {
             pub(crate) fn spec(self) -> &'static CommandSpec {
                 match self { $(Self::$variant => &CommandSpec {
                     name: $name, applies: $applies, config: ConfigNeed::$config,
-                    lock: LockPolicy::$lock, disk_gate: $gate,
+                    lock: lock_policy!($lock), disk_gate: $gate,
                     run_log: $log, tools: $tools, stdout: StdoutPolicy::$stdout,
                     worktree: worktree_policy!($($worktree)?),
                 }),* }
@@ -110,7 +130,8 @@ Deps => ("deps", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Sha
 Env => ("env", Visibility::Any, Optional, None, false, Some(RunLogKind::Shared), &["cargo"]; Reserved),
 Results => ("results", Visibility::Any, Required, None, true, None, &[]; Reserved),
 Sidecar => ("sidecar", Visibility::Any, Required, None, true, None, &[]; Reserved),
-Clean => ("clean", Visibility::Any, Required, Blocking, false, Some(RunLogKind::Shared), &["cargo"]; Console),
+// First, since a full disk refuses the builds it would otherwise wait behind.
+Clean => ("clean", Visibility::Any, Required, First, false, Some(RunLogKind::Shared), &["cargo"]; Console),
 Lock => ("lock", Visibility::Any, None, None, true, None, &[]; LockData),
 Strays => ("strays", Visibility::Any, None, None, true, None, &[]; Console),
 Guard => ("guard", Visibility::Any, None, None, true, None, &[]; Console),

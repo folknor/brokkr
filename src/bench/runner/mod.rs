@@ -2854,7 +2854,7 @@ script = "function bench() end"
             assert_eq!(intent, expected, "{words:?}");
             assert_eq!(reads_only, !runs, "{words:?}");
             assert_eq!(
-                spec.lock_for(reads_only) == LockPolicy::Blocking,
+                matches!(spec.lock_for(reads_only), LockPolicy::Blocking(_)),
                 runs,
                 "{words:?}"
             );

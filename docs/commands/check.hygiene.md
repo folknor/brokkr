@@ -511,6 +511,10 @@ Waiters take the lock in queue order. A waiter can pass one ahead of it after
 observing a full second without a heartbeat change. The passed waiter gets a
 new place when it resumes.
 
+`brokkr clean` waits ahead of the ordinary commands, since builds refused for
+lack of disk space need it to run before them. It still waits for the
+holder, and two cleans keep their arrival order.
+
 A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
 and cancel waiters.

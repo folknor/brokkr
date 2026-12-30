@@ -353,7 +353,7 @@ pub(super) fn acquire_at_with(
                     identity: identity.clone(),
                     joined_ms: now_ms(),
                 },
-                super::queue_first(),
+                super::queue_first(ctx.command),
             )?;
             flocked.ticket = Some(ticket);
             did_wait
