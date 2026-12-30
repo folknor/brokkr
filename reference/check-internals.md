@@ -285,13 +285,24 @@ the last claim. They measure scheduled work and do not sample CPU use.
 
 `src/check_cmd/runtime_budget/store.rs` owns the versioned project-local
 SQLite database. It writes the wall row and prunes per-test baseline
-samples in one transaction under the check hold. Retention of per-test
+samples in one transaction under the check hold. Samples are the latest good
+warm runs, over their limit or not. Keeping only runs within the limit, or
+the fastest ones, would pin the baseline to a suite that has since grown.
+They are kept for every project, so a project that adds the table has a
+baseline at once. Retention of per-test
 details is independent of the durable timeline. A clean baseline candidate
 has the same HEAD at both ends and clean Git status at both observations.
 The start HEAD also labels dirty runs. The verdict seal fixes elapsed time
 and stop precedence before the store is opened. The comparison can turn a
 successful full verdict into exit 1. Storage failures report a warning,
 and absolute enforcement still applies when history is unavailable.
+
+`src/check_cmd/runtime_budget/judge.rs` decides, and returns no verdict
+without a `[test.check_runtime]` table. Wall time is comparable only between
+runs with the same sweeps, scripts, lane counts and test identities. For any
+other run it compares per-test times over the shared tests, and the wall of
+each phase whose sweeps and scripts match. Scaling the wall by a test count
+would be wrong, since tests differ in cost and lanes run in parallel.
 
 ## Textlint source and match policy
 

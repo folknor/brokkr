@@ -576,7 +576,8 @@ pub struct TestConfig {
     pub profiles: BTreeMap<String, ProfileDef>,
 }
 
-/// Optional enforcement of runtime limits at the end of a full check.
+/// Opts a project into runtime comparison at the end of a full check. An empty
+/// table warns, and either key makes its limit an enforced one.
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckRuntimeConfig {

@@ -53,7 +53,7 @@ pub(crate) fn cmd_check(
     project: Option<Project>,
     project_root: &Path,
     state_root: &Path,
-    runtime_policy: crate::config::CheckRuntimeConfig,
+    runtime_policy: Option<crate::config::CheckRuntimeConfig>,
     check_entries: &[CheckEntry],
     lint_sweeps: &[LintSweep],
     dependency_rules: &[DependencyRule],
@@ -411,7 +411,7 @@ pub(crate) fn cmd_check_selected(
             passed: result.is_ok(),
             whole: true,
             elapsed: started.elapsed(),
-            policy: crate::config::CheckRuntimeConfig::default(),
+            policy: None,
         },
     );
     result

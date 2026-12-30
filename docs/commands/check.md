@@ -524,17 +524,32 @@ verdicts.
 ## Runtime budget
 
 brokkr measures check wall time from planning through the phase verdict.
-The measurement excludes the lock wait and writing runtime history. At the
-end of a successful full check, brokkr compares the wall time with previous
-runs of the same profile, cache class and hostname. The default warning
-threshold is the baseline plus 20 percent or 2s, whichever is larger.
+The measurement excludes the lock wait and writing runtime history. Every
+check is recorded, but brokkr judges the time only in a project whose
+`brokkr.toml` has a `[test.check_runtime]` table. See
+[check_runtime](../brokkr.toml.sweeps.md#check_runtime) for the keys.
 
-The baseline uses full checks that passed on a clean checkout and stayed
-within budget. brokkr keeps the five fastest such samples and uses their
-middle wall time, starting once three samples exist. With four samples it
-uses the higher middle value. Slower runs cannot move the baseline up
-after the first five samples. A check of uncommitted changes can draw a
-warning against that baseline.
+The baseline is the last five good runs of the same profile and hostname. A
+good run is a full, warm check that passed its phases on a clean checkout.
+Runs over the limit count too, so the baseline follows the suite. brokkr
+starts comparing once three good runs exist, and a check of uncommitted
+changes is compared as well. What it compares depends on the work done:
+
+- **The same work**: if at least three of those runs had the same sweeps,
+  scripts and tests, brokkr compares wall time with their middle value.
+- **Different work**: brokkr compares the tests this run shares with the
+  baseline, summed, and the phases outside the tests whose sweeps and scripts
+  are the same. Added tests and sweeps count as growth, never as a slowdown.
+
+The limit is the baseline plus 15 percent or 3s, whichever is larger.
+`tolerance_percent` replaces the 15 percent. It also drops the 3s minimum
+when wall time is compared.
+
+An overrun prints one line. A comparison without `tolerance_percent` warns
+only when the previous full warm check was over as well, since one slow run
+can be a loaded host. An enforced limit fails at the first overrun and exits
+1 after the phases pass. A slowdown that arrives in small steps moves the
+baseline with it, so set `max_seconds` to cap the total.
 
 Cargo artifact records distinguish three cache classes. brokkr counts each
 set of artifact paths once. Rebuilding a unit anywhere in the check counts
@@ -544,39 +559,36 @@ that unit as rebuilt.
 - **Cold** if every observed unit rebuilt.
 - **Rebuild** if some units were fresh and some rebuilt.
 
-Runs without freshness evidence show `unknown` and have no relative
-comparison. Cargo commands run by project scripts can contribute phase wall
+Only warm runs are compared with a baseline, because the time a rebuild takes
+depends on how much it rebuilt. Runs without freshness evidence show
+`unknown`. Cargo commands run by project scripts can contribute phase wall
 time. Freshness comes from Cargo output brokkr captures for its own builds.
 
-A warning shows the phases, sweeps, scripts and timed tests with the largest
-increases where measurements are available. It also shows changes in
-expected executions. If a lane replaces its plan, history shows an unknown
-expected count and counts observations from the replacement.
-
-For parallel lanes, look for the last binary, how long
-it ran alone, and how many slots it claimed. Comparing its claim with the
-lane budget and available cores shows capacity the lane left unused.
-Those counts describe the scheduler, since other processes can use the
-cores during the tail.
-
-To enforce a budget, set `[test.check_runtime]` in `brokkr.toml`. See
-[check_runtime](../brokkr.toml.sweeps.md#check_runtime) for the keys. An
-enforced overrun exits 1 after the phases pass. An unscoped `--gate` and
-`--profile` run qualify, as does a full unprofiled check. Prose-only,
-partial, scoped, repair and selected-entry runs appear in history. An
-`--audit` invocation only plans and leaves no runtime row, and neither does a
-textlint selection that finished without the lock.
+An unscoped `--gate` and `--profile` run qualify for the budget, as does a
+full unprofiled check. Prose-only, partial, scoped, repair and selected-entry
+runs appear in history. An `--audit` invocation only plans and leaves no
+runtime row, and neither does a textlint selection that finished without the
+lock.
 
 ### Runtime history
 
 Run `brokkr check-history` to see the latest 30 checks per hostname in
 recorded order, oldest first. Use `--host NAME` to select a hostname,
 `-n COUNT` to change the count per host, and `--details` to show phase and
-sweep wall times, test counts and parallel lane tails. The walls of
-concurrent jobs can overlap. Cargo rebuild timing covers the whole build
+sweep wall times, test and binary counts and parallel lane tails. For a run
+over its limit, `--details` also shows the phases, sweeps, scripts and timed
+tests that grew most since the last good run. The walls of concurrent jobs
+can overlap. Cargo rebuild timing covers the whole build
 invocation when it rebuilt any unit. The parallel log times history lookup
 and slot allocation separately from fan-out. Look for advance builds in
 the prepare phase and any later rebuilds in the test phase.
+
+For parallel lanes, look for the last binary, how long it ran alone, and how
+many slots it claimed. Comparing its claim with the lane budget and available
+cores shows capacity the lane left unused. Those counts describe the
+scheduler, since other processes can use the cores during the tail. If a lane
+replaces its plan, history shows an unknown expected count and counts
+observations from the replacement.
 
 Use the accounting run ID in the detailed output to find the plan and
 journal within accounting retention.

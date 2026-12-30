@@ -1,10 +1,13 @@
 //! Completed check runtime observations. The accounting tap supplies test
-//! events, and phase and sweep scopes supply wall time. The store owns
-//! comparison and retention.
+//! events, and phase and sweep scopes supply wall time. `judge` compares, and
+//! `store` keeps the timeline.
 
+mod judge;
+#[cfg(test)]
+mod judge_tests;
 mod store;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
@@ -55,6 +58,9 @@ struct Lane {
     expected: Option<usize>,
     observed: u64,
     timed: u64,
+    /// Binaries with a timed test. Older rows don't have it.
+    #[serde(default)]
+    binaries: Option<usize>,
     tail: Option<Tail>,
 }
 
@@ -168,6 +174,12 @@ impl LaneObservations {
         }
         lane.observed = self.completed;
         lane.timed = self.tests.len() as u64;
+        let binaries: HashSet<_> = self
+            .tests
+            .keys()
+            .map(|(resolution, binary, _)| (resolution, binary))
+            .collect();
+        lane.binaries = Some(binaries.len());
         metrics.tests.extend(self.tests.into_values());
     }
 }
@@ -393,7 +405,8 @@ pub(super) struct Outcome<'a> {
     /// and never becomes a baseline.
     pub(super) whole: bool,
     pub(super) elapsed: Duration,
-    pub(super) policy: CheckRuntimeConfig,
+    /// The project's `[test.check_runtime]`. Without one nothing is compared.
+    pub(super) policy: Option<CheckRuntimeConfig>,
 }
 
 impl<'a> Recording<'a> {

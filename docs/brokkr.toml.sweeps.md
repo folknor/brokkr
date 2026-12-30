@@ -1494,7 +1494,8 @@ A profile without `certifies` uses binary exit codes and prints
 
 ## check_runtime
 
-The optional `[test.check_runtime]` table sets end-of-check runtime limits.
+The optional `[test.check_runtime]` table makes brokkr judge how long a full
+check took. Without the table brokkr compares nothing and prints nothing.
 Choose either or both keys. For example, this enforces a 90s limit and a
 25 percent tolerance over each host's baseline:
 
@@ -1506,11 +1507,14 @@ tolerance_percent = 25
 
 `max_seconds` is a positive integer. It applies from the first successful
 full check and across all cache classes. `tolerance_percent` is a
-nonnegative integer. It applies as soon as a comparable baseline exists.
-Set it to zero to enforce the baseline wall time itself. When both limits
-apply, exceeding either fails the check. An empty table uses the default
-advisory comparison. See [Runtime budget](commands/check.md#runtime-budget)
-for comparison, scope and history.
+nonnegative integer. It applies to warm runs, as soon as a comparable
+baseline exists. Set it to zero to allow no slack over the baseline wall
+time. When both limits apply, exceeding either fails the check.
+
+Without `tolerance_percent`, the comparison with the baseline only warns. An
+empty table gives you that warning and no enforced limit. See
+[Runtime budget](commands/check.md#runtime-budget) for the baseline, what is
+compared and history.
 
 ## quarantine
 

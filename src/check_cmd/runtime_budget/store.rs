@@ -1,4 +1,5 @@
-//! Runtime budget decisions and the project-local, host-keyed timeline.
+//! The project-local, host-keyed runtime timeline: what a run stores, the good
+//! runs its baseline is drawn from, and `check-history`. `judge` decides.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -8,8 +9,8 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
+use super::judge::{BASELINE_SAMPLES, Comparison, Sample, Shared, absolute_limit, compare};
 use super::{Measurements, Outcome, Scope, TestWall, Work, micros};
 use crate::clean::layout::ProjectState;
 use crate::cli::CheckHistoryCmd;
@@ -25,10 +26,6 @@ const SCHEMA: Schema = Schema {
     legacy_version_zero: false,
     legacy: &[],
 };
-const BASELINE_SAMPLES: i64 = 5;
-const MIN_BASELINE_SAMPLES: i64 = 3;
-const ADVISORY_PERCENT: u32 = 20;
-const ADVISORY_FLOOR_US: u64 = 2_000_000;
 const REPORT_LIMIT: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,34 +56,6 @@ impl Cache {
     }
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
-struct Comparison {
-    baseline_us: Option<u64>,
-    baseline_sha: Option<String>,
-    relative_limit_us: Option<u64>,
-    absolute_limit_us: Option<u64>,
-    over: bool,
-    failed: bool,
-    first_observed_after: Option<String>,
-    growth: Vec<String>,
-}
-
-struct Baseline {
-    wall: u64,
-    sha: String,
-    measurements: Vec<u8>,
-    tests: Vec<u8>,
-}
-
-impl Baseline {
-    fn evidence(&self) -> Result<(Measurements, Vec<TestWall>), DevError> {
-        Ok((
-            serde_json::from_slice(&self.measurements)?,
-            serde_json::from_slice(&self.tests)?,
-        ))
-    }
-}
-
 struct Series<'a> {
     host: &'a str,
     profile: &'a str,
@@ -98,36 +67,44 @@ impl Series<'_> {
         [self.host, self.profile, self.cache.name()]
     }
 
-    fn baseline(&self, conn: &Connection) -> Result<Option<Baseline>, DevError> {
-        let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM runs WHERE host = ?1 AND profile = ?2 AND cache = ?3
-               AND test_sample IS NOT NULL",
-            self.values(),
-            |row| row.get(0),
-        )?;
-        if count < MIN_BASELINE_SAMPLES {
-            return Ok(None);
-        }
-        let (wall, sha, measurements, tests) = conn.query_row(
+    /// The latest good warm runs, newest first.
+    fn samples(&self, conn: &Connection) -> Result<Vec<Sample>, DevError> {
+        let mut stmt = conn.prepare(
             "SELECT wall_us, sha, measurements, test_sample FROM runs
              WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND test_sample IS NOT NULL
-             ORDER BY wall_us, id DESC LIMIT 1 OFFSET ?4",
-            params![self.host, self.profile, self.cache.name(), count / 2],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get(1)?,
-                    row.get::<_, Vec<u8>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                ))
-            },
+             ORDER BY id DESC LIMIT ?4",
         )?;
-        Ok(Some(Baseline {
-            wall: u64::try_from(wall).unwrap_or_default(),
-            sha,
-            measurements,
-            tests,
-        }))
+        let mut rows = stmt.query(params![
+            self.host,
+            self.profile,
+            self.cache.name(),
+            BASELINE_SAMPLES
+        ])?;
+        let mut samples = Vec::new();
+        while let Some(row) = rows.next()? {
+            samples.push(Sample {
+                wall: u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
+                sha: row.get(1)?,
+                measurements: serde_json::from_slice(&row.get::<_, Vec<u8>>(2)?)?,
+                tests: serde_json::from_slice(&row.get::<_, Vec<u8>>(3)?)?,
+            });
+        }
+        Ok(samples)
+    }
+
+    /// Whether the full run before this one was over its limit too.
+    fn previous_over(&self, conn: &Connection) -> Result<bool, DevError> {
+        Ok(conn
+            .query_row(
+                "SELECT over_budget FROM runs
+             WHERE host = ?1 AND profile = ?2 AND cache = ?3
+               AND scope = 'full' AND phase_passed
+             ORDER BY id DESC LIMIT 1",
+                self.values(),
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     fn previous_good_commit(&self, conn: &Connection) -> Result<Option<String>, DevError> {
@@ -144,12 +121,15 @@ impl Series<'_> {
             .flatten())
     }
 
+    /// Keep the per-test times of the latest good warm runs only.
     fn retain_samples(&self, conn: &Connection) -> Result<(), DevError> {
         conn.execute(
-            "UPDATE runs SET test_sample = NULL WHERE id IN (
+            "UPDATE runs SET test_sample = NULL
+             WHERE host = ?1 AND profile = ?2 AND test_sample IS NOT NULL
+               AND id NOT IN (
                  SELECT id FROM runs
                  WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND test_sample IS NOT NULL
-                 ORDER BY wall_us, id DESC LIMIT -1 OFFSET ?4
+                 ORDER BY id DESC LIMIT ?4
              )",
             params![self.host, self.profile, self.cache.name(), BASELINE_SAMPLES],
         )?;
@@ -191,48 +171,43 @@ pub(super) fn record(
     db.migrate(SCHEMA, create_schema)?;
     let conn = db.connection();
     let eligible = outcome.passed && outcome.scope == Scope::Full;
-    let comparable = eligible && cache != Cache::Unknown;
-    let baseline = if comparable {
-        series.baseline(conn)?
+    // How long a rebuild takes depends on how much it rebuilt, so only warm
+    // runs are compared with each other.
+    let comparable = eligible && cache == Cache::Warm;
+    let samples = if comparable && outcome.policy.is_some() {
+        series.samples(conn).unwrap_or_else(|error| {
+            console.warn(&format!(
+                "check runtime baseline could not be read ({error})"
+            ));
+            Vec::new()
+        })
     } else {
-        None
+        Vec::new()
     };
-    let max = eligible.then(|| absolute_limit(outcome)).flatten();
-    let mut assessment = compare(outcome, baseline.as_ref(), max);
+    let mut assessment = if eligible {
+        compare(outcome, measurements, &samples)
+    } else {
+        Comparison::default()
+    };
     if assessment.over {
         if comparable && clean == Some(true) {
             assessment.first_observed_after = series.previous_good_commit(conn)?;
         }
-        let evidence = match baseline.as_ref().map(Baseline::evidence).transpose() {
-            Ok(evidence) => evidence,
-            Err(error) => {
-                console.warn(&format!(
-                    "check runtime baseline details could not be read ({error})"
-                ));
-                None
-            }
-        };
         assessment.growth = describe_growth(
             measurements,
-            evidence
-                .as_ref()
-                .map(|(before, tests)| (before, tests.as_slice())),
+            samples
+                .first()
+                .map(|latest| (&latest.measurements, latest.tests.as_slice())),
         );
-        announce(console, outcome, cache, &assessment, measurements);
-    } else if eligible && (max.is_some() || outcome.policy.tolerance_percent.is_some()) {
-        let line = match (assessment.absolute_limit_us, assessment.relative_limit_us) {
-            (None, None) => "check runtime budget pending a comparable baseline".into(),
-            _ => format!(
-                "check runtime budget met in {} ({})",
-                duration(wall),
-                cache.name()
-            ),
-        };
-        console.run_msg(&line);
+    }
+    // One slow run can be a loaded host, so the advice waits for a second.
+    let repeated = assessment.over && !assessment.failed && series.previous_over(conn)?;
+    if eligible {
+        announce(console, outcome, cache, &assessment, repeated);
     }
 
     let saved = transaction(conn, "BEGIN IMMEDIATE", |conn| -> Result<(), DevError> {
-        let sample = (comparable && clean == Some(true) && !assessment.over)
+        let sample = (comparable && clean == Some(true))
             .then(|| serde_json::to_vec(&measurements.tests))
             .transpose()?;
         conn.execute(
@@ -321,13 +296,6 @@ fn check_database_files(path: &Path) -> Result<(), DevError> {
     Ok(())
 }
 
-fn absolute_limit(outcome: &Outcome<'_>) -> Option<u64> {
-    outcome
-        .policy
-        .max_seconds
-        .map(|seconds| u64::from(seconds.get()) * 1_000_000)
-}
-
 pub(super) fn absolute(console: &ConsoleSession, outcome: &Outcome<'_>) -> bool {
     if outcome.passed
         && outcome.scope == Scope::Full
@@ -344,59 +312,56 @@ pub(super) fn absolute(console: &ConsoleSession, outcome: &Outcome<'_>) -> bool 
     false
 }
 
-fn compare(outcome: &Outcome<'_>, baseline: Option<&Baseline>, max: Option<u64>) -> Comparison {
-    let wall = micros(outcome.elapsed);
-    let strict = outcome.policy.tolerance_percent;
-    let relative = baseline.map(|baseline| {
-        let tolerance = baseline
-            .wall
-            .saturating_mul(u64::from(strict.unwrap_or(ADVISORY_PERCENT)))
-            / 100;
-        let extra = if strict.is_some() {
-            tolerance
-        } else {
-            tolerance.max(ADVISORY_FLOOR_US)
-        };
-        baseline.wall.saturating_add(extra)
-    });
-    let over_absolute = max.is_some_and(|limit| wall > limit);
-    let over_relative = relative.is_some_and(|limit| wall > limit);
-    Comparison {
-        baseline_us: baseline.map(|baseline| baseline.wall),
-        baseline_sha: baseline.map(|baseline| baseline.sha.clone()),
-        relative_limit_us: relative,
-        absolute_limit_us: max,
-        over: over_absolute || over_relative,
-        failed: over_absolute || (strict.is_some() && over_relative),
-        ..Comparison::default()
-    }
-}
-
-fn duration(us: u64) -> String {
+pub(super) fn duration(us: u64) -> String {
     format_duration(Duration::from_micros(us))
 }
 
+/// Say how a full run was judged. A project without a policy hears nothing.
 fn announce(
     console: &ConsoleSession,
     outcome: &Outcome<'_>,
     cache: Cache,
     assessment: &Comparison,
-    measurements: &Measurements,
+    repeated: bool,
 ) {
-    let emit = |line: &str| {
-        if assessment.failed {
-            console.error(line);
-        } else {
-            console.warn(line);
-        }
+    let Some(policy) = outcome.policy else {
+        return;
     };
+    if assessment.failed {
+        console.error(&overrun_line(outcome, cache, assessment));
+    } else if assessment.over {
+        if repeated {
+            console.warn(&overrun_line(outcome, cache, assessment));
+        }
+    } else if policy.max_seconds.is_some() || policy.tolerance_percent.is_some() {
+        let line = if assessment.judged() {
+            format!(
+                "check runtime budget met in {} ({})",
+                format_duration(outcome.elapsed),
+                cache.name()
+            )
+        } else if cache == Cache::Warm {
+            "check runtime budget pending a comparable baseline".into()
+        } else {
+            format!(
+                "check runtime budget not applied: only warm runs are compared, and this one was {}",
+                cache.name()
+            )
+        };
+        console.run_msg(&line);
+    }
+}
+
+/// The one line an overrun prints. The breakdown is in the history.
+fn overrun_line(outcome: &Outcome<'_>, cache: Cache, assessment: &Comparison) -> String {
+    let wall = micros(outcome.elapsed);
     let mut parts = vec![format!(
         "check runtime budget exceeded: {} ({})",
-        format_duration(outcome.elapsed),
+        duration(wall),
         cache.name()
     )];
     if let Some(limit) = assessment.absolute_limit_us
-        && micros(outcome.elapsed) > limit
+        && wall > limit
     {
         parts.push(format!("absolute limit {}", duration(limit)));
     }
@@ -404,7 +369,7 @@ fn announce(
         assessment.baseline_us,
         assessment.relative_limit_us,
         &assessment.baseline_sha,
-    ) && micros(outcome.elapsed) > limit
+    ) && wall > limit
     {
         parts.push(format!(
             "baseline {} at {} with limit {}",
@@ -413,22 +378,17 @@ fn announce(
             duration(limit)
         ));
     }
-    parts.push(format!(
-        "{} fresh and {} rebuilt Cargo artifacts",
-        measurements.fresh, measurements.rebuilt
-    ));
-    emit(&parts.join(", "));
-    for line in &assessment.growth {
-        emit(line);
-    }
-    for (label, lane) in &measurements.lanes {
-        if let Some(tail) = &lane.tail {
-            emit(&tail_line(label, tail));
-        }
-    }
+    parts.extend(
+        assessment
+            .shared
+            .iter()
+            .filter(|shared| shared.over())
+            .map(Shared::describe),
+    );
+    format!("{}. See brokkr check-history --details", parts.join(", "))
 }
 
-fn total_walls(m: &Measurements) -> BTreeMap<(Work, &str, &str), u64> {
+pub(super) fn total_walls(m: &Measurements) -> BTreeMap<(Work, &str, &str), u64> {
     let mut totals = BTreeMap::new();
     for wall in &m.walls {
         *totals
@@ -643,6 +603,15 @@ fn details(
     if let (Some(wall), Some(sha)) = (assessment.baseline_us, &assessment.baseline_sha) {
         console.try_data_stdout(&format!("    baseline {} at {sha}", duration(wall)))?;
     }
+    for shared in &assessment.shared {
+        console.try_data_stdout(&format!("    {}", shared.describe()))?;
+    }
+    if assessment.tests_delta != 0 {
+        console.try_data_stdout(&format!(
+            "    {:+} timed tests since the last good run",
+            assessment.tests_delta
+        ))?;
+    }
     if let Some(run) = &m.accounting_run {
         console.try_data_stdout(&format!("    accounting run {run}"))?;
     }
@@ -659,8 +628,12 @@ fn details(
             .map(|n| n.to_string())
             .unwrap_or_else(|| "unknown".into());
         console.try_data_stdout(&format!(
-            "    {label}: {expected} expected, {} observed, {} timed",
-            lane.observed, lane.timed
+            "    {label}: {expected} expected, {} observed, {} timed{}",
+            lane.observed,
+            lane.timed,
+            lane.binaries
+                .map(|n| format!(" in {n} binaries"))
+                .unwrap_or_default()
         ))?;
         if let Some(tail) = &lane.tail {
             console.try_data_stdout(&tail_line(label, tail))?;
@@ -670,4 +643,71 @@ fn details(
         console.try_data_stdout(line)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn insert(conn: &Connection, id: i64, cache: &str, over: bool) {
+        conn.execute(
+            "INSERT INTO runs (id, started_s, host, profile, cache, scope, sha, clean,
+                 phase_passed, wall_us, over_budget, measurements, assessment, test_sample)
+             VALUES (?1, 0, 'h', 'p', ?2, 'full', 'sha', 1, 1, ?3, ?4, ?5, x'7b7d', x'5b5d')",
+            params![
+                id,
+                cache,
+                id * 1_000,
+                over,
+                serde_json::to_vec(&Measurements::default()).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+
+    /// The baseline follows the latest runs, slower ones included.
+    #[test]
+    fn the_latest_warm_runs_are_the_samples() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn, 0).unwrap();
+        let series = Series {
+            host: "h",
+            profile: "p",
+            cache: Cache::Warm,
+        };
+        assert!(!series.previous_over(&conn).unwrap());
+        insert(&conn, 1, "cold", false);
+        for id in 2..=8 {
+            insert(&conn, id, "warm", id == 8);
+        }
+        series.retain_samples(&conn).unwrap();
+        let walls: Vec<_> = series
+            .samples(&conn)
+            .unwrap()
+            .iter()
+            .map(|sample| sample.wall)
+            .collect();
+        assert_eq!(walls, [8_000, 7_000, 6_000, 5_000, 4_000]);
+        assert!(series.previous_over(&conn).unwrap());
+        let kept: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM runs WHERE test_sample IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 5, "older and cold samples are dropped");
+    }
+
+    /// Rows stored before a field existed still read.
+    #[test]
+    fn an_old_assessment_still_reads() {
+        let old = r#"{"baseline_us":1,"baseline_sha":"a","relative_limit_us":2,
+            "absolute_limit_us":null,"over":true,"failed":false,
+            "first_observed_after":null,"growth":[]}"#;
+        let read: Comparison = serde_json::from_str(old).unwrap();
+        assert!(read.over && read.shared.is_empty());
+    }
 }

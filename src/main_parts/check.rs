@@ -324,11 +324,7 @@ pub(super) fn run_check(
         inputs.project.cloned(),
         project_root,
         state_root,
-        config
-            .test
-            .as_ref()
-            .and_then(|test| test.check_runtime)
-            .unwrap_or_default(),
+        config.test.as_ref().and_then(|test| test.check_runtime),
         &config.check,
         &config.lint_sweeps,
         &config.dependency_rules,
