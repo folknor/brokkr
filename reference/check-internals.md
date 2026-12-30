@@ -1992,6 +1992,7 @@ record holds:
 - its project key, or that it has no `brokkr.toml`
 - its state root
 - its command line
+- for a command that can share a run, its share key and confinement hash
 
 The command catalogue gives each locking command its place in the queue
 (`QueuePlace` in `src/cli/visibility.rs`). `clean` goes ahead of the ordinary
@@ -2078,6 +2079,56 @@ one side wins, from any PID namespace that shares the filesystem. A waiter
 that is stopped when its cancel commits can never run. Only "no such file" is
 a verdict on either side. Any other error refuses the acquisition, or the kill
 reports it.
+
+### Shared runs
+
+`src/lock/share.rs` lets identical waiters share one run. The rules for what is
+identical and who takes which verdict are in `docs/commands/check.hygiene.md`
+under "Identical commands". Dispatch limits sharing to `check`, `test` and
+`clippy`: all their output goes through the console session, and their result
+is a verdict on the tree. Other commands have effects or data each caller asked
+for.
+
+The runner enlists waiters right after its claim, under the global flock and
+before tree activation. It reads the committed queue, creates one transcript
+and links it beside each matching record as `TOKEN.out`. A waiter enlisted
+there queued before the run read the tree. The configuration is read before the
+wait, so it is part of the key, and so are the files it came from, since equal
+tables from other files resolve their paths elsewhere.
+
+The transcript starts at enlistment and ends after the tree edit is undone, so
+it has the warnings of the acquisition and of the restoration. The lines about
+the runner's own wait are left out. An error between the two is a result like
+any other.
+
+These invariants keep a delivery whole:
+
+- **One state per waiter**: an enlisted waiter keeps `TOKEN.queued`, its
+  heartbeat and its place. It takes a result by claiming its record, so the
+  cancel handshake covers delivery too. It claims before it prints.
+- **Commit under the flock**: dispatch writes the transcript's end while it
+  holds the global flock. Once the flock is free, a transcript without an end
+  never gets one. An interrupted run and a failed acquisition write none.
+- **No admission past a result**: a waiter that wins the flock looks for an
+  unread end before the order is committed, and gives the flock back if there
+  is one. The runner linked it before it released, so the look can't miss it.
+- **No lost result**: a later runner leaves a link alone if its transcript has
+  a verdict the waiter would take, or can't be read. A waiter that was passed
+  loses its place and keeps its verdict.
+- **A declined transcript stays open**: the waiter knows it by inode, and an
+  open descriptor keeps the inode from being used again.
+- **The end is a frame**: a reader accepts it only at a frame boundary that
+  ends the file. The admission check compares the last bytes alone, because it
+  runs under the admission mutex.
+
+A transcript is a regular file and not a pipe. A stopped reader of a pipe would
+block a runner that holds the machine's lock, and a runner that died would
+leave its readers with half a result. The runner flocks the transcript while it
+writes. The flock keeps the sweep off the staging names and tells `brokkr lock`
+that the run is alive, but no delivery depends on it.
+
+Namespace IDs aren't part of the confinement hash. A harness can make new
+namespaces for each command, and its commands would never look alike.
 
 ### Claim order
 

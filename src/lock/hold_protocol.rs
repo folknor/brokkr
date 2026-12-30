@@ -31,7 +31,8 @@ use super::queue::WaiterRecord;
 use super::record::{RecordPaths, RecordWriter};
 use super::schema::{Identity, Scope};
 use super::{
-    LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry, same_agent_hint,
+    Acquired, LockContext, LockGuard, LockInfo, LockInner, LockState, held_at, held_registry,
+    same_agent_hint,
 };
 use crate::error::{AcquireRefusal, DevError, EntropyPurpose, LockError, MetadataStage};
 use brokkr_lock::{AcqId, AuthHash, LockLayout, Nonce, PrivateDir};
@@ -254,10 +255,7 @@ pub(super) fn acquisition_gate(path: &Path) -> Arc<Mutex<()>> {
     gate
 }
 
-/// [`acquire_at`] with the flock wait chosen by the caller. A non-blocking
-/// attempt runs the same successful-hold protocol; only a busy flock differs,
-/// returning the typed busy refusal instead of waiting. An in-flight
-/// same-process acquisition is also busy until it registers its hold.
+/// [`acquire_or_share`] for a caller that shares no run.
 pub(super) fn acquire_at_with(
     console: &ConsoleSession,
     path: &Path,
@@ -265,9 +263,31 @@ pub(super) fn acquire_at_with(
     effects: &HoldEffects,
     wait: FlockWait,
 ) -> Result<LockGuard, DevError> {
+    match acquire_or_share(console, path, ctx, effects, wait)? {
+        Acquired::Held(guard) => Ok(guard),
+        Acquired::Delivered(_) => Err(DevError::Internal(
+            "an acquisition that shares no run was given a result".into(),
+        )),
+    }
+}
+
+/// [`acquire_at`] with the flock wait chosen by the caller. A non-blocking
+/// attempt runs the same successful-hold protocol; only a busy flock differs,
+/// returning the typed busy refusal instead of waiting. An in-flight
+/// same-process acquisition is also busy until it registers its hold.
+///
+/// With `ctx.share` the wait can also end with the result of an identical
+/// command's run (`super::share`), and then nothing was acquired.
+pub(super) fn acquire_or_share(
+    console: &ConsoleSession,
+    path: &Path,
+    ctx: &LockContext<'_>,
+    effects: &HoldEffects,
+    wait: FlockWait,
+) -> Result<Acquired, DevError> {
     refuse_if_stopping(console)?;
     if let Some(guard) = held_at(path) {
-        return Ok(guard);
+        return Ok(Acquired::Held(guard));
     }
     let gate = acquisition_gate(path);
     let pending = match wait {
@@ -280,7 +300,7 @@ pub(super) fn acquire_at_with(
             Err(TryLockError::Poisoned(error)) => error.into_inner(),
             Err(TryLockError::WouldBlock) => {
                 refuse_if_stopping(console)?;
-                return held_at(path).ok_or_else(|| {
+                return held_at(path).map(Acquired::Held).ok_or_else(|| {
                     DevError::Lock(LockError::acquisition(AcquireRefusal::Busy {
                         holder: None,
                     }))
@@ -290,7 +310,7 @@ pub(super) fn acquire_at_with(
     };
     refuse_if_stopping(console)?;
     if let Some(guard) = held_at(path) {
-        return Ok(guard);
+        return Ok(Acquired::Held(guard));
     }
 
     // Refuse a *fresh* hold from inside an admitted compilation. Placed after
@@ -343,20 +363,22 @@ pub(super) fn acquire_at_with(
     let waited = match wait {
         FlockWait::Block => {
             let inherited = crate::hold::inherited_capability_hash();
-            let (ticket, did_wait) = wait_for_flock(
+            let waited = wait_for_flock(
                 console,
                 &mut flocked.flock,
                 inherited.as_ref(),
                 &queue,
                 &records,
-                &WaiterRecord {
-                    identity: identity.clone(),
-                    joined_ms: now_ms(),
-                },
+                &waiter_record(ctx, &identity),
                 super::queue_first(ctx.command),
             )?;
-            flocked.ticket = Some(ticket);
-            did_wait
+            match waited {
+                Waited::Admitted(ticket, did_wait) => {
+                    flocked.ticket = Some(ticket);
+                    did_wait
+                }
+                Waited::Delivered(verdict) => return Ok(Acquired::Delivered(verdict)),
+            }
         }
         #[cfg(test)]
         FlockWait::NonBlocking => {
@@ -381,11 +403,19 @@ pub(super) fn acquire_at_with(
     refuse_if_stopping(console)?;
     if waited {
         // Keep the fixed wording that confirms exclusion for the command.
-        console.lock_msg(
+        console.own_lock_msg(
             "acquired - you now hold the global brokkr lock for the duration of this command",
         );
     }
-    Ok(guard)
+    Ok(Acquired::Held(guard))
+}
+
+fn waiter_record(ctx: &LockContext<'_>, identity: &Identity) -> WaiterRecord {
+    WaiterRecord {
+        identity: identity.clone(),
+        joined_ms: now_ms(),
+        share: ctx.share.map(|run| run.share().clone()),
+    }
 }
 
 /// Refuse a fresh hold to a process an ancestor marked as one that must not
@@ -470,7 +500,13 @@ impl Draining {
     ) -> Result<Drained, DevError> {
         if let Some(ticket) = self.flocked.ticket.take() {
             match ticket.claim() {
-                Ok(true) => {}
+                // Before anything of the tree is read, so whoever is
+                // enlisted here queued before this run saw the tree.
+                Ok(true) => {
+                    if let Some(run) = ctx.share {
+                        run.enlist(console, ticket.dir());
+                    }
+                }
                 Ok(false) => {
                     announce_cancelled(console);
                     return Err(DevError::Interrupted);
@@ -682,6 +718,13 @@ brokkr_policy::declare! {
 /// claim once its holder record is published, with whether this acquisition
 /// had to wait: the wait line and the fixed acquired line are printed only
 /// for one that did.
+///
+/// # Shared runs
+///
+/// A waiter that can share looks each round for the result of an identical
+/// command that ran for it, and takes it by claiming its record. Should it win
+/// the flock with a result still unread, it gives the flock back and reads it
+/// in the next round.
 pub(super) fn wait_for_flock(
     console: &ConsoleSession,
     flock: &mut GlobalFlock,
@@ -690,7 +733,10 @@ pub(super) fn wait_for_flock(
     records: &RecordPaths,
     waiter: &WaiterRecord,
     first: bool,
-) -> Result<(super::queue::Ticket, bool), DevError> {
+) -> Result<Waited, DevError> {
+    // Before the join: an identical command can run for this one as soon as its
+    // place is published. A first-try win still counts as no wait.
+    let joined = std::time::Instant::now();
     let mut ticket = super::queue::Ticket::join(console, queue, flock.id(), waiter, first)
         .map_err(|source| {
             if crate::shutdown::should_unwind() {
@@ -700,10 +746,10 @@ pub(super) fn wait_for_flock(
             }
         })?;
     flock.queued(waiter);
+    let mut inbox = waiter.share.clone().map(|share| ticket.inbox(share));
     // History counts queue contention through admission or cancellation.
-    // Start after join so a first-try win is zero even if joining took time.
     let mut wait_clock = WaitClock {
-        joined: std::time::Instant::now(),
+        joined,
         waited: false,
     };
     let waited = &mut wait_clock.waited;
@@ -720,6 +766,20 @@ pub(super) fn wait_for_flock(
                 )));
             }
         }
+        if let Some(verdict) = inbox.as_mut().and_then(|inbox| inbox.verdict(console)) {
+            let claimed = ticket.claim().map_err(|source| {
+                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueClaim {
+                    source,
+                }))
+            })?;
+            if claimed {
+                // Another command's run is a wait, however late it was noticed.
+                *waited = true;
+                return Ok(Waited::Delivered(verdict));
+            }
+            announce_cancelled(console);
+            return Err(DevError::Interrupted);
+        }
         if let Some(mine) = inherited
             && let Some(info) = ancestor_holder(flock.file().as_raw_fd(), records, mine)
         {
@@ -735,7 +795,9 @@ pub(super) fn wait_for_flock(
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
-        let admitted = ticket.admit(&mut || flock.try_take());
+        let admitted = ticket.admit(&mut || {
+            flock.try_take(|| inbox.as_ref().is_some_and(super::share::Inbox::has_news))
+        });
         // Also when the admission failed after the try won.
         flock.record_win(waiter);
         let admitted = admitted.map_err(|source| {
@@ -744,7 +806,7 @@ pub(super) fn wait_for_flock(
             }))
         })?;
         if admitted {
-            return Ok((ticket, *waited));
+            return Ok(Waited::Admitted(ticket, *waited));
         }
         if !*waited {
             *waited = true;
@@ -760,6 +822,14 @@ pub(super) fn wait_for_flock(
         }
         std::thread::sleep(LOCK_POLL);
     }
+}
+
+/// How [`wait_for_flock`] ended.
+pub(super) enum Waited {
+    /// The flock is won: the unclaimed ticket, and whether it had to wait.
+    Admitted(super::queue::Ticket, bool),
+    /// The record is claimed and the flock is not held.
+    Delivered(super::share::Verdict),
 }
 
 /// The span of one queued acquisition, added to the process's lock-wait

@@ -552,7 +552,7 @@ command with no `brokkr.toml` shows as `(no brokkr.toml)` in place of a
 project, the holder too. A `ROOT` column gives the state roots when a waiter
 has no project, or when one project's commands run under different roots. A
 waiter whose cancel committed but which hasn't yet let go has the `STATE`
-`cancelled`.
+`cancelled`. One that an identical command is running for has `shares the run`.
 
 An unreadable waiter record shows its token in a warning. brokkr reads
 up to 32 MiB per record and 64 MiB across the listing. It also warns if
@@ -562,6 +562,57 @@ Then `brokkr lock --full` prints one `serve:` line per live `brokkr serve` serve
 since a serve holds no lock but makes every measurement refuse. It only
 looks: the commands that act on them clean what a dead waiter or a stopped
 serve left (`brokkr man serve`).
+
+### Identical commands
+
+Identical `check`, `test` and `clippy` commands that wait for the lock together
+run once. The first to get the lock runs, and the others print what it printed
+and exit with its status. This needs a `brokkr.toml`.
+
+Only commands that were queued before that run began share it. One queued
+later runs for itself, so its result is never older than its own arrival.
+
+Commands are identical when all of these match:
+
+- the arguments, the working directory and the checkout
+- the configuration, as each command read it before it queued
+- the installed brokkr
+- the environment, apart from the variables that name the calling agent, its
+  session, the terminal or the desktop
+
+brokkr treats the settings of agent harnesses as interchangeable: every
+variable that starts with `CODEX_` or `CLAUDE` is left out, for example, and so
+is a `PATH` entry under `.codex` or `.claude`. A test whose result depends on
+one can get the result of another agent's run. Two kinds of harness can set
+variables that are not their own, such as `LC_ALL` or `RUST_BACKTRACE`, to
+different values. Their commands then don't match, and each kind runs once.
+
+A waiting command prints nothing of the shared run until it has ended. These
+cases end differently:
+
+- **The run is interrupted or killed**: it has no result to share. The next of
+  the waiting commands runs, and the rest share that run.
+- **The run's recorded output passes 64 MB**: each command runs for itself. The
+  record has a few bytes for each message besides its text.
+- **You cancel a waiting command**: the run and the other commands go on.
+
+Commands in different sandboxes share too. brokkr can't know what a sandbox
+changes, so it goes by the result:
+
+- **A pass** counts for every waiting command. A test that skips itself in a
+  sandbox therefore passes for a command outside it.
+- **A failure or an incomplete check** from outside any sandbox also counts for
+  every command. The run must be in the host's own mount, network, PID and user
+  namespaces, with no system call filter. From inside one, it counts only for commands whose sandbox
+  looks the same. Any other command says so and runs for itself, and commands
+  still waiting share that run.
+
+A sandbox looks the same when its mounts, capabilities, limits, network
+interfaces and system call filter mode match. brokkr can't read the rules of a
+system call filter or of Landlock, so it doesn't see a difference there.
+
+The global command history has a row for each command, with the shared run
+counted as time spent waiting.
 
 ### JSON
 
@@ -573,8 +624,9 @@ one line of stdout, without processes or serves:
   `held_s`. It's null when the lock is free, and also when the lock is held
   but the holder's record can't be read, so test `state` to learn whether
   the lock is free.
-- **`queue`**: the waiting commands in admission order. Each has `cancelled`
-  and `waiter`, which has `project`, `command`, `args`, `root` and
+- **`queue`**: the waiting commands in admission order. Each has `cancelled`,
+  `shares_run` and `waiter`. `shares_run` is true while an identical command
+  runs for it. `waiter` has `project`, `command`, `args`, `root` and
   `waiting_s`, or is null when its record can't be read.
 
 `args` is the whole invocation, quoted for a shell. `project` is null for a
@@ -611,8 +663,8 @@ line is a change:
 - **`acquired`**: a command took the lock. It replaces whatever holder the
   stream showed before.
 - **`released`**: the holder is done with the lock.
-- **`left`**: a waiting command gave up or was cancelled, and never had the
-  lock.
+- **`left`**: a waiting command is done waiting and never had the lock. It gave
+  up, was cancelled, or got the result of an identical command.
 - **`gap`**: the stream fell too far behind and can have missed commands that
   came and went. The holder and the queue are right again within about a
   second. It has a time and no ID.

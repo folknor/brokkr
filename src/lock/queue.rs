@@ -26,6 +26,9 @@
 //! such bound against a steady supply of first ones, which is what going
 //! first means.
 //!
+//! A waiter can be enlisted in the run of an identical command (`super::share`).
+//! It keeps its record and its place, and takes a result with the same claim.
+//!
 //! The mutex covers a fixed number of filesystem operations, which can
 //! still stall in the kernel or while their caller is stopped. Cancellation
 //! uses only the record name and does not need the mutex. A coordinator
@@ -45,6 +48,7 @@ use crate::pending_lock::{
 };
 
 use super::schema::{Fields, Identity, write_version};
+use super::share::OUT_EXT;
 use brokkr_lock::{AcqId, RunToken};
 
 /// A published waiter.
@@ -90,6 +94,8 @@ const JOINED_MS: &str = "joined_ms";
 pub struct WaiterRecord {
     pub identity: Identity,
     pub joined_ms: i64,
+    /// What it can share a run by. A command that can't has none.
+    pub share: Option<super::share::Share>,
 }
 
 impl WaiterRecord {
@@ -98,6 +104,9 @@ impl WaiterRecord {
         write_version(&mut bytes)?;
         self.identity.write_process(&mut bytes)?;
         writeln!(bytes, "{JOINED_MS}={}", self.joined_ms)?;
+        if let Some(share) = &self.share {
+            share.write(&mut bytes)?;
+        }
         self.identity.write_invocation(&mut bytes)?;
         Ok(bytes)
     }
@@ -109,6 +118,7 @@ impl WaiterRecord {
         Some(Self {
             identity,
             joined_ms: fields.raw(JOINED_MS)?.parse().ok()?,
+            share: super::share::Share::read(&fields),
         })
     }
 }
@@ -205,6 +215,16 @@ impl Ticket {
 
     pub(super) fn cancelled(&self) -> io::Result<bool> {
         present(&entry_path(&self.dir, &self.token, QUEUED_EXT)).map(|present| !present)
+    }
+
+    /// Where a result of an identical command's run reaches this waiter.
+    pub(super) fn inbox(&self, share: super::share::Share) -> super::share::Inbox {
+        super::share::Inbox::new(&self.dir, &self.token, share)
+    }
+
+    /// The queue directory, for as long as this ticket lives.
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub(super) fn claim(&self) -> io::Result<bool> {
@@ -534,7 +554,7 @@ impl Observations {
 
 impl Drop for Ticket {
     fn drop(&mut self) {
-        for ext in [QUEUED_EXT, CANCEL_EXT] {
+        for ext in [QUEUED_EXT, CANCEL_EXT, OUT_EXT] {
             if let Err(error) = remove_if_present(&entry_path(&self.dir, &self.token, ext)) {
                 self.console
                     .warn(&format!("cannot remove lock queue record: {error}"));
@@ -580,11 +600,22 @@ fn sweep(dir: &Path) -> io::Result<()> {
         let path = entry.path();
         let swept = match ext {
             QUEUED_EXT | CANCEL_EXT | PENDING_EXT => sweep_record(&path, ext == PENDING_EXT),
+            OUT_EXT => sweep_out(dir, stem, &path),
             _ => Ok(()),
         };
         result = result.and(swept);
     }
     result
+}
+
+/// A transcript link goes with its waiter. A record only ever moves from
+/// queued to cancelled, the order [`live_record`] looks in, so a live waiter is
+/// never missed.
+fn sweep_out(dir: &Path, stem: &str, path: &Path) -> io::Result<()> {
+    match RunToken::parse(stem) {
+        Some(token) if live_record(dir, &token)?.is_none() => remove_if_present(path),
+        _ => Ok(()),
+    }
 }
 
 /// Hold this probe through the inode check and unlink.
@@ -614,7 +645,7 @@ fn sweep_record(path: &Path, pending: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> io::Result<()> {
+pub(super) fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -635,6 +666,8 @@ pub enum Standing {
 pub struct Entry {
     pub token: RunToken,
     pub standing: Standing,
+    /// An identical command is running for it.
+    pub shares: bool,
     /// The record, or why it could not be read. A live entry whose record
     /// cannot be read is still a waiter; it cannot be placed in any scope.
     pub record: Result<WaiterRecord, String>,
@@ -686,6 +719,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
         out.push(Entry {
             token: ticket.token.clone(),
             standing,
+            shares: standing == Standing::Waiting && super::share::enlisted(dir, &ticket.token),
             record,
         });
     }
@@ -726,6 +760,11 @@ fn present(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Whether `token` waits, by its name alone.
+pub(super) fn waits(dir: &Path, token: &RunToken) -> io::Result<bool> {
+    present(&entry_path(dir, token, QUEUED_EXT))
 }
 
 /// What a cancel request found.
@@ -802,6 +841,7 @@ mod tests {
                 "check % \n".into(),
             ),
             joined_ms: 100,
+            share: Some(super::super::share::Share::for_tests("k %\n", "c")),
         }
     }
 

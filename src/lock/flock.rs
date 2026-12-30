@@ -76,12 +76,21 @@ impl GlobalFlock {
     /// One exclusive try. It runs inside the queue's admission mutex, so it
     /// only notes a win: the admission can still fail after it, with the
     /// lock held all the same.
-    pub(super) fn try_take(&mut self) -> io::Result<bool> {
-        let taken = exclusive_try(self.file.as_raw_fd())?;
-        if taken {
-            self.stage = Stage::Won(now_ms());
+    ///
+    /// `unwanted` is asked with the lock taken. If it says yes the lock goes
+    /// back at once and the try counts as missed.
+    pub(super) fn try_take(&mut self, unwanted: impl FnOnce() -> bool) -> io::Result<bool> {
+        if !exclusive_try(self.file.as_raw_fd())? {
+            return Ok(false);
         }
-        Ok(taken)
+        let won = Stage::Won(now_ms());
+        // SAFETY: this acquisition owns the descriptor.
+        if unwanted() && unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) } == 0 {
+            return Ok(false);
+        }
+        // Also where the lock could not be given back: this command then runs.
+        self.stage = won;
+        Ok(true)
     }
 
     /// Write the line of a win [`Self::try_take`] noted.

@@ -116,6 +116,7 @@ fn lock_json(
             });
             serde_json::json!({
                 "cancelled": entry.standing == lockfile::queue::Standing::Cancelling,
+                "shares_run": entry.shares,
                 "waiter": waiter,
             })
         })
@@ -308,7 +309,12 @@ fn queue_table(
         rows.push(vec![
             wait_duration(record.joined_ms, now)
                 .map_or_else(|| "n/a".into(), output::format_duration),
-            if cancelled { "cancelled" } else { "" }.to_owned(),
+            match (cancelled, entry.shares) {
+                (true, _) => "cancelled",
+                (false, true) => "shares the run",
+                (false, false) => "",
+            }
+            .to_owned(),
             waiter_pid(identity)
                 .map(|pid| pid.to_string())
                 .unwrap_or_default(),
@@ -1817,6 +1823,7 @@ mod tests {
             token: brokkr_lock::RunToken::parse("0123456789abcdef0123456789abcdef")
                 .unwrap_or_else(|| panic!("a well-formed token")),
             standing: lockfile::queue::Standing::Waiting,
+            shares: false,
             record: Err("unreadable".into()),
         };
         let held = lock_json(Some(&unreadable), None, &[entry], UNIX_EPOCH);
@@ -1834,12 +1841,14 @@ mod tests {
             token: brokkr_lock::RunToken::parse("0123456789abcdef0123456789abcdef")
                 .unwrap_or_else(|| panic!("a well-formed token")),
             standing,
+            shares: false,
             record: Ok(lockfile::queue::WaiterRecord {
                 identity: super::Identity {
                     scope: Scope::new(project, Path::new("/a")),
                     ..super::Identity::default()
                 },
                 joined_ms,
+                share: None,
             }),
         };
         let now = UNIX_EPOCH + Duration::from_secs(100);

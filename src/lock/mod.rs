@@ -42,6 +42,7 @@ use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};
 #[cfg(test)]
 use self::hold_protocol::{HoldEffects, INERT, LOCK_POLL, wait_for_flock};
 pub(crate) mod schema;
+pub(crate) mod share;
 pub use self::presentation::{same_agent_hint, verified_uptime_for};
 use self::record::{RecordPaths, RecordWriter};
 pub use self::schema::Record as LockInfo;
@@ -381,6 +382,16 @@ pub struct LockContext<'a> {
     pub tree: Option<crate::tree_policy::TreeTarget<'a>>,
     /// The dispatch reservation to open when this acquisition reaches drain.
     pub(crate) run_log: Option<&'a crate::run_log::RunLog<'a>>,
+    /// Set where this command may run for, or take the result of, an
+    /// identical one it waits with. Only [`acquire_for_command`] takes it.
+    pub(crate) share: Option<&'a share::SharedRun>,
+}
+
+/// How a dispatched command's wait for the lock ended.
+pub(crate) enum Acquired {
+    Held(LockGuard),
+    /// An identical command ran for this one, which never had the lock.
+    Delivered(share::Verdict),
 }
 
 /// Proof that the caller holds the global lock, required for tree edits and
@@ -506,6 +517,7 @@ pub(crate) fn test_hold(
             build_root,
             tree: None,
             run_log: None,
+            share: None,
         },
         &hold_protocol::INERT,
     )
@@ -606,13 +618,14 @@ pub(crate) fn acquire_without_tree(
 pub(crate) fn acquire_for_command(
     console: &ConsoleSession,
     ctx: &LockContext<'_>,
-) -> Result<LockGuard, DevError> {
+) -> Result<Acquired, DevError> {
     let path = lock_path()?;
-    hold_protocol::acquire_at(
+    hold_protocol::acquire_or_share(
         console,
         &path,
         ctx,
         &hold_protocol::HOST_EFFECTS_FOR_COMMAND,
+        hold_protocol::FlockWait::Block,
     )
 }
 
@@ -937,6 +950,7 @@ mod tests {
                 "check".into(),
             ),
             joined_ms: 0,
+            share: None,
         }
     }
 
@@ -967,6 +981,10 @@ mod tests {
             &waiter_record(),
             false,
         )
+        .map(|waited| match waited {
+            hold_protocol::Waited::Admitted(ticket, waited) => (ticket, waited),
+            hold_protocol::Waited::Delivered(_) => panic!("nothing was shared"),
+        })
     }
 
     #[test]
@@ -1035,6 +1053,57 @@ mod tests {
             queue::list(&dir).unwrap().is_empty(),
             "the waiter left the queue"
         );
+    }
+
+    /// The whole wait: an identical command's verdict ends it without the
+    /// lock, and a run that gave none leaves the waiter to take the lock.
+    #[test]
+    fn a_waiter_takes_an_identical_commands_verdict_or_the_lock() {
+        for verdict in [true, false] {
+            let console = crate::output::ConsoleSession::new();
+            let path = tmp_lock(&format!("shared_wait_{verdict}"));
+            let dir = crate::test_scratch::SCRATCH
+                .dir("lockfile", &format!("shared-wait-queue-{verdict}"));
+            let holder = foreign_holder(&path, None);
+            let share = share::Share::for_tests("key", "a");
+            let layout = LockLayout::at(&path);
+            let mut flock = flock::GlobalFlock::new(
+                &console,
+                waiter(&path).into(),
+                AcqId::mint().unwrap(),
+                journal::Journal::new(&layout, Arc::new(layout.directory(true).unwrap())),
+            );
+            let record = queue::WaiterRecord {
+                share: Some(share.clone()),
+                ..waiter_record()
+            };
+            let (queue_dir, records) = (dir.clone(), record_paths(&path));
+            let waiting = std::thread::spawn(move || {
+                let ended = wait_for_flock(
+                    &console, &mut flock, None, &queue_dir, &records, &record, false,
+                );
+                (ended, flock)
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while queue::list(&dir).unwrap().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "it never queued");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let run = share::enlist_for_tests(&dir, &share);
+            if verdict {
+                run.finish(5);
+            } else {
+                drop(run);
+            }
+            drop(holder);
+            let (ended, flock) = waiting.join().unwrap();
+            match ended.unwrap() {
+                hold_protocol::Waited::Delivered(_) => assert!(verdict),
+                hold_protocol::Waited::Admitted(..) => assert!(!verdict),
+            }
+            assert_eq!(flock_is_held(&path), !verdict);
+            drop(flock);
+        }
     }
 
     // The deadlock this exists for: a brokkr whose inherited nonce is the
@@ -1243,6 +1312,7 @@ mod tests {
             build_root: &roots.1,
             tree: None,
             run_log: None,
+            share: None,
         }
     }
 

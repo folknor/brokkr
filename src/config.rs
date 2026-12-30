@@ -234,6 +234,23 @@ pub struct DevConfig {
 }
 
 impl DevConfig {
+    /// The bench settings with their paths as this read resolved them. Equal
+    /// config text can resolve to other files, through the file that declares
+    /// it or a directory symlink.
+    pub(crate) fn resolved_benches(&self) -> String {
+        format!(
+            "{:?}",
+            (
+                &self.benches,
+                &self.bench_lib,
+                &self.bench_registry,
+                &self.bench_tests
+            )
+        )
+    }
+}
+
+impl DevConfig {
     /// Replace `{root}` with `build_root` in every env map that takes it:
     /// `[[check]]`, `[[lint_sweep]]`, `[test.profiles.*]` and fixture-lint
     /// variants. Done once at detection, where the live build root is known;

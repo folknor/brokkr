@@ -126,6 +126,7 @@ fn hold_and_run(
             build_root,
             tree: None,
             run_log: None,
+            share: None,
         },
     )?;
     crate::stray::reap_after_lock(console, build_root.as_path());

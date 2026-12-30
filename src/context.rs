@@ -73,6 +73,7 @@ pub(crate) fn acquire_cmd_lock(
             build_root,
             tree: configured_tree(),
             run_log,
+            share: None,
         },
     )
 }
@@ -176,6 +177,7 @@ where
                     build_root,
                     tree: None,
                     run_log,
+                    share: None,
                 },
             )?;
 

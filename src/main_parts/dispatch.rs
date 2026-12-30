@@ -14,7 +14,7 @@ use crate::cli::{Cli, Command};
 use crate::command_args::profile_choice;
 use crate::config::project_config::ProjectConfig;
 use crate::env::cmd_env;
-use crate::error::DevError;
+use crate::error::{DevError, ProcessVerdict};
 use crate::fmt_cmd::cmd_fmt;
 use crate::lock_cmd::{cmd_kill, cmd_lock};
 use crate::output::ConsoleSession;
@@ -125,6 +125,16 @@ pub(super) fn run(
         }
         None => None,
     };
+    // Their output is all brokkr's own and their result is a verdict on the
+    // tree. The other commands have effects or data each caller asked for.
+    let shared = detection
+        .filter(|_| {
+            matches!(
+                &cli.command,
+                Command::Check(_) | Command::Clippy(_) | Command::Test(_)
+            )
+        })
+        .and_then(|detection| lockfile::share::SharedRun::capture(console, detection));
     let mut lock = match lock_policy {
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking(_) => {
@@ -150,8 +160,23 @@ pub(super) fn run(
                 // worktree commands and tracked on the hold.
                 tree: None,
                 run_log: run_log.as_ref(),
+                share: shared.as_ref(),
             };
-            Some(lockfile::acquire_for_command(console, &ctx)?)
+            // A failed acquisition has no result to share, and its enlisted
+            // waiters must not look served.
+            let acquired = lockfile::acquire_for_command(console, &ctx)
+                .inspect_err(|_| drop(console.take_transcript()))?;
+            match acquired {
+                lockfile::Acquired::Held(guard) => Some(guard),
+                lockfile::Acquired::Delivered(verdict) => return verdict.replay(console),
+            }
+        }
+    };
+    // What fails under the hold before the handler is a result like the
+    // handler's own, so identical commands need not repeat it.
+    let share_failure = |error: &DevError| {
+        if let Some(shared) = &shared {
+            shared.commit(console, &ProcessVerdict::from_error(error));
         }
     };
     // A fresh hold's maintenance phase, before the command does anything:
@@ -168,7 +193,8 @@ pub(super) fn run(
                 matches!(&cli.command, Command::Clean(_)),
             )
         })
-        .transpose()?
+        .transpose()
+        .inspect_err(share_failure)?
         .unwrap_or_default();
     // Another checkout can be in place once the lock wait ends. Nothing below
     // may act on the plan read before it: the tree policy already edits the
@@ -212,12 +238,15 @@ pub(super) fn run(
         crate::stray::reap_after_lock(console, root.as_path());
     }
     // The edit borrows the hold, so it is undone before the hold can go.
-    let _tree = match (&lock, detection) {
-        (Some(lock), Some(d)) if !historical && !inspects => Some(lock.edit_tree(
-            console,
-            d.build_root.as_path(),
-            &crate::tree_policy::TreePolicy::of(&d.config),
-        )?),
+    let tree_edit = match (&lock, detection) {
+        (Some(lock), Some(d)) if !historical && !inspects => Some(
+            lock.edit_tree(
+                console,
+                d.build_root.as_path(),
+                &crate::tree_policy::TreePolicy::of(&d.config),
+            )
+            .inspect_err(share_failure)?,
+        ),
         _ => None,
     };
     // This hold owns tree activation and restoration for the whole request.
@@ -233,7 +262,7 @@ pub(super) fn run(
             )
         })
         .transpose()?;
-    match &cli.command {
+    let result = match &cli.command {
         Command::Env(args) => cmd_env(console, args, detection),
         Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(console, args, cargo_tree_lock.as_ref()),
         Command::Man(cli::ManCmd {
@@ -475,7 +504,15 @@ pub(super) fn run(
             require_detection(detection)?,
             maintenance,
         ),
+    };
+    let result = crate::cargo_env::seal(result);
+    // What undoing the edit warns about belongs to the result too.
+    drop(tree_edit);
+    // Under the lock: once it is free, a run without a verdict has none coming.
+    if let Some(shared) = &shared {
+        shared.commit(console, &ProcessVerdict::from_result(&result));
     }
+    result
 }
 
 fn init_project_state(console: &ConsoleSession, root: Option<&std::path::Path>) {

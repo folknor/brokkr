@@ -202,6 +202,12 @@ impl ConfigSources {
         &self.included_files
     }
 
+    /// Every file that was read and the directory its relative paths resolve
+    /// against. Compositions with equal tables can differ in these.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().chain(&self.bases).map(PathBuf::as_path)
+    }
+
     /// The composed table every section is decoded from.
     pub fn composed(&self) -> &toml::Table {
         &self.composed

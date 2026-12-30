@@ -36,6 +36,8 @@ struct Renderer {
     drawn: bool,
     status_enabled: bool,
     stdout_reserved: bool,
+    /// What this run prints, for the identical commands that wait for it.
+    transcript: Option<crate::lockfile::share::Transcript>,
 }
 
 /// One invocation's console and run log. Workers and cleanup guards can
@@ -102,8 +104,55 @@ impl ConsoleSession {
     }
 
     pub(crate) fn write_stdout_bytes(&self, bytes: &[u8]) -> std::io::Result<()> {
-        let _renderer = lock(&self.state.renderer);
+        let mut renderer = lock(&self.state.renderer);
+        transcribe(&mut renderer, Stream::Out, bytes);
         write_data(bytes)
+    }
+
+    /// Record every message and data write from now on, but no status line.
+    pub(crate) fn record_transcript(&self, transcript: crate::lockfile::share::Transcript) {
+        lock(&self.state.renderer).transcript = Some(transcript);
+    }
+
+    pub(crate) fn take_transcript(&self) -> Option<crate::lockfile::share::Transcript> {
+        lock(&self.state.renderer).transcript.take()
+    }
+
+    /// A lock line about this process alone, left out of the transcript.
+    pub(crate) fn own_lock_msg(&self, msg: &str) {
+        let text = Message::Tagged(Tag::Lock, msg).frame();
+        let mut renderer = lock(&self.state.renderer);
+        let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
+        self.report_log_failure(Some(&mut renderer), logged);
+        // Under one guard, so nobody else's line goes missing meanwhile.
+        let transcript = renderer.transcript.take();
+        render(&mut renderer, Stream::Out, &text);
+        renderer.transcript = transcript;
+    }
+
+    /// An error message as [`Self::error`] would write it, and the stream.
+    pub(crate) fn error_frame(&self, msg: &str) -> (Stream, Vec<u8>) {
+        let stream = if lock(&self.state.renderer).stdout_reserved {
+            Stream::Err
+        } else {
+            Stream::Out
+        };
+        (stream, Message::Tagged(Tag::Error, msg).frame())
+    }
+
+    /// Write what another run printed to the stream it printed it on. Unlike a
+    /// notice, it is this command's result, so a failed write is an error.
+    pub(crate) fn replay(&self, stream: Stream, text: &[u8]) -> std::io::Result<()> {
+        use std::io::Write as _;
+        let _renderer = lock(&self.state.renderer);
+        match stream {
+            Stream::Out => write_data(text),
+            Stream::Err => {
+                let mut err = std::io::stderr().lock();
+                err.write_all(text)?;
+                err.flush()
+            }
+        }
     }
 
     /// Start teeing output into a newly created read/write log file. Writes go
@@ -171,6 +220,12 @@ impl ConsoleSession {
     /// log-only line would vanish.
     pub fn detail_or_console(&self, msg: &str) {
         self.emit(ConsoleEvent::LogOrConsole(msg));
+    }
+}
+
+fn transcribe(renderer: &mut Renderer, stream: Stream, text: &[u8]) {
+    if let Some(transcript) = &mut renderer.transcript {
+        transcript.record(stream, text);
     }
 }
 
@@ -317,6 +372,7 @@ fn render(r: &mut Renderer, stream: Stream, text: &[u8]) {
     } else {
         stream
     };
+    transcribe(r, stream, text);
     // A stderr-only write needs stdout only to clear or draw a status line.
     if matches!(stream, Stream::Err) && !r.drawn && (!r.status_enabled || r.status.is_none()) {
         render_stderr(text);
@@ -429,6 +485,7 @@ impl ConsoleSession {
         let mut renderer = lock(&self.state.renderer);
         let logged = self.append_log(&record, LogPriority::Normal, MutexWait::Block);
         self.report_log_failure(Some(&mut renderer), logged);
+        transcribe(&mut renderer, Stream::Out, &record);
         write_data(&record)
     }
 

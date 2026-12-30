@@ -110,6 +110,10 @@ impl CheckInputs<'_> {
         self.project_root.as_path().hash(&mut hasher);
         self.build_root.as_path().hash(&mut hasher);
         self.sources.composed().to_string().hash(&mut hasher);
+        for origin in self.sources.origins() {
+            origin.hash(&mut hasher);
+        }
+        self.config.resolved_benches().hash(&mut hasher);
         hasher.finish()
     }
 }
