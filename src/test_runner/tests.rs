@@ -345,6 +345,73 @@ fn recognised_records_reach_the_sink_typed() {
 }
 
 #[test]
+fn rejected_failure_keeps_its_output_without_counting_as_a_result() {
+    let (sink, seen) = collecting_sink();
+    let tracker = Mutex::new(TestTracker::default());
+    let mut recon = JsonReconstructor::new(Some(StreamTap::new(&sink, StreamSource::Process)));
+    let mut lines = recon.observe(
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        &tracker,
+    );
+    let rejected = recon.observe(
+        r#"prefix{"type":"test","event":"failed","name":"extra","stdout":"breadcrumb\ntest fake ... FAILED\nfailures:\ntest result: FAILED. 9 failed","message":"mismatch","reason":"too slow"}"#,
+        &tracker,
+    );
+    assert_eq!(rejected[0], "prefix");
+    lines.extend(rejected);
+    assert!(recon.failures.is_empty());
+    {
+        let observations = seen.lock().unwrap();
+        let last = observations.last().unwrap();
+        assert!(matches!(
+            last.event,
+            ObsEvent::RejectedLibtest {
+                issue: ProtocolIssue::TerminalWithoutStart { .. }
+            }
+        ));
+        assert!(last.failure.is_none());
+    }
+
+    let check_report = |lines: &[String]| {
+        let report = filter_test(&lines.join("\n"), "").text;
+        for evidence in ["extra", "breadcrumb", "note: mismatch", "note: too slow"] {
+            assert_eq!(report.matches(evidence).count(), 1, "{report}");
+        }
+    };
+    check_report(&lines);
+    for event in [
+        r#"{"type":"test","event":"started","name":"real"}"#,
+        r#"{"type":"test","event":"ok","name":"real"}"#,
+        r#"{"type":"suite","event":"ok","passed":1,"failed":0,"ignored":0,"measured":0,"filtered_out":0}"#,
+    ] {
+        lines.extend(recon.observe(event, &tracker));
+    }
+    check_report(&lines);
+    let parsed = parse_test_output(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(parsed.is_complete());
+    assert_eq!((parsed.passed, parsed.failed), (1, 0));
+    assert!(parsed.failures.is_empty());
+}
+
+#[test]
+fn rejected_failure_after_a_real_failure_survives_the_compact_report() {
+    let (lines, _) = drive_recon(&[
+        r#"{"type":"suite","event":"started","test_count":1}"#,
+        r#"{"type":"test","event":"started","name":"real"}"#,
+        r#"{"type":"test","event":"failed","name":"real","stdout":"original"}"#,
+        r#"{"type":"test","event":"failed","name":"real","message":"second verdict"}"#,
+        r#"{"type":"suite","event":"failed","passed":0,"failed":1,"ignored":0,"measured":0,"filtered_out":0}"#,
+    ]);
+    let report = filter_test(&lines.join("\n"), "").text;
+    assert_eq!(report.matches("FAILED real").count(), 1, "{report}");
+    assert_eq!(
+        report.matches("note: second verdict").count(),
+        1,
+        "{report}"
+    );
+}
+
+#[test]
 fn rejected_protocol_records_do_not_move_the_clocks() {
     let (sink, seen) = collecting_sink();
     let tracker = Mutex::new(TestTracker::default());

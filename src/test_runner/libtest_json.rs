@@ -364,7 +364,17 @@ impl JsonReconstructor {
                 self.apply(record, tracker, &mut generated);
                 out.extend(generated.into_iter().map(String::into_bytes));
             }
-            Err(issue) => self.report(ObsEvent::RejectedLibtest { issue }),
+            Err(issue) => {
+                self.report(ObsEvent::RejectedLibtest { issue });
+                // A rejection has no test outcome. Show its evidence now,
+                // even if the harness never supplies a valid summary.
+                if let (ObsEvent::Finished { name, .. }, Some(failure)) =
+                    (record.event, record.failure)
+                    && !failure.text.is_empty()
+                {
+                    out.extend(super::output::rejected_failure(&name, &failure.text));
+                }
+            }
         }
         out
     }
