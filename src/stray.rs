@@ -60,6 +60,7 @@ fn is_cargo_family(comm: &str) -> bool {
             | "build_script_bu"
             | "build-script-bu"
             | "brokkr-rustc-guard"
+            | brokkr_build_plan::FRONT_END
     ) || comm.starts_with("cargo-")
 }
 
@@ -75,6 +76,7 @@ fn is_cargo_executable(name: &str) -> bool {
             | "clippy-driver"
             | "brokkr-rustc-guard"
             | "build-script-build"
+            | brokkr_build_plan::FRONT_END
     ) || name
         .strip_prefix("build_script_build-")
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -1295,6 +1297,8 @@ mod tests {
     fn the_rustc_guard_is_in_the_cargo_family() {
         assert!(is_cargo_family("brokkr-rustc-gu"));
         assert!(is_cargo_family("brokkr-rustc-guard"));
+        assert!(is_cargo_family("brokkr-cargo"));
+        assert!(is_cargo_executable("brokkr-cargo"));
         // brokkr itself must never be reapable.
         assert!(!is_cargo_family("brokkr"));
     }

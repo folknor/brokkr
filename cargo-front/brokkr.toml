@@ -1,0 +1,11 @@
+project = "brokkr-cargo"
+
+[test]
+debug = true
+
+# The tests build small projects with the front end and with the toolchain's
+# own cargo, several at a time.
+[[check]]
+name = "default"
+harness = "nextest"
+fail_fast = false

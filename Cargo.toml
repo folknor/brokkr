@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
-default-members = [".", "crates/bench-store", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
+members = ["crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
+default-members = [".", "crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
 
 [workspace.package]
 edition = "2024"
@@ -76,6 +76,9 @@ brokkr-policy = { path = "crates/policy" }
 brokkr-paths = { path = "crates/paths" }
 brokkr-provenance = { path = "crates/provenance" }
 brokkr-build-stamp = { path = "crates/build-stamp" }
+# What brokkr and its cargo front end tell each other. The front end is a
+# workspace of its own (cargo-front/), not a bin of this one.
+brokkr-build-plan = { path = "crates/build-plan" }
 brokkr-fs-regular = { path = "crates/fs-regular" }
 brokkr-server-policy = { path = "crates/server-policy" }
 # The bench store, shared with brokkr-results-server (crates/bench-store).

@@ -1,0 +1,151 @@
+# The cargo front end
+
+`brokkr-cargo` is a program that links cargo as a library and does one build
+that a request file describes. This page says why it exists, what it promises
+its caller, how it differs from cargo's own command line, and how to move the
+cargo it links. Read it before changing `cargo-front/` or `crates/build-plan/`.
+
+No brokkr command starts it yet, and `brokkr install` doesn't install it.
+
+## Why cargo is linked
+
+Two things can't be had from cargo's command line:
+
+- **Compiling part of a graph without changing it**: `cargo -p` resolves
+  features for the packages it names, so each selection builds its own variants
+  of what they share. Even when the whole workspace is resolved, cargo refuses
+  a feature of a package that `-p` doesn't name.
+- **Knowing which directories a build uses before it runs**: cargo's messages
+  name a unit once it is done, so a failed or killed build leaves directories
+  that nothing accounts for.
+
+The front end resolves the whole domain once, drops the roots that weren't
+selected and every unit only they needed, writes down where the rest goes, and
+lets cargo build it. Cargo still decides what is stale and how to compile it.
+It is linked unpatched, so moving it means compiling, not merging.
+
+## Its own workspace
+
+`cargo-front/` isn't a member of brokkr's workspace. Cargo and brokkr link
+different versions of the SQLite bindings, and a lockfile can hold only one
+version of a crate that links a native library. It also keeps cargo, its
+hundreds of dependencies and the system's OpenSSL out of brokkr's own build.
+
+It has its own `Cargo.lock` and `brokkr.toml`. Build and check it from its
+directory:
+
+```sh
+brokkr -C cargo-front check
+```
+
+`brokkr check` in the root doesn't cover it, apart from the checks that read
+tracked files.
+
+## Request, plan and outcome
+
+`crates/build-plan/` defines the three files the two programs exchange. Its
+module doc and field comments are the contract:
+
+- brokkr writes the **request**: the domain (members, features, platforms,
+  profile), the operation, and which roots of the domain to compile.
+- The front end writes the **plan** before the first compiler starts: every
+  unit, its directory, outputs and dependencies. The file is on disk by then.
+- It writes the **outcome** when the build ends, also when it failed: what was
+  compiled, and how to start each program and each library's doctests.
+
+What is missing says how far a build came. A request cargo refuses leaves an
+outcome without a plan, and a killed build a plan without an outcome. The front
+end removes both files of an earlier build before it does anything else.
+
+Each file starts with a format number. A program that reads another number
+refuses the file, since the two are installed separately. Raise it with every
+change to the format.
+
+A unit's index is its number in the domain, so it is the same whatever was
+selected, as long as the domain is the same.
+
+## What it guarantees
+
+The integration tests in `cargo-front/tests/` hold it to these:
+
+- A selection builds the same units as the whole domain would. Building in
+  parts runs as many compilers as building at once.
+- No unit directory appears that the plan doesn't have, also after a failed or
+  killed build. If cargo wants to compile a unit outside the plan, the build
+  stops before the first compiler.
+- Everything is written below the request's target directory. The front end
+  ignores `build.build-dir`, from cargo config and from the environment, and a
+  target path may have braces, which that setting can't express.
+- The request alone decides which members are resolved together. The front end
+  ignores `resolver.feature-unification`.
+- The toolchain's cargo finds its work fresh, and the reverse.
+
+Two kinds of unit don't have a directory to themselves. Cargo names the
+directory of documentation and doctest units by package only, and the plan
+marks them as shared. The HTML goes to `doc/` for all of them.
+
+## Where it differs from cargo
+
+These differences are deliberate:
+
+- **Incremental state** goes into the unit's own directory. Cargo passes one
+  directory for all units, and rustc picks a name below it that cargo doesn't
+  know. The front end changes the argument after cargo's freshness check, so
+  cargo's own command line doesn't see a difference.
+- **Link-time optimization** makes the front end build the whole domain. What
+  cargo asks of a dependency then depends on the roots, and is part of its
+  hash, so a selection would build a second variant. The plan says when this
+  happened.
+- **Tests and doctests** aren't run. Cargo's functions for that compile from
+  roots they pick themselves. The outcome has the commands instead.
+- **The target directory's last use** isn't recorded in cargo's home. Cargo
+  cleans up by that record, and this directory is brokkr's to clean.
+- **`-Zrustdoc-mergeable-info`** is refused. Its last step is private to cargo.
+
+## The environment it sets
+
+Cargo is usually started by rustup, and Clippy by `cargo clippy`. The front end
+is neither, so it sets what they would have:
+
+- `CARGO` is the toolchain's cargo. Build scripts and tests that start cargo
+  would otherwise start the front end.
+- `RUSTUP_TOOLCHAIN` is the toolchain that applies in the working directory,
+  if rustup manages `rustc` and the variable isn't set. Without it, rustup
+  would choose again for each compiler, from the directory of its crate.
+- `RUSTC_WORKSPACE_WRAPPER` and `CLIPPY_ARGS`, for Clippy, as `cargo clippy`
+  sets them.
+
+The compilers pass through any configured `rustc-wrapper`, so the rustc guard
+judges them as it does cargo's.
+
+## Locks
+
+The front end takes no brokkr lock, and its caller must hold it. Cargo's lock on
+the build directory is released between the plan and the build, since each
+takes it. In that gap only brokkr's lock keeps others away.
+
+## Moving the pinned cargo
+
+The cargo to pin is the one in the toolchain: `cargo -vV` prints its commit. A
+new toolchain doesn't force a move, since a cargo that is some weeks older
+gives the same directories as long as neither its hashing nor its fingerprints
+changed. The tests say whether they did.
+
+1. Change `rev` for the three cargo crates in `cargo-front/Cargo.toml`.
+2. Check out that revision of cargo, and run
+   `python3 scripts/cargo-front-lto.py CHECKOUT`. It copies the one private
+   module the front end needs.
+3. Run `brokkr -C cargo-front check`. The compiler reports what changed in
+   cargo's API.
+4. Run `scripts/cargo-front-trial.py` on a large workspace. It builds one in
+   parts and at once, and compares.
+
+Run step 3 after a toolchain update too. `cargo_finds_our_work_fresh` and
+`we_find_cargos_work_fresh` compare the two cargos over every operation. That
+is the only way to notice a silent difference, where both work and each
+rebuilds what the other built.
+
+One such difference is known. Cargo must be built with
+`CFG_RELEASE_CHANNEL=nightly` to behave as the nightly it is.
+`cargo-front/.cargo/config.toml` sets it, and the front end doesn't compile
+without it, so build it from its own directory.

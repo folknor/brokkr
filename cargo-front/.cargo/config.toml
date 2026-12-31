@@ -1,0 +1,6 @@
+# Cargo reads its release channel from the environment it is built in. Without
+# this the linked cargo doesn't know it is a nightly, embeds metadata in every
+# library where the toolchain's cargo doesn't, and the two rebuild each other's
+# work. `src/main.rs` refuses to compile when the setting didn't reach it.
+[env]
+CFG_RELEASE_CHANNEL = "nightly"

@@ -1,0 +1,78 @@
+# brokkr's cargo front end: it links cargo as a library to compile part of a
+# resolved graph and to say beforehand which directories each unit uses.
+# `reference/cargo-front.md` has the design and how to move the pinned cargo.
+#
+# A workspace of its own, with its own lockfile, because cargo and brokkr need
+# different versions of the SQLite bindings and only one can be in a lockfile.
+[package]
+name = "brokkr-cargo"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Plans and compiles cargo builds for brokkr"
+
+[workspace]
+
+[[bin]]
+name = "brokkr-cargo"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+brokkr-build-plan = { path = "../crates/build-plan" }
+# The cargo of the pinned toolchain, unpatched. The three move together.
+cargo = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
+cargo-util = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
+cargo-util-schemas = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
+# The version cargo links, for the one libgit2 setting its own program makes.
+git2 = { version = "0.21.0", default-features = false }
+
+[dev-dependencies]
+brokkr-test-scratch = { path = "../crates/test-scratch" }
+libc = "0.2.191"
+
+[lints]
+workspace = true
+
+# The same table as brokkr's own workspace.
+[workspace.lints.clippy]
+print_stdout = "deny"
+print_stderr = "deny"
+uninlined_format_args = "deny"
+cloned_instead_of_copied = "deny"
+redundant_closure_for_method_calls = "deny"
+semicolon_if_nothing_returned = "deny"
+manual_string_new = "deny"
+explicit_iter_loop = "deny"
+implicit_clone = "deny"
+needless_pass_by_value = "deny"
+unnecessary_sort_by = "deny"
+collapsible_match = "deny"
+if_same_then_else = "deny"
+needless_borrow = "deny"
+ptr_arg = "deny"
+redundant_locals = "deny"
+regex_creation_in_loops = "deny"
+unnecessary_unwrap = "deny"
+wrong_self_convention = "deny"
+let_underscore_must_use = "deny"
+unwrap_in_result = "deny"
+ok_expect = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+too_many_arguments = "deny"
+large_enum_variant = "deny"
+clone_on_ref_ptr = "deny"
+float_cmp = "deny"
+cognitive_complexity = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+cast_sign_loss = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+too_many_lines = "deny"

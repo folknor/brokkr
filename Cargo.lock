@@ -208,6 +208,7 @@ name = "brokkr"
 version = "0.1.0"
 dependencies = [
  "brokkr-bench-store",
+ "brokkr-build-plan",
  "brokkr-build-stamp",
  "brokkr-cargo-flags",
  "brokkr-child-env",
@@ -269,6 +270,16 @@ dependencies = [
  "serde_json",
  "toml",
  "xxhash-rust",
+]
+
+[[package]]
+name = "brokkr-build-plan"
+version = "0.1.0"
+dependencies = [
+ "brokkr-paths",
+ "brokkr-test-scratch",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

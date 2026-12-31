@@ -1,0 +1,81 @@
+//! `brokkr-cargo`: brokkr's own cargo front end.
+//!
+//! It links cargo as a library for the two things cargo's command line can't
+//! do: compile part of a resolved graph without changing the graph, and say
+//! which directories each unit uses before a build that may fail. Cargo still
+//! resolves, decides what is stale and runs the compilers.
+//!
+//! `brokkr-cargo REQUEST` does the one build the request file describes.
+//! `brokkr_build_plan` has the request, and the plan and outcome written back.
+//! Everything goes through [`build::run`]:
+//!
+//! - `environment` gives cargo what its own program and rustup would have set.
+//! - `domain` turns the request into cargo's options and drops the roots that
+//!   weren't selected from the resolved graph.
+//! - `plan` asks cargo where each unit goes. `lto` is its copy of a private
+//!   cargo module.
+//! - `watch` stands between cargo and each compiler: it refuses a unit that
+//!   isn't in the plan and gives each unit its own incremental directory.
+//! - `launch` says how to start the built programs and doctests.
+//!
+//! It takes no brokkr lock. The caller holds it, and between the plan and the
+//! build that lock is all that protects the target directory. Exit statuses:
+//! 0 done, 101 cargo or a compiler failed, 2 a usage error or a file the front
+//! end can't read or write.
+
+mod build;
+mod domain;
+mod environment;
+mod launch;
+mod lto;
+mod plan;
+mod watch;
+
+use std::io::{self, Write as _};
+use std::path::Path;
+use std::process::ExitCode;
+
+use brokkr_build_plan::Request;
+
+// `.cargo/config.toml` sets this for cargo's build and for this one alike, so
+// a front end built where that file isn't read stops here and not in a target
+// directory it shares with the real cargo.
+const _: () = assert!(
+    matches!(option_env!("CFG_RELEASE_CHANNEL"), Some(channel) if is_nightly(channel)),
+    "build brokkr-cargo from the cargo-front directory: CFG_RELEASE_CHANNEL must be nightly"
+);
+
+const fn is_nightly(channel: &str) -> bool {
+    matches!(channel.as_bytes(), b"nightly")
+}
+
+const USAGE: u8 = 2;
+const FAILED: u8 = 101;
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [request] = args.as_slice() else {
+        complain("usage: brokkr-cargo REQUEST. brokkr writes the request file");
+        return ExitCode::from(USAGE);
+    };
+    let request: Request = match brokkr_build_plan::read(Path::new(request)) {
+        Ok(request) => request,
+        Err(error) => {
+            complain(&error.to_string());
+            return ExitCode::from(USAGE);
+        }
+    };
+    match build::run(&request) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(FAILED),
+        Err(error) => {
+            complain(&format!("{error:#}"));
+            ExitCode::from(USAGE)
+        }
+    }
+}
+
+/// Say what stopped the front end itself. Cargo prints its own errors.
+fn complain(message: &str) {
+    writeln!(io::stderr().lock(), "brokkr-cargo: {message}").ok();
+}
