@@ -20,6 +20,12 @@ pub(crate) struct Space {
 }
 
 impl Space {
+    /// Compare free shares exactly. Each product of two u64 values fits in u128.
+    pub(crate) fn has_lower_free_share(self, other: Self) -> bool {
+        u128::from(self.available) * u128::from(other.total.get())
+            < u128::from(other.available) * u128::from(self.total.get())
+    }
+
     /// Whether two probes of one mount saw the same space. Writes move the
     /// figures between probes, while a directory under a quota of its own
     /// reports its own limit. One percent of the capacity tells them apart.

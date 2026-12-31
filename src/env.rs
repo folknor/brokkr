@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::config::ResolvedPaths;
 use crate::datasets::status::DatasetStatus;
+use crate::disk_gate::{MIN_FREE_PERCENT, below, percent};
 use crate::error::{ChildFailureKind, DevError, ProcessEnding};
 use crate::git::{self, ReadDeadline};
 use crate::host::storage::{MountId, Space, StorageInfo, StorageProbe};
@@ -533,7 +534,7 @@ fn write_storage(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
 
 /// The `storage:` rows. A row repeating the previous row's mount folds to
 /// `(same mount)`, but only after a row that showed that mount's figures and
-/// where its own agree, since quotas can differ on one mount. An
+/// where its own agree and fall on the same side of the build floor. An
 /// unreadable row, a mount not identified or a `statvfs` that failed, never
 /// folds and resets the fold, so the next readable row prints in full.
 fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
@@ -557,8 +558,11 @@ fn storage_lines(storage: &[(&str, Option<StorageProbe>)]) -> Vec<String> {
                     s.device
                 ),
                 Ok(space) => {
-                    let same =
-                        previous.filter(|(id, seen)| *id == s.mount_id && seen.agrees_with(*space));
+                    let same = previous.filter(|(id, seen)| {
+                        *id == s.mount_id
+                            && seen.agrees_with(*space)
+                            && below(*seen, MIN_FREE_PERCENT) == below(*space, MIN_FREE_PERCENT)
+                    });
                     // Compare later rows with the figures that were printed.
                     shown = same.or(Some((s.mount_id, *space)));
                     if same.is_some() {
@@ -606,8 +610,6 @@ fn format_storage_row(s: &StorageInfo, space: Space) -> String {
 /// The free share and how it compares to the admission floor. Data and
 /// scratch rows are informational, as is a host-configured target alias.
 fn free_share(space: Space) -> String {
-    use crate::disk_gate::{MIN_FREE_PERCENT, below, percent};
-
     let pct = percent(space);
     if below(space, MIN_FREE_PERCENT) {
         format!(" ({pct}, below the {MIN_FREE_PERCENT}% build admission floor)")
@@ -952,6 +954,15 @@ expected = "pass"
     }
 
     fn mounted(label: &'static str, id: u64, total: u64) -> (&'static str, Option<StorageProbe>) {
+        mounted_with_free(label, id, total / 2, total)
+    }
+
+    fn mounted_with_free(
+        label: &'static str,
+        id: u64,
+        available: u64,
+        total: u64,
+    ) -> (&'static str, Option<StorageProbe>) {
         let info = StorageInfo {
             mount_id: MountId(id),
             mount_point: "/m".into(),
@@ -964,7 +975,7 @@ expected = "pass"
             space: if total == 0 {
                 Err(io::Error::other("zero capacity").into())
             } else {
-                Ok(space(total / 2, total))
+                Ok(space(available, total))
             },
         };
         (label, Some(Ok(info)))
@@ -1004,6 +1015,17 @@ expected = "pass"
     fn storage_rows_keep_distinct_mounts_with_the_same_path_and_source() {
         let lines = storage_lines(&[mounted("data", 1, 100), mounted("scratch", 2, 100)]);
         assert!(lines[1].contains("50B free / 100B"), "{lines:?}");
+    }
+
+    #[test]
+    fn mount_drift_across_the_build_floor_keeps_both_rows() {
+        let row = |label, available| mounted_with_free(label, 1, available, 1000);
+        let lines = storage_lines(&[row("data", 52), row("scratch", 48), row("target", 50)]);
+        assert!(
+            lines[1].ends_with("(4.8%, below the 5% build admission floor)"),
+            "{lines:?}"
+        );
+        assert!(lines[2].ends_with("(5.0%)"), "{lines:?}");
     }
 
     #[test]

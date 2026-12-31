@@ -278,14 +278,14 @@ struct Probe<'s> {
 }
 
 /// Quotas can differ on one mount, so only agreeing readings share a line.
-/// It shows the lowest, so drift across the threshold still warns once and
-/// names every store.
+/// Show the lowest free share so drift across the threshold still warns once
+/// and names every store.
 fn group<'s>(filesystems: &mut Vec<Filesystem<'s>>, reading: Filesystem<'s>) {
     if let Some(fs) = filesystems
         .iter_mut()
         .find(|fs| fs.id == reading.id && fs.space.agrees_with(reading.space))
     {
-        if reading.space.available < fs.space.available {
+        if reading.space.has_lower_free_share(fs.space) {
             fs.space = reading.space;
         }
         fs.stores.extend(reading.stores);
@@ -488,6 +488,31 @@ mod tests {
             "{linked:?} {single:?}"
         );
         assert_eq!(usage(&root.join("absent")), Measured::Absent);
+    }
+
+    #[test]
+    fn mount_drift_keeps_the_lowest_free_share_in_either_order() {
+        // The reading with more bytes free is the only one below 10%.
+        let readings = [(1000, 10000), (1001, 10100)];
+        for pair in [readings, [readings[1], readings[0]]] {
+            let mut filesystems = Vec::new();
+            for (available, total) in pair {
+                group(
+                    &mut filesystems,
+                    Filesystem {
+                        id: MountId(1),
+                        mount_point: "/m".into(),
+                        space: Space {
+                            available,
+                            total: std::num::NonZeroU64::new(total).unwrap(),
+                        },
+                        stores: vec![],
+                    },
+                );
+            }
+            assert_eq!(filesystems.len(), 1);
+            assert!(below(filesystems[0].space, PRESSURE_FREE_PERCENT));
+        }
     }
 
     /// Only a filesystem under the threshold is a finding, with every store
