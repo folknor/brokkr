@@ -13,7 +13,7 @@
 //! the target directory:
 //!
 //! 1. [`Store::open`], which also recovers what killed commands left.
-//! 2. [`Store::reconcile`] with what the config has now.
+//! 2. [`Store::reconcile`] with the builds the config asks for now.
 //! 3. [`Store::begin`] for each request. It fills in the request's paths and
 //!    writes it down, so whatever the build leaves can be accounted for.
 //! 4. Start the front end with [`Attempt::request`], then [`Attempt::finish`],
@@ -48,7 +48,7 @@ use rusqlite::Connection;
 
 pub use attempt::{Attempt, Built, Sweep, Work};
 pub use budget::{Budget, Evicted, Space, enforce};
-pub use closures::{Census, CensusTarget};
+pub use closures::{Census, CensusTarget, ConfiguredBuild};
 pub use collect::{Collected, Disposed, dispose, trash_bytes, wait_for_disposal};
 pub use libraries::pin_libraries;
 pub use usage::{RootUsage, Usage};
@@ -83,8 +83,8 @@ pub struct Store {
 
 impl Store {
     /// The store in `target`, which is made if need be. What killed commands
-    /// left is settled first, so their finished work is kept and the rest is
-    /// dead by the next [`collect`](Self::collect).
+    /// left is settled and collected first: their finished work is kept and
+    /// the rest is moved aside.
     pub fn open(target: &Path) -> Result<Self, Error> {
         files::create_dir_all(target)?;
         let root = canonical(target)?.join(CONTAINER);
@@ -94,6 +94,7 @@ impl Store {
         }
         let store = Self::with_records(root.clone(), records::open(&root.join(RECORDS))?)?;
         store.recover()?;
+        store.collect()?;
         Ok(store)
     }
 

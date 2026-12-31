@@ -10,6 +10,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use crate::clean::layout::ProjectState;
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 
@@ -31,9 +32,19 @@ pub(crate) fn hand_out(snapshot: &Path) -> Result<(), DevError> {
         .map_err(|error| DevError::io_at("cannot renew the snapshot", snapshot, error))
 }
 
-/// Move the snapshots of `store` that nobody needs aside, to be deleted when
-/// the lock is released. Runs under a fresh hold.
-pub(crate) fn expire(console: &ConsoleSession, store: &Path) {
+/// Move the snapshots of a project that nobody needs aside, to be deleted when
+/// the lock is released. Runs under a fresh hold. Nothing is touched through a
+/// link, which could lead to another project's.
+pub(crate) fn expire(console: &ConsoleSession, state: &ProjectState) {
+    let store = state.artifacts_dir();
+    match state.existing_store_dir(&store) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            console.detail(&format!("leaving build snapshots alone: {error}"));
+            return;
+        }
+    }
     // Processes name it by its absolute path.
     let Ok(store) = std::path::absolute(store) else {
         return;
@@ -70,13 +81,6 @@ pub(crate) fn expire(console: &ConsoleSession, store: &Path) {
 /// The snapshots last handed out more than [`KEEP`] ago. Those an earlier
 /// command moved aside and didn't delete are queued again.
 fn expired(store: &Path, now: SystemTime) -> io::Result<Vec<PathBuf>> {
-    // A linked store is another tree's.
-    match std::fs::symlink_metadata(store) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(Vec::new()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    }
     let mut out = Vec::new();
     for entry in std::fs::read_dir(store)? {
         let entry = entry?;
@@ -179,6 +183,14 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn state(name: &str) -> (ProjectState, PathBuf) {
+        let root = crate::test_scratch::SCRATCH.dir("snapshots", name);
+        let state = ProjectState::new(&root);
+        let store = state.artifacts_dir();
+        std::fs::create_dir_all(&store).unwrap();
+        (state, store)
+    }
+
     fn snapshot(store: &Path, digit: char, age: std::time::Duration) -> PathBuf {
         let dir = store.join(String::from(digit).repeat(32));
         std::fs::create_dir_all(&dir).unwrap();
@@ -192,7 +204,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_expires_a_day_after_it_was_last_handed_out() {
-        let store = crate::test_scratch::SCRATCH.dir("snapshots", "expired");
+        let (state, store) = state("expired");
         let fresh = snapshot(&store, 'a', KEEP / 2);
         let old = snapshot(&store, 'b', KEEP * 2);
         let renewed = snapshot(&store, 'c', KEEP * 2);
@@ -205,16 +217,24 @@ mod tests {
         // A clock that was ahead makes nothing old.
         assert!(expired(&store, SystemTime::UNIX_EPOCH).unwrap().is_empty());
         let console = &ConsoleSession::new();
-        expire(console, &store);
+        expire(console, &state);
         assert!(!old.exists());
         assert!(fresh.exists() && renewed.exists());
+
+        // Another project's state, reached through a link.
+        let old = snapshot(&store, 'b', KEEP * 2);
+        let linked = crate::test_scratch::SCRATCH.dir("snapshots", "linked");
+        let there = ProjectState::new(&linked);
+        std::os::unix::fs::symlink(state.root(), there.root()).unwrap();
+        expire(console, &there);
+        assert!(old.exists());
     }
 
     #[test]
     fn a_snapshot_named_by_a_running_process_is_kept() {
         use std::os::unix::process::CommandExt as _;
 
-        let store = crate::test_scratch::SCRATCH.dir("snapshots", "in_use");
+        let (state, store) = state("in_use");
         let named = snapshot(&store, 'd', KEEP * 2);
         let mut child = std::process::Command::new("sleep")
             .arg("60")
@@ -227,11 +247,11 @@ mod tests {
         while !in_use(&store).iter().any(|path| path.starts_with(&named)) {
             std::thread::yield_now();
         }
-        expire(&ConsoleSession::new(), &store);
+        expire(&ConsoleSession::new(), &state);
         assert!(named.exists());
         child.kill().unwrap();
         child.wait().unwrap();
-        expire(&ConsoleSession::new(), &store);
+        expire(&ConsoleSession::new(), &state);
         assert!(!named.exists());
     }
 

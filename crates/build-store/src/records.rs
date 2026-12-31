@@ -14,13 +14,14 @@ use crate::Error;
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,
-    version: 2,
+    version: 3,
     legacy_version_zero: false,
     legacy: &[],
 };
 
 /// Everything recorded can be built again, so another version starts over.
 const DROP: &str = "
+DROP TABLE IF EXISTS configured;
 DROP TABLE IF EXISTS selections;
 DROP TABLE IF EXISTS obligations;
 DROP TABLE IF EXISTS closures;
@@ -45,7 +46,9 @@ CREATE TABLE directories (
     path TEXT NOT NULL UNIQUE,
     package_id TEXT NOT NULL,
     bytes INTEGER,
-    incremental INTEGER NOT NULL DEFAULT 0
+    incremental INTEGER NOT NULL DEFAULT 0,
+    -- A killed build may have left files in it that no later one replaces.
+    unfinished INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 -- What a unit leaves outside its directory: a name cargo links its output to,
 -- or a directory of documentation.
@@ -88,6 +91,16 @@ CREATE TABLE selections (
     targets TEXT NOT NULL,
     PRIMARY KEY (obligation, targets)
 ) STRICT, WITHOUT ROWID;
+-- The builds the config asks for, as the last census of the checkout had them.
+-- Without targets, every selection is one the config asks for.
+CREATE TABLE configured (
+    checkout TEXT NOT NULL,
+    sweep TEXT NOT NULL,
+    part TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    targets TEXT
+) STRICT;
+CREATE INDEX configured_build ON configured(checkout, sweep, part, operation);
 ";
 
 pub fn open(path: &Path) -> Result<Connection, Error> {
@@ -180,11 +193,13 @@ pub struct Directory {
     pub bytes: Option<u64>,
     /// The part of `bytes` that is incremental state.
     pub incremental: u64,
+    pub unfinished: bool,
 }
 
 pub fn directories(conn: &Connection) -> Result<Vec<Directory>, Error> {
-    let mut statement =
-        conn.prepare_cached("SELECT id, path, package_id, bytes, incremental FROM directories")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT id, path, package_id, bytes, incremental, unfinished FROM directories",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok(Directory {
             id: row.get(0)?,
@@ -192,8 +207,17 @@ pub fn directories(conn: &Connection) -> Result<Vec<Directory>, Error> {
             package_id: row.get(2)?,
             bytes: row.get::<_, Option<i64>>(3)?.map(unsigned),
             incremental: unsigned(row.get(4)?),
+            unfinished: row.get(5)?,
         })
     })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The directories of documentation the unit in directory `id` has written.
+pub fn documentation(conn: &Connection, id: i64) -> Result<Vec<String>, Error> {
+    let mut statement =
+        conn.prepare_cached("SELECT path FROM outside WHERE directory = ?1 AND source IS NULL")?;
+    let rows = statement.query_map([id], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 

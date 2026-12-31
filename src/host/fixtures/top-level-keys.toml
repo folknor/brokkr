@@ -2,7 +2,7 @@
 # top-level table is a hostname section. See README.md.
 
 # The only top-level keys the user-wide config may carry.
-user_keys = ["textlint", "textlint_preset", "script_check", "results_server"]
+user_keys = ["textlint", "textlint_preset", "script_check", "results_server", "build_budget", "build_free_percent"]
 
 [[key]]
 name = "project"
@@ -167,6 +167,14 @@ claim = "value"
 [[key]]
 name = "program"
 claim = "host_shaped"
+
+[[key]]
+name = "build_budget"
+claim = "user_only"
+
+[[key]]
+name = "build_free_percent"
+claim = "user_only"
 
 [[key]]
 name = "results_server"

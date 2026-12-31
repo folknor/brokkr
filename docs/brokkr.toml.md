@@ -177,6 +177,7 @@ The user config accepts these top-level keys and nothing else:
 | `[textlint_preset.NAME]` | presets for those rules |
 | `[[script_check]]` | gates, exactly as in a project config |
 | `results_server` | where your script-bench runs go; user-only (`brokkr man config results_server`) |
+| `build_budget`, `build_free_percent` | how much the builds of all projects may take; user-only (`brokkr man config build_budget`) |
 
 Any other key (`project`, `[[check]]`, a host section, `[bench.*]`) is an
 error naming the file. The rest of the schema describes one project (its
@@ -345,7 +346,6 @@ data = "data"
 scratch = "data/scratch"
 target = "target"
 worktree_keep = 6
-build_budget = "300G"
 drives.source = "nvme"
 drives.data = "ssd"
 features = ["linux-direct-io", "linux-io-uring"]
@@ -597,19 +597,21 @@ the intermediate directory through that setting, Cargo chooses it.
 
 ## build_budget
 
-The host key `build_budget` limits what brokkr's builds may take on this
+The user-only key `build_budget` limits what brokkr's builds may take on this
 machine, in all projects together. `build_free_percent` sets how much of a
-filesystem brokkr keeps free by evicting builds:
+filesystem brokkr keeps free by evicting builds. Both go in the user config
+(`brokkr man config user-config`):
 
 ```toml
-[plantasjen]
 build_budget = "300G"
 build_free_percent = 10
 ```
 
 `build_budget` is a string: bytes, or a number with `M` or `G` for MiB and GiB.
 Without it there is no limit. `build_free_percent` is a whole number from 0 to
-90. The default is 10, and 0 turns it off.
+90. The default is 10. Before a build, brokkr evicts down to at least 5%, below
+which it would refuse the build (`brokkr man clean disk-gate`), also if you set
+less.
 
 Both apply to the build stores, `TARGET/.brokkr-build/` in each cargo target
 directory brokkr has built in. brokkr deletes nothing else in a target
@@ -628,11 +630,12 @@ depends on.
 What a more recently used root needs stays, and so does anything a running
 build or a foreground `brokkr run` holds. A served program has its own copies. If a
 project needs more than the limits allow, brokkr rebuilds what it evicted each
-time, so raise the limit when `evicted ...` appears on ordinary checks.
+time, so raise the limit when `evicted ...` appears on ordinary checks. If what is
+in use is over the limit by itself, brokkr warns and builds anyway.
 
-The limits come from the config of the project whose command runs, and that
-command can evict builds of other projects. Use the same values in every
-project, for example through `include`.
+A command in one project can evict the builds of another, so no project can set
+the limits. A project's `brokkr.toml`, or a file it includes, that sets either key
+to a value is an error naming that file.
 
 `brokkr env` shows what a target's store holds, with the roots that take the
 most. `brokkr env --builds` lists every root.

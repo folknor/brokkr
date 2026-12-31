@@ -289,7 +289,7 @@ fn clean_project_state(
                 output::path(&hung)
             ));
         }
-        c.absorb(console, clean_snapshots(console, project, state, c))?;
+        c.absorb(console, clean_generations(console, project, state, c))?;
         let visual = match project {
             Project::Litehtml => Some(layout::VisualProject::Litehtml),
             Project::Sluggrs => Some(layout::VisualProject::Sluggrs),
@@ -420,10 +420,7 @@ fn clean_steps(
         crate::shutdown::check_stop()?;
         clean_isolated_targets(console, target_dir, &c);
         crate::shutdown::check_stop()?;
-        c.absorb(
-            console,
-            clean_build_store(console, dev_config, hold, target_dir, &c),
-        )?;
+        c.absorb(console, clean_build_store(console, hold, target_dir, &c))?;
     }
 
     crate::shutdown::check_stop()?;
@@ -1040,7 +1037,6 @@ fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Clean
 /// command left waiting, and apply the budget.
 fn clean_build_store(
     console: &ConsoleSession,
-    dev_config: &config::DevConfig,
     hold: Option<&crate::lockfile::LockGuard>,
     target_dir: &Path,
     c: &Cleaner,
@@ -1064,7 +1060,7 @@ fn clean_build_store(
             output::path(store.root())
         ));
     }
-    let budget = crate::build_store::budget(Some(dev_config))?;
+    let budget = crate::build_store::budget(console)?;
     crate::build_store::fit(
         console,
         hold,
@@ -1157,24 +1153,16 @@ fn report_legacy_isolated_targets(
     }
 }
 
-/// Build snapshots, ended serve generations and the retired verify cache.
-fn clean_snapshots(
+/// Ended serve generations and the retired verify cache.
+fn clean_generations(
     console: &ConsoleSession,
     project: &Project,
     state: &layout::ProjectState,
     c: &Cleaner,
 ) -> Result<(), DevError> {
-    // A script may still be running a snapshot `brokkr build` handed it.
-    let artifacts = state.artifacts_dir();
-    if c.dir(console, &artifacts)? {
-        console.run_msg(&format!(
-            "{} build artifact snapshots {}",
-            c.verb(),
-            output::path(&artifacts)
-        ));
-    }
-    // A served program runs from its generation's own links, so the store
-    // above goes while it serves; only an ended generation's directory (its
+    // Build snapshots aren't clean's to remove. Whoever was handed one may
+    // still use it, and maintenance has just expired the rest
+    // (`crate::snapshots`). Of the serves, only an ended generation's directory (its
     // log, and the links of one whose supervisor was killed) goes here.
     let mut ended = 0usize;
     let serve = state.serve_dir();
@@ -1363,8 +1351,11 @@ mod tests {
         let detected =
             crate::project::Detection::load(console, root.clone(), root.clone()).unwrap();
         let state = layout::ProjectState::new(&root);
-        std::fs::create_dir_all(state.artifacts_dir()).unwrap();
-        let snapshot = std::fs::File::create(state.artifacts_dir().join("tool")).unwrap();
+        let kept = state.artifacts_dir().join("0".repeat(32)).join("tool");
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, "handed out").unwrap();
+        std::fs::create_dir_all(state.test_hung_dir()).unwrap();
+        let snapshot = std::fs::File::create(state.test_hung_dir().join("core")).unwrap();
         std::io::Write::write_all(&mut &snapshot, &vec![7; 3 << 20]).unwrap();
         snapshot.sync_all().unwrap();
 
@@ -1384,7 +1375,8 @@ mod tests {
         );
 
         assert!(matches!(result, Err(crate::error::DevError::Refused(_))));
-        assert!(!state.artifacts_dir().exists());
+        assert!(!state.test_hung_dir().exists());
+        assert!(kept.exists());
         let summary = console.reclaimed().summary().unwrap();
         assert!(summary.starts_with("freed about 3."), "{summary}");
     }

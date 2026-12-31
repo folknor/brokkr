@@ -662,8 +662,19 @@ pub(super) fn run_serve(
                 &request.build,
             )?
             .ok_or_else(|| DevError::Internal("serve did not resolve its target".into()))?;
+        let mut libraries = None;
         let with = with
-            .map(|pending| pending.probe(console, lock))
+            .map(|pending| {
+                let mut peer = pending.probe(console, lock)?;
+                // Probing the server may put its own build's in their place.
+                libraries
+                    .insert(crate::serve::libraries::Captured::new(
+                        console,
+                        &trees.state.state(),
+                    )?)
+                    .capture(&mut peer.program.env)?;
+                Ok::<_, DevError>(peer)
+            })
             .transpose()?;
         let program = program.probe(console, lock)?;
         let project = trees.project.map_or("brokkr", Project::name);

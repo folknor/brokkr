@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::compose::fixture::{
-    RESULTS_SERVER_KEY, USER_CONFIG_KEYS, compose_layers_with, parse_user_table, read_user_table,
+    USER_CONFIG_KEYS, USER_ONLY_KEYS, compose_layers_with, parse_user_table, read_user_table,
     user_config_path_from_override,
 };
 use super::hosts::HostSelection;
@@ -369,11 +369,9 @@ fn top_level_keys_conformance() {
         );
     }
     assert!(expected.insert("program", KeyClaim::HostShaped).is_none());
-    assert!(
-        expected
-            .insert(RESULTS_SERVER_KEY, KeyClaim::UserOnly)
-            .is_none()
-    );
+    for key in USER_ONLY_KEYS {
+        assert!(expected.insert(key, KeyClaim::UserOnly).is_none());
+    }
     let mut listed = BTreeMap::new();
     for key in &fixture.key {
         assert!(
@@ -1119,6 +1117,49 @@ fn a_project_layer_naming_the_results_server_is_refused_naming_its_file() {
     let config = super::parse_dev_config(&sources).unwrap();
     assert_eq!(config.hosts["results_server"].port, Some(1));
     assert!(config.results_server.is_none());
+}
+
+#[test]
+fn build_limits_are_the_machines_and_no_projects() {
+    let project = [("brokkr.toml", "project = \"p\"\n")];
+    let (merged, sources) = compose_with_user(
+        "limits",
+        "build_budget = \"300G\"\nbuild_free_percent = 0\n",
+        &project,
+    )
+    .unwrap();
+    assert!(!merged.contains_key("build_budget"), "{merged:?}");
+    let limits = sources.user_layer().unwrap().build_limits;
+    assert_eq!(limits.max_bytes, Some(300 << 30));
+    assert_eq!(limits.free_percent, Some(0));
+
+    for (case, (line, expect)) in [
+        ("build_budget = 300", "must be a string"),
+        ("build_budget = \"lots\"", "expected bytes"),
+        ("build_free_percent = 91", "from 0 to 90"),
+        ("build_free_percent = \"5\"", "from 0 to 90"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = compose_with_user(&format!("limits_{case}"), line, &project)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("user.toml") && error.contains(expect),
+            "{error}"
+        );
+    }
+    for (name, key) in [
+        ("limits_budget", "build_budget = \"1G\""),
+        ("limits_percent", "build_free_percent = 5"),
+    ] {
+        let body = format!("project = \"p\"\n{key}\n");
+        let error = compose_with_user(name, "", &[("brokkr.toml", &body)])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("belongs to the user"), "{error}");
+    }
 }
 
 #[test]

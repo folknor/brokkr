@@ -57,6 +57,12 @@ pub fn enforce(
     if !need.any() {
         return Ok(Evicted::default());
     }
+    // What is dead already goes before anything that lives.
+    for store in stores {
+        store.recover()?;
+        store.collect()?;
+    }
+    need = Need::of(stores, budget, space)?;
     if wait {
         delete_waiting(stores)?;
         need = Need::of(stores, budget, space)?;
@@ -171,7 +177,8 @@ struct Contents<'s> {
     /// Held by a live attempt.
     held: HashSet<i64>,
     dropped: Vec<i64>,
-    stripped: Vec<i64>,
+    /// With the size of the incremental state.
+    stripped: Vec<(i64, u64)>,
 }
 
 fn evict(stores: &[&Store], sparing: Option<&Work>, need: &mut Need) -> Result<Evicted, Error> {
@@ -221,14 +228,11 @@ impl<'s> Contents<'s> {
             .map(|dir| (dir.id, dir))
             .collect();
         let held = match store.attempted(&db)? {
-            Some(paths) => {
-                let paths: HashSet<&str> = paths.iter().map(String::as_str).collect();
-                directories
-                    .values()
-                    .filter(|dir| paths.contains(dir.path.as_str()))
-                    .map(|dir| dir.id)
-                    .collect()
-            }
+            Some(paths) => directories
+                .values()
+                .filter(|dir| paths.directories.contains(&dir.path))
+                .map(|dir| dir.id)
+                .collect(),
             None => directories.keys().copied().collect(),
         };
         let mut out = Self {
@@ -273,7 +277,7 @@ impl<'s> Contents<'s> {
                 let bytes = std::mem::take(&mut dir.incremental);
                 dir.bytes = dir.bytes.map(|all| all.saturating_sub(bytes));
                 freed += bytes;
-                self.stripped.push(id);
+                self.stripped.push((id, bytes));
             }
         }
         freed
@@ -303,12 +307,13 @@ impl<'s> Contents<'s> {
         write(&db, |conn| {
             let target = self.store.target();
             let mut batch = Batch::new(self.store)?;
-            for id in &self.stripped {
+            for (id, bytes) in &self.stripped {
                 let Some(dir) = self.directories.get(id) else {
                     continue;
                 };
                 let path = target.join(&dir.path);
                 batch.take(&path.join(files::INCREMENTAL))?;
+                batch.bytes += bytes;
                 records::measured(conn, *id, files::measure(&path))?;
             }
             batch.close()?;

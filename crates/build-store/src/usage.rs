@@ -24,6 +24,8 @@ pub struct RootUsage {
     pub sweep: String,
     pub part: Option<String>,
     pub operation: String,
+    /// Dev-dependencies took part in resolving its features.
+    pub dev: bool,
     pub package: String,
     pub kind: String,
     pub target: String,
@@ -56,7 +58,7 @@ impl Store {
         let closures = records::closures(&db)?;
         let mut statement = db.prepare_cached(
             "SELECT checkout, adhoc, sweep, part, operation, package, kind, target, mode,
-             platform, used, closure FROM obligations",
+             platform, used, closure, dev FROM obligations",
         )?;
         let mut roots = statement
             .query_map([], |row| {
@@ -67,6 +69,7 @@ impl Store {
                         sweep: row.get(2)?,
                         part: named(row.get(3)?),
                         operation: row.get(4)?,
+                        dev: row.get(12)?,
                         package: row.get(5)?,
                         kind: row.get(6)?,
                         target: row.get(7)?,

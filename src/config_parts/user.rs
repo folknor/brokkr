@@ -9,11 +9,12 @@
 //! (its datasets, its sweeps, its bin targets) and has no meaning outside one.
 //! Rejecting the rest at parse time keeps that boundary from eroding.
 //!
-//! One key is the opposite case: `results_server`, where this user's
-//! script-bench runs are stored, belongs to the user and never to a project.
-//! Composition takes it out of the user table before anything merges, so it
-//! never reaches the composed config (nor a run's stored copy of it), and
-//! refuses it in every project layer.
+//! Three keys are the opposite case, and never belong to a project:
+//! `results_server`, where this user's script-bench runs are stored, and
+//! `build_budget` and `build_free_percent`, which limit what the builds of all
+//! projects take on this machine. Composition takes them out of the user table
+//! before anything merges, so they never reach the composed config (nor a run's
+//! stored copy of it), and refuses them in every project layer.
 //!
 //! Composition reads this table as the lowest-precedence layer before any
 //! config section is parsed. Project loading and environment reporting both
@@ -78,12 +79,73 @@ pub(super) fn user_config_path_from_override(
 /// None of them reaches `brokkr install`, which therefore doesn't recheck this
 /// file after its lock wait (`ConfigSources::project_unchanged`). A new key
 /// that does reach it has to join that recheck.
-pub(super) const USER_CONFIG_KEYS: [&str; 4] = [
+pub(super) const USER_CONFIG_KEYS: [&str; 6] = [
     "textlint",
     "textlint_preset",
     "script_check",
     RESULTS_SERVER_KEY,
+    BUILD_BUDGET_KEY,
+    BUILD_FREE_PERCENT_KEY,
 ];
+
+/// The keys no project layer may set.
+pub(super) const USER_ONLY_KEYS: [&str; 3] =
+    [RESULTS_SERVER_KEY, BUILD_BUDGET_KEY, BUILD_FREE_PERCENT_KEY];
+
+const BUILD_BUDGET_KEY: &str = "build_budget";
+const BUILD_FREE_PERCENT_KEY: &str = "build_free_percent";
+
+/// What the builds of every project may take on this machine together
+/// (`crate::build_store`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BuildLimits {
+    /// No limit when absent.
+    pub max_bytes: Option<u64>,
+    /// The share of a filesystem to keep free, 0 to [`MOST_FREE_PERCENT`].
+    pub free_percent: Option<u8>,
+}
+
+const MOST_FREE_PERCENT: u8 = 90;
+
+/// Take the build limits out of the user table, validated.
+pub(super) fn take_build_limits(
+    table: &mut toml::Table,
+    path: &Path,
+) -> Result<BuildLimits, DevError> {
+    let at = |key: &str, msg: String| {
+        DevError::Config(format!("{}: {key}: {msg}", crate::output::path(path)))
+    };
+    let max_bytes = table
+        .remove(BUILD_BUDGET_KEY)
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| "must be a string such as \"300G\"".to_owned())
+                .and_then(str::parse::<crate::config::hosts::ByteSize>)
+                .map(crate::config::hosts::ByteSize::bytes)
+                .map_err(|msg| at(BUILD_BUDGET_KEY, msg))
+        })
+        .transpose()?;
+    let free_percent = table
+        .remove(BUILD_FREE_PERCENT_KEY)
+        .map(|value| {
+            value
+                .as_integer()
+                .and_then(|percent| u8::try_from(percent).ok())
+                .filter(|percent| *percent <= MOST_FREE_PERCENT)
+                .ok_or_else(|| {
+                    at(
+                        BUILD_FREE_PERCENT_KEY,
+                        format!("must be a whole number from 0 to {MOST_FREE_PERCENT}"),
+                    )
+                })
+        })
+        .transpose()?;
+    Ok(BuildLimits {
+        max_bytes,
+        free_percent,
+    })
+}
 
 /// The user-only key naming a results server.
 pub(super) const RESULTS_SERVER_KEY: &str = "results_server";
@@ -148,19 +210,19 @@ pub(super) fn take_results_server(
     ResultsServer::parse(text).map(Some).map_err(at)
 }
 
-/// Refuse `results_server` in a project layer (the project's `brokkr.toml`
+/// Refuse the user's own keys in a project layer (the project's `brokkr.toml`
 /// or a file it includes), naming that file. A table of that name is not the
 /// key: it stays the hostname section it always was.
-pub(super) fn refuse_project_results_server(
-    layers: &[(PathBuf, toml::Table)],
-) -> Result<(), DevError> {
+pub(super) fn refuse_user_only_keys(layers: &[(PathBuf, toml::Table)]) -> Result<(), DevError> {
     for (path, table) in layers {
-        if table.get(RESULTS_SERVER_KEY).is_some_and(|v| !v.is_table()) {
-            return Err(DevError::Config(format!(
-                "{}: '{RESULTS_SERVER_KEY}' belongs to the user, not to a project: set it in the \
-                 user-wide brokkr.toml, where it applies to every project",
-                crate::output::path(path)
-            )));
+        for key in USER_ONLY_KEYS {
+            if table.get(key).is_some_and(|v| !v.is_table()) {
+                return Err(DevError::Config(format!(
+                    "{}: '{key}' belongs to the user, not to a project: set it in the \
+                     user-wide brokkr.toml, where it applies to every project",
+                    crate::output::path(path)
+                )));
+            }
         }
     }
     Ok(())
@@ -278,8 +340,8 @@ pub(super) fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, D
         if !USER_CONFIG_KEYS.contains(&key.as_str()) {
             return Err(at(format!(
                 "'{key}' is not allowed in the user-wide config, which carries \
-                 [[textlint]], [textlint_preset.*], [[script_check]] and \
-                 results_server only. \
+                 [[textlint]], [textlint_preset.*], [[script_check]], \
+                 results_server, build_budget and build_free_percent only. \
                  Everything else describes one project and belongs in that \
                  project's brokkr.toml."
             )));

@@ -259,6 +259,7 @@ fn collect_project(
     // Without a worktree container the tree may be a slot; the row then
     // shows ordinary placement and says so, rather than passing for it.
     let mut slot_unknown = None;
+    let ordinary_target = !matches!(slot, Ok(crate::worktree::SlotTarget::Pinned(_)));
     let target_dir = match slot {
         Ok(crate::worktree::SlotTarget::Pinned(dir)) => Ok(dir),
         Err(error) => Err(error.to_string()),
@@ -286,8 +287,19 @@ fn collect_project(
     info.storage = collect_storage(&paths, target_dir.as_deref().ok());
     info.datasets = paths.dataset_status(console, project_root.as_path(), on_miss);
     info.user_config = collect_user_config(&detection.config_sources);
+    // Builds go where cargo says. The host's `target` only names the row above.
+    let aliased = ordinary_target
+        && dev_config
+            .hosts
+            .get(&info.hostname)
+            .is_some_and(|host| host.target.is_some());
+    info.target = if aliased {
+        cargo_target_dir(console, build_root.as_path()).ok()
+    } else {
+        target_dir.as_ref().ok().cloned()
+    };
     match target_dir {
-        Ok(target) => info.target = Some(target),
+        Ok(_) => {}
         Err(reason) => {
             warnings.push(format!("target storage is unavailable ({reason})"));
         }

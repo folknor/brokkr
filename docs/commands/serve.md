@@ -63,10 +63,18 @@ build, or a clean, leaves them usable.
 
 Under `cargo run`, the library search path names cargo's build output
 directories. A server may first load a library from there long after another
-build has replaced it. So brokkr copies the shared libraries in those
-directories, with the links to them, into the generation. The saved search path
-names the copies in the same order. A path the program has built in, or
-finds relative to a file outside those directories, isn't covered.
+build has replaced it. So brokkr copies those directories into the generation, and
+the saved search path names the copies in the same order:
+
+- A directory where a build script puts its output is copied whole, so a library
+  that finds others relative to itself still does.
+- Of a profile's own directory, such as `target/debug`, brokkr copies the shared
+  libraries at its top. The rest of it is every program and crate built there.
+- A directory that is missing at the start stays empty for the server.
+
+A path the program has built in isn't covered. With a peer or in a stack, brokkr
+copies a program's libraries as soon as that program is built, before it builds
+the next.
 
 Under `--commit`, the generation records the worktree slots the
 server and peer were built in, and while the generation is outstanding,

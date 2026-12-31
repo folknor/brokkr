@@ -103,9 +103,7 @@ The figure covers the whole command: store maintenance, lease reclamation,
 the routine clean and the `--worktrees` purge. It counts the disk blocks of
 each removed file and directory, with these limits:
 
-- **Hard links**: a file counts once, when its last link goes. A build
-  snapshot that a running serve or a stack still links to frees nothing yet
-  and isn't counted.
+- **Hard links**: a file counts once, when its last link goes.
 - **Files in use**: a removed file that a process still runs or has open is
   counted, but its blocks stay allocated until the last use ends. Blocks
   shared by a reflink or a filesystem snapshot are counted too. `df` can show
@@ -305,10 +303,11 @@ Scratch removal differs per project:
   that was empty already stays. The brokkr lock clean holds is what
   protects a live run between its launches.
 
+`brokkr build` snapshots stay until they expire (`brokkr man run build`).
+
 Clean removes these run-artefact trees directly under the global lock:
 
 - `.brokkr/test-hung/`
-- `.brokkr/artifacts/`, the `brokkr build` snapshots
 - for litehtml, `.brokkr/litehtml-runs/`, `.brokkr/prepare-cache/` and retired
   capture staging in `.brokkr/litehtml-capture/`
 - for sluggrs, `.brokkr/sluggrs-runs/`
@@ -359,7 +358,8 @@ Selecting members needs Cargo 1.77 or newer, whose metadata reports package
 ID specs; older IDs are refused.
 
 In the build store, brokkr removes the same packages' units itself, in every
-profile and for every target. It refuses while a build is using them.
+profile and for every target, with their programs and documentation. It refuses
+while a build is using them.
 
 Cargo cleans one profile layout per invocation, so brokkr runs one pass per
 profile and target, all in Cargo's resolved target and build directories.

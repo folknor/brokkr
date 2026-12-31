@@ -15,7 +15,9 @@
 //! and env, and `BROKKR_WITH_ARTIFACT`, name the pin; `BROKKR_WITH_EXE` names
 //! a peer launcher that lives only as long as the step, since its saved plan
 //! carries hold-bound state. The member's env applies to the peer's launch as
-//! well as the step's. Instance directories the record no longer names are
+//! well as the step's. A step runs with the libraries its program was built
+//! with (`crate::serve::libraries`), whatever the operation has built since; a
+//! pinned path alone brings none. Instance directories the record no longer names are
 //! swept when a step pins, once every earlier launch is accounted for.
 //!
 //! Ownership. Every process of a step carries `BROKKR_STACK_OP=<operation
@@ -50,6 +52,7 @@ use crate::output::ConsoleSession;
 use crate::output::child::{Ending, Wake};
 use crate::project::Detection;
 use crate::serve::carriers::{self, Exempt, Scan};
+use crate::serve::libraries::Captured;
 
 brokkr_policy::declare! {
     pub(crate) ONCE_POLICIES in "src/stack/once.rs" {
@@ -65,6 +68,8 @@ brokkr_policy::declare! {
 #[derive(Default)]
 pub(crate) struct Builds {
     built: HashMap<(String, String, crate::runnables::BuildArgs), BuiltProgram>,
+    /// As they were when each was built, for the programs started later.
+    libraries: Option<Captured>,
 }
 
 impl Builds {
@@ -82,8 +87,8 @@ impl Builds {
         if let Some(program) = self.built.get(&key) {
             return Ok(program.clone());
         }
-        let store = crate::clean::layout::ProjectState::new(detection.project_root.as_path())
-            .artifacts_dir();
+        let state = crate::clean::layout::ProjectState::new(detection.project_root.as_path());
+        let store = state.artifacts_dir();
         build.announce(console, bin);
         let pending = crate::runnables::cmd_build_probed(
             console,
@@ -96,7 +101,12 @@ impl Builds {
             build,
         )?
         .ok_or_else(|| DevError::Internal(format!("the stack build did not resolve {bin}")))?;
-        let program = pending.probe(console, lock)?;
+        let mut program = pending.probe(console, lock)?;
+        let libraries = match &mut self.libraries {
+            Some(libraries) => libraries,
+            none => none.insert(Captured::new(console, &state)?),
+        };
+        libraries.capture(&mut program.program.env)?;
         self.built.insert(key, program.clone());
         Ok(program)
     }

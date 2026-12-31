@@ -5,6 +5,7 @@
 //! Its owner keeps a lock on a file there, so an attempt whose lock is free
 //! was killed. [`Store::recover`] then settles it as its owner would have.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -134,14 +135,17 @@ impl Store {
         })
     }
 
-    /// Settle and forget every attempt whose owner is gone.
+    /// Settle and forget every attempt whose owner is gone. Each is settled and
+    /// committed before its files go, so a brokkr that is killed here leaves
+    /// either the files or their result.
     pub(crate) fn recover(&self) -> Result<(), Error> {
         let db = self.db();
-        write(&db, |conn| {
-            for token in files::directories(&self.root.join(ATTEMPTS))? {
-                let dir = self.root.join(ATTEMPTS).join(&token);
-                let Some(_owner) = own(&dir)? else {
-                    continue;
+        let attempts = self.root.join(ATTEMPTS);
+        for token in files::directories(&attempts)? {
+            let dir = attempts.join(&token);
+            let owner = write(&db, |conn| {
+                let Some(owner) = own(&dir)? else {
+                    return Ok(None);
                 };
                 if let Some(row) = Row::read(conn, &token)?
                     && !row.settled
@@ -151,13 +155,19 @@ impl Store {
                         Err(Error::Refused(_)) => {}
                         settled => settled?,
                     }
+                    mark_settled(conn, &token)?;
                 }
-                forget(conn, &token)?;
+                Ok(Some(owner))
+            })?;
+            if owner.is_some() {
                 files::remove_tree(&dir)?;
+                forget(&db, &token)?;
             }
-            // Rows whose directory is gone have nothing left to settle.
+        }
+        // Rows whose directory is gone have nothing left to settle.
+        write(&db, |conn| {
             for token in tokens(conn)? {
-                if !files::exists(&self.root.join(ATTEMPTS).join(&token))? {
+                if !files::exists(&attempts.join(&token))? {
                     forget(conn, &token)?;
                 }
             }
@@ -187,11 +197,11 @@ impl Store {
         Ok(())
     }
 
-    /// The directories of every live attempt, relative to the cargo target,
-    /// or `None` while one of them may still come up with more.
-    pub(crate) fn attempted(&self, conn: &Connection) -> Result<Option<Vec<String>>, Error> {
+    /// What the live attempts hold, or `None` while one of them may still come
+    /// up with more.
+    pub(crate) fn attempted(&self, conn: &Connection) -> Result<Option<Attempted>, Error> {
         let target = self.target();
-        let mut out = Vec::new();
+        let mut out = Attempted::default();
         for token in tokens(conn)? {
             let dir = self.root.join(ATTEMPTS).join(&token);
             let settled = Row::read(conn, &token)?.is_some_and(|row| row.settled);
@@ -203,12 +213,29 @@ impl Store {
                 return Ok(None);
             }
             let plan: Plan = brokkr_build_plan::read(&path)?;
-            for dir in plan.directories() {
-                out.push(closures::relative(&target, dir)?);
+            for unit in &plan.units {
+                out.directories
+                    .insert(closures::relative(&target, &unit.dir)?);
+                for (path, _) in closures::outside(&target, unit)? {
+                    out.outside.insert(path);
+                }
             }
         }
         Ok(Some(out))
     }
+}
+
+/// Paths that live attempts use, relative to the cargo target.
+#[derive(Default)]
+pub struct Attempted {
+    pub directories: HashSet<String>,
+    /// Names outside the units' directories that they may be writing.
+    pub outside: HashSet<String>,
+}
+
+fn mark_settled(conn: &Connection, token: &str) -> Result<(), Error> {
+    conn.execute("UPDATE attempts SET settled = 1 WHERE token = ?1", [token])?;
+    Ok(())
 }
 
 /// What a killed attempt left. A file that can't be read, such as one in the
@@ -232,15 +259,20 @@ fn read_if_there<T: brokkr_build_plan::Document>(path: &Path) -> Result<Option<T
     }
 }
 
-/// Take the lock of the attempt in `dir`. `None` if its owner is alive.
+/// Take the lock of the attempt in `dir`. `None` if its owner is alive, or the
+/// directory is gone.
 fn own(dir: &Path) -> Result<Option<File>, Error> {
     let path = dir.join(OWNER);
-    let file = File::options()
+    let opened = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .map_err(|e| Error::io("open", &path, e))?;
+        .open(&path);
+    let file = match opened {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("open", &path, e)),
+    };
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -316,11 +348,7 @@ impl Attempt<'_> {
                 Error::Refused("the build's record is gone from the build store".to_owned())
             })?;
             self.store.settle(conn, &row, &self.dir, &built)?;
-            conn.execute(
-                "UPDATE attempts SET settled = 1 WHERE token = ?1",
-                [&self.token],
-            )?;
-            Ok(())
+            mark_settled(conn, &self.token)
         })?;
         self.settled = true;
         Ok(built)

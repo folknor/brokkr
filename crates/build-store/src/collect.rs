@@ -15,8 +15,8 @@ use std::sync::atomic::Ordering;
 
 use rusqlite::Connection;
 
-use crate::records::{self, write};
-use crate::{CONTAINER, Error, Store, TRASH, files, mint};
+use crate::records::{self, Directory, write};
+use crate::{CONTAINER, Error, Store, TRASH, closures, files, mint};
 
 /// A batch being filled has this prefix. One left by a killed brokkr is
 /// finished by the next collection.
@@ -70,18 +70,24 @@ impl Store {
             .collect();
         // What only an attempt holds is dead once that is released.
         let mut more = false;
-        for path in &attempted {
+        for path in &attempted.directories {
             more |= held.insert(path);
         }
         let mut batch = Batch::new(self)?;
         let target = self.target();
-        self.collect_outside(conn, &held, &mut batch)?;
+        self.take_outside(
+            conn,
+            |dir| held.contains(dir),
+            &attempted.outside,
+            &mut batch,
+        )?;
         let sizes: HashMap<&str, u64> = known
             .iter()
             .map(|dir| (dir.path.as_str(), dir.bytes.unwrap_or(0)))
             .collect();
         let mut collected = Collected::default();
-        for path in unit_directories(&target)? {
+        let recorded = known.iter().map(|dir| dir.path.clone());
+        for path in unit_directories(&target)?.into_iter().chain(recorded) {
             if held.contains(path.as_str()) {
                 continue;
             }
@@ -99,25 +105,65 @@ impl Store {
             if !held.contains(dir.path.as_str()) {
                 conn.prepare_cached("DELETE FROM directories WHERE id = ?1")?
                     .execute([dir.id])?;
+            } else if dir.unfinished && !attempted.directories.contains(&dir.path) {
+                self.clear_unfinished(conn, dir, &mut batch)?;
             }
         }
         conn.execute(
             "DELETE FROM closures WHERE id NOT IN (SELECT closure FROM obligations)",
             [],
         )?;
-        batch.bytes = collected.bytes;
+        batch.bytes += collected.bytes;
         batch.close()?;
         self.stale.store(more, Ordering::SeqCst);
         Ok(collected)
     }
 
-    /// Take what dead units left outside their directories. A name that a
-    /// living unit also uses stays, unless the file there is the dead unit's:
-    /// the link would keep its space, and cargo makes the living one's again.
-    fn collect_outside(
+    /// Clear the directory of a unit a killed build didn't finish. A killed
+    /// compiler leaves files under names no later one uses again. Incremental
+    /// state stays, since rustc cleans that up itself.
+    fn clear_unfinished(
         &self,
         conn: &Connection,
-        held: &HashSet<&str>,
+        unit: &Directory,
+        batch: &mut Batch<'_>,
+    ) -> Result<(), Error> {
+        let dir = self.target().join(&unit.path);
+        if !closures::finished(&dir)? {
+            for entry in files::list(&dir)? {
+                if entry.file_name() != files::INCREMENTAL {
+                    batch.take(&entry.path())?;
+                }
+            }
+            let mut left = files::measure(&dir);
+            for path in records::documentation(conn, unit.id)? {
+                if let Some(left) = &mut left
+                    && let Some(written) = files::measure(&self.target().join(path))
+                {
+                    left.total += written.total;
+                }
+            }
+            batch.bytes += unit
+                .bytes
+                .unwrap_or(0)
+                .saturating_sub(left.map_or(0, |size| size.total));
+            records::measured(conn, unit.id, left)?;
+        }
+        conn.prepare_cached("UPDATE directories SET unfinished = 0 WHERE id = ?1")?
+            .execute([unit.id])?;
+        Ok(())
+    }
+
+    /// Take what the units that aren't `living` left outside their
+    /// directories. A name that a living unit also uses stays, unless the file
+    /// there is the dead unit's: the link would keep its space, and cargo makes
+    /// the living one's again. Nothing `in_use` is touched, since a build may
+    /// be writing it.
+    fn take_outside(
+        &self,
+        conn: &Connection,
+        living: impl Fn(&str) -> bool,
+        in_use: &HashSet<String>,
         batch: &mut Batch<'_>,
     ) -> Result<(), Error> {
         let mut statement = conn.prepare_cached(
@@ -129,12 +175,12 @@ impl Store {
             .collect::<Result<Vec<(String, String, Option<String>)>, _>>()?;
         let claimed: HashSet<&str> = rows
             .iter()
-            .filter(|(dir, _, _)| held.contains(dir.as_str()))
+            .filter(|(dir, _, _)| living(dir))
             .map(|(_, path, _)| path.as_str())
             .collect();
         let target = self.target();
         for (dir, path, source) in &rows {
-            if held.contains(dir.as_str()) {
+            if living(dir) || in_use.contains(path) {
                 continue;
             }
             let outside = target.join(path);
@@ -153,13 +199,16 @@ impl Store {
         Ok(())
     }
 
-    /// Move aside the unit directories `gone` picks by package ID, whatever
-    /// holds them. The next build that needs them makes them again. Refused
-    /// while an attempt is live.
+    /// Move aside the units `gone` picks by package ID, whatever holds them,
+    /// with what they left outside their directories. The next build that
+    /// needs them makes them again. Refused while an attempt is live.
     pub fn discard(&self, gone: impl Fn(&str) -> bool) -> Result<Collected, Error> {
         let db = self.db();
         write(&db, |conn| {
-            if self.attempted(conn)?.is_none_or(|held| !held.is_empty()) {
+            if self
+                .attempted(conn)?
+                .is_none_or(|held| !held.directories.is_empty())
+            {
                 return Err(Error::Refused(format!(
                     "a build is using {}",
                     brokkr_paths::path(&self.root)
@@ -168,8 +217,15 @@ impl Store {
             let target = self.target();
             let mut batch = Batch::new(self)?;
             let mut collected = Collected::default();
-            for dir in records::directories(conn)? {
-                if gone(&dir.package_id) && batch.take(&target.join(&dir.path))? {
+            let gone: Vec<Directory> = records::directories(conn)?
+                .into_iter()
+                .filter(|dir| gone(&dir.package_id))
+                .collect();
+            let paths: HashSet<&str> = gone.iter().map(|dir| dir.path.as_str()).collect();
+            let living = |dir: &str| !paths.contains(dir);
+            self.take_outside(conn, living, &HashSet::new(), &mut batch)?;
+            for dir in &gone {
+                if batch.take(&target.join(&dir.path))? {
                     collected.directories += 1;
                     collected.bytes += dir.bytes.unwrap_or(0);
                     records::measured(conn, dir.id, None)?;
@@ -189,30 +245,47 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Every `[TRIPLE/]PROFILE/build/PACKAGE/HASH`, relative to `target`.
+/// Every `[TRIPLE/]PROFILE/build/PACKAGE/HASH`, relative to `target`. Only a
+/// name that can be a hash of cargo's counts. A crate may be named `build`, and
+/// a directory of its documentation or its own units must not pass for a
+/// profile's.
 fn unit_directories(target: &Path) -> Result<Vec<String>, Error> {
+    const DOCUMENTATION: &str = "doc";
     let mut out = Vec::new();
     for outer in files::directories(target)? {
+        if outer == DOCUMENTATION {
+            continue;
+        }
         let mut builds = Vec::new();
-        // A profile is not looked into for more: a package may be named
-        // `build`, and its directory would pass for a profile's.
         if files::exists(&target.join(&outer).join("build"))? {
             builds.push(format!("{outer}/build"));
         } else {
             for profile in files::directories(&target.join(&outer))? {
-                builds.push(format!("{outer}/{profile}/build"));
+                if profile != DOCUMENTATION {
+                    builds.push(format!("{outer}/{profile}/build"));
+                }
             }
         }
         for build in builds {
             for package in files::directories(&target.join(&build))? {
                 let package = format!("{build}/{package}");
                 for unit in files::directories(&target.join(&package))? {
-                    out.push(format!("{package}/{unit}"));
+                    if is_hash(&unit) {
+                        out.push(format!("{package}/{unit}"));
+                    }
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Whether cargo could have named a unit's directory `name`.
+fn is_hash(name: &str) -> bool {
+    name.len() == 16
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// One lot of dead files on its way to the trash.
@@ -228,7 +301,9 @@ impl<'s> Batch<'s> {
         let trash = store.root.join(TRASH);
         for name in files::directories(&trash)? {
             if let Some(token) = name.strip_prefix(FILLING) {
-                files::rename(&trash.join(&name), &trash.join(format!("{token}.0")))?;
+                let from = trash.join(&name);
+                let bytes = files::measure(&from).map_or(0, |size| size.total);
+                files::rename(&from, &trash.join(format!("{token}.{bytes}")))?;
             }
         }
         Ok(Self {

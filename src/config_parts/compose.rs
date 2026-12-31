@@ -49,9 +49,9 @@ mod user;
 
 pub use user::ResultsServer;
 pub(crate) use user::UserConfigAbsence;
+use user::{BuildLimits, refuse_user_only_keys, take_build_limits, take_results_server};
 #[cfg(not(test))]
 use user::{UserConfigRead, load_user_table};
-use user::{refuse_project_results_server, take_results_server};
 
 /// Where each part of a composed config came from.
 #[derive(Debug, Clone, Default)]
@@ -106,6 +106,8 @@ pub struct UserLayerSources {
     /// The results server its `results_server` names, taken out of the
     /// table before composition so no project layer ever sees it.
     pub results_server: Option<ResultsServer>,
+    /// Its limits on builds, taken out in the same way.
+    pub build_limits: BuildLimits,
 }
 
 /// One project config file as composition read it. Keep the spelling too: an
@@ -337,9 +339,12 @@ fn compose_layers_with(
     root: Option<&Path>,
     warn: &mut dyn FnMut(&str),
 ) -> Result<ConfigSources, DevError> {
-    let results_server = match &mut user_layer {
-        Some((path, table)) => take_results_server(table, path)?,
-        None => None,
+    let (results_server, build_limits) = match &mut user_layer {
+        Some((path, table)) => (
+            take_results_server(table, path)?,
+            take_build_limits(table, path)?,
+        ),
+        None => (None, BuildLimits::default()),
     };
     let mut seen = HashSet::new();
     let mut user_base = None;
@@ -376,7 +381,7 @@ fn compose_layers_with(
     }
     // Checked layer by layer, before merging: a higher layer's table of the
     // same name would otherwise hide a lower layer's refused value.
-    refuse_project_results_server(&files)?;
+    refuse_user_only_keys(&files)?;
     let included_files: Vec<PathBuf> = if root.is_some() {
         files
             .iter()
@@ -393,6 +398,7 @@ fn compose_layers_with(
         script_checks: 0,
         script_check_names: BTreeSet::new(),
         results_server,
+        build_limits,
     });
     if let Some(user_layer) = user_layer {
         files.insert(0, user_layer);
@@ -440,8 +446,8 @@ pub(in crate::config) mod fixture {
     use super::{ConfigSources, user};
     use crate::error::DevError;
 
-    pub(in crate::config) const RESULTS_SERVER_KEY: &str = user::RESULTS_SERVER_KEY;
-    pub(in crate::config) const USER_CONFIG_KEYS: [&str; 4] = user::USER_CONFIG_KEYS;
+    pub(in crate::config) const USER_ONLY_KEYS: [&str; 3] = user::USER_ONLY_KEYS;
+    pub(in crate::config) const USER_CONFIG_KEYS: [&str; 6] = user::USER_CONFIG_KEYS;
 
     pub(in crate::config) fn compose_layers_with(
         user_layer: Option<(PathBuf, toml::Table)>,

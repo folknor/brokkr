@@ -64,6 +64,10 @@ hours. The rules are these:
   records which selections have had a root in their plan. One takes its root
   back when it is planned again for the whole domain, or for the whole package,
   and the root isn't there.
+- Only the config decides what is kept. The census says which selections the
+  config asks for, and any other is a narrowing, such as one test by name. When a
+  configured selection is planned whole, it also takes back what only
+  narrowings, or selections the config used to ask for, have had.
 - An ad hoc build retires the ad hoc builds of earlier commands of the same name
   in that checkout, but not those of its own command.
 
@@ -74,8 +78,16 @@ exception. For everything but tests, cargo lets dev-dependencies take part in
 resolving features only if the selection has a test, example or benchmark. The
 same root then has other units, so it is two obligations, and both are kept.
 
-`Store::reconcile` drops obligations whose sweep, package or target is gone from
-the config, and those of checkouts that no longer exist.
+`Store::reconcile` takes a census: every build the config asks for, as sweep,
+part, operation and targets, whichever command makes it. It drops every configured
+obligation that isn't in it. A census of sweep names alone would keep the builds of
+a package that left an `alone` sweep, or of an operation a sweep no longer does.
+It also drops the roots of targets that are gone, and checkouts that no longer
+exist.
+
+The census has no definitions. A sweep whose features changed in the config
+keeps its old closures until it is planned again, since only a plan can say what the
+new ones are. That is one closure for each root, and not one for each edit.
 
 ## Attempts and recovery
 
@@ -84,14 +96,21 @@ its directory for as long as it lives. If the lock is free and the record is
 there, the owner was killed. `Store::open` then settles the attempt by its
 plan. What the build finished is kept, since its closures have it.
 
-For units a killed build didn't finish, everything but the incremental state is
-deleted. A killed rustc leaves files under random names, which would otherwise
-pile up. A unit counts as finished when its fingerprint file isn't empty, as
-cargo empties it before the work.
+The result is committed before the attempt's files are deleted. If brokkr is
+killed in between, the next one finds an attempt that is settled and deletes the
+rest. The other way around, the old closures would survive and the new work
+would be collected.
+
+A killed rustc leaves files under random names, which would otherwise pile up. So
+settling notes which units a killed build didn't finish, and the next
+collection clears all but their incremental state. It leaves a unit alone that a
+live attempt has planned, since that may be building it. A unit counts as finished
+when its fingerprint file isn't empty, as cargo empties it before the work.
 
 Attempts can be live side by side, in one process or in several under the same
 hold. Until an attempt has a plan, anything on disk may be what it needs, so
-nothing is collected. The last one to be released collects.
+nothing is collected. The last one to be released collects. A live attempt also
+holds the names outside its units' directories, since it may be writing them.
 
 ## Collection
 
@@ -102,13 +121,22 @@ Lost records are harmless for the same reason: what they described is
 collected, and the next build makes it again. That is why unreadable records are
 started over, and why commits don't wait for the disk.
 
+A directory on disk counts as a unit's only if it is where cargo puts units and its
+name can be one of cargo's hashes. A crate may be named `build`, and its
+documentation then looks like a profile's build directory.
+
 Cargo also links some outputs to a name outside the unit's directory, such as
 `debug/app`. Variants share that name. When a unit is collected, the link goes if
 no living unit uses the name, or if the file there is the dead unit's. The link
-would keep the space otherwise, and cargo makes a missing one again.
+would keep the space otherwise, and cargo makes a missing one again. `discard`,
+which `clean --cargo` uses, follows the same rule.
+
+Documentation is written to `doc/CRATE/` and `doc/src/CRATE/`. It counts towards
+its unit's size and goes with it. Variants of a crate share it, and it then
+counts for each.
 
 Not collected are the files all units share: cargo's `tmp/`, where tests write
-what they like, and the common files in `doc/`.
+what they like, and the common files in `doc/`. The budget doesn't count them.
 
 ## Deleting after the lock
 
@@ -124,7 +152,11 @@ brokkr is killed there, the next command that opens the store goes on.
 
 `enforce` applies a limit on the size of all stores of the host, and a floor
 under the free space of their filesystems. `src/build_store.rs` lists the stores
-in `~/.brokkr/build-stores` for this. Waiting deletions count as used space.
+in `~/.brokkr/build-stores` for this. Waiting deletions count as used space. The
+limits are the user's alone: one project's config must not evict another's builds.
+
+When a limit is crossed, every store is first recovered and collected. What is dead
+already must not cost a build that lives.
 
 Roots go by when they were last planned, oldest first, their incremental state
 before their builds. Only directories that no younger root needs are taken, so
@@ -134,7 +166,9 @@ units that an outcome says were compiled are measured again.
 Before a build, `enforce` waits until the space is free, and spares the sweep
 that is about to be built. After a build, the deletions wait for the lock.
 
-The floor is above the share under which `src/disk_gate.rs` refuses a build.
+`src/disk_gate.rs` refuses a build under a free share of its own. Before a build,
+the floor is at least that share, so the gate never refuses what eviction could
+have helped.
 
 ## Pins are copies
 
@@ -146,9 +180,16 @@ on its search path, rather than holding their directories in the store:
 - The copies belong to the generation and go with it, so the store needs no
   record that could outlive a server.
 
-Only shared objects are copied, with the links that lead to them. A profile's
-directory also has every program built there. A directory counts as cargo's if it
-or one above it has a `CACHEDIR.TAG`.
+A unit's directory is copied whole, with links that stay in it, because a library
+may find others relative to itself. Of a profile's directory only the shared
+objects at its top are copied, because everything else built there is below it. A
+directory counts as cargo's if it or one above it has a `CACHEDIR.TAG` that says so.
+
+A copy at the start of the server would be too late when the command builds another
+program first. `src/serve/libraries.rs` therefore captures a program's libraries
+as soon as it has been probed, and the generation copies them from there. A once
+step runs with the captured ones. A peer's pinned path, which a step may write into
+a config, is only a path, and whoever starts it later has to give it libraries.
 
 `brokkr build` snapshots are copies too, in the project's `.brokkr/artifacts/`.
 `src/snapshots.rs` expires them by the modification time of their directory, which

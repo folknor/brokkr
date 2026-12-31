@@ -227,6 +227,12 @@ impl ProjectState {
         self.root.join("stack")
     }
 
+    /// Copies of the libraries of programs a command has built and not
+    /// started yet, one directory per command (`crate::serve::libraries`).
+    pub(crate) fn captured_libraries_dir(&self) -> PathBuf {
+        self.root.join("captured-libraries")
+    }
+
     pub(crate) fn visual_runs(&self, project: VisualProject) -> PathBuf {
         self.root.join(match project {
             VisualProject::Litehtml => "litehtml-runs",

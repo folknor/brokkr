@@ -129,25 +129,25 @@ fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
     }
 }
 
-/// The budget this host's section sets, or the defaults.
-pub(crate) fn budget(config: Option<&crate::config::DevConfig>) -> Result<Budget, DevError> {
-    let hostname = crate::config::hostname()?;
-    let host = config.and_then(|config| config.hosts.get(&hostname));
+/// This machine's budget: the user-wide config's, or the defaults. No project
+/// can set it, since it decides over every project's builds.
+pub(crate) fn budget(console: &ConsoleSession) -> Result<Budget, DevError> {
+    let sources = crate::config::compose_user_only(console)?;
+    let limits = sources
+        .user_layer()
+        .map(|user| user.build_limits)
+        .unwrap_or_default();
     Ok(Budget {
-        max_bytes: host
-            .and_then(|host| host.build_budget)
-            .map(crate::config::hosts::ByteSize::bytes),
-        min_free_percent: Some(
-            host.and_then(|host| host.build_free_percent)
-                .map_or(MIN_FREE_PERCENT, crate::config::hosts::FreePercent::get),
-        ),
+        max_bytes: limits.max_bytes,
+        min_free_percent: Some(limits.free_percent.unwrap_or(MIN_FREE_PERCENT)),
     })
 }
 
 /// When the budget is applied.
 pub(crate) enum When<'a> {
     /// Before this work is built. Its roots stay, and brokkr waits until the
-    /// space is really free.
+    /// space is really free. The floor is then at least the one the disk gate
+    /// refuses a build under, so nothing is refused that eviction can help.
     #[allow(dead_code, reason = "no command builds in a store yet")]
     Before(&'a Work),
     /// After a build. What goes is deleted when the lock is released.
@@ -179,8 +179,13 @@ pub(crate) fn fit(
         }
     }
     let stores: Vec<&Store> = std::iter::once(store).chain(&others).collect();
+    let mut budget = budget;
     let (sparing, wait_for_it) = match when {
-        When::Before(work) => (Some(*work), true),
+        When::Before(work) => {
+            let gate = u8::try_from(crate::disk_gate::MIN_FREE_PERCENT).unwrap_or(u8::MAX);
+            budget.min_free_percent = budget.min_free_percent.max(Some(gate));
+            (Some(*work), true)
+        }
         When::After => (None, false),
     };
     let evicted = enforce(&stores, budget, sparing, wait_for_it, &space)?;
@@ -191,6 +196,13 @@ pub(crate) fn fit(
         console.run_msg(&format!(
             "evicted {} of builds unused for longest, to stay within the build budget",
             output::format_bytes(evicted.bytes)
+        ));
+    }
+    if evicted.short > 0 {
+        console.warn(&format!(
+            "builds in use are {} over the build budget, and nothing more can be evicted; see \
+             `brokkr man config build_budget`",
+            output::format_bytes(evicted.short)
         ));
     }
     Ok(())
@@ -239,15 +251,26 @@ pub(crate) fn write_env(
             || root.sweep.clone(),
             |command| format!("{} ({command} by hand)", root.sweep),
         );
+        let part = root
+            .part
+            .as_ref()
+            .map_or_else(String::new, |part| format!(" for {part}"));
         writeln!(
             out,
-            "{:<12} {:>9} {:>9}  {} {} {}, sweep {sweep}, {}, in {}",
+            "{:<12} {:>9} {:>9}  {} {} {} ({}, {}{}), sweep {sweep}{part}, {}, in {}",
             "",
             size(root.own),
             size(root.bytes),
             root.package,
             root.kind,
             root.target,
+            root.mode,
+            root.platform,
+            if root.dev {
+                ""
+            } else {
+                ", without dev-dependencies"
+            },
             root.operation,
             output::path(Path::new(&root.checkout)),
         )?;

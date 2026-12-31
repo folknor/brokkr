@@ -53,6 +53,7 @@ use brokkr_child_env::SERVE_ENV;
 use brokkr_lock::RunToken;
 
 pub(crate) mod carriers;
+pub(crate) mod libraries;
 mod log;
 pub(crate) use log::SERVE_LOG_POLICIES;
 mod registry;
@@ -73,8 +74,8 @@ const PROGRAM_SLOT: &str = "program";
 /// The generation directory's slot for the `--with` executable.
 const WITH_SLOT: &str = "with";
 /// The generation directory's slot for copies of shared libraries: one
-/// directory for the program and one per peer, each as `pin_libraries` lays
-/// it out.
+/// directory for the program and one per peer, each as `libraries::pin`
+/// lays it out.
 const LIBRARY_SLOT: &str = "lib";
 /// A private file with the complete environment for this generation.
 const LAUNCH_ENV_FILE: &str = "launch.env";
@@ -1675,11 +1676,11 @@ fn prepare_generation(
     token: &RunToken,
     req: &mut StartRequest<'_>,
 ) -> Result<Vec<String>, DevError> {
-    let libraries = generation.join(LIBRARY_SLOT);
+    let slots = generation.join(LIBRARY_SLOT);
     let program_env = match &mut req.program {
         Launch::Built(built) => {
             place(&built.program.path, &generation.join(PROGRAM_SLOT))?;
-            pin_libraries(&mut built.program.env, &libraries.join(PROGRAM_SLOT))?;
+            libraries::pin(&mut built.program.env, &slots.join(PROGRAM_SLOT))?;
             &mut built.program.env
         }
         // Run where it is installed: a copy could break an interpreter or a
@@ -1696,7 +1697,7 @@ fn prepare_generation(
         let peer = &mut built.program;
         let slot = generation.join(WITH_SLOT).join((index + 1).to_string());
         peer.path = place(&peer.path, &slot)?;
-        pin_libraries(&mut peer.env, &libraries.join((index + 1).to_string()))?;
+        libraries::pin(&mut peer.env, &slots.join((index + 1).to_string()))?;
         peer.env.detach();
         // The peer plan saves the peer's own assignments beside the base:
         // filtering only the base would let them bring a variable back.
@@ -1769,24 +1770,6 @@ fn place(exe: &Path, slot: &Path) -> Result<PathBuf, DevError> {
         std::fs::copy(exe, &dest).map_err(io("cannot place the served executable"))?;
     }
     Ok(dest)
-}
-
-/// Copy the libraries the loader would find in the target directory into
-/// `dest`, and have `env` name the copies. A later build may overwrite or
-/// delete the originals before the program first loads them.
-fn pin_libraries(env: &mut probed::FrozenEnv, dest: &Path) -> Result<(), DevError> {
-    const SEARCH: &str = "LD_LIBRARY_PATH";
-    let Some(search) = env.get(SEARCH) else {
-        return Ok(());
-    };
-    // The server's working directory may be another.
-    let dest = std::path::absolute(dest)?;
-    let pinned = brokkr_build_store::pin_libraries(search, &dest)
-        .map_err(|error| DevError::Refused(format!("cannot pin its libraries: {error}")))?;
-    if let Some(pinned) = pinned {
-        env.set(SEARCH, pinned);
-    }
-    Ok(())
 }
 
 fn prepare_supervisor(

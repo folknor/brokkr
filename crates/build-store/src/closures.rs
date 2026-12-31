@@ -17,13 +17,32 @@ use crate::{Error, Store, files};
 /// What a checkout's config and workspace have now.
 #[derive(Debug, Clone, Default)]
 pub struct Census {
-    /// The names of the configured sweeps, as in [`Sweep::Configured`].
-    ///
-    /// [`Sweep::Configured`]: crate::Sweep::Configured
-    pub sweeps: BTreeSet<String>,
+    /// Every build the config asks for, whichever command makes it. A
+    /// configured build that isn't here is dropped.
+    pub builds: Vec<ConfiguredBuild>,
     /// Every cargo target of the workspace's members, or `None` if they aren't
     /// known.
     pub targets: Option<BTreeSet<CensusTarget>>,
+}
+
+/// One build the config asks for. A build with several selections of targets
+/// has an entry for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredBuild {
+    /// The name in [`Sweep::Configured`].
+    ///
+    /// [`Sweep::Configured`]: crate::Sweep::Configured
+    pub sweep: String,
+    /// As in [`Work::part`](crate::Work::part).
+    pub part: Option<String>,
+    /// Its arguments don't matter here.
+    pub operation: Operation,
+    /// The targets the config asks for. A request with others is a narrowing,
+    /// such as one test by name. What only narrowings asked for is dropped
+    /// when a configured selection is planned whole and doesn't have it.
+    /// `None` takes every selection for a configured one, which can only be
+    /// dropped by itself.
+    pub targets: Option<Targets>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -44,60 +63,100 @@ impl CensusTarget {
 }
 
 impl Store {
-    /// Drop the obligations whose sweep, package or target is gone from
-    /// `checkout`, and those of checkouts that no longer exist. Returns how
-    /// many went. The next collection takes what only they held.
+    /// Drop the obligations for builds the config no longer asks for, for
+    /// targets that are gone from `checkout`, and for checkouts that no longer
+    /// exist. Returns how many went. The next collection takes what only they
+    /// held.
     pub fn reconcile(&self, checkout: &Path, census: &Census) -> Result<usize, Error> {
+        let checkout = checkout.to_str().ok_or_else(|| {
+            Error::Refused(format!(
+                "{} is not UTF-8, which a build's records need",
+                brokkr_paths::path(checkout)
+            ))
+        })?;
         let db = self.db();
         let gone = write(&db, |conn| {
-            let mut gone = Vec::new();
-            let mut missing: HashMap<String, bool> = HashMap::new();
-            let mut statement = conn.prepare_cached(
-                "SELECT rowid, checkout, adhoc, sweep, package, kind, target FROM obligations",
+            configure(conn, checkout, &census.builds)?;
+            let mut gone = conn.execute(
+                "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = '' AND NOT EXISTS (
+                     SELECT 1 FROM configured WHERE configured.checkout = obligations.checkout
+                     AND configured.sweep = obligations.sweep
+                     AND configured.part = obligations.part
+                     AND configured.operation = obligations.operation)",
+                [checkout],
             )?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let owner: String = row.get(1)?;
-                if Path::new(&owner) != checkout {
-                    let missing = match missing.get(&owner) {
-                        Some(&missing) => missing,
-                        None => {
-                            let is = !files::exists(Path::new(&owner))?;
-                            missing.insert(owner, is);
-                            is
-                        }
-                    };
-                    if missing {
-                        gone.push(id);
-                    }
-                    continue;
-                }
-                let configured = row.get::<_, String>(2)?.is_empty();
-                let retired = configured && !census.sweeps.contains(&row.get::<_, String>(3)?);
-                let (package, kind, target): (String, String, String) =
-                    (row.get(4)?, row.get(5)?, row.get(6)?);
-                let absent = census.targets.as_ref().is_some_and(|targets| {
-                    !targets
-                        .iter()
-                        .any(|t| t.package == package && t.kind == kind && t.name == target)
-                });
-                if retired || absent {
-                    gone.push(id);
-                }
+            if let Some(targets) = &census.targets {
+                gone += drop_absent(conn, checkout, targets)?;
             }
-            drop(rows);
-            for id in &gone {
-                conn.prepare_cached("DELETE FROM obligations WHERE rowid = ?1")?
-                    .execute([id])?;
-            }
-            Ok(gone.len())
+            Ok(gone + drop_checkouts(conn, checkout)?)
         })?;
         if gone > 0 {
             self.mark_stale();
         }
         Ok(gone)
     }
+}
+
+/// Replace what the records say the config of `checkout` asks for.
+fn configure(conn: &Connection, checkout: &str, builds: &[ConfiguredBuild]) -> Result<(), Error> {
+    conn.execute("DELETE FROM configured WHERE checkout = ?1", [checkout])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT INTO configured (checkout, sweep, part, operation, targets)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for build in builds {
+        insert.execute(params![
+            checkout,
+            build.sweep,
+            build.part.as_deref().unwrap_or_default(),
+            operation(&build.operation),
+            build.targets.as_ref().map(digest).transpose()?,
+        ])?;
+    }
+    Ok(())
+}
+
+fn drop_absent(
+    conn: &Connection,
+    checkout: &str,
+    targets: &BTreeSet<CensusTarget>,
+) -> Result<usize, Error> {
+    let known: HashSet<(&str, &str, &str)> = targets
+        .iter()
+        .map(|t| (t.package.as_str(), t.kind, t.name.as_str()))
+        .collect();
+    let mut statement = conn
+        .prepare_cached("SELECT id, package, kind, target FROM obligations WHERE checkout = ?1")?;
+    let rows = statement
+        .query_map([checkout], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<Vec<(i64, String, String, String)>, _>>()?;
+    let mut gone = 0;
+    for (id, package, kind, target) in rows {
+        if !known.contains(&(package.as_str(), kind.as_str(), target.as_str())) {
+            gone += conn
+                .prepare_cached("DELETE FROM obligations WHERE id = ?1")?
+                .execute([id])?;
+        }
+    }
+    Ok(gone)
+}
+
+/// Forget the checkouts, other than `current`, that aren't there any more.
+fn drop_checkouts(conn: &Connection, current: &str) -> Result<usize, Error> {
+    let mut statement = conn.prepare_cached("SELECT DISTINCT checkout FROM obligations")?;
+    let checkouts = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    let mut gone = 0;
+    for checkout in checkouts {
+        if checkout != current && !files::exists(Path::new(&checkout))? {
+            gone += conn.execute("DELETE FROM obligations WHERE checkout = ?1", [&checkout])?;
+            conn.execute("DELETE FROM configured WHERE checkout = ?1", [&checkout])?;
+        }
+    }
+    Ok(gone)
 }
 
 /// One planned build, ready to be recorded.
@@ -124,10 +183,8 @@ impl Settle<'_> {
             .iter()
             .map(|unit| relative(self.target, &unit.dir))
             .collect::<Result<Vec<_>, _>>()?;
-        if self.outcome.is_none() {
-            self.clear_unfinished()?;
-        }
         let ids = self.record(conn, &paths)?;
+        let abandoned = self.outcome.is_none() && self.mark_unfinished(conn, &ids)?;
         let before = self.held(conn)?;
         let definition = self.definition()?;
         self.retire(conn, &definition)?;
@@ -145,7 +202,7 @@ impl Settle<'_> {
             "DELETE FROM obligations WHERE id NOT IN (SELECT obligation FROM selections)",
             [],
         )?;
-        Ok(before != self.held(conn)?)
+        Ok(abandoned || before != self.held(conn)?)
     }
 
     /// The closures held for this checkout.
@@ -176,35 +233,40 @@ impl Settle<'_> {
             known.insert(path.clone(), (id, true));
             ids.push(id);
             self.record_outside(conn, unit, id)?;
-            // The outcome lists what rustc and Clippy did. A build script's
-            // run or documentation is taken to be new when anything is.
-            let fresh = compiled.as_ref().is_some_and(|compiled| {
-                !compiled.contains(&unit.index) && (listed(unit.mode) || compiled.is_empty())
-            });
+            // The outcome lists what rustc and Clippy did. It has no build
+            // script's run and no documentation, so those are always measured.
+            let fresh = listed(unit.mode)
+                && compiled
+                    .as_ref()
+                    .is_some_and(|compiled| !compiled.contains(&unit.index));
             if !(measured && fresh) {
-                records::measured(conn, id, files::measure(&self.target.join(path)))?;
+                records::measured(conn, id, self.measure(unit, path)?)?;
             }
         }
         Ok(ids)
+    }
+
+    /// The size of a unit, with the documentation it wrote elsewhere. What
+    /// several variants of a crate write to one place counts for each.
+    fn measure(&self, unit: &Unit, path: &str) -> Result<Option<files::Size>, Error> {
+        let mut size = files::measure(&self.target.join(path));
+        for (path, source) in outside(self.target, unit)? {
+            if source.is_none()
+                && let Some(size) = &mut size
+                && let Some(written) = files::measure(&self.target.join(path))
+            {
+                size.total += written.total;
+            }
+        }
+        Ok(size)
     }
 
     fn record_outside(&self, conn: &Connection, unit: &Unit, id: i64) -> Result<(), Error> {
         let mut insert = conn.prepare_cached(
             "INSERT OR IGNORE INTO outside (directory, path, source) VALUES (?1, ?2, ?3)",
         )?;
-        for output in &unit.outputs {
-            if let Some(uplifted) = &output.uplifted {
-                insert.execute(params![
-                    id,
-                    relative(self.target, uplifted)?,
-                    relative(self.target, &output.path)?
-                ])?;
-            } else if !output.path.starts_with(&unit.dir)
-                && matches!(unit.mode, Mode::Doc)
-                && let Some(parent) = output.path.parent()
-            {
-                insert.execute(params![id, relative(self.target, parent)?, None::<String>])?;
-            }
+        for (path, source) in outside(self.target, unit)? {
+            insert.execute(params![id, path, source])?;
         }
         Ok(())
     }
@@ -233,12 +295,26 @@ impl Settle<'_> {
                 definition
             ],
         )?;
-        let mut take_back = conn.prepare_cached(
-            "DELETE FROM selections WHERE targets = ?6 AND obligation IN (
-                 SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-                 AND part = ?4 AND operation = ?5 AND (?7 IS NULL OR package = ?7))",
-        )?;
         let targets = digest(&self.request.targets)?;
+        // The config's own selection also ends what only narrower ones have.
+        let configured: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM configured WHERE checkout = ?1 AND sweep = ?2
+                 AND part = ?3 AND operation = ?4 AND targets = ?5)",
+            )?
+            .query_row(
+                params![row.checkout, row.sweep, row.part, operation, targets],
+                |row| row.get(0),
+            )?;
+        let mut take_back = conn.prepare_cached(
+            "DELETE FROM selections WHERE obligation IN (
+                 SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
+                 AND part = ?4 AND operation = ?5 AND (?7 IS NULL OR package = ?7))
+             AND (targets = ?6 OR (?8 AND NOT EXISTS (
+                 SELECT 1 FROM configured WHERE checkout = ?1 AND sweep = ?3 AND part = ?4
+                 AND operation = ?5
+                 AND (configured.targets IS NULL OR configured.targets = selections.targets))))",
+        )?;
         // `None` is every package. The plan has all of the domain's roots then.
         let whole = self.request.select.is_empty() || self.plan.widened;
         let packages: Vec<Option<&str>> = if whole {
@@ -259,7 +335,8 @@ impl Settle<'_> {
                 row.part,
                 operation,
                 targets,
-                package
+                package,
+                configured && row.adhoc.is_empty()
             ])?;
         }
         Ok(())
@@ -362,34 +439,25 @@ impl Settle<'_> {
         ))
     }
 
-    /// Clear the directories of units a killed build didn't finish. A killed
-    /// compiler leaves files under names no later one uses again. Incremental
-    /// state stays, since rustc cleans that up itself.
-    fn clear_unfinished(&self) -> Result<(), Error> {
-        for unit in &self.plan.units {
-            if unit.shared_dir || finished(&unit.dir)? {
-                continue;
-            }
-            for entry in files::list(&unit.dir)? {
-                if entry.file_name() == files::INCREMENTAL {
-                    continue;
-                }
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    files::remove_tree(&path)?;
-                } else {
-                    files::remove_file(&path)?;
-                }
+    /// Note which directories have units a killed build didn't finish. The
+    /// next collection clears them. Whether there are any.
+    fn mark_unfinished(&self, conn: &Connection, ids: &[i64]) -> Result<bool, Error> {
+        let mut any = false;
+        for (unit, id) in self.plan.units.iter().zip(ids) {
+            if !unit.shared_dir && files::exists(&unit.dir)? && !finished(&unit.dir)? {
+                conn.prepare_cached("UPDATE directories SET unfinished = 1 WHERE id = ?1")?
+                    .execute([id])?;
+                any = true;
             }
         }
-        Ok(())
+        Ok(any)
     }
 }
 
 /// Whether cargo finished the unit in `dir`. It empties the unit's
 /// fingerprint before the work and writes it after, beside a `.json` of the
 /// same name.
-fn finished(dir: &Path) -> Result<bool, Error> {
+pub fn finished(dir: &Path) -> Result<bool, Error> {
     let fingerprints = dir.join("fingerprint");
     for entry in files::list(&fingerprints)? {
         let path = entry.path();
@@ -426,6 +494,29 @@ fn root_key(unit: &Unit) -> RootKey {
         mode_name(unit.mode).to_owned(),
         unit.platform.clone(),
     ]
+}
+
+/// What `unit` leaves outside its directory: names cargo links its outputs to,
+/// each with the output, and the directories of its documentation.
+pub fn outside(target: &Path, unit: &Unit) -> Result<Vec<(String, Option<String>)>, Error> {
+    let mut out = Vec::new();
+    for output in &unit.outputs {
+        if let Some(uplifted) = &output.uplifted {
+            out.push((
+                relative(target, uplifted)?,
+                Some(relative(target, &output.path)?),
+            ));
+        } else if unit.mode == Mode::Doc
+            && !output.path.starts_with(&unit.dir)
+            // `doc/CRATE/index.html`; its sources are in `doc/src/CRATE/`.
+            && let Some(html) = output.path.parent()
+            && let (Some(doc), Some(name)) = (html.parent(), html.file_name())
+        {
+            out.push((relative(target, html)?, None));
+            out.push((relative(target, &doc.join("src").join(name))?, None));
+        }
+    }
+    Ok(out)
 }
 
 /// `path` below the store's cargo target directory.
