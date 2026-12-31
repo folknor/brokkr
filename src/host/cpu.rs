@@ -9,6 +9,7 @@ use crate::cpu_topology::{self, CPU_ROOT};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CpuInfo {
     pub model: Option<String>,
+    cpuinfo_error: Option<String>,
     pub physical_cores: Option<u32>,
     pub threads: Option<u32>,
     pub frequency_range: Option<String>,
@@ -17,6 +18,24 @@ pub(crate) struct CpuInfo {
 }
 
 impl CpuInfo {
+    // Keep diagnostics out of the model used for baseline comparisons.
+    fn from_cpuinfo(read: std::io::Result<String>) -> Self {
+        match read {
+            Ok(text) => {
+                let (model, threads) = parse_cpuinfo(&text);
+                Self {
+                    model,
+                    threads,
+                    ..Self::default()
+                }
+            }
+            Err(error) => Self {
+                cpuinfo_error: Some(format!("reading /proc/cpuinfo: {error}")),
+                ..Self::default()
+            },
+        }
+    }
+
     pub(crate) fn summary(&self) -> String {
         let mut details: Vec<String> = Vec::with_capacity(3);
         match (self.physical_cores, self.threads) {
@@ -31,6 +50,9 @@ impl CpuInfo {
         if let Some(boost) = &self.boost {
             details.push(boost.clone());
         }
+        if let Some(error) = &self.cpuinfo_error {
+            details.push(error.clone());
+        }
         let model = self.model.as_deref().unwrap_or("unknown");
         if details.is_empty() {
             model.to_owned()
@@ -41,16 +63,15 @@ impl CpuInfo {
 }
 
 pub(crate) fn collect() -> CpuInfo {
-    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-    let (model, proc_threads) = parse_cpuinfo(&cpuinfo);
+    let proc = CpuInfo::from_cpuinfo(std::fs::read_to_string("/proc/cpuinfo"));
     let topology = cpu_topology::current();
     CpuInfo {
-        model,
         physical_cores: topology.online_cores,
-        threads: topology.online_threads.or(proc_threads),
+        threads: topology.online_threads.or(proc.threads),
         frequency_range: read_freq_range(Path::new(CPU_ROOT), topology.frequency_cpus()),
         boost: read_boost(),
         governor: governor(),
+        ..proc
     }
 }
 
@@ -129,6 +150,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn cpuinfo_read_failure_is_distinct_from_a_missing_model() {
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let cpu = CpuInfo::from_cpuinfo(Err(error));
+        assert_eq!(cpu.model, None);
+        assert_eq!(cpu.threads, None);
+        assert_eq!(cpu.summary(), "unknown (reading /proc/cpuinfo: denied)");
+
+        let cpu = CpuInfo::from_cpuinfo(Ok("processor: 0".to_owned()));
+        assert_eq!(cpu.summary(), "unknown (1t)");
+    }
 
     #[test]
     fn frequency_limits_follow_the_candidate_cpus() {

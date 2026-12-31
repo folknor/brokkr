@@ -1,6 +1,8 @@
 //! Physical, swap and writeback readings from `/proc/meminfo`.
 
-const KIB_PER_MIB: u64 = 1024;
+fn whole_mib(kib: Option<u64>) -> Option<u64> {
+    kib.map(|value| value / 1024)
+}
 
 /// The host-wide procfs readings, in KiB. A missing, unreadable or invalid
 /// field stays absent, independently of the other fields.
@@ -44,7 +46,7 @@ impl ProcMeminfo {
     }
 
     fn available_mib(&self) -> Option<u64> {
-        self.available_kib.map(|kib| kib / KIB_PER_MIB)
+        whole_mib(self.available_kib)
     }
 }
 
@@ -70,10 +72,10 @@ pub(crate) struct MemoryInfo {
 pub(crate) fn collect() -> MemoryInfo {
     let memory = ProcMeminfo::read();
     MemoryInfo {
-        total_mb: memory.total_kib.map(|kib| kib / KIB_PER_MIB),
+        total_mb: whole_mib(memory.total_kib),
         available_mb: memory.available_mib(),
-        swap_total_mb: memory.swap_total_kib.map(|kib| kib / KIB_PER_MIB),
-        swap_free_mb: memory.swap_free_kib.map(|kib| kib / KIB_PER_MIB),
+        swap_total_mb: whole_mib(memory.swap_total_kib),
+        swap_free_mb: whole_mib(memory.swap_free_kib),
     }
 }
 
