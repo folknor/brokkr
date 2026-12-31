@@ -1,7 +1,7 @@
 # Keeping the build solver and the store right
 
-Written 2026-12-31, at 55827c7d. A plan. Checkout identity (step 1) is done in 7cf5481a. Nothing
-else is started. "Landings" at the end cuts the rest into jobs for one agent each.
+Written 2026-12-31, at 55827c7d. Checkout identity is done in 7cf5481a.
+Landing 1 is done in 40ea9d8c. Landings 2 through 6 remain.
 
 `brokkr-cargo` works out which directories a build uses, and the build store keeps those that
 something needs (`reference/cargo-front.md`, `reference/build-store.md`). A change almost anywhere
@@ -52,21 +52,15 @@ a test that both left out.
 
 ### Wrong results
 
-| Problem | When |
-|---|---|
-| A file that changes but keeps its old modification time | Cargo runs the old test program, and it can pass. Copies, restores and clock skew do this. Plain cargo has the same fault |
-| A plan with a missing edge or unit is accepted | `Settle::roots` skips what it doesn't know. A damaged plan can retire good builds and call an incomplete one complete |
-
-Two checkouts of one project in one target directory did run each other's tests, five times in one
-evening. That is fixed in 55827c7d.
+Non-nightly compilers still rely on timestamps. Cargo can't check inputs a script or macro
+doesn't report. See "Freshness" in `reference/cargo-front.md` for the limits. A plan can still
+omit an edge if every unit remains reachable and no reference dangles.
 
 ### Work repeated for nothing
 
 | Problem | When |
 |---|---|
 | Documentation variants overwrite each other | Every check with several differing doc builds. Measured in straumr: about 21 s of a 47 s check that rebuilt nothing else. History shows it as 0 rebuilt |
-| Another `RUSTFLAGS` or the like with `check -p x` | `retire_configured` drops the whole sweep's builds, not only those of `x`, without a message |
-| Forwarded `--config`, `--release`, `--profile` or `--features`, in lanes that accept them | The run counts as the configured build and replaces it. `ForwardedArgs::build_override` knows these arguments, but only the required-test check asks it |
 | Inputs that change cargo's fingerprint but not the directory | Another cargo home, linker, nightly date or path remapping. Two builds then overwrite each other each time. The swarm's 739 rebuilt units were this |
 | Plain cargo after `run`, `install` and the launch probe | It can compile again: after an edit in between, with another toolchain, or for `install` with a `.cargo/config.toml` in the member. The program installed can differ from the one built first |
 
@@ -74,12 +68,6 @@ evening. That is fixed in 55827c7d.
 
 | Problem | When |
 |---|---|
-| Only the first checkout that opens a target is compared with the config | A fixture or another checkout first: the real project isn't, or another project's list is applied |
-| No brokkr.toml counts as the default config | On a commit without one, all configured builds of the checkout are dropped |
-| Eviction doesn't look again | It reads what is in use, and removes incremental state in a later transaction without checking. The global lock keeps ordinary commands apart, nested ones share it |
-| The keep list is too wide | It has a check for every member, also with no member check configured. Such builds stay after a config change |
-| Trash in another store stays | When collecting was enough and nothing had to be evicted. It goes at that store's next command |
-| Lost records | Linked programs and documentation outside the unit directories stay |
 | Plain cargo's own output | Installing `brokkr-cargo` and brokkr's self-install build in the shared `release/`, which nothing cleans. 510 MB on plantasjen |
 
 Don't narrow the doctest part of the keep list to sweeps with `doctests = true`. A complete claim and
@@ -93,39 +81,18 @@ a forwarded `--doc` build doctests for others too.
 | `brokkr check` in the root doesn't check `cargo-front/` | A change in `crates/build-plan/` can break it unseen |
 | Three lists of which cargo commands compile: `is_build`, `cargo_build` in `src/disk_gate.rs`, `NO_BUILD` in `src/cargo_env.rs` | An unknown one goes to plain cargo, and `output::run_cargo` asks none of them |
 
-Known and tracked elsewhere: a sandboxed command that can't see a killed build's leftovers
-(brokkr#330).
+Killed builds hidden by PID namespaces are covered by fc89498e, ef9a4ffe and 7401cf47.
+A hidden build script can still write after the front end dies.
 
 ## What to build
 
 ### 1. Repair the real faults
 
-They are small and depend on nothing below.
-
-- **Checkout identity.** Done in 7cf5481a. The workspace root decides which cargo directory is used and
-  who has reserved a package. The workspace root together with the config that governs the command decides
-  whose configured builds these are.
-- **Replace only what was planned.** A root's builds are replaced when that root is planned, and by
-  nothing else. Drop the rule that another definition retires the whole sweep. The two builds of lanes
-  with different variables must stay apart.
-- **Forwarded arguments that change the build make the run a one-off.** So does a build variable that
-  the shell sets and the config doesn't, and brokkr says so in one line. A host that always sets one
-  declares it in the user's config.
-- **Compare with the config per checkout,** and only with that checkout's own config and full metadata.
-  No config, no comparison. Two paths to the same store are one store.
-- **Eviction looks again** at what is in use, inside the transaction that removes it.
-- **A plan is checked before anything is retired:** unique units, no missing edges, paths inside the
-  store, and an answer to the request that was made.
-- Trash of every store that was touched is queued. After lost records, everything in the owned
-  directory goes, not only what the records would have named.
+Done in landing 1, including checkout identity from 7cf5481a.
 
 ### 2. Old modification times
 
-The only known way left to a green check for the wrong code. Write the test, then try cargo's
-`-Zchecksum-freshness` for the project's own code, as part of the front end. Unknown: what it costs, and
-whether it needs a build from nothing. It doesn't cover documentation, build scripts or files a macro
-reads. For inputs that cargo knows and it doesn't cover, compare contents or build again. State what is
-left.
+Done for nightly and the script and documentation inputs below. See landing 1 for the measurement.
 
 ### 3. Test what is in the tree
 
@@ -194,8 +161,7 @@ operation, targets, environment and owner.
   census go. Otherwise the rules only move.
 - Forced rebuilds of fixtures go through the store, not around it.
 
-It removes `configured.rs`, the spare list, the graph's own list, owner names as strings and the definition
-hash.
+It removes `configured.rs`, the spare list, the graph's own list and owner names as strings.
 
 ### 8. Plain cargo never compiles
 
@@ -232,23 +198,8 @@ already, and storing cargo's incremental state unchangeably would be a second ca
 
 ## What to tell agents
 
-Most of it should be error messages from the steps above. Until they exist, this could go into `AGENTS.md`:
-
-> ### Changes that affect builds
->
-> You are changing builds if you touch cargo arguments, a variable a child process gets, a profile, a
-> sweep, a phase, or anything that starts cargo. Every check can stay green while builds are repeated
-> or deleted.
->
-> - Start builds only through `src/front/`.
-> - A new build for a sweep must also be in `src/front/configured.rs`, in `check --graph`, and among the
->   builds the budget spares.
-> - Never pass a value that differs from run to run. An input that changes cargo's fingerprint but not the
->   directory makes builds overwrite each other.
-> - After a change in `cargo-front/` or `crates/build-plan/`, raise `FORMAT` if the meaning of a plan
->   changed, and run `brokkr -C cargo-front check`. The root's tests use the installed front end.
-> - Run your command, then another one, then yours again, with nothing changed.
->   `brokkr check-history --details` must show 0 rebuilt for the last. It doesn't count documentation.
+The guidance on changes that affect builds is in `AGENTS.md`. Keep it current as the remaining
+landings automate the checks.
 
 What no check can decide, and has to be told:
 
@@ -263,7 +214,7 @@ out not to work, do what works and correct this file.
 
 | | Landing | Steps | Size |
 |---|---|---|---|
-| 1 | Repair the real faults, old modification times included | 1, 2 | Medium to large, many small parts |
+| 1 | Done in 40ea9d8c, including old modification times | 1, 2 | Medium to large, many small parts |
 | 2 | Test the tree's own front end, and install front ends side by side | 3, the name from 8 | Large, and the least certain |
 | 3 | Say why something was built, and keep documentation variants apart | 4, 6 | Large |
 | 4 | One test of the whole | 5 | Medium to large |
@@ -291,66 +242,41 @@ For all of them:
 
 ### Landing 1: repair the real faults
 
-Step 1 without checkout identity, and step 2. Mostly `src/front/mod.rs`, `src/build_store.rs` and
-`crates/build-store/`.
+The store replaces selected roots only. A forwarded build option or a build variable inherited
+outside the config makes the affected sweep ad hoc, with the same owner for budget protection.
+A host can declare inherited names in the user-only `build_env` array. Lanes still have separate
+parts. Reconciliation uses the invocation workspace, its full metadata and its own config.
+The member list follows the phase, including implicit install selections and skipped members.
+There is no comparison without a project config.
 
-- **Replace only what was planned.** The rule to drop is the first statement of `retire_configured` in
-  `closures.rs`. Without it `Settle::definition`, `definition` in `src/front/mod.rs` and the environment in
-  `Work` and `attempts` have no use, so remove them. `build_variable` stays for `lane_part`, which keeps
-  lanes with different variables apart. The rest of `retire_configured`, about selections of targets, stays.
-  Afterwards `check -p x` with another `RUSTFLAGS` costs the other packages nothing, and an old build
-  of an unselected package stays until it is planned again.
-- **One-offs.** `PlannedSweep::owner` in `src/profile.rs` already makes a sweep ad hoc for `clippy --env`
-  and for features on the command line. Two more reasons are needed:
-  - A forwarded argument that changes the build, in every place that asks for an owner. `build_override` in
-    `src/check_cmd/selection.rs` is close, but not the same question: it also reports a forwarded `-p` or
-    `--no-run`, which only narrow, and it doesn't know `-Z`.
-  - A build variable from the shell. Judge the environment brokkr was started with, not the child's, since
-    brokkr sets some of these itself. A host that always sets one needs a place in the user-wide config, or
-    all its builds are one-offs. If no key fits, add one.
+The store checks plans before settlement and treats a bad recovered plan as absent. Eviction
+checks the live attempts again under its write transaction. Budget enforcement queues every
+store it opened. A records reset moves the owned Cargo tree aside after recovery. Schema 5
+keeps the unused environment and definition columns. The plan format stays at 2.
 
-  The budget must spare the owner that is really used, so `active_builds` in `src/check_cmd/phase.rs` has to
-  agree. A one-off still examines and runs what it did before.
-- **Compare with the config per checkout.** `store()` compares only when it first opens a target, with
-  whichever checkout comes first. Compare when the governed checkout is first seen, and for no other, such
-  as a fixture's workspace or a forwarded `--manifest-path`. `ConfiguredBuilds::of(None)` must mean "unknown"
-  when there is no brokkr.toml. A brokkr.toml without `[[check]]` still has the default sweep. Key `STORES`
-  by the resolved path. See first what the checkout identity fix has done of this.
-- **Keep list.** `ConfiguredBuilds::list` adds a member check for every member. Add it only where the config
-  gives that member one. Leave the doctest part as it is.
-- **Eviction looks again.** In `budget.rs`, `Contents::of` reads what live attempts hold, and `apply` strips
-  incremental state later in another transaction. Read it again inside that one, and skip what is held now.
-  If an attempt has no plan yet, take nothing.
-- **Check the plan before anything is retired,** both when an attempt ends and when a killed one is
-  recovered: each unit once, no edge or root to a missing unit, programs that refer to units, paths inside
-  the directory the attempt was given, and roots that the request's packages and operation allow.
-  `Settle::roots` skips what it doesn't know, and must not. A bad plan is an error that changes no
-  record. In recovery it counts as no plan. This needs no change of `FORMAT`.
-- **Trash.** `fit` queues the other stores only if something was evicted. Queue each one it opened, also
-  when `enforce` returns early or fails.
-- **Lost records.** `records::open` can start over, and collection then knows nothing of linked programs and
-  documentation. When it has started over and no attempt lives, move the whole owned `target/` to the trash.
-- **Old modification times.** Write the test first: change a test's body, keep its name, put the old time
-  back, and see the old program pass. What cargo's code says about the switch:
-  - It takes `-Zchecksum-freshness` and `build.fingerprint = "content"`. One without the other does nothing.
-  - The method is part of the recorded fingerprint, so the first build with it compiles everything once.
-  - It passes `-Z checksum-hash-algorithm=blake3` to rustc, so it needs a nightly compiler. With another one
-    leave it off, and say in the docs what that means.
-  - Files of registry crates aren't tracked, so only the project's own code is hashed.
-  - Until landing 5, plain cargo in `run`, `install` and the launch probe must get the same two settings, or
-    it compiles everything again. `front::pins` is where they meet. As variables they would also reach tests
-    and build scripts that start cargo, so arguments may be better.
-  - It must not make the run a one-off.
+The original-time test reproduced a false pass by replacing 7 with 8 in a test and restoring
+the source time. The fix requests both checksum settings on nightly and passes them as arguments
+to the second cargo. Putting the switch only in the front end broke launch probes with an
+installed front end during development. Putting it in the request lets queued commands and
+both halves of installation use their own settings. Documentation and script runs have local
+content digests. Dropping only a script's fingerprint reran the script but left a dependent
+program stale. Removing its saved stdout too made Cargo propagate the change.
 
-  Then measure a check that rebuilds nothing in a large project, before and after, and write down
-  the cost here. If it is too high, or the two cargos can't be made to agree, leave the switch out and
-  compare contents in brokkr instead. Documentation, build scripts and files that a macro reads: compare
-  or build again where cargo knows the file, and state in `reference/cargo-front.md` what is left.
-- Put the text from "What to tell agents" into `AGENTS.md`, without what this landing made untrue. It may
-  not refer to this file.
+On bygg, a front-end check of brokkr's 488-unit workspace graph in a private target took
+10.04s cold with timestamps. Switching that same target to content took 10.12s. Both ran
+435 compilers. Five unchanged checks on each side ran none. Median wall time went from
+448 ms to 454 ms. This trial isolates Cargo's switch. It includes front-end startup and
+planning, not the rest of brokkr's phases. Expect a one-time recompile of each distinct
+unit as projects use it, including registry dependencies. Projects that share a unit reuse
+its conversion. A command that switches the method back can repeat that cost.
 
-Done when each row of "What is wrong today" that these parts cover has a test, and a check with nothing
-changed rebuilds nothing.
+A separate end-to-end `brokkr check -p brokkr` in a private target rebuilt 787 artifacts
+cold and 2 on the next timestamp run. Switching to the local debug CLI and front end
+rebuilt 787 with none fresh. The next run reported 791 fresh, zero rebuilt. The switch
+took 74s and the warm run 25.1s. The installed CLI took 59s cold and 22.4s on its second
+run. Those times include different CLI builds and their prose checks. Use the controlled
+trial above to estimate checksum overhead. Repeating the warm check with the final pair
+reported 791 fresh, zero rebuilt in 25.2s.
 
 ### Landing 2: test the tree's own front end
 
