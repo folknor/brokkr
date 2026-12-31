@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::Entry;
-use super::builds::{Recipe, intern};
+use super::builds::Recipe;
 use crate::bench::params;
 use crate::config::bench::Bench;
 use crate::error::DevError;
@@ -28,6 +28,29 @@ fn key_of(arm: &params::Bound, keep: impl Fn(&str) -> bool) -> Vec<(String, bool
 }
 
 type Key = Vec<(String, bool, Vec<String>)>;
+
+/// Distinct keys numbered in first-seen order. An invocation may plan as many
+/// workloads as the store takes cells, so each is looked up, not searched for.
+struct Numbered<K>(BTreeMap<K, usize>);
+
+impl<K: Ord> Numbered<K> {
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    /// The number of `key`, the next one when it is new.
+    fn number(&mut self, key: K) -> usize {
+        let next = self.0.len();
+        *self.0.entry(key).or_insert(next)
+    }
+
+    /// The keys, by number.
+    fn into_keys(self) -> Vec<K> {
+        let mut keys: Vec<(K, usize)> = self.0.into_iter().collect();
+        keys.sort_unstable_by_key(|(_, number)| *number);
+        keys.into_iter().map(|(key, _)| key).collect()
+    }
+}
 
 /// The workloads' labels: `name=keys` of each param whose key differs
 /// between workloads, space separated; empty for a lone workload.
@@ -99,24 +122,25 @@ pub(super) fn check_versus(
 /// The plan for `--versus PARAM` over one bench's arms.
 pub(super) fn by_param(entry: &Entry<'_>, name: &str) -> Result<Grid, DevError> {
     let bench_name = &entry.bench.name;
-    let mut competitors: Vec<Vec<String>> = Vec::new();
-    let mut workloads: Vec<Key> = Vec::new();
+    let mut competitors = Numbered::new();
+    let mut workloads = Numbered::new();
     let mut cells: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (index, arm) in entry.arms.iter().enumerate() {
         let competitor = key_of(arm, |n| n == name)
             .pop()
             .map(|(_, _, keys)| keys)
-            .unwrap_or_default();
-        let c = intern(&mut competitors, competitor);
-        let w = intern(&mut workloads, key_of(arm, |n| n != name));
+            .unwrap_or_default()
+            .join(",");
+        let c = competitors.number(competitor.clone());
+        let w = workloads.number(key_of(arm, |n| n != name));
         if cells.insert((w, c), index).is_some() {
             return Err(DevError::Usage(format!(
-                "bench {bench_name}: --versus {name}: two arms bind competitor {} in one \
-                 workload, so they cannot be told apart",
-                competitors[c].join(",")
+                "bench {bench_name}: --versus {name}: two arms bind competitor \
+                 {competitor} in one workload, so they cannot be told apart"
             )));
         }
     }
+    let competitors = competitors.into_keys();
     if competitors.len() < 2 {
         return Err(DevError::Usage(format!(
             "bench {bench_name}: --versus {name}: --{name} binds one value; the competitors \
@@ -127,8 +151,8 @@ pub(super) fn by_param(entry: &Entry<'_>, name: &str) -> Result<Grid, DevError> 
         store::Axis::Param {
             name: name.to_owned(),
         },
-        competitors.iter().map(|k| k.join(",")).collect(),
-        &workloads,
+        competitors,
+        &workloads.into_keys(),
         |w, c| {
             cells.get(&(w, c)).map(|&arm| Recipe {
                 bench: 0,
@@ -162,12 +186,12 @@ pub(super) fn by_build(entry: &Entry<'_>, commits: &[String]) -> Result<Grid, De
 /// The plan for a bench list: workloads keyed by the params the command line
 /// gave, which every bench bound from the same tokens.
 pub(super) fn by_bench(entries: &[Entry<'_>]) -> Result<Grid, DevError> {
-    let mut workloads: Vec<Key> = Vec::new();
+    let mut workloads = Numbered::new();
     let mut cells: BTreeMap<(usize, usize), usize> = BTreeMap::new();
     for (b, entry) in entries.iter().enumerate() {
         let given: BTreeSet<&str> = entry.given.names().collect();
         for (index, arm) in entry.arms.iter().enumerate() {
-            let w = intern(&mut workloads, key_of(arm, |n| given.contains(n)));
+            let w = workloads.number(key_of(arm, |n| given.contains(n)));
             if let Some(other) = cells.insert((w, b), index) {
                 return Err(DevError::Usage(format!(
                     "bench {}: arms {} and {} bind the same given params, so neither is the \
@@ -184,7 +208,7 @@ pub(super) fn by_bench(entries: &[Entry<'_>]) -> Result<Grid, DevError> {
     grid(
         store::Axis::Bench,
         entries.iter().map(|e| e.bench.name.clone()).collect(),
-        &workloads,
+        &workloads.into_keys(),
         |w, b| {
             cells.get(&(w, b)).map(|&arm| Recipe {
                 bench: b,
@@ -244,4 +268,20 @@ fn grid(
         workloads: labels,
         recipes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Numbered;
+
+    #[test]
+    fn keys_are_numbered_in_the_order_first_seen() {
+        let mut keys = Numbered::new();
+        let numbers: Vec<usize> = ["c", "a", "c", "b", "a"]
+            .into_iter()
+            .map(|key| keys.number(key))
+            .collect();
+        assert_eq!(numbers, [0, 1, 0, 2, 1]);
+        assert_eq!(keys.into_keys(), ["c", "a", "b"]);
+    }
 }

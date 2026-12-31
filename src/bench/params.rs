@@ -13,7 +13,8 @@
 //! collection; any other param given several fans out, one arm per value,
 //! and [`bind`] returns every arm, dependents resolved per parent binding.
 //! Every refusal across every arm is collected before any is returned, so
-//! one invocation is refused whole or not at all.
+//! one invocation is refused whole or not at all. Only passing the arm limit
+//! an invocation sets ([`Given::limit_arms`]) ends the binding early.
 
 use crate::output::ConsoleSession;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -34,9 +35,37 @@ pub(crate) struct Given {
     pub(crate) help: bool,
     /// Each param's occurrences, in command-line order.
     values: BTreeMap<String, Vec<String>>,
+    /// The most arms these may fan out to.
+    arm_limit: Option<ArmLimit>,
+}
+
+/// The most arms an invocation can take, and why, worded to end a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArmLimit {
+    most: usize,
+    why: String,
+}
+
+impl ArmLimit {
+    fn refusal(&self, bench: &str, name: &str) -> Refusal {
+        Refusal {
+            message: format!(
+                "bench {bench}: its params fan out to more than {} at --{name}: {}",
+                crate::output::count(self.most, "arm"),
+                self.why
+            ),
+            source: Source::Given,
+        }
+    }
 }
 
 impl Given {
+    /// Refuse more than `most` arms while they are being bound, before the
+    /// rest of a fan-out that multiplies is laid out in memory.
+    pub(crate) fn limit_arms(&mut self, most: usize, why: String) {
+        self.arm_limit = Some(ArmLimit { most, why });
+    }
+
     /// Whether the command line gave `name`.
     pub(crate) fn gives(&self, name: &str) -> bool {
         self.values.contains_key(name)
@@ -458,6 +487,29 @@ struct Partial {
     unavailable: BTreeSet<String>,
 }
 
+impl Partial {
+    /// One arm per value `name` takes in this one.
+    fn fanned(
+        self,
+        name: &str,
+        from: Option<&Segments>,
+        values: Vec<BoundValue>,
+    ) -> impl Iterator<Item = Self> {
+        values.into_iter().map(move |value| {
+            let mut arm = self.clone();
+            arm.bound.params.insert(
+                name.to_owned(),
+                Binding {
+                    many: false,
+                    from: from.cloned(),
+                    values: vec![value],
+                },
+            );
+            arm
+        })
+    }
+}
+
 /// Bind every param that has a value, from the command line or its
 /// `default`, in dependency order, into every arm the values fan out to:
 /// parents outer, each param's values in their order; a param with neither
@@ -556,18 +608,15 @@ fn expand(
                     next.push(partial);
                 }
                 Ok((from, values)) => {
-                    for value in values {
-                        let mut arm = partial.clone();
-                        arm.bound.params.insert(
-                            name.to_owned(),
-                            Binding {
-                                many: false,
-                                from: from.clone(),
-                                values: vec![value],
-                            },
-                        );
-                        next.push(arm);
+                    // No arm is ever dropped, so passing the limit here is
+                    // final whatever the params still to bind.
+                    if let Some(limit) = &given.arm_limit
+                        && next.len().saturating_add(values.len()) > limit.most
+                    {
+                        refusals.push(limit.refusal(&bench.name, name));
+                        return Err(refusals);
                     }
+                    next.extend(partial.fanned(name, from.as_ref(), values));
                 }
             }
         }

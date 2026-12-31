@@ -548,6 +548,43 @@ fn fanned_params_make_one_arm_per_value_resolved_per_parent() {
     );
 }
 
+/// The product passes any memory, so this returns only because binding stops
+/// at the limit, and what was refused before it is still named.
+#[test]
+fn a_fan_out_past_the_arm_limit_is_refused_before_it_is_laid_out() {
+    let console = &ConsoleSession::new();
+    let names = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
+    let mut body = "[bench.b]\nscript = \"function bench() end\"\n".to_owned();
+    for name in names {
+        body.push_str(&format!("params.{name} = {{ free = true }}\n"));
+    }
+    let f = fixture(console, "armlimit", &body);
+    let values = (0..100)
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let limited = |most: usize, words: &[&str]| {
+        let mut given = parse(&f.bench, &tokens(words)).unwrap();
+        given.limit_arms(most, "the reason".to_owned());
+        bind(&f.bench, &given, &f.view)
+    };
+    let flags: Vec<String> = names.iter().map(|n| format!("--{n}={values}")).collect();
+    let words: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let err = limited(1000, &words).unwrap_err().to_string();
+    assert!(
+        err.contains("more than 1000 arms at --p1: the reason"),
+        "{err}"
+    );
+    let err = limited(3, &["--p0", "1,1", "--p1", "1,2,3,4"])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("twice") && err.contains("3 arms"), "{err}");
+
+    let words = ["--p0", "1,2", "--p1", "1,2,3"];
+    assert_eq!(limited(6, &words).unwrap().len(), 6);
+    assert!(limited(5, &words).is_err());
+}
+
 #[test]
 fn a_fan_out_over_no_keys_is_refused_and_defaults_may_fan_out() {
     let console = &ConsoleSession::new();

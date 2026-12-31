@@ -154,9 +154,16 @@ pub(super) fn intent<'a>(
     for bench in &benches {
         check_measurement(bench, measurement)?;
     }
+    // Under `--versus` the arms hold every competitor; on the other axes each
+    // competitor runs every workload, and a bench's arms are the workloads.
+    let per_arm = match axis {
+        Axis::Param(_) => 1,
+        Axis::Build => args.commits.len(),
+        Axis::Bench => benches.len(),
+    };
     let mut targets = Vec::with_capacity(benches.len());
     for bench in benches {
-        let given =
+        let mut given =
             params::parse(bench, &args.params).map_err(|error| shared_params(error, &axis))?;
         if given.help {
             return Err(DevError::Usage(format!(
@@ -167,6 +174,13 @@ pub(super) fn intent<'a>(
         if let Axis::Param(param) = &axis {
             plan::check_versus(bench, &given, param)?;
         }
+        given.limit_arms(
+            most_arms(count, per_arm),
+            format!(
+                "over {count} rounds they make more than the {} cells an invocation may plan",
+                store::MAX_SLOTS
+            ),
+        );
         targets.push(Target { bench, given });
     }
     Ok(Intent {
@@ -176,6 +190,15 @@ pub(super) fn intent<'a>(
         targets,
         measurement,
     })
+}
+
+/// The most arms one bench may bind when each is `per_arm` cells a round. An
+/// arm past it is past the plan's cells too, or leaves a plan refused for
+/// arms it cannot match, so it is refused before the arms are laid out.
+fn most_arms(rounds: NonZeroU32, per_arm: usize) -> usize {
+    let per_arm = u64::try_from(per_arm).unwrap_or(u64::MAX).max(1);
+    let cells = u64::from(rounds.get()).saturating_mul(per_arm);
+    usize::try_from(store::MAX_SLOTS / cells).unwrap_or(usize::MAX)
 }
 
 fn shared_params(error: DevError, axis: &Axis<'_>) -> DevError {

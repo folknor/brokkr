@@ -956,6 +956,20 @@ fn rounds_interleave_the_competitors_and_store_every_cell_with_its_slot() {
         "{}",
         ran.error()
     );
+    // Refused while the arms are bound: 11 of them over 10 000 rounds.
+    let ran = fixture.rounds(
+        console,
+        "rounds-many",
+        "probe",
+        10_000,
+        "mode",
+        &["--mode", "a,b,c,d,e,f,g,h,i,j,k"],
+    );
+    assert!(
+        ran.error().contains("more than 10 arms at --mode"),
+        "{}",
+        ran.error()
+    );
     let ran = fixture.bench(console, "rounds-only", "probe,probe", 1, &[]);
     assert!(
         ran.error().contains("--rounds, which was not given"),
