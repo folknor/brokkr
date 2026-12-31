@@ -62,6 +62,7 @@ impl Store {
             .iter()
             .map(|dir| (dir.id, dir.path.as_str()))
             .collect();
+        closures::expire_adhoc(conn)?;
         let closures = records::closures(conn)?;
         let mut held: HashSet<&str> = closures
             .values()

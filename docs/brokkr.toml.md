@@ -615,12 +615,21 @@ less.
 
 Both apply to the build stores, `TARGET/.brokkr-build/` in each cargo target
 directory brokkr has built in. brokkr deletes nothing else in a target
-directory for them. The limits are a safety net. A store normally holds what
-the configured builds need, and drops the rest without them.
+directory for them. The store keeps what your configured builds need,
+including the default profile for named tests.
 
-When a limit is crossed, brokkr evicts what has been unused for longest. The
-unit is a *root*: one library, program or test of one sweep, with what it
-depends on.
+For ad hoc builds such as `check --alone`, brokkr keeps the latest build per
+command, sweep, part and package in each checkout. A part distinguishes
+members that resolve alone and lanes with different build settings. Changing
+features can replace a package's build. Building another package leaves it
+alone.
+
+brokkr tracks each *root*, one library, program or test of one sweep, with
+what it depends on. When brokkr collects the store, it drops ad hoc roots it
+hasn't planned in seven days, even with space to spare.
+
+When a limit is crossed, brokkr can evict builds sooner. It starts with the
+root that has gone unused for longest.
 
 1. The root's incremental state goes first. The next build of it takes longer,
    but compiles only what changed.

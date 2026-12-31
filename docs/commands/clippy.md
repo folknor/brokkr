@@ -10,9 +10,9 @@ environment, the output, and the lock and toolchain limits.
 
 Because it is not a gate, `brokkr clippy` allows what a `[[check]]` entry
 deliberately can't: a real `--all-features`, and free feature sweeps no entry
-models. brokkr keeps such a build until the next one of its kind, apart from
-the sweeps' own. The `[[check]]` ban on the `features = "all"` sentinel still
-stands: gates enumerate, probes may sweep.
+models. brokkr keeps these builds per package, separate from configured
+sweeps (`brokkr man config build_budget`). The `[[check]]` ban on the
+`features = "all"` sentinel still stands.
 
 It works in any Rust and git repo. With a `brokkr.toml`, its `[[check]]` env
 and features are available (see Environment). Without one, it runs cargo's

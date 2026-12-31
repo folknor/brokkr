@@ -2276,6 +2276,30 @@ mod replan_tests {
         }
     }
 
+    #[test]
+    fn an_ad_hoc_check_spares_each_phases_actual_build() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("active-adhoc", &[("a", true)]);
+        let cfg = TestConfig::default();
+        let packages = ["a".to_owned()];
+        let i = PlanInputs {
+            gate: false,
+            rustdoc_configured: true,
+            resolve: Some(crate::config::Resolve::Alone),
+            packages: &packages,
+            ..inputs(&ws, &[], &cfg)
+        };
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        let active = crate::check_cmd::phase::active_builds(&plan);
+        for command in ["clippy", "rustdoc", "check"] {
+            assert!(
+                active.contains(&crate::front::Owner::command(command, "alone").sweep),
+                "{active:?}"
+            );
+        }
+    }
+
     /// The lanes of the profile, for one package it would refuse to scope,
     /// and no other phase.
     #[test]

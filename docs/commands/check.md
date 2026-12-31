@@ -182,7 +182,8 @@ brokkr check --alone -p app -p core   # each by itself
 Either runs one sweep of exactly those packages, named `group` or `alone`, in
 place of the configured ones. It has the features you give with `--features`
 or `--no-default-features`, and is otherwise an ad-hoc run (see "Ad-hoc runs").
-brokkr keeps its builds until the next run with the same flag.
+You can alternate `--alone -p a` and `--alone -p b` without losing either
+build. See `brokkr man config build_budget` for when ad hoc builds expire.
 
 Per sweep, brokkr intersects the set with the sweep's scope. A package that
 the sweep's `packages` list, or (in the test phase only) its

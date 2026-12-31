@@ -817,9 +817,15 @@ pub(super) fn active_builds(plan: &CheckPlan<'_>) -> Vec<brokkr_build_store::Swe
         ),
     ] {
         if !plan.schedule.skips(phase) {
+            // The test phase builds as check. Diagnostics use their phase names.
+            let command = if phase == Phase::Test {
+                "check"
+            } else {
+                phase.as_str()
+            };
             for (_, sweep, entry) in selection.entries().iter_with(lanes) {
                 if entry.attempt().is_some() {
-                    sweeps.push(sweep.owner("check", None).sweep);
+                    sweeps.push(sweep.owner(command, None).sweep);
                 }
             }
         }

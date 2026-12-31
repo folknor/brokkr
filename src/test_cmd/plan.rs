@@ -186,8 +186,12 @@ impl SweepInputs {
         Ok(Self { profile, env })
     }
 
-    pub(super) fn build_sweep(&self, sweep: &PlannedSweep) -> brokkr_build_store::Sweep {
-        build_owner(sweep, self.profile, None).sweep
+    pub(super) fn build_sweep(
+        &self,
+        sweep: &PlannedSweep,
+        test: Option<&config::TestConfig>,
+    ) -> brokkr_build_store::Sweep {
+        build_owner(sweep, self.profile, None, test).sweep
     }
 
     /// A later resolution can fail after an earlier build. Ask cargo about
@@ -205,7 +209,7 @@ impl SweepInputs {
                 cx.project_root,
                 args,
                 env,
-                build_owner(sweep, self.profile, part),
+                build_owner(sweep, self.profile, part, cx.test_cfg),
                 check_cmd::Phase::Test,
             )
             .map(|_| ())
@@ -280,7 +284,7 @@ pub(super) fn prepare_sweep<'s>(
     // `run_sweeps` refused `--timeout` for a doc-only sweep before any build.
     let mut doctests = Vec::new();
     let (focused, runtime_fingerprint, support_fingerprint) = if sweep.lane_exec.is_doc_only() {
-        let Some(built) = build_doctests(console, &shape, &env_refs, project_root)? else {
+        let Some(built) = build_doctests(cx, &shape, &env_refs)? else {
             return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed)));
         };
         doctests = built;
@@ -288,9 +292,7 @@ pub(super) fn prepare_sweep<'s>(
     } else {
         // Lines that belong to one sweep say which, when several run.
         let label = cx.multi.then_some(sweep.label.as_str());
-        let Some((binaries, index)) =
-            prebuild_targets(console, &shape, &env_refs, project_root, false, label)?
-        else {
+        let Some((binaries, index)) = prebuild_targets(cx, &shape, &env_refs, false, label)? else {
             return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed)));
         };
         let fingerprint = index.fingerprint()?;
@@ -677,7 +679,7 @@ pub(super) fn run_pre_build(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // The command goes to the run log on success; a build that fails or errors
     // out names what it ran on the console, beside its diagnostics.
-    let owner = build_owner(sweep, profile, sweep.part_of(package));
+    let owner = build_owner(sweep, profile, sweep.part_of(package), cx.test_cfg);
     let captured = build(
         console,
         &arg_refs,
@@ -787,18 +789,26 @@ impl BuildFailedReport {
     }
 }
 
-/// Whose build a sweep's is. The sweep's own, unless this run gave it another
-/// profile: `check` builds it in its own, and the two would retire each other's.
+/// Share check's build when the profiles agree. A sweep can also have
+/// a second configured profile for named tests. Only an override outside
+/// both needs an ad hoc owner.
 fn build_owner(
     sweep: &PlannedSweep,
     profile: SweepProfile,
     part: Option<&str>,
+    test: Option<&config::TestConfig>,
 ) -> crate::front::Owner {
-    if profile == sweep.cargo_profile() {
-        sweep.owner("test", part)
-    } else {
-        crate::front::Owner::command("test", &sweep.label)
+    let mut owner = sweep.owner("test", part);
+    if profile != sweep.cargo_profile() {
+        if let Some(part) =
+            crate::front::named_test_part(owner.part.as_deref(), sweep.profile(), test)
+        {
+            owner.part = Some(part);
+        } else {
+            owner.sweep = crate::front::Owner::command("test", &sweep.label).sweep;
+        }
     }
+    owner
 }
 
 /// Build under the output inactivity limit: a read on either stream restarts
@@ -966,13 +976,12 @@ pub(super) fn doctest_argv(shape: &BuildShape<'_>) -> Vec<String> {
 /// Build what a doc-only sweep's doctests need, and give the command that runs
 /// each library's. `Ok(None)` is a build failure, already reported.
 pub(super) fn build_doctests(
-    console: &ConsoleSession,
+    cx: &SweepContext<'_>,
     shape: &BuildShape<'_>,
     env: &[(&str, &str)],
-    project_root: &Path,
 ) -> Result<Option<Vec<brokkr_build_plan::Launch>>, DevError> {
     let args = doctest_argv(shape);
-    Ok(build_harnesses(console, shape, &args, env, project_root)?
+    Ok(build_harnesses(cx, shape, &args, env)?
         .and_then(|built| built.outcome)
         .map(|outcome| outcome.doctests))
 }
@@ -982,16 +991,21 @@ pub(super) fn build_doctests(
 /// build that fails or errors out names what it ran on the console, beside its
 /// diagnostics - the rule `brokkr check` follows.
 fn build_harnesses(
-    console: &ConsoleSession,
+    cx: &SweepContext<'_>,
     shape: &BuildShape<'_>,
     args: &[String],
     env: &[(&str, &str)],
-    project_root: &Path,
 ) -> Result<Option<crate::front::Built>, DevError> {
+    let (console, project_root) = (cx.console, cx.project_root);
     let line = CapturedBuild::Harness.command_line(args, &shape.sweep.label);
     console.detail(&line);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let owner = build_owner(shape.sweep, shape.profile, shape.run.resolution.as_deref());
+    let owner = build_owner(
+        shape.sweep,
+        shape.profile,
+        shape.run.resolution.as_deref(),
+        cx.test_cfg,
+    );
     let built =
         build(console, &arg_refs, project_root, env, &owner, "test build").inspect_err(|_| {
             console.run_msg(&line);
@@ -1019,16 +1033,15 @@ fn build_harnesses(
 /// length that keeps printing runs to completion, a cargo parked on a lock
 /// does not.
 pub(super) fn prebuild_targets(
-    console: &ConsoleSession,
+    cx: &SweepContext<'_>,
     shape: &BuildShape<'_>,
     env: &[(&str, &str)],
-    project_root: &Path,
     quiet: bool,
     label: Option<&str>,
 ) -> Result<Option<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex)>, DevError> {
     let args = prebuild_argv(shape);
     let started = std::time::Instant::now();
-    let Some(done) = build_harnesses(console, shape, &args, env, project_root)? else {
+    let Some(done) = build_harnesses(cx, shape, &args, env)? else {
         return Ok(None);
     };
     // An unrecognised stream is not an empty one: treating it as "no harnesses"
@@ -1047,7 +1060,7 @@ pub(super) fn prebuild_targets(
             .map_or_else(Vec::new, |outcome| outcome.programs),
     );
     if !quiet {
-        console.test_msg(&format!(
+        cx.console.test_msg(&format!(
             "{}{} built in {}",
             sweep_prefix(label),
             output::count(built.0.len(), "harness"),
@@ -1508,7 +1521,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_release_tests_keep_a_configured_part_alongside_check() {
+        let sweep = PlannedSweep::literal(crate::profile::SweepDecl {
+            entry_name: "all".into(),
+            ..Default::default()
+        });
+        let check = sweep.owner("check", Some("a"));
+        for test in [None, Some(&config::TestConfig::default())] {
+            let named = build_owner(&sweep, SweepProfile::Release, Some("a"), test);
+            assert_eq!(named.sweep, check.sweep);
+            assert_eq!(named.part.as_deref(), Some("a@test-release"));
+            let dev = build_owner(&sweep, SweepProfile::Dev, Some("a"), test);
+            assert_eq!(dev.part, check.part);
+            assert_eq!(dev.sweep, check.sweep);
+        }
+    }
+
+    #[test]
     fn an_overridden_profile_protects_each_ad_hoc_build() {
+        let debug = config::TestConfig {
+            debug: true,
+            ..Default::default()
+        };
         for label in ["first", "second"] {
             let sweep = PlannedSweep::literal(crate::profile::SweepDecl {
                 label: label.into(),
@@ -1523,7 +1557,7 @@ mod tests {
                 env: Default::default(),
             };
             assert_eq!(
-                inputs.build_sweep(&sweep),
+                inputs.build_sweep(&sweep, Some(&debug)),
                 crate::front::Owner::command("test", label).sweep
             );
         }

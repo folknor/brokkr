@@ -234,7 +234,7 @@ pub(super) fn run_sweeps(
         project_root,
         pending
             .iter()
-            .map(|(_, sweep, _, inputs)| inputs.build_sweep(sweep)),
+            .map(|(_, sweep, _, inputs)| inputs.build_sweep(sweep, cx.test_cfg)),
     );
     if pending.len() > 1 || pending.iter().any(|(_, _, a, _)| !a.support().is_empty()) {
         for (_, sweep, attempt, inputs) in &pending {
@@ -640,16 +640,14 @@ pub(super) fn recheck_sweep(
     };
     let check = sweep_drift_check(prepared);
     let Some(plan) = &prepared.focused else {
-        if build_doctests(console, &shape, &env_refs, cx.project_root)?.is_none() {
+        if build_doctests(cx, &shape, &env_refs)?.is_none() {
             return Ok(None);
         }
         return check
             .compare_built(&[], &check_cmd::BuildRuntimeIndex::default(), &support)
             .map(Some);
     };
-    let Some((binaries, index)) =
-        prebuild_targets(console, &shape, &env_refs, cx.project_root, true, None)?
-    else {
+    let Some((binaries, index)) = prebuild_targets(cx, &shape, &env_refs, true, None)? else {
         return Ok(None);
     };
     let rebuilt = [(None, binaries)];

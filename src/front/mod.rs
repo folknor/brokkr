@@ -49,8 +49,8 @@ fn entry_name(name: &str) -> &str {
 }
 
 impl Owner {
-    /// A combination nothing in the config names. It is kept until the next one
-    /// of the same command.
+    /// A combination nothing in the config names. Each part and package
+    /// keeps its latest build for this command and sweep until it expires.
     pub(crate) fn command(command: &str, name: &str) -> Self {
         Self {
             sweep: Sweep::AdHoc {
@@ -377,6 +377,31 @@ fn build_variable(key: &str) -> bool {
                 | "CARGO_BUILD_JOBS"
         )
         && !(key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER"))
+}
+
+/// A named test has a second configured build when its default profile
+/// differs from check's. Append the profile after the member and lane, in
+/// the census and in the build alike.
+pub(crate) fn named_test_part(
+    part: Option<&str>,
+    pin: Option<crate::config::SweepProfile>,
+    test: Option<&crate::config::TestConfig>,
+) -> Option<String> {
+    use crate::build_purpose::{SweepProfiles, SweepPurpose, profile_for_sweep};
+
+    let inputs = SweepProfiles {
+        sweep: pin,
+        ..Default::default()
+    };
+    let check = profile_for_sweep(SweepPurpose::Check, inputs);
+    let named = profile_for_sweep(
+        SweepPurpose::Test,
+        SweepProfiles {
+            configured: test.map(|t| t.debug),
+            ..inputs
+        },
+    );
+    (named != check).then(|| format!("{}@test-{}", part.unwrap_or_default(), named.name()))
 }
 
 /// A profile can supply a second build of the same member. The census

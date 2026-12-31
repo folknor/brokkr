@@ -464,51 +464,83 @@ fn each_part_of_a_family_has_its_own_definition() {
 }
 
 #[test]
-fn an_ad_hoc_build_lives_until_the_next_one_of_its_command() {
+fn ad_hoc_replacement_matches_command_sweep_part_and_planned_package() {
     let fixture = Fixture::new("adhoc");
-    let work = |command: &str, name: &str| Work {
+    let work = |command: &str, name: &str, part: &str| Work {
         sweep: Sweep::AdHoc {
             command: command.to_owned(),
             name: name.to_owned(),
         },
+        part: Some(part.to_owned()),
         ..fixture.work("")
     };
+    let original = work("check", "x", "first");
     let store = fixture.open();
     fixture.build_as(
         &store,
-        &work("check", "x"),
+        &original,
         request(),
-        &graph(1, &[("one", &[])]),
+        &graph(2, &[("a", &[]), ("b", &[])]),
     );
-    // The same command goes on with another sweep.
-    fixture.build_as(
-        &store,
-        &work("check", "y"),
-        request(),
-        &graph(1, &[("two", &[])]),
-    );
+    for (other, variant) in [
+        (work("run", "x", "first"), "a#1"),
+        (work("check", "y", "first"), "a#2"),
+        (work("check", "x", "second"), "a#3"),
+    ] {
+        fixture.build_as(&store, &other, request(), &graph(1, &[(variant, &[])]));
+    }
     drop(store);
     let store = fixture.open();
-    fixture.build_as(
-        &store,
-        &work("run", "x"),
-        request(),
-        &graph(1, &[("three", &[])]),
-    );
-    assert_eq!(fixture.units(), ["one", "three", "two"]);
-    drop(store);
-    let store = fixture.open();
-    // The config doesn't have ad hoc sweeps, and doesn't end them.
     store
         .reconcile(&fixture.checkout, &Census::default())
         .unwrap();
+    // A whole domain with a new definition still replaces only package a.
+    let mut changed = request();
+    changed.domain.members = Members::Only(vec!["a".into()]);
+    fixture.build_as(&store, &original, changed, &graph(1, &[("a#4", &[])]));
+    assert_eq!(fixture.units(), ["a-1", "a-2", "a-3", "a-4", "b"]);
+
+    // A sibling operation survives this invocation, but not the next one.
+    let mut other = request();
+    other.operation = Operation::Build;
+    fixture.build_as(&store, &original, other, &graph(1, &[("a#5", &[])]));
+    assert_eq!(fixture.units(), ["a-1", "a-2", "a-3", "a-4", "a-5", "b"]);
+    drop(store);
+    fixture.build_as(
+        &fixture.open(),
+        &original,
+        request(),
+        &graph(1, &[("a", &[])]),
+    );
+    assert_eq!(fixture.units(), ["a", "a-1", "a-2", "a-3", "b"]);
+}
+
+#[test]
+fn collection_expires_only_idle_ad_hoc_roots_without_a_budget() {
+    let fixture = Fixture::new("adhoc-age");
+    let store = fixture.open();
+    let work = Work {
+        sweep: Sweep::AdHoc {
+            command: "check".into(),
+            name: "probe".into(),
+        },
+        ..fixture.work("")
+    };
+    fixture.build(&store, "configured", &graph(1, &[("kept", &[])]));
     fixture.build_as(
         &store,
-        &work("check", "x"),
+        &work,
         request(),
-        &graph(1, &[("four", &[])]),
+        &graph(2, &[("a", &[]), ("b", &[])]),
     );
-    assert_eq!(fixture.units(), ["four", "three"]);
+    used(&store, "configured", 1);
+    used(&store, "probe", 1);
+    // Refresh just one of the two before collection.
+    let mut again = request();
+    again.select = select(&["b"]);
+    fixture.build_as(&store, &work, again, &graph(1, &[("b", &[])]));
+    store.collect().unwrap();
+    assert_eq!(fixture.units(), ["b", "kept"]);
 }
 
 #[test]

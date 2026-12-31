@@ -187,10 +187,15 @@ impl Settle<'_> {
         let abandoned = self.outcome.is_none() && self.mark_unfinished(conn, &ids)?;
         let before = self.held(conn)?;
         let definition = self.definition()?;
-        self.retire(conn, &definition)?;
+        let roots = self.roots(&ids);
+        if self.row.adhoc.is_empty() {
+            self.retire_configured(conn, &definition)?;
+        } else {
+            self.retire_adhoc(conn, &roots)?;
+        }
         let targets = digest(&self.request.targets)?;
         let now = now();
-        for (key, root) in self.roots(&ids) {
+        for (key, root) in roots {
             let closure = records::closure(conn, &root)?;
             let obligation = self.oblige(conn, &key, &definition, closure, now)?;
             conn.prepare_cached(
@@ -271,18 +276,36 @@ impl Settle<'_> {
         Ok(())
     }
 
+    /// An ad hoc definition belongs only to the packages in this plan.
+    /// Neither the domain nor the selection need name those packages (a
+    /// group can be the whole domain, or cargo can widen a selection).
+    /// Keep sibling attempts of this invocation, including other operations.
+    fn retire_adhoc(&self, conn: &Connection, roots: &BTreeMap<RootKey, Ids>) -> Result<(), Error> {
+        let row = self.row;
+        let mut retire = conn.prepare_cached(
+            "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
+             AND part = ?4 AND package = ?5 AND session <> ?6",
+        )?;
+        let packages: BTreeSet<_> = roots.keys().map(|[package, ..]| package).collect();
+        for package in packages {
+            retire.execute(params![
+                row.checkout,
+                row.adhoc,
+                row.sweep,
+                row.part,
+                package,
+                row.session
+            ])?;
+        }
+        Ok(())
+    }
+
     /// Drop the obligations of an old definition, and take back what this
     /// selection of targets asked for before in the packages it was built for.
     /// The plan asks again for the roots that still exist.
-    fn retire(&self, conn: &Connection, definition: &str) -> Result<(), Error> {
+    fn retire_configured(&self, conn: &Connection, definition: &str) -> Result<(), Error> {
         let row = self.row;
         let operation = operation(&self.request.operation);
-        if !row.adhoc.is_empty() {
-            conn.execute(
-                "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND session <> ?3",
-                params![row.checkout, row.adhoc, row.session],
-            )?;
-        }
         conn.execute(
             "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
              AND part = ?4 AND operation = ?5 AND definition <> ?6",
@@ -336,7 +359,7 @@ impl Settle<'_> {
                 operation,
                 targets,
                 package,
-                configured && row.adhoc.is_empty()
+                configured
             ])?;
         }
         Ok(())
@@ -548,6 +571,17 @@ fn digest(value: &impl serde::Serialize) -> Result<String, Error> {
     let bytes = serde_json::to_vec(value)
         .map_err(|e| Error::Refused(format!("cannot encode a build's definition: {e}")))?;
     Ok(format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes)))
+}
+
+/// A package nobody builds again has no successor to retire it. Age each
+/// root by its last plan, using the same clock as the budget.
+pub(crate) fn expire_adhoc(conn: &Connection) -> Result<(), Error> {
+    const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    conn.execute(
+        "DELETE FROM obligations WHERE adhoc <> '' AND used <= ?1",
+        [now() - WEEK_MS],
+    )?;
+    Ok(())
 }
 
 fn now() -> i64 {

@@ -42,8 +42,8 @@ pub enum Sweep {
     /// Something the config defines. Its closures live until
     /// [`Store::reconcile`] no longer finds it there.
     Configured(String),
-    /// A combination from the command line. Its closures live until a later
-    /// command of the same name in the same checkout has planned a build.
+    /// A command-line combination. A later invocation replaces only the
+    /// same sweep, part and package in this checkout. Unused roots expire.
     AdHoc { command: String, name: String },
 }
 

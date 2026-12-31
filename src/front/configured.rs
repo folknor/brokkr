@@ -58,10 +58,18 @@ impl ConfiguredBuilds {
                 .chain([super::lane_part(None, &entry.env)])
                 .collect();
             for variant in variants {
-                let mut asked = shape(documents);
-                asked.push((Operation::Doctest, Some(Targets::Default)));
+                let mut asked = vec![(Operation::Doctest, Some(Targets::Default))];
                 let tests = tests(entry, test, &profiles, variant.as_deref())?;
                 asked.extend(tests.into_iter().map(|t| (Operation::Test, t)));
+                if let Some(part) = super::named_test_part(variant.as_deref(), entry.profile, test)
+                {
+                    sweeps.push(Configured {
+                        entry: entry.clone(),
+                        variant: Some(part),
+                        asked: asked.clone(),
+                    });
+                }
+                asked.extend(shape(documents));
                 sweeps.push(Configured {
                     entry: entry.clone(),
                     variant,
@@ -262,6 +270,38 @@ mod tests {
     }
 
     #[test]
+    fn the_default_release_part_covers_named_tests_and_support_only() {
+        let table = toml::from_str(
+            r#"
+            project = "fixture"
+            [[check]]
+            name = "all"
+            resolve = "alone"
+            packages = ["a"]
+            build_packages = ["tool"]
+        "#,
+        )
+        .unwrap();
+        let config = crate::config::parse_table_for_tests(&table).unwrap();
+        let builds = ConfiguredBuilds::of(Some(&config))
+            .unwrap()
+            .list(&WorkspaceMembers::named(&["a", "tool"]));
+        let operations = |part: &str| {
+            builds
+                .iter()
+                .filter(|b| b.sweep == "all" && b.part.as_deref() == Some(part))
+                .map(|b| b.operation.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            operations("a@test-release"),
+            [Operation::Doctest, Operation::Test]
+        );
+        assert_eq!(operations("tool@test-release"), [Operation::Build]);
+        assert!(operations("a").contains(&clippy()));
+    }
+
+    #[test]
     fn the_census_keeps_both_builds_of_a_sweep_with_two_lane_environments() {
         let table = toml::from_str(
             r#"
@@ -269,6 +309,8 @@ mod tests {
             [[check]]
             name = "all"
             resolve = "workspace"
+            [test]
+            debug = true
             [test.profiles.first]
             sweeps = ["all"]
             [test.profiles.second]

@@ -199,8 +199,10 @@ packages.
 
 The package is a part of each sweep, not a build of its own. It keeps the
 features it has when the sweep's `resolve` takes in more members
-(`brokkr man sweeps resolve`), so `brokkr test` builds what `check` builds, and
-reuses it.
+(`brokkr man sweeps resolve`). When the cargo profiles agree, `brokkr test`
+can reuse the build from `check`. When the defaults differ, brokkr keeps
+both builds. A profile override outside those defaults counts as an ad hoc
+build (`brokkr man config build_budget`).
 
 brokkr selects sweeps in this order:
 

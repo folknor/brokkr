@@ -61,23 +61,28 @@ most checks fail, so waiting for one that passes would keep dead builds for
 hours. The rules are these:
 
 - The roots in the plan get new closures.
-- A new definition retires every obligation of the old one, in that sweep, part
-  and operation. What the old compiler built is dead also for roots that this
-  command didn't select.
+- A new configured definition retires every obligation of the old one in that
+  sweep, part and operation. This includes what the old compiler built for
+  roots that this command didn't select.
 - A root is gone when no selection of targets has it any more. The store
   records which selections have had a root in their plan. One takes its root
   back when it is planned again for the whole domain, or for the whole package,
   and the root isn't there.
-- Only the config decides what is kept. The census says which selections the
-  config asks for, and any other is a narrowing, such as one test by name. When a
-  configured selection is planned whole, it also takes back what only
-  narrowings, or selections the config used to ask for, have had.
-- An ad hoc build retires the ad hoc builds of earlier commands of the same name
-  in that checkout, but not those of its own command.
+- For configured builds, the census says which selections the config asks
+  for. Any other selection is a narrowing, such as one test by name. When
+  brokkr plans a configured selection whole, it drops roots that only
+  narrowings or former selections asked for.
+- For each package among the plan's roots, an ad hoc build replaces earlier
+  invocations' builds of that package in the same checkout, command, sweep
+  and part. Even a new definition leaves other packages alone. Attempts of
+  the same invocation can contribute several operations.
+- Collection drops ad hoc roots seven days after their last plan, whether
+  or not the budget calls for eviction. Live attempts still hold their units.
 
-One sweep is built with several selections of targets: a check takes all tests,
-and `brokkr test` one of them. Targets only pick roots, so the selections share
-a root's closure, and a narrow one leaves the others' roots alone. There is one
+A configured sweep can have several selections of targets. Within the same
+part, a check can take all tests and `brokkr test` one of them. Targets only
+pick roots, so the selections share a root's closure. A narrow selection
+leaves the other selections' roots alone. There is one
 exception. For everything but tests, cargo lets dev-dependencies take part in
 resolving features only if the selection has a test, example or benchmark. The
 same root then has other units, so it is two obligations, and both are kept.
@@ -171,9 +176,10 @@ units that an outcome says were compiled are measured again.
 
 At the first compilation, `enforce` spares the requested build and every
 sweep selected for the check or named test, including ad hoc builds under
-another profile. The command registers fixture variants, launch peers and
-programs in a stack operation under their own checkout paths, since one
-store's budget check can evict builds from another. Eviction waits until
+another profile. Clippy and rustdoc register their own phase names. The test
+phase of a check registers as `check`. The command registers fixture variants,
+launch peers and programs in a stack operation under their own checkout paths,
+since one store's budget check can evict builds from another. Eviction waits until
 the space is free. Planning alone triggers neither eviction nor the disk gate.
 After a build, the deletions wait for the lock.
 

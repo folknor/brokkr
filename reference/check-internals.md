@@ -674,9 +674,11 @@ report shows.
 - **`Owner`** says whose build it is. A configured sweep is named by its
   entry, never by the lane, so lanes of one entry share a build. A build the
   config doesn't ask for is ad hoc, so that it can't retire one it does ask
-  for. Those are a sweep made up or changed on the command line, `brokkr test`
-  under another profile than the sweep's, and a program built by `run`,
-  `build` or `install`.
+  for. This includes a sweep made up or changed on the command line and a
+  program built by `run`, `build` or `install`. Named tests share check's build
+  when their cargo profiles agree. If the default for named tests differs,
+  the census and the build give it a separate configured part. A profile
+  outside both defaults makes the named test build ad hoc.
 - **Link-time optimization** makes the front end build the whole domain
   (`reference/cargo-front.md`). `keep_selected` leaves what wasn't selected
   out of the answer, or a narrowed run would run every member's tests.
