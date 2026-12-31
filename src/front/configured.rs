@@ -3,6 +3,8 @@
 //! and one that says other targets than its lane requests is dropped by the
 //! next lane that plans fewer, so both have to follow what the phases build.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use brokkr_build_plan::{Names, Operation, Targets};
 use brokkr_build_store::ConfiguredBuild;
 
@@ -28,6 +30,7 @@ type Asked = (Operation, Option<Targets>);
 struct Configured {
     entry: CheckEntry,
     asked: Vec<Asked>,
+    variant: Option<String>,
 }
 
 pub(super) struct ConfiguredBuilds(Vec<Configured>);
@@ -41,20 +44,39 @@ impl ConfiguredBuilds {
         };
         let documents = config.is_some_and(|c| c.rustdoc.is_some());
         let mut sweeps = Vec::new();
+        let test = config.and_then(|cfg| cfg.test.as_ref());
+        let profiles = test
+            .map(|test| crate::profile::resolve_profiles_for_validation(test, checks))
+            .transpose()?
+            .unwrap_or_default();
         for entry in checks {
-            let mut asked = shape(documents);
-            asked.push((Operation::Doctest, Some(Targets::Default)));
-            let tests = tests(entry, config)?;
-            asked.extend(tests.into_iter().map(|t| (Operation::Test, t)));
-            sweeps.push(Configured {
-                entry: entry.clone(),
-                asked,
-            });
+            let variants: BTreeSet<_> = profiles
+                .values()
+                .flatten()
+                .filter(|lane| lane.entry_name == entry.name)
+                .map(|lane| super::lane_part(None, &lane.env))
+                .chain([super::lane_part(None, &entry.env)])
+                .collect();
+            for variant in variants {
+                let mut asked = shape(documents);
+                asked.push((Operation::Doctest, Some(Targets::Default)));
+                let tests = tests(entry, test, &profiles, variant.as_deref())?;
+                asked.extend(tests.into_iter().map(|t| (Operation::Test, t)));
+                sweeps.push(Configured {
+                    entry: entry.clone(),
+                    variant,
+                    asked,
+                });
+            }
         }
         let lints = config.iter().flat_map(|c| &c.lint_sweeps);
-        sweeps.extend(lints.map(|lint| Configured {
-            entry: lint.as_check_entry(),
-            asked: shape(documents),
+        sweeps.extend(lints.map(|lint| {
+            let entry = lint.as_check_entry();
+            Configured {
+                variant: super::lane_part(None, &entry.env),
+                entry,
+                asked: shape(documents),
+            }
         }));
         Ok(Self(sweeps))
     }
@@ -81,7 +103,10 @@ impl Configured {
         let sweep = super::entry_name(&entry.name);
         let build = |part: Option<String>, (operation, targets): Asked| ConfiguredBuild {
             sweep: sweep.to_owned(),
-            part,
+            part: match &self.variant {
+                Some(suffix) => Some(format!("{}{suffix}", part.unwrap_or_default())),
+                None => part,
+            },
             operation,
             targets,
         };
@@ -129,33 +154,39 @@ fn shape(documents: bool) -> Vec<Asked> {
 
 /// The target selections of `entry`'s test lanes: by itself, and in each
 /// profile.
-fn tests(entry: &CheckEntry, config: Option<&DevConfig>) -> Result<Vec<Option<Targets>>, DevError> {
+fn tests(
+    entry: &CheckEntry,
+    test: Option<&crate::config::TestConfig>,
+    profiles: &BTreeMap<String, Vec<SweepDecl>>,
+    variant: Option<&str>,
+) -> Result<Vec<Option<Targets>>, DevError> {
     if entry.doc_only {
         return Ok(Vec::new());
     }
-    let test = config.and_then(|c| c.test.as_ref());
     let doctests = test.is_some_and(|test| test.doctests);
-    let mut lanes = vec![crate::profile::sweep_from_check_entry(entry)?];
+    let matches = |lane: &SweepDecl| {
+        lane.entry_name == entry.name && super::lane_part(None, &lane.env).as_deref() == variant
+    };
+    let base = crate::profile::sweep_from_check_entry(entry)?;
+    let mut lanes = Vec::new();
+    if matches(&base) {
+        lanes.push(&base);
+    }
     let mut asked = Vec::new();
-    if let Some((test, config)) = test.zip(config) {
-        let profiles = crate::profile::resolve_profiles_for_validation(test, &config.check)?;
-        for (name, sweeps) in profiles {
-            let complete =
-                test.profiles.get(&name).and_then(|p| p.certifies) == Some(Certifies::Complete);
-            if complete {
-                // A complete claim lists each shape's tests under `--tests` and
-                // what any lane of the shape selects beside it.
-                let lib = sweeps.iter().any(selects_lib);
-                asked.extend([false, lib].map(|lib| Some(only(lib, Names::All))));
-            }
-            lanes.extend(
-                sweeps
-                    .into_iter()
-                    .filter(|lane| lane.entry_name == entry.name),
-            );
+    for (name, sweeps) in profiles {
+        let before = lanes.len();
+        lanes.extend(sweeps.iter().filter(|lane| matches(lane)));
+        if lanes.len() != before
+            && test
+                .and_then(|t| t.profiles.get(name))
+                .and_then(|p| p.certifies)
+                == Some(Certifies::Complete)
+        {
+            let lib = sweeps.iter().any(selects_lib);
+            asked.extend([false, lib].map(|lib| Some(only(lib, Names::All))));
         }
     }
-    for lane in &lanes {
+    for lane in lanes {
         let selectors = &lane.lane_filters().targets;
         if selectors.is_empty() {
             asked.push(Some(only(false, Names::All)));
@@ -209,6 +240,7 @@ mod tests {
         let members = WorkspaceMembers::named(&["api-a", "api-b", "tool"]);
         let parts = |text: &str| -> Vec<Option<String>> {
             let sweep = Configured {
+                variant: None,
                 entry: toml::from_str(text).unwrap(),
                 asked: vec![(clippy(), None)],
             };
@@ -234,7 +266,7 @@ mod tests {
     fn test_lanes_ask_for_what_their_arguments_say() {
         let parsed = |args: &[&str]| super::super::request::tests::request(args).unwrap().targets;
         let entry = |text: &str| -> CheckEntry { toml::from_str(text).unwrap() };
-        let of = |text: &str| tests(&entry(text), None).unwrap();
+        let of = |text: &str| tests(&entry(text), None, &BTreeMap::new(), None).unwrap();
 
         assert_eq!(of("name = 'a'"), [Some(parsed(&["test", "--tests"]))]);
         let narrow = "name = 'a'\ntests = ['x', 'y']\nlib_tests = true\n";

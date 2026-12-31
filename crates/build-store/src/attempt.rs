@@ -87,6 +87,15 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// Collect once after a batch of releases, if any closure changed.
+    pub fn collect_if_stale(&self) -> Result<Collected, Error> {
+        if self.stale.load(Ordering::SeqCst) {
+            self.collect()
+        } else {
+            Ok(Collected::default())
+        }
+    }
+
     /// Begin the build `request` describes. This fills in where it builds and
     /// where its plan and outcome go, and writes it to
     /// [`Attempt::request`] for the front end.
@@ -355,16 +364,20 @@ impl Attempt<'_> {
     }
 
     /// Let go of what was built and move aside what nothing holds now.
-    pub fn release(mut self) -> Result<Collected, Error> {
+    pub fn release(self) -> Result<Collected, Error> {
+        let store = self.store;
+        self.release_deferred()?;
+        store.collect_if_stale()
+    }
+
+    /// For a batch, release every attempt before calling Store::collect_if_stale.
+    pub fn release_deferred(mut self) -> Result<(), Error> {
         if !self.settled {
             self.finish()?;
         }
         self.let_go()?;
-        if self.store.stale.load(Ordering::SeqCst) {
-            self.store.collect()
-        } else {
-            Ok(Collected::default())
-        }
+        self.settled = false;
+        Ok(())
     }
 
     fn let_go(&self) -> Result<(), Error> {

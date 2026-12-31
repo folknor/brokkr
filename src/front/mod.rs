@@ -37,7 +37,7 @@ pub(crate) use request::{GROUP, RESOLVE_GROUP, RESOLVE_WORKSPACE};
 #[derive(Debug, Clone)]
 pub(crate) struct Owner {
     pub(crate) sweep: Sweep,
-    /// The package, for a sweep that resolves each one alone.
+    /// The member under alone resolution and any lane-specific build settings.
     pub(crate) part: Option<String>,
 }
 
@@ -147,9 +147,20 @@ pub(crate) struct Built {
 
 /// What the project's config asks for.
 static CONFIGURED: OnceLock<ConfiguredBuilds> = OnceLock::new();
-/// The host's limits, read when the first store is opened.
+/// The host's limits, read on the first compilation.
 static BUDGET: OnceLock<Budget> = OnceLock::new();
-static STORES: Mutex<BTreeMap<PathBuf, &'static Store>> = Mutex::new(BTreeMap::new());
+struct OpenStore {
+    store: &'static Store,
+    fitted: bool,
+}
+static ACTIVE: OnceLock<BTreeSet<String>> = OnceLock::new();
+
+/// All configured sweeps the command intends to compile, before its first build.
+pub(crate) fn active(names: impl Iterator<Item = String>) {
+    ACTIVE.set(names.collect()).ok();
+}
+
+static STORES: Mutex<BTreeMap<PathBuf, OpenStore>> = Mutex::new(BTreeMap::new());
 static ATTEMPTS: Mutex<Vec<Attempt<'static>>> = Mutex::new(Vec::new());
 
 /// Take what `config` says about builds, before the command makes any.
@@ -183,20 +194,54 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     } else {
         call.cwd.join(&request.target_dir)
     };
+    let prepared = output::child::prepare_front_end(console, call)?;
     let work = Work {
         checkout: call.cwd.to_owned(),
         sweep: call.owner.sweep.clone(),
         part: call.owner.part.clone(),
-        environment: definition(call.env),
+        environment: if action == Action::Compile {
+            let snapshot;
+            let env = if let Some(env) = call.prepared {
+                env
+            } else {
+                let command = prepared
+                    .as_deref()
+                    .ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
+                snapshot = FullEnv::from_snapshot_command(command);
+                &snapshot
+            };
+            definition(call.cwd, env)?
+        } else {
+            Vec::new()
+        },
     };
-    let store = store(console, call.hold, &target, &work, &metadata)?;
+    let store = store(console, call.hold, &target, &work, &metadata, action)?;
     let mut attempt = store.begin(&work, &mut request).map_err(refused)?;
-    let captured = output::child::run_front_end(console, &program()?, &attempt.request(), call);
+    let captured = output::child::run_front_end(
+        console,
+        &program()?,
+        &attempt.request(),
+        call,
+        prepared,
+        action == Action::Compile,
+    );
     // Also when it was stopped: what it finished is then kept.
     let settled = attempt.finish();
     let captured = captured?;
     let built = settled.map_err(refused)?;
-    hold(attempt);
+    if captured.ending.exit_code() == Some(2)
+        && String::from_utf8_lossy(&captured.stderr).contains("must come from the same commit")
+    {
+        return Err(DevError::Refused(format!(
+            "{}. Run `cargo install --locked --path .` in brokkr's cargo-front directory, then retry",
+            String::from_utf8_lossy(&captured.stderr).trim()
+        )));
+    }
+    if action == Action::Compile {
+        hold(attempt);
+    } else {
+        attempt.release_deferred()?;
+    }
     let mut built = Built {
         captured,
         plan: built.plan,
@@ -294,20 +339,78 @@ fn refuse_empty_selection(
     Ok(())
 }
 
-/// The variables that decide which units a build has: cargo's and rustc's, but
-/// not those that say where it goes. Any other can only make cargo build the
-/// same unit again.
-fn definition(env: &[(&str, &str)]) -> Vec<(String, String)> {
-    const PLACEMENT: [&str; 3] = [
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_BUILD_DIR",
-        "CARGO_TARGET_TMPDIR",
-    ];
-    env.iter()
-        .filter(|(key, _)| key.starts_with("CARGO_") || key.starts_with("RUST"))
-        .filter(|(key, _)| !PLACEMENT.contains(key))
-        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
-        .collect()
+/// Runtime settings such as RUST_LOG never change a unit's identity.
+fn build_variable(key: &str) -> bool {
+    matches!(
+        key,
+        "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "RUSTC"
+            | brokkr_child_env::RUSTDOC_ENV
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTDOCFLAGS"
+            | "CARGO_INCREMENTAL"
+    ) || [
+        "CARGO_PROFILE_",
+        "CARGO_TARGET_",
+        "CARGO_BUILD_",
+        "CARGO_UNSTABLE_",
+        "CARGO_RESOLVER_",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
+        && !matches!(
+            key,
+            "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_BUILD_DIR"
+                | "CARGO_TARGET_TMPDIR"
+                | "CARGO_BUILD_JOBS"
+        )
+}
+
+/// A profile can supply a second build of the same member. The census
+/// enumerates the same parts so removing the profile retires its variant.
+pub(crate) fn lane_part(part: Option<&str>, env: &BTreeMap<String, String>) -> Option<String> {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    let mut any = false;
+    for (key, value) in env.iter().filter(|(key, _)| build_variable(key)) {
+        any = true;
+        for field in [key, value] {
+            hash.update(field.as_bytes());
+            hash.update(&[0]);
+        }
+    }
+    if any {
+        Some(format!(
+            "{}@{:032x}",
+            part.unwrap_or_default(),
+            hash.digest128()
+        ))
+    } else {
+        part.map(str::to_owned)
+    }
+}
+
+fn definition(cwd: &Path, env: &FullEnv) -> Result<Vec<(String, String)>, DevError> {
+    let mut inputs: Vec<_> = env
+        .iter()
+        .filter_map(|(key, value)| {
+            let key = key.to_str()?;
+            build_variable(key).then(|| (key.to_owned(), format!("{value:?}")))
+        })
+        .collect();
+    let files =
+        crate::rustflags::read_config_files_under(cwd, crate::rustflags::EffectiveEnv::full(env))?;
+    for (index, (path, table)) in files.iter().enumerate() {
+        for key in ["build", "target", "profile", "unstable", "resolver", "env"] {
+            if let Some(value) = table.get(key) {
+                inputs.push((format!("{index}:{path:?}:{key}"), value.to_string()));
+            }
+        }
+    }
+    Ok(inputs)
 }
 
 /// Where cargo puts builds for a workspace whose target directory is `target`.
@@ -346,24 +449,26 @@ fn pins(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
     Ok(
         crate::build_purpose::environment::isolated_dir_env(dir, crate::startup::var_os)
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .chain([(
+                "CARGO_RESOLVER_FEATURE_UNIFICATION".to_owned(),
+                "selected".to_owned(),
+            )])
             .collect(),
     )
 }
 
 /// The store in `target`, opened once per command: that settles what killed
 /// commands left, drops what the config and workspace no longer have, and
-/// makes room for `work`.
+/// makes room for the active sweeps at the first compilation.
 fn store(
     console: &ConsoleSession,
     hold: Option<&LockGuard>,
     target: &Path,
     work: &Work,
     metadata: &CargoMetadata,
+    action: Action,
 ) -> Result<&'static Store, DevError> {
     let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(store) = stores.get(target) {
-        return Ok(store);
-    }
     let own;
     let hold = match hold {
         Some(hold) => Some(hold),
@@ -372,37 +477,64 @@ fn store(
             own.as_ref()
         }
     };
-    let store = match hold {
-        // Unit tests build in stores of their own, which stay off the host's
-        // list.
-        _ if cfg!(test) => Store::open(target)?,
-        Some(hold) => build_store::open(hold, target)?,
-        None => {
-            return Err(DevError::Internal(
-                "a build started without the brokkr lock".into(),
-            ));
+    let opened = match stores.entry(target.to_owned()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let store = match hold {
+                // Unit tests build in stores of their own, which stay off the host's
+                // list.
+                _ if cfg!(test) => Store::open(target)?,
+                Some(hold) => build_store::open(hold, target)?,
+                None => {
+                    return Err(DevError::Internal(
+                        "a build started without the brokkr lock".into(),
+                    ));
+                }
+            };
+            if let Some(configured) = CONFIGURED.get() {
+                let census = Census {
+                    builds: configured.list(&WorkspaceMembers::of(metadata)),
+                    targets: Some(census(metadata)),
+                };
+                store.reconcile(&work.checkout, &census)?;
+            }
+            entry.insert(OpenStore {
+                store: Box::leak(Box::new(store)),
+                fitted: false,
+            })
         }
     };
-    if let Some(configured) = CONFIGURED.get() {
-        let census = Census {
-            builds: configured.list(&WorkspaceMembers::of(metadata)),
-            targets: Some(census(metadata)),
+    if action == Action::Compile
+        && !opened.fitted
+        && CONFIGURED.get().is_some()
+        && let Some(hold) = hold.filter(|_| !cfg!(test))
+    {
+        let budget = match BUDGET.get() {
+            Some(budget) => *budget,
+            None => *BUDGET.get_or_init({
+                let budget = build_store::budget(console)?;
+                move || budget
+            }),
         };
-        store.reconcile(&work.checkout, &census)?;
-        if let Some(hold) = hold.filter(|_| !cfg!(test)) {
-            let budget = match BUDGET.get() {
-                Some(budget) => *budget,
-                None => *BUDGET.get_or_init({
-                    let budget = build_store::budget(console)?;
-                    move || budget
-                }),
-            };
-            build_store::fit(console, hold, &store, budget, &When::Before(work))?;
+        let mut protected = vec![work.clone()];
+        if let Some(names) = ACTIVE.get() {
+            protected.extend(names.iter().map(|name| Work {
+                checkout: work.checkout.clone(),
+                sweep: Sweep::Configured(entry_name(name).to_owned()),
+                part: None,
+                environment: Vec::new(),
+            }));
         }
+        build_store::fit(
+            console,
+            hold,
+            opened.store,
+            budget,
+            &When::Before(&protected),
+        )?;
+        opened.fitted = true;
     }
-    let store: &'static Store = Box::leak(Box::new(store));
-    stores.insert(target.to_owned(), store);
-    Ok(store)
+    Ok(opened.store)
 }
 
 /// Every cargo target of the workspace's members.
@@ -441,17 +573,22 @@ fn hold(attempt: Attempt<'static>) {
 pub(crate) fn release(console: &ConsoleSession) {
     let attempts = std::mem::take(&mut *ATTEMPTS.lock().unwrap_or_else(PoisonError::into_inner));
     for attempt in attempts {
-        if let Err(error) = attempt.release() {
+        if let Err(error) = attempt.release_deferred() {
             console.warn(&format!("could not tidy the build store: {error}"));
         }
     }
     let stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
+    for opened in stores.values() {
+        if let Err(error) = opened.store.collect_if_stale() {
+            console.warn(&format!("could not tidy the build store: {error}"));
+        }
+    }
     let Some((budget, hold)) = BUDGET.get().zip(lockfile::live_hold()) else {
         return;
     };
     // The budget covers every store of the host, whichever one is given.
     if let Some(store) = stores.values().next()
-        && let Err(error) = build_store::fit(console, &hold, store, *budget, &When::After)
+        && let Err(error) = build_store::fit(console, &hold, store.store, *budget, &When::After)
     {
         console.warn(&error.to_string());
     }
@@ -478,4 +615,49 @@ fn program() -> Result<PathBuf, DevError> {
              directory of brokkr's checkout"
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_definition_includes_inherited_flags_and_config() -> Result<(), DevError> {
+        let root = crate::test_scratch::SCRATCH.dir("front", "definition");
+        let mut env = FullEnv::new();
+        env.insert("CARGO_HOME".into(), root.join("home").into_os_string());
+        let initial = definition(&root, &env)?;
+        env.insert("RUSTFLAGS".into(), "--cfg changed".into());
+        assert_ne!(definition(&root, &env)?, initial);
+        env.remove(std::ffi::OsStr::new("RUSTFLAGS"));
+        let dir = root.join(".cargo");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(
+            dir.join("config.toml"),
+            "[build]\nrustflags = ['--cfg', 'changed']\n",
+        )?;
+        assert_ne!(definition(&root, &env)?, initial);
+        Ok(())
+    }
+
+    #[test]
+    fn programs_pin_the_toolchain_resolver() -> Result<(), DevError> {
+        let vars: BTreeMap<_, _> = pins(Path::new("target"))?.into_iter().collect();
+        assert_eq!(vars["CARGO_RESOLVER_FEATURE_UNIFICATION"], "selected");
+        Ok(())
+    }
+
+    #[test]
+    fn lane_parts_separate_build_flags_but_ignore_runtime_settings() {
+        let part = |key: &str, value: &str| {
+            lane_part(Some("pkg"), &[(key.to_owned(), value.to_owned())].into())
+        };
+        for key in ["RUST_LOG", "RUST_BACKTRACE", "RUST_MIN_STACK"] {
+            assert_eq!(part(key, "1").as_deref(), Some("pkg"));
+        }
+        assert_ne!(
+            part("CARGO_PROFILE_DEV_OPT_LEVEL", "1"),
+            part("CARGO_PROFILE_DEV_OPT_LEVEL", "2")
+        );
+    }
 }

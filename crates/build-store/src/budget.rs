@@ -49,7 +49,7 @@ pub struct Evicted {
 pub fn enforce(
     stores: &[&Store],
     budget: Budget,
-    sparing: Option<&Work>,
+    sparing: Option<&[Work]>,
     wait: bool,
     space: &dyn Fn(&Path) -> io::Result<Space>,
 ) -> Result<Evicted, Error> {
@@ -181,7 +181,7 @@ struct Contents<'s> {
     stripped: Vec<(i64, u64)>,
 }
 
-fn evict(stores: &[&Store], sparing: Option<&Work>, need: &mut Need) -> Result<Evicted, Error> {
+fn evict(stores: &[&Store], sparing: Option<&[Work]>, need: &mut Need) -> Result<Evicted, Error> {
     let mut contents = Vec::with_capacity(stores.len());
     let mut roots = Vec::new();
     for (index, store) in stores.iter().enumerate() {
@@ -220,7 +220,7 @@ impl<'s> Contents<'s> {
     fn of(
         store: &'s Store,
         index: usize,
-        sparing: Option<&Work>,
+        sparing: Option<&[Work]>,
     ) -> Result<(Self, Vec<Root>), Error> {
         let db = store.db();
         let directories: HashMap<i64, Directory> = records::directories(&db)?
@@ -336,7 +336,7 @@ impl<'s> Contents<'s> {
 fn standing(
     conn: &Connection,
     store: usize,
-    sparing: Option<&Work>,
+    sparing: Option<&[Work]>,
 ) -> Result<Vec<(Root, bool)>, Error> {
     let mut statement = conn
         .prepare_cached("SELECT rowid, used, closure, checkout, adhoc, sweep FROM obligations")?;
@@ -349,7 +349,7 @@ fn standing(
         };
         let (checkout, adhoc, sweep): (String, String, String) =
             (row.get(3)?, row.get(4)?, row.get(5)?);
-        let spared = sparing.is_some_and(|work| {
+        let spared = sparing.unwrap_or_default().iter().any(|work| {
             work.checkout == Path::new(&checkout)
                 && work.sweep.columns() == (adhoc.as_str(), sweep.as_str())
         });

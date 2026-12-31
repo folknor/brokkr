@@ -803,6 +803,11 @@ fn the_budget_takes_the_longest_unused_roots_first() {
     let within = enforce(&[&store], limit(all), None, false, &no_space).unwrap();
     assert_eq!(within, Evicted::default());
 
+    let active = [fixture.work("old"), fixture.work("new")];
+    let protected = enforce(&[&store], limit(0), Some(&active), false, &no_space).unwrap();
+    assert_eq!(protected.bytes, 0);
+    assert!(protected.short > 0);
+
     // Its incremental state is enough, and `both` is needed by a newer root.
     let first = enforce(&[&store], limit(all - 1), None, false, &no_space).unwrap();
     assert_eq!((first.roots, first.short), (0, 0));
@@ -820,7 +825,14 @@ fn the_budget_takes_the_longest_unused_roots_first() {
 
     // Neither the work at hand nor a live attempt loses anything.
     let work = fixture.work("new");
-    let spared = enforce(&[&store], limit(0), Some(&work), false, &no_space).unwrap();
+    let spared = enforce(
+        &[&store],
+        limit(0),
+        Some(std::slice::from_ref(&work)),
+        false,
+        &no_space,
+    )
+    .unwrap();
     assert_eq!(spared.roots, 0);
     assert!(spared.short > 0);
     let mut attempt = fixture.start(

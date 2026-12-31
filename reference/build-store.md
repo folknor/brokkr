@@ -38,10 +38,13 @@ These terms are used in the code:
 - **Root**: one cargo target in one mode for one platform, such as the unit
   tests of one library.
 - **Obligation**: a root of one sweep and operation in one checkout. A sweep
-  that resolves each package alone also has a *part*, the package.
+  that resolves each package alone has a *part* for each package. Profiles
+  that set different build variables also get separate parts. Runtime settings
+  such as `RUST_LOG` share a part.
 - **Definition**: a digest of everything that decides the obligation's units.
-  It has the domain, cargo config, the variables the caller names, and the
-  versions of cargo and rustc. The request's targets aren't in it.
+  It includes the domain, cargo config, build variables from the prepared
+  child environment and the versions of cargo and rustc. The request's
+  targets aren't in it.
 - **Closure**: the unit directories a root needs, itself and all it depends on.
 - **Attempt**: one run of the front end, from before it starts until nothing
   uses what it built.
@@ -109,8 +112,10 @@ when its fingerprint file isn't empty, as cargo empties it before the work.
 
 Attempts can be live side by side, in one process or in several under the same
 hold. Until an attempt has a plan, anything on disk may be what it needs, so
-nothing is collected. The last one to be released collects. A live attempt also
-holds the names outside its units' directories, since it may be writing them.
+nothing is collected. brokkr releases planning attempts as soon as it reads
+their plans. It releases build attempts together and collects once per store.
+A live attempt also holds the names outside its units' directories, since it
+may be writing them.
 
 ## Collection
 
@@ -163,8 +168,10 @@ before their builds. Only directories that no younger root needs are taken, so
 taking an old root rarely frees all of it. The recorded sizes are used, and only
 units that an outcome says were compiled are measured again.
 
-Before a build, `enforce` waits until the space is free, and spares the sweep
-that is about to be built. After a build, the deletions wait for the lock.
+At the first compilation, `enforce` spares the requested build and all the
+configured sweeps selected for the check or named test. It waits until the
+space is free. Planning alone triggers neither eviction nor the disk gate.
+After a build, the deletions wait for the lock.
 
 `src/disk_gate.rs` refuses a build under a free share of its own. Before a build,
 the floor is at least that share, so the gate never refuses what eviction could

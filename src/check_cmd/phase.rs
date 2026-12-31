@@ -261,6 +261,7 @@ pub(crate) fn cmd_check(
         }
         // Raised here, after the conventions and before anything is built.
         plan.tests.doc_refusal()?;
+        protect_builds(&plan);
         run_build_phases(
             console,
             &build_args,
@@ -796,6 +797,39 @@ fn run_build_phases<'a>(
         plan.tests.doc_refusal()?;
     }
     run_test_phases(console, a, plan, run, ledger, collected_timings, run_report)
+}
+
+/// Planning visits even the sweeps this invocation excludes. Spare only
+/// the entries with an actual build in at least one phase.
+fn protect_builds(plan: &CheckPlan<'_>) {
+    let mut names = Vec::new();
+    for (phase, lanes, selection) in [
+        (Phase::Clippy, plan.linted.all(), &plan.selections.clippy),
+        (Phase::Rustdoc, plan.linted.all(), &plan.selections.rustdoc),
+        (
+            Phase::Test,
+            plan.tests.sweeps.as_slice(),
+            &plan.tests.selection,
+        ),
+    ] {
+        if !plan.schedule.skips(phase) {
+            for (_, sweep, entry) in selection.entries().iter_with(lanes) {
+                if entry.attempt().is_some()
+                    && let brokkr_build_store::Sweep::Configured(name) =
+                        sweep.owner("check", None).sweep
+                {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    if matches!(
+        plan.selections.members,
+        super::selection::MemberSelection::Eligible { .. }
+    ) {
+        names.push(super::MEMBER_BUILDS.to_owned());
+    }
+    crate::front::active(names.into_iter());
 }
 
 fn unscoped(inputs: &PlanInputs<'_>) -> bool {

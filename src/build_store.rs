@@ -150,7 +150,7 @@ pub(crate) enum When<'a> {
     /// Before this work is built. Its roots stay, and brokkr waits until the
     /// space is really free. The floor is then at least the one the disk gate
     /// refuses a build under, so nothing is refused that eviction can help.
-    Before(&'a Work),
+    Before(&'a [Work]),
     /// After a build. What goes is deleted when the lock is released.
     After,
 }

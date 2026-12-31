@@ -52,8 +52,10 @@ makes every resolution brokkr makes an explicit one.
 
 brokkr captures the build's output. Before the run, it builds the same selection
 with the output held back, announced by one `[build]` line and closed by a
-`done in` line. The program has the features its own package asks for, as under
-`cargo build -p PKG`, not those of a `brokkr check` sweep. brokkr keeps the
+`done in` line. The program gets the features its own package asks for.
+brokkr pins `resolver.feature-unification` to `selected` for the launch too,
+even if cargo config sets it to `workspace`. This also applies to the launch
+probe for `serve`, stacks and script benches. brokkr keeps the
 build in its build store, `TARGET/.brokkr-build/target/`, and `cargo run` starts
 it from there (`brokkr man config build_budget`).
 A failing build prints `cargo build failed` with Cargo's diagnostics and
@@ -827,6 +829,11 @@ install` finds them there. It then stamps the bins each one installed (see
 Build stamp) and runs the project's `[[install]]` steps (see Post-install
 steps). `cargo install --path` installs every bin the package has, so the
 selection is by package, not by target.
+
+When installing brokkr itself, the `cargo-front` step installs
+`brokkr-cargo` after the main binary. If the step fails and the two programs
+disagree on the file format, run `cargo install --locked --path .` from
+`cargo-front/` in the matching checkout before retrying `brokkr install`.
 
 Before the first package installs, brokkr checks capacity for Cargo's
 ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.

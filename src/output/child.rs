@@ -1421,6 +1421,30 @@ fn ending_after(status: Result<ExitStatus, WaitFailure>, chosen: Ending) -> Endi
     status.map_or_else(Ending::WaitFailed, |_| chosen)
 }
 
+/// Evaluate cargo_env once so the store and the child see identical inputs.
+pub(crate) fn prepare_front_end(
+    console: &ConsoleSession,
+    call: &crate::front::Call<'_>,
+) -> Result<Option<crate::process::spawn::PreparedCommand>, DevError> {
+    if call.prepared.is_some() {
+        return Ok(None);
+    }
+    let isolation = call.idle.map_or(ChildIsolation::Inherit, |(_, guard)| {
+        ChildIsolation::ProcessGroup(guard)
+    });
+    crate::process::spawn::ChildPolicy::cargo(call.phase)
+        .command_unsetting(
+            console,
+            "cargo",
+            call.args,
+            Some(call.cwd),
+            call.env,
+            call.unset,
+            isolation,
+        )
+        .map(Some)
+}
+
 /// Start brokkr's cargo front end on `request`, which is `call` in its own
 /// terms. `[cargo_env]` and the disk gate judge the call's cargo arguments.
 pub(crate) fn run_front_end(
@@ -1428,11 +1452,15 @@ pub(crate) fn run_front_end(
     program: &Path,
     request: &Path,
     call: &crate::front::Call<'_>,
+    prepared: Option<crate::process::spawn::PreparedCommand>,
+    compiling: bool,
 ) -> Result<CapturedOutput, DevError> {
     use crate::process::spawn::{self, ChildPolicy};
 
     if let Some(env) = call.prepared {
-        crate::disk_gate::check_cargo(console, call.cwd, call.args, env)?;
+        if compiling {
+            crate::disk_gate::check_cargo(console, call.cwd, call.args, env)?;
+        }
         let request = crate::utf8_path::path_str(request)?;
         let isolation = ChildIsolation::Inherit;
         let command = ChildPolicy::full_env(program, &[request], Some(call.cwd), env, isolation);
@@ -1446,16 +1474,11 @@ pub(crate) fn run_front_end(
         ),
         None => (ChildIsolation::Inherit, ChildLimit::Wall(NO_WALL_DEADLINE)),
     };
-    let prepared = ChildPolicy::cargo(call.phase).command_unsetting(
-        console,
-        "cargo",
-        call.args,
-        Some(call.cwd),
-        call.env,
-        call.unset,
-        isolation,
-    )?;
-    crate::disk_gate::check_prepared_cargo(console, call.cwd, call.args, &prepared)?;
+    let prepared =
+        prepared.ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
+    if compiling {
+        crate::disk_gate::check_prepared_cargo(console, call.cwd, call.args, &prepared)?;
+    }
     let mut command = prepared.redirected(program, request, isolation);
     let start = Instant::now();
     spawn::capture_stdio(&mut command);

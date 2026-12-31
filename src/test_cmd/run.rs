@@ -230,6 +230,11 @@ pub(super) fn run_sweeps(
         };
         pending.push((ordinal, sweep, attempt, SweepInputs::new(&cx, sweep)?));
     }
+    crate::front::active(
+        pending
+            .iter()
+            .filter_map(|(_, sweep, _, inputs)| inputs.configured_entry(sweep)),
+    );
     if pending.len() > 1 || pending.iter().any(|(_, _, a, _)| !a.support().is_empty()) {
         for (_, sweep, attempt, inputs) in &pending {
             inputs.validate(&cx, sweep, attempt)?;

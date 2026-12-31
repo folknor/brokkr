@@ -186,6 +186,13 @@ impl SweepInputs {
         Ok(Self { profile, env })
     }
 
+    pub(super) fn configured_entry(&self, sweep: &PlannedSweep) -> Option<String> {
+        match build_owner(sweep, self.profile, None).sweep {
+            brokkr_build_store::Sweep::Configured(name) => Some(name),
+            brokkr_build_store::Sweep::AdHoc { .. } => None,
+        }
+    }
+
     /// A later resolution can fail after an earlier build. Ask cargo about
     /// every request first when there is more than one.
     pub(super) fn validate(

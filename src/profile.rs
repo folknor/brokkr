@@ -189,7 +189,7 @@ impl PlannedSweep {
             crate::front::Owner::entry(&self.entry_name)
         };
         crate::front::Owner {
-            part: part.map(str::to_owned),
+            part: crate::front::lane_part(part, &self.env),
             ..owner
         }
     }
