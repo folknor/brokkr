@@ -223,14 +223,14 @@ pub(super) fn run(
         Some(run) => run.uses_worktree_only(),
         None => spec.uses_worktree(&cli.command)?,
     };
-    if lock.is_some()
+    if let Some(lock) = &lock
         && !historical
         && let Some((_, build)) = roots
     {
         // Before the edit. The one Cargo query this can make is from inside a
         // worktree slot, and it runs in the checkout the slot was cut from,
         // which the edit below doesn't touch in either order.
-        crate::stray::reap_after_lock(console, build.as_path());
+        crate::stray::reap_after_lock(console, build.as_path(), lock)?;
     }
     // The edit borrows the hold, so it is undone before the hold can go.
     let tree_edit = match (&lock, roots) {

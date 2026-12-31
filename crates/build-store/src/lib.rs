@@ -184,8 +184,8 @@ pub fn reserve_existing(target: &Path, lock: &Metadata) -> Result<Option<File>, 
     }
 }
 
-/// Exclude admissions while retiring a cache, or briefly probe a stray's
-/// store. Never consult the stale owner file. The gate covers the gap in
+/// Exclude admissions while retiring a cache. Never consult the
+/// stale owner file. The gate covers the gap in
 /// the marker's exclusive-to-shared downgrade. An interrupted removal may
 /// already have removed the marker.
 pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
@@ -217,20 +217,58 @@ pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
     Ok(Some(gate))
 }
 
+fn lock_identity(lock: &Metadata) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    format!("{}:{}", lock.dev(), lock.ino())
+}
+
+/// Only a fresh exclusive holder may reap. A previous holder can still
+/// have the marker open while recording history after releasing that lock.
+/// Keep the gate through the marker probe and owner read, as in admission.
+pub fn may_reap(root: &Path, lock: &Metadata, mut retry: impl FnMut() -> bool) -> io::Result<bool> {
+    use std::fs::TryLockError;
+
+    let gate = File::open(root)?;
+    loop {
+        match gate.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if retry() => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let path = root.join(MARKER);
+    let marker = match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => File::open(path)?,
+        Ok(_) => return Err(io::Error::other("expected a regular store marker")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    match marker.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => {
+            let path = root.join("owner");
+            if !std::fs::symlink_metadata(&path)?.is_file() {
+                return Err(io::Error::other("expected a regular store owner file"));
+            }
+            Ok(std::fs::read_to_string(path)? == lock_identity(lock))
+        }
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
+
 /// Serialize only admission on the directory. The marker stays shared-locked
 /// throughout use. No contender can enter during the non-atomic downgrade,
 /// and after a crash the next exclusive owner replaces any stale identity.
 fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
     use std::fs::TryLockError;
     use std::io::Write as _;
-    use std::os::unix::fs::MetadataExt as _;
 
     let fail = |e| Error::io("lock", root, e);
     let gate = File::open(root).map_err(fail)?;
     gate.lock().map_err(fail)?;
     let marker = File::open(root.join(MARKER)).map_err(fail)?;
     let owner = root.join("owner");
-    let identity = format!("{}:{}", lock.dev(), lock.ino());
+    let identity = lock_identity(lock);
     match marker.try_lock() {
         Ok(()) => {
             let matches = std::fs::symlink_metadata(&owner)

@@ -30,6 +30,10 @@ brokkr_policy::declare! {
         "Stray process ancestry cap";
         const DESCENDANT_DEPTH_LIMIT: Count(usize) = 64;
         "Stray process descendant depth cap";
+        const STORE_WAIT: Seconds = 5;
+        "Stray reap store gate wait";
+        const STORE_POLL: Milliseconds = 20;
+        "Stray reap store gate retry interval";
         const MAX_ARGV: Bytes(u64) = 64 * 1024;
         "Stray process command line read cap";
         const MAX_FDINFO_BYTES: Bytes(u64) = 8192;
@@ -75,11 +79,17 @@ fn is_cargo_executable(name: &str) -> bool {
             | "rustdoc"
             | "clippy-driver"
             | "brokkr-rustc-guard"
-            | "build-script-build"
             | brokkr_build_plan::FRONT_END
-    ) || name
-        .strip_prefix("build_script_build-")
-        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    ) || is_build_script(name)
+}
+
+fn is_build_script(name: &str) -> bool {
+    matches!(name, "build-script-build" | "build_script_build")
+        || name
+            .strip_prefix("build_script_build-")
+            .is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
 }
 
 /// The current holder's local PID or its separate PID namespace. The shared
@@ -145,11 +155,15 @@ enum ScanRefusal {
     ProcNamespace,
     Proc(io::Error),
     UnknownHolder,
+    Store(PathBuf, io::Error),
 }
 
 impl From<ScanRefusal> for DevError {
     fn from(error: ScanRefusal) -> Self {
         let message = match error {
+            ScanRefusal::Store(root, error) => {
+                format!("cannot check build store {} ({error})", output::path(&root))
+            }
             ScanRefusal::ProcNamespace => "cannot verify the local PID namespace".to_owned(),
             ScanRefusal::Proc(error) => format!("cannot scan processes ({error})"),
             ScanRefusal::UnknownHolder => "cannot verify the brokkr lock holder".to_owned(),
@@ -447,7 +461,7 @@ impl FileId {
 #[derive(Clone, Copy)]
 enum ReapScope<'a> {
     Host,
-    TargetDirs(&'a [PathBuf]),
+    TargetDirs(&'a [PathBuf], &'a fs::Metadata),
     CompileLease { file: FileId, deadline: Instant },
 }
 
@@ -472,30 +486,30 @@ impl ReapScope<'_> {
         }
     }
 
-    fn includes(self, stray: &Stray) -> bool {
+    fn includes(self, stray: &Stray) -> Result<bool, ScanRefusal> {
         let proc = PathBuf::from(format!("/proc/{}", stray.pid));
         if !same_user(&proc) {
-            return false;
+            return Ok(false);
         }
         let Ok(exe) = fs::read_link(proc.join("exe")) else {
-            return false;
+            return Ok(false);
         };
         let Some(name) = exe.file_name().and_then(|name| name.to_str()) else {
-            return false;
+            return Ok(false);
         };
         let name = name.strip_suffix(" (deleted)").unwrap_or(name);
         if !is_cargo_executable(name) {
-            return false;
+            return Ok(false);
         }
         match self {
-            Self::Host => true,
-            Self::TargetDirs(dirs) => {
-                if name == "build-script-build" || name.starts_with("build_script_build-") {
+            Self::Host => Ok(true),
+            Self::TargetDirs(dirs, lock) => {
+                if is_build_script(name) {
                     // The same spelling can refer to different files across
                     // mount namespaces. Verify the inode in our target tree.
-                    return in_destination(dirs, &exe)
-                        && FileId::from_path(&exe)
-                            .is_some_and(|id| FileId::from_path(&proc.join("exe")) == Some(id));
+                    return Ok(FileId::from_path(&exe)
+                        .is_some_and(|id| FileId::from_path(&proc.join("exe")) == Some(id))
+                        && in_destination(dirs, lock, &exe)?);
                 }
                 has_scoped_lock(&proc, self)
             }
@@ -505,19 +519,31 @@ impl ReapScope<'_> {
 }
 
 /// A live target contains a namespace of independent Cargo destinations.
-fn in_destination(dirs: &[PathBuf], path: &Path) -> bool {
+fn in_destination(dirs: &[PathBuf], lock: &fs::Metadata, path: &Path) -> Result<bool, ScanRefusal> {
     if !dirs.iter().any(|dir| {
         path.strip_prefix(dir)
             .is_ok_and(|relative| !relative.starts_with(crate::target_namespace::WORKTREES))
     }) {
-        return false;
+        return Ok(false);
     }
     // Check the candidate's own store on both passes. A snapshot taken
     // before reading procfs could miss a newly started build. A nested
     // target can have orphans even while the outer store is busy.
-    path.ancestors()
+    let Some(root) = path
+        .ancestors()
         .find(|ancestor| ancestor.ends_with(brokkr_build_store::CONTAINER))
-        .is_none_or(|root| brokkr_build_store::idle_store(root).is_ok())
+    else {
+        return Ok(true);
+    };
+    let deadline = Instant::now() + STORE_WAIT;
+    brokkr_build_store::may_reap(root, lock, || {
+        if Instant::now() >= deadline || crate::shutdown::should_unwind() {
+            return false;
+        }
+        std::thread::sleep(STORE_POLL);
+        true
+    })
+    .map_err(|error| ScanRefusal::Store(root.to_owned(), error))
 }
 
 fn same_user(proc: &Path) -> bool {
@@ -528,43 +554,45 @@ fn same_user(proc: &Path) -> bool {
 
 /// Check the process's own fdinfo, which also names flock grants inherited
 /// from an exited parent. /proc/locks' original owner PID can be stale.
-fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> bool {
+fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> Result<bool, ScanRefusal> {
     let Ok(entries) = fs::read_dir(proc.join("fdinfo")) else {
-        return false;
+        return Ok(false);
     };
-    entries
-        .take_while(|_| scope.active())
-        .flatten()
-        .any(|entry| {
-            let Ok(file) = fs::File::open(entry.path()) else {
-                return false;
-            };
-            // The lock rows precede fd-specific output (which can be large for
-            // epoll and inotify). Ignore a partial row at the end of the read.
-            let mut info = String::new();
-            if file
-                .take(MAX_FDINFO_BYTES)
-                .read_to_string(&mut info)
-                .is_err()
-            {
-                return false;
-            }
-            fdinfo_flocks(&info).any(|(mode, id)| match scope {
+    for entry in entries.take_while(|_| scope.active()).flatten() {
+        let Ok(file) = fs::File::open(entry.path()) else {
+            continue;
+        };
+        // The lock rows precede fd-specific output (which can be large for
+        // epoll and inotify). Ignore a partial row at the end of the read.
+        let mut info = String::new();
+        if file
+            .take(MAX_FDINFO_BYTES)
+            .read_to_string(&mut info)
+            .is_err()
+        {
+            continue;
+        }
+        for (mode, id) in fdinfo_flocks(&info) {
+            if match scope {
                 ReapScope::CompileLease { file, .. } => mode == "READ" && id == file,
-                ReapScope::TargetDirs(dirs) => {
+                ReapScope::TargetDirs(dirs, lock) => {
                     let Ok(path) = fs::read_link(proc.join("fd").join(entry.file_name())) else {
-                        return false;
+                        continue;
                     };
                     let name = path.file_name().and_then(|name| name.to_str());
                     matches!(
                         name,
                         Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
-                    ) && in_destination(dirs, &path)
-                        && FileId::from_path(&path) == Some(id)
+                    ) && FileId::from_path(&path) == Some(id)
+                        && in_destination(dirs, lock, &path)?
                 }
                 ReapScope::Host => false,
-            })
-        })
+            } {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn fdinfo_flocks(info: &str) -> impl Iterator<Item = (&str, FileId)> {
@@ -589,10 +617,13 @@ fn find(
     let ownership = current_ownership(&table)?;
     protect_launches(&mut table, &ownership, scope);
     scope.check()?;
-    let mut strays = classify(&table, &ownership, scope);
-    strays.retain(|stray| {
-        scope.active() && scope.includes(stray) && crate::process::identity_matches(stray.identity)
-    });
+    let mut strays = Vec::new();
+    for stray in classify(&table, &ownership, scope) {
+        scope.check()?;
+        if scope.includes(&stray)? && crate::process::identity_matches(stray.identity) {
+            strays.push(stray);
+        }
+    }
     scope.check()?;
     Ok(strays)
 }
@@ -683,11 +714,11 @@ fn kill<'a>(
     let mut targets = Vec::new();
     for stray in strays {
         scope.check()?;
-        if let Some(now) = fresh.get(&stray.identity).filter(|now| {
-            now.comm == stray.comm
-                && scope.includes(now)
-                && crate::process::identity_matches(now.identity)
-        }) {
+        if let Some(now) = fresh.get(&stray.identity)
+            && now.comm == stray.comm
+            && scope.includes(now)?
+            && crate::process::identity_matches(now.identity)
+        {
             targets.push((now.depth, now.identity, Some(stray)));
         } else if crate::process::generation(stray.identity) == crate::process::Generation::Gone {
             report.gone += 1;
@@ -845,50 +876,56 @@ fn reap_line(report: &ReapReport<'_>) -> String {
     line
 }
 
-fn reap_automatically(console: &ConsoleSession, scope: ReapScope<'_>) -> bool {
-    let log_incomplete = |reason: &str| {
-        console.detail(&format!("stray process scan incomplete: {reason}"));
-    };
-    let strays = match find(scope, log_incomplete) {
-        Ok(strays) if strays.is_empty() => return false,
-        Ok(strays) => strays,
+fn reap_automatically(console: &ConsoleSession, scope: ReapScope<'_>) -> Result<bool, DevError> {
+    match try_reap(console, scope) {
+        Ok(sent) => Ok(sent),
+        Err(error @ ScanRefusal::Store(..)) => Err(error.into()),
         Err(error) => {
             console.detail(&DevError::from(error).to_string());
-            return false;
-        }
-    };
-    match kill(&strays, scope, log_incomplete) {
-        Ok(report) if report.sent() > 0 => {
-            console.strays_msg(&reap_line(&report));
-            true
-        }
-        Ok(report) => {
-            if report.failures.count() > 0 {
-                console.detail(&reap_line(&report));
-            }
-            false
-        }
-        Err(error) => {
-            console.detail(&DevError::from(error).to_string());
-            false
+            Ok(false)
         }
     }
 }
 
+fn try_reap(console: &ConsoleSession, scope: ReapScope<'_>) -> Result<bool, ScanRefusal> {
+    let log_incomplete = |reason: &str| {
+        console.detail(&format!("stray process scan incomplete: {reason}"));
+    };
+    let strays = find(scope, log_incomplete)?;
+    if strays.is_empty() {
+        return Ok(false);
+    }
+    let report = kill(&strays, scope, log_incomplete)?;
+    if report.sent() > 0 {
+        console.strays_msg(&reap_line(&report));
+    } else if report.failures.count() > 0 {
+        console.detail(&reap_line(&report));
+    }
+    Ok(report.sent() > 0)
+}
+
 /// Resolve slots through the same placement check as the build. Never
 /// infer a live destination from a failed slot verification.
-pub(crate) fn reap_after_lock(console: &ConsoleSession, root: &Path) {
+pub(crate) fn reap_after_lock(
+    console: &ConsoleSession,
+    root: &Path,
+    hold: &crate::lockfile::LockGuard,
+) -> Result<(), DevError> {
     #[cfg(test)]
     if crate::test_scratch::cargo_fixture_target(root).is_some() {
-        return;
+        return Ok(());
     }
     match build_dirs(console, root) {
         Ok(dirs) if !dirs.is_empty() => {
-            reap_automatically(console, ReapScope::TargetDirs(&dirs));
+            reap_automatically(
+                console,
+                ReapScope::TargetDirs(&dirs, &hold.lock_metadata()?),
+            )?;
         }
         Ok(_) => {}
         Err(error) => console.detail(&format!("skipping stray reap: {error}")),
     }
+    Ok(())
 }
 
 fn build_dirs(console: &ConsoleSession, root: &Path) -> Result<Vec<PathBuf>, DevError> {
@@ -923,7 +960,7 @@ fn live_dirs(root: &Path) -> Vec<PathBuf> {
 pub fn reap_for_drain(console: &ConsoleSession, lease: std::os::fd::RawFd, deadline: Instant) {
     let signalled =
         FileId::from_path(Path::new(&format!("/proc/self/fd/{lease}"))).is_some_and(|file| {
-            reap_automatically(console, ReapScope::CompileLease { file, deadline })
+            reap_automatically(console, ReapScope::CompileLease { file, deadline }).unwrap_or(false)
         });
     if !signalled && Instant::now() < deadline && !crate::shutdown::should_unwind() {
         console.lock_msg("stray reap sent no signals to visible compile lease holders");
@@ -1047,7 +1084,12 @@ mod tests {
             for destination in &roots {
                 for file in ["debug/.cargo-lock", "debug/build/pkg/build-script-build"] {
                     assert_eq!(
-                        in_destination(std::slice::from_ref(selected), &destination.join(file)),
+                        in_destination(
+                            std::slice::from_ref(selected),
+                            &fs::metadata(".").unwrap(),
+                            &destination.join(file)
+                        )
+                        .unwrap(),
                         selected == destination,
                     );
                 }
@@ -1063,13 +1105,12 @@ mod tests {
         let inner = brokkr_build_store::Store::open(&outer.target().join("nested"), &lock).unwrap();
         let dirs = [base.canonicalize().unwrap()];
         let script = inner.target().join("debug/build/pkg/build-script-build");
-        assert!(!in_destination(&dirs, &script));
+        let other = outer.target().metadata().unwrap();
+        assert!(!in_destination(&dirs, &other, &script).unwrap());
+        assert!(in_destination(&dirs, &lock, &script).unwrap());
         drop(inner);
-        assert!(in_destination(&dirs, &script));
-        assert!(!in_destination(
-            &dirs,
-            &outer.target().join("debug/.cargo-lock")
-        ));
+        assert!(in_destination(&dirs, &other, &script).unwrap());
+        assert!(!in_destination(&dirs, &other, &outer.target().join("debug/.cargo-lock")).unwrap());
     }
 
     #[test]
@@ -1120,7 +1161,8 @@ mod tests {
             .join(crate::target_namespace::WORKTREES)
             .join("key/a");
         fs::create_dir_all(&slot).unwrap();
-        let scope = ReapScope::TargetDirs(&dirs);
+        let lock = scratch.metadata().unwrap();
+        let scope = ReapScope::TargetDirs(&dirs, &lock);
         let console = ConsoleSession::new();
         for (path, expected) in [
             (dirs[0].join(".cargo-lock"), true),
@@ -1155,7 +1197,7 @@ mod tests {
             assert_eq!(ready, "ready\n", "{path:?}");
             let id = FileId::from_path(&path).unwrap();
             assert!(fdinfo_flocks(&info.unwrap()).any(|(_, granted)| granted == id));
-            assert_eq!(included, expected, "{path:?}");
+            assert_eq!(included.unwrap(), expected, "{path:?}");
         }
     }
 

@@ -1195,8 +1195,13 @@ mod tests {
     fn fresh_hold_hook_runs_once_and_not_on_reentry() {
         let console = &crate::output::ConsoleSession::new();
         static RUNS: AtomicUsize = AtomicUsize::new(0);
-        fn count(_: &crate::output::ConsoleSession, _: &crate::project::BuildRoot) {
+        fn count(
+            _: &crate::output::ConsoleSession,
+            _: &crate::project::BuildRoot,
+            _: &LockGuard,
+        ) -> Result<(), DevError> {
             RUNS.fetch_add(1, Ordering::SeqCst);
+            Ok(())
         }
         let counting = HoldEffects {
             after_fresh_hold: count,

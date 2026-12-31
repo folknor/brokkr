@@ -1218,6 +1218,24 @@ fn a_pin_has_the_directories_the_loader_would_search() {
 }
 
 #[test]
+fn reap_waits_for_the_gate_and_only_trusts_a_live_owner() {
+    let fixture = Fixture::new("reap");
+    let store = fixture.open();
+    let root = store.root().to_owned();
+    let lock = fixture.checkout.metadata().unwrap();
+    let gate = File::open(&root).unwrap();
+    gate.try_lock().unwrap();
+    assert!(may_reap(&root, &lock, || false).is_err());
+    let mut held = Some(gate);
+    assert!(may_reap(&root, &lock, || held.take().is_some()).unwrap());
+    assert!(held.is_none());
+    fs::remove_file(root.join("owner")).unwrap();
+    assert!(may_reap(&root, &lock, || false).is_err());
+    drop(store);
+    assert!(may_reap(&root, &lock, || false).unwrap());
+}
+
+#[test]
 fn a_store_admits_one_lock_until_its_last_user_leaves() {
     let fixture = Fixture::new("owners");
     let first = fixture.open();

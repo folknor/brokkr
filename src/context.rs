@@ -234,7 +234,7 @@ where
             // before the flock is released. An inactive policy still reserves
             // the checkout, which keeps retention from evicting it meanwhile.
             let tree_edit = lock.edit_tree(console, wt.as_path(), tree)?;
-            crate::stray::reap_after_lock(console, wt.as_path());
+            crate::stray::reap_after_lock(console, wt.as_path(), &lock)?;
             let result = f(&wt);
             drop(tree_edit);
             // Under the lock still, and once the tree edit no longer shows as

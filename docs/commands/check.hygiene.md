@@ -787,10 +787,14 @@ points:
   configuration file's target directory isn't consulted for live builds.
   Each historical checkout gets its own reap before use. Starting inside a
   slot uses the same verified target. Live builds skip the nested
-  `brokkr-worktrees` directory. The directory reap also skips Cargo locks
-  and build scripts in a build store while a command holds its marker.
-  If brokkr dies, the kernel releases its hold and the next reap can
-  remove the orphan processes.
+  `brokkr-worktrees` directory.
+
+The directory reap checks the nearest enclosing build store. It skips
+processes in a store in use under a different global lock. A previous
+command still writing history under the same `HOME` doesn't prevent
+recovery. brokkr also checks running build scripts when their parent
+has already exited. Keep Cargo profile directories inside the store.
+A symlink outside it can prevent brokkr from recognizing a live build.
 
 A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
 not reaped automatically. Use `brokkr strays --kill` for those.
@@ -942,6 +946,7 @@ fills in:
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
 | `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, except that `lock run` exits 125 before launch. | Rerun the command. |
 | `strays: cannot verify the local PID namespace` | `brokkr strays` couldn't verify that procfs numbers its own PID namespace. | Rerun from a shell with procfs mounted for its own PID namespace. |
+| `strays: cannot check build store PATH (REASON)` | The store gate stayed busy for 5s or brokkr couldn't check ownership. | Wait for competing commands to finish, check the reported path and retry. |
 | `strays: cannot scan processes (REASON)` | The process scan failed or couldn't trace this command's parent chain. | Fix the reported cause and rerun. |
 | `strays: cannot verify the brokkr lock holder` | The holder couldn't be verified, or changed during the scan. | Run `brokkr lock` to inspect the holder, then rerun. |
 | `stopped by its time ceiling` | A `check` run or phase overran its ceiling (see "Time ceilings"). | Read the in-flight listing above it to find what was waiting, and fix that. |

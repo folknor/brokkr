@@ -73,7 +73,8 @@ pub(super) struct HoldEffects {
     pub(super) mint_capability: bool,
     /// Runs once the fresh hold is registered: host maintenance and,
     /// when placement is known, the directory reap.
-    pub(super) after_fresh_hold: fn(&ConsoleSession, &crate::project::BuildRoot),
+    pub(super) after_fresh_hold:
+        fn(&ConsoleSession, &crate::project::BuildRoot, &LockGuard) -> Result<(), DevError>,
     /// Enter the per-acquisition accounting cgroup where delegation allows
     /// (`super::cgroup`), before the hold goes live and spawns anything.
     pub(super) cgroup: CgroupEntry,
@@ -116,7 +117,10 @@ pub(super) const HOST_EFFECTS_WITHOUT_TREE: HoldEffects = HoldEffects {
     drain: host_drain,
     tree: no_tree,
     mint_capability: true,
-    after_fresh_hold: host_maintenance,
+    after_fresh_hold: |console, root, _| {
+        host_maintenance(console, root);
+        Ok(())
+    },
     cgroup: super::cgroup::enter,
     maintenance: false,
 };
@@ -138,7 +142,7 @@ pub(super) const INERT: HoldEffects = HoldEffects {
     drain: |_, _, _| Ok(None),
     tree: no_tree,
     mint_capability: false,
-    after_fresh_hold: |_, _| {},
+    after_fresh_hold: |_, _, _| Ok(()),
     cgroup: |_, _| None,
     maintenance: false,
 };
@@ -207,9 +211,13 @@ fn host_drain(
 /// A `brokkr serve` generation does not hold the lock, so the hold proceeds
 /// beside one; the warning says so once, and a measurement refuses at its own
 /// start (`crate::serve::refuse_measurement`).
-fn host_after_fresh_hold(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
+fn host_after_fresh_hold(
+    console: &ConsoleSession,
+    build_root: &crate::project::BuildRoot,
+    guard: &LockGuard,
+) -> Result<(), DevError> {
     host_maintenance(console, build_root);
-    crate::stray::reap_after_lock(console, build_root.as_path());
+    crate::stray::reap_after_lock(console, build_root.as_path(), guard)
 }
 
 fn host_maintenance(console: &ConsoleSession, build_root: &crate::project::BuildRoot) {
@@ -402,7 +410,7 @@ pub(super) fn acquire_or_share(
     if let Some(service) = &guard.inner.service {
         service.sweep_leftovers();
     }
-    (effects.after_fresh_hold)(console, ctx.build_root);
+    (effects.after_fresh_hold)(console, ctx.build_root, &guard)?;
     refuse_if_stopping(console)?;
     if waited {
         // Keep the fixed wording that confirms exclusion for the command.

@@ -116,10 +116,19 @@ parent. After the last handle closes, the next opener can replace the
 identity even if the previous process died.
 
 The target directory reap checks each candidate's nearest enclosing store on
-both process scans. `idle_store` tries the directory gate and then the
-marker exclusively. A busy gate, a busy marker or a probe error spares the
-candidate. The probe ignores `owner` because it survives a crash. Clean
-uses the same probe and keeps the gate while removing an isolated leaf.
+both process scans. Under the directory gate, `may_reap` ignores `owner`
+when the marker is free. When the marker is busy, only a match with the
+fresh holder's lock descriptor allows the reap. A previous command can
+still hold the marker while writing history after releasing the global
+lock. Waiting for that marker could leave a later command's orphan
+holding Cargo's directory lock.
+
+The reap retries gate contention and propagates probe errors before the
+command starts work. Clean uses the stricter `idle_store` for isolated
+leaf removal. It requires an idle marker even for the same global lock
+and keeps the gate during removal. Both probes rely on the store layout.
+A profile symlink that places a Cargo lock outside the store can hide
+its association with the store.
 
 An attempt is recorded before the front end starts, and its owner locks a file in
 its directory for as long as it lives. If the lock is free and the record is

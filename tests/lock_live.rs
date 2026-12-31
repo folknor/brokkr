@@ -19,16 +19,18 @@ mod support;
 
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
-/// For a host under load.
+/// Shared by all commands and stream reads, leaving room for teardown.
 const PATIENCE: Duration = Duration::from_secs(15);
 
 struct Host {
+    deadline: Instant,
     project: PathBuf,
     home: PathBuf,
 }
 
 impl Host {
     fn new(name: &str) -> Self {
+        let deadline = Instant::now() + PATIENCE;
         let root = SCRATCH.dir("lock_live", name);
         let (project, home) = (root.join("project"), root.join("home"));
         std::fs::create_dir(&project).unwrap();
@@ -40,11 +42,15 @@ impl Host {
         let git = git
             .args(["init", "--quiet", "--template="])
             .current_dir(&project)
-            .status()
+            .spawn()
             .unwrap();
-        assert!(git.success());
+        Ended(git).success(deadline);
         std::fs::write(project.join("brokkr.toml"), "project = \"fixture\"\n").unwrap();
-        Self { project, home }
+        Self {
+            project,
+            home,
+            deadline,
+        }
     }
 
     fn brokkr(&self, args: &[&str]) -> Command {
@@ -71,7 +77,7 @@ impl Host {
         (Ended(child), stdin)
     }
 
-    fn follow(&self) -> Stream {
+    fn follow(&self, close_after_ready: bool) -> Stream {
         let mut child = self
             .brokkr(&["lock", "--live"])
             .stdout(Stdio::piped())
@@ -82,13 +88,15 @@ impl Host {
         std::thread::spawn(move || {
             for line in stdout.lines() {
                 let line: Value = serde_json::from_str(&line.unwrap()).unwrap();
-                if send.send(line).is_err() {
+                let stop = close_after_ready && line["event"] == "ready";
+                if send.send(line).is_err() || stop {
                     break;
                 }
             }
         });
         Stream {
-            _child: Ended(child),
+            child: Ended(child),
+            deadline: self.deadline,
             lines,
         }
     }
@@ -97,21 +105,48 @@ impl Host {
 /// Ended with the test, however that ends.
 struct Ended(Child);
 
+impl Ended {
+    fn success(&mut self, deadline: Instant) {
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PID {} still running",
+                self.0.id()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 impl Drop for Ended {
     fn drop(&mut self) {
         self.0.kill().ok();
-        self.0.wait().ok();
+        let until = Instant::now() + Duration::from_millis(400);
+        while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
 struct Stream {
-    _child: Ended,
+    child: Ended,
+    deadline: Instant,
     lines: Receiver<Value>,
 }
 
 impl Stream {
+    fn read(&self) -> Value {
+        self.lines
+            .recv_timeout(self.deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+    }
+
     fn next(&self, event: &str) -> Value {
-        let line = self.lines.recv_timeout(PATIENCE).unwrap();
+        let line = self.read();
         assert_eq!(line["event"], event, "{line}");
         line
     }
@@ -120,7 +155,7 @@ impl Stream {
 #[test]
 fn the_stream_follows_commands_from_arrival_to_end() {
     let host = Host::new("follows");
-    let stream = host.follow();
+    let stream = host.follow(false);
     assert_eq!(stream.next("version")["version"], 1);
     stream.next("ready");
     assert!(
@@ -129,11 +164,7 @@ fn the_stream_follows_commands_from_arrival_to_end() {
     );
 
     // A hold far shorter than the time between two looks.
-    let status = host
-        .brokkr(&["lock", "run", "--", "true"])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    Ended(host.brokkr(&["lock", "run", "--", "true"]).spawn().unwrap()).success(host.deadline);
     let queued = stream.next("queued");
     let acquired = stream.next("acquired");
     let released = stream.next("released");
@@ -151,7 +182,7 @@ fn the_stream_follows_commands_from_arrival_to_end() {
     let waits = stream.next("queued");
 
     // One that starts now shows both as they were first reported.
-    let late = host.follow();
+    let late = host.follow(false);
     late.next("version");
     assert_eq!(late.next("acquired"), holds);
     assert_eq!(late.next("queued"), waits);
@@ -172,11 +203,10 @@ fn the_stream_follows_commands_from_arrival_to_end() {
     let holds = stream.next("acquired");
     let (_waiter, _waiter_stdin) = host.holds();
     let waits = stream.next("queued");
-    let status = host.brokkr(&["kill"]).status().unwrap();
-    assert!(status.success());
+    Ended(host.brokkr(&["kill"]).spawn().unwrap()).success(host.deadline);
     // The cancelled waiter and the stopped holder end side by side.
     let mut ends = [(); 2].map(|()| {
-        let line = stream.lines.recv_timeout(PATIENCE).unwrap();
+        let line = stream.read();
         (line["event"].clone(), line["id"].clone())
     });
     ends.sort_by_key(|(event, _)| event.to_string());
@@ -192,26 +222,8 @@ fn the_stream_follows_commands_from_arrival_to_end() {
 #[test]
 fn the_stream_ends_when_its_reader_goes() {
     let host = Host::new("ends");
-    let mut child = host
-        .brokkr(&["lock", "--live"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("ready") {
-        line.clear();
-        assert_ne!(stdout.read_line(&mut line).unwrap(), 0);
-    }
-    let mut child = Ended(child);
-    drop(stdout);
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(started.elapsed() < PATIENCE, "it outlived its reader");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    assert!(status.success(), "{status}");
+    let mut stream = host.follow(true);
+    stream.next("version");
+    stream.next("ready");
+    stream.child.success(host.deadline);
 }

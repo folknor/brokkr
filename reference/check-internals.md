@@ -1151,9 +1151,12 @@ recorded PID can be stale. The reaper kills leaves first and reports on one
 `[strays]` line the roots and descendants signalled, targets already gone,
 and failed deliveries. The live per-process detail is `brokkr strays`' job.
 The starter is the nearest ancestor outside the Cargo family, an attribution
-label only. A failed automatic scan sends nothing: the reap is on the way to
-the real work, never a gate on it. A partial process table is not a failed
-scan: explicit scans warn once on the partial evidence, automatic scans
+label only.
+
+A failed automatic process scan sends nothing and the command continues.
+A store probe error stops the command before it can recover the store or
+block on Cargo (see "Attempts and recovery" in `reference/build-store.md`).
+For a partial process table, explicit scans warn once, automatic scans
 record it in the run log, and both still act on the candidates whose
 ancestry and identity they can verify.
 
@@ -2393,6 +2396,8 @@ caps, and script budgets at call sites covered by the index.
 | Cgroup leftover traversal depth cap | 5 | Fixed | `src/lock/cgroup.rs` |
 | Stray process ancestry cap | 256 | Fixed | `src/stray.rs` |
 | Stray process descendant depth cap | 64 | Fixed | `src/stray.rs` |
+| Stray reap store gate wait | 5s | Fixed | `src/stray.rs` |
+| Stray reap store gate retry interval | 20 ms | Fixed | `src/stray.rs` |
 | Stray process command line read cap | 65536 bytes | Fixed | `src/stray.rs` |
 | Stray process fdinfo read cap | 8192 bytes | Fixed | `src/stray.rs` |
 | Process descendant row cap | 65536 | Fixed | `src/process/table.rs` |

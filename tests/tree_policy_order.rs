@@ -191,26 +191,168 @@ fn a_worktree_run_does_not_ask_cargo_under_the_live_pin() {
 
 const RUN: &[&str] = &["run", "--debug", "sample"];
 
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::time::{Duration, Instant};
+
 struct Compile {
+    home: PathBuf,
     project: PathBuf,
     other: PathBuf,
     target: PathBuf,
+    deadline: Instant,
+}
+
+struct Run {
+    child: std::process::Child,
+    log: PathBuf,
+    deadline: Instant,
+}
+
+impl Run {
+    fn output(&self) -> String {
+        fs::read_to_string(&self.log).unwrap()
+    }
+
+    fn until(&mut self, what: &str, mut ready: impl FnMut(u32) -> bool) {
+        while !ready(self.child.id()) {
+            assert!(
+                self.child.try_wait().unwrap().is_none() && Instant::now() < self.deadline,
+                "waiting for {what}: {}",
+                self.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn finish(&mut self, success: bool) {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert_eq!(status.success(), success, "{status}: {}", self.output());
+                return;
+            }
+            assert!(
+                Instant::now() < self.deadline,
+                "timed out: {}",
+                self.output()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        let until = Instant::now() + Duration::from_millis(500);
+        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn has_open(pid: u32, path: &Path) -> bool {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .flatten()
+        .any(|entry| fs::read_link(entry.path()).is_ok_and(|link| link == path))
+}
+
+/// Pin the process before killing its parent. Poll also sees an exited
+/// orphan whose new parent hasn't collected its status yet.
+struct Process(fs::File);
+
+impl Process {
+    fn open(pid: u32, name: &str) -> Self {
+        // SAFETY: pidfd_open returns a new descriptor on success.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        assert!(fd >= 0);
+        let file = unsafe { fs::File::from_raw_fd(i32::try_from(fd).unwrap()) };
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{pid}/comm"))
+                .unwrap()
+                .trim(),
+            name
+        );
+        let process = Self(file);
+        assert!(process.alive());
+        process
+    }
+
+    fn alive(&self) -> bool {
+        let mut poll = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll gets one writable row and a zero timeout.
+        let result = unsafe { libc::poll(&mut poll, 1, 0) };
+        assert!(result >= 0);
+        result == 0
+    }
+
+    fn signal(&self, signal: i32) -> bool {
+        // SAFETY: the owned descriptor names only this generation.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.0.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            ) == 0
+        }
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.signal(libc::SIGKILL);
+    }
+}
+
+struct Build {
+    holder: Run,
+    front: Process,
+    script: Process,
+}
+
+impl Build {
+    fn orphan(&mut self) {
+        self.holder.child.kill().unwrap();
+        self.holder.finish(false);
+        assert!(self.front.alive() && self.script.alive());
+    }
+}
+
+impl Drop for Compile {
+    fn drop(&mut self) {
+        fs::write(self.project.join("finish"), "").ok();
+    }
 }
 
 impl Compile {
-    fn command(&self, home: &Path, args: &[&str]) -> Command {
-        let mut cmd = brokkr(home, &self.project, args);
-        cmd.env("CARGO_TARGET_DIR", &self.target)
-            .env_remove("CARGO_BUILD_BUILD_DIR");
-        cmd
+    fn run(&self, home: &Path, name: &str, args: &[&str]) -> Run {
+        let log = self.project.join(name);
+        let file = fs::File::create(&log).unwrap();
+        let child = brokkr(home, &self.project, args)
+            .env("CARGO_TARGET_DIR", &self.target)
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .env("WAIT_FOR_TEST", if name == "holder" { "yes" } else { "no" })
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .spawn()
+            .unwrap();
+        Run {
+            child,
+            log,
+            deadline: self.deadline,
+        }
     }
 
-    /// Hold a real compile until released. A running program alone would
-    /// miss the reaper's Cargo lock and build script checks.
-    #[allow(clippy::panic, reason = "show the failed child output")]
-    fn start(name: &str) -> (Self, std::process::Child) {
-        use std::time::{Duration, Instant};
-
+    fn new(name: &str) -> Self {
+        // One budget for startup, all contenders and exit. Leave time for
+        // diagnostics and teardown before the harness's 20s watchdog.
+        let deadline = Instant::now() + Duration::from_secs(16);
         let (home, project) = checkout(name);
         let other = home.with_file_name("other");
         fs::DirBuilder::new()
@@ -225,8 +367,13 @@ impl Compile {
             r#"
 fn main() {
     use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(12);
-    std::fs::write("building", "").expect("signal build");
+    println!("cargo:rerun-if-env-changed=WAIT_FOR_TEST");
+    if std::env::var("WAIT_FOR_TEST").unwrap() != "yes" { return; }
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let parent = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(1).unwrap();
+    std::fs::write("ids", format!("{} {parent}", std::process::id())).unwrap();
+    std::fs::rename("ids", "building").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !std::path::Path::new("finish").exists() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
@@ -236,80 +383,144 @@ fn main() {
         )
         .unwrap();
         let target = home.with_file_name("shared");
-        let fixture = Self {
+        Self {
+            home,
             project,
             other,
             target,
-        };
-        let mut first = fixture
-            .command(&home, RUN)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(12);
-        while !fixture.project.join("building").exists()
-            && first.try_wait().unwrap().is_none()
-            && Instant::now() < deadline
-        {
+            deadline,
+        }
+    }
+
+    fn start(&self) -> Build {
+        let mut holder = self.run(&self.home, "holder", RUN);
+        let ready = self.project.join("building");
+        holder.until("waiting script", |_| ready.exists());
+        let ids = fs::read_to_string(ready).unwrap();
+        let (script, front) = ids.split_once(' ').unwrap();
+        Build {
+            holder,
+            front: Process::open(front.parse().unwrap(), "brokkr-cargo"),
+            script: Process::open(script.parse().unwrap(), "build_script_bu"),
+        }
+    }
+
+    fn recovered(&self, build: &Build, mut retry: Run) {
+        retry.finish(true);
+        while build.front.alive() || build.script.alive() {
+            assert!(
+                Instant::now() < self.deadline,
+                "survivors front={} script={}: {}",
+                build.front.alive(),
+                build.script.alive(),
+                retry.output()
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
-        if !fixture.project.join("building").exists() {
-            if first.try_wait().unwrap().is_none() {
-                first.kill().unwrap();
-            }
-            let failed = first.wait_with_output().unwrap();
-            panic!("build script did not start: {failed:?}");
-        }
-        (fixture, first)
+        assert!(!self.project.join("finish").exists());
+        assert!(retry.output().contains("[strays]"), "{}", retry.output());
     }
 }
 
 #[test]
 fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
-    let (fixture, first) = Compile::start("shared_store");
+    let fixture = Compile::new("shared_store");
+    let mut build = fixture.start();
     let leaf = fixture.target.join(".brokkr-targets/.unify-package");
     fs::create_dir_all(&leaf).unwrap();
     let marker = leaf.join(".brokkr-isolated-target");
     fs::write(&marker, "brokkr isolated target v1\n").unwrap();
-    let second = fixture.command(&fixture.other, RUN).output().unwrap();
-    let clean = fixture
-        .command(&fixture.other, &["clean"])
-        .output()
-        .unwrap();
-    fs::write(fixture.project.join("finish"), "").unwrap();
-    let first = first.wait_with_output().unwrap();
-    assert!(first.status.success(), "{first:?} {second:?} {clean:?}");
-    for result in [second, clean] {
-        assert!(!result.status.success(), "{result:?}");
+    for (name, args) in [("second", RUN), ("clean", &["clean"][..])] {
+        let mut contender = fixture.run(&fixture.other, name, args);
+        contender.finish(false);
         assert!(
-            stderr(&result).contains("another brokkr lock")
-                || String::from_utf8_lossy(&result.stdout).contains("another brokkr lock"),
-            "{result:?}"
+            contender.output().contains("another brokkr lock"),
+            "{}",
+            contender.output()
         );
+        assert!(build.front.alive() && build.script.alive());
+        assert!(marker.is_file());
     }
-    assert!(marker.is_file());
-    let retry = fixture
-        .command(&fixture.other, &["clean"])
-        .output()
-        .unwrap();
-    assert!(retry.status.success(), "{retry:?}");
+    fs::write(fixture.project.join("finish"), "").unwrap();
+    build.holder.finish(true);
+    fixture
+        .run(&fixture.other, "retry", &["clean"])
+        .finish(true);
     assert!(!leaf.exists());
 }
 
 #[test]
 fn another_lock_reaps_the_compile_after_brokkr_dies() {
-    let (fixture, mut first) = Compile::start("orphan_store");
-    first.kill().unwrap();
-    first.wait().unwrap();
-    // Leave the first build script blocked. Only a newly started script
-    // should finish, so remove the wait from the next build.
-    fs::write(fixture.project.join("build.rs"), "fn main() {}").unwrap();
-    let retry = fixture.command(&fixture.other, RUN).output().unwrap();
-    assert!(retry.status.success(), "{retry:?}");
-    assert!(
-        String::from_utf8_lossy(&retry.stdout).contains("[strays]")
-            || stderr(&retry).contains("[strays]"),
-        "{retry:?}"
+    let fixture = Compile::new("orphan_store");
+    let mut build = fixture.start();
+    build.orphan();
+    fixture.recovered(&build, fixture.run(&fixture.other, "retry", RUN));
+}
+
+#[test]
+fn same_lock_reaps_a_standalone_build_script() {
+    let fixture = Compile::new("orphan_script");
+    let mut build = fixture.start();
+    build.orphan();
+    assert!(build.front.signal(libc::SIGKILL));
+    while build.front.alive() {
+        assert!(Instant::now() < fixture.deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(build.script.alive());
+    fixture.recovered(&build, fixture.run(&fixture.home, "retry", RUN));
+}
+
+#[test]
+fn same_lock_reaps_through_history_and_gate_contention() {
+    let fixture = Compile::new("handoff");
+    fixture.run(&fixture.home, "warm", RUN).finish(true);
+    let history = fixture.home.join(".local/share/brokkr/history.db");
+    assert!(history.is_file());
+    let db = rusqlite::Connection::open(&history).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut previous = fixture.run(&fixture.home, "previous", RUN);
+    let store = fixture.target.join(".brokkr-build");
+    let marker = store.join(".brokkr-build-store");
+    previous.until("history after unlocking", |pid| {
+        has_open(pid, &history) && has_open(pid, &marker)
+    });
+    // Keep this exact tail alive independent of the SQLite busy timeout.
+    let tail = Process::open(previous.child.id(), "brokkr");
+    assert!(tail.signal(libc::SIGSTOP));
+    previous.until("stopped history writer", |pid| {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .contains("State:\tT")
+    });
+    db.execute_batch("ROLLBACK").unwrap();
+    let mut build = fixture.start();
+    build.orphan();
+    assert!(matches!(
+        fs::File::open(&marker).unwrap().try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    let gate = fs::File::open(&store).unwrap();
+    gate.try_lock().unwrap();
+    // A different project can be next in the same queue.
+    let peer = fixture.project.with_file_name("peer");
+    fs::create_dir_all(peer.join("src")).unwrap();
+    fs::write(peer.join("brokkr.toml"), "project = \"peer\"\n").unwrap();
+    fs::write(
+        peer.join("Cargo.toml"),
+        "[package]\nname = \"peer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(peer.join("src/main.rs"), "fn main() {}").unwrap();
+    let mut retry = fixture.run(
+        &fixture.home,
+        "retry",
+        &["-C", "../peer", "run", "--debug", "peer"],
     );
+    retry.until("store gate probe", |pid| has_open(pid, &store));
+    drop(gate);
+    fixture.recovered(&build, retry);
+    assert!(has_open(previous.child.id(), &marker));
+    assert!(tail.signal(libc::SIGCONT));
+    previous.finish(true);
 }
