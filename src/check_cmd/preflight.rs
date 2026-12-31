@@ -337,7 +337,8 @@ fn unsettled(console: &ConsoleSession, tree: &TreeSnapshot) -> Result<Option<Str
         return Ok(Some(why));
     }
     // A locked run can mend an interrupted repair of these before it scans.
-    // Which ones depends on its policy, so either defers.
+    // Which ones depends on its policy, so either defers. The textlint scan
+    // itself refuses any other file such a repair left half written.
     for base in BASES {
         let config = Path::new(".cargo").join(base);
         if tree.owes_recovery(&config)? {

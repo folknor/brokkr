@@ -375,6 +375,10 @@ brokkr skips a *binary* file, one with a NUL in its first 8000 bytes, which
 is git's heuristic. A broad `paths` glob legitimately sweeps in images and
 archives, where a line pattern means nothing.
 
+An interrupted gremlin repair can leave a matched file half written. brokkr
+doesn't scan such a file. The scan is then incomplete and fails, naming the file
+and the repair's backup.
+
 ### test_code
 
 The `test_code` key scopes a textlint rule to production code or to test

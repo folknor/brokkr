@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use regex_automata::util::iter::Searcher;
 
 use super::{
-    Compiled, FileClass, MAX_MULTILINE_RESEARCH, ScanBudget, ScanLimit, TestCode,
-    TextlintViolation, cap, is_rust, lex,
+    Compiled, FileClass, MAX_MULTILINE_RESEARCH, ScanBudget, ScanLimit, TextlintViolation, cap,
+    is_rust,
 };
+use crate::config::TestCode;
+use crate::lex;
 
 /// Per-byte membership of `spans` in `content` (already BOM-stripped;
 /// `shift` is the stripped length, since the classifier counts file bytes).

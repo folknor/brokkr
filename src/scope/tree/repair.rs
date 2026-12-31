@@ -319,6 +319,31 @@ pub(super) fn owes_recovery(path: &Path) -> io::Result<bool> {
     Ok(find_backup(stamp)?.is_some())
 }
 
+/// Why the regular file at `path`, observed under `stamp`, holds neither
+/// version of a repair that has a backup. `None` for a file without a backup
+/// and for a whole version, whose bytes are the project's although the
+/// backup's removal is still owed. Reads only.
+pub(super) fn unfinished(path: &Path, stamp: Stamp) -> io::Result<Option<io::Error>> {
+    let Some(backup) = find_backup(stamp)? else {
+        return Ok(None);
+    };
+    let reader = File::open(path)?;
+    if Stamp::from(&reader.metadata()?) != stamp {
+        return Err(input_changed());
+    }
+    let judged = with_backup(&backup, path, |versions| {
+        match judge(&reader, versions)?.0 {
+            State::Whole => Ok(()),
+            State::Partial => Err(io::Error::other(
+                "a gremlin repair was cut short, which the next brokkr check that repairs \
+                 this file undoes",
+            )),
+            State::Foreign => Err(foreign()),
+        }
+    });
+    Ok(judged.err().map(|e| pending(&backup, &e)))
+}
+
 /// How often [`read_text`] starts over on a file that moves beneath it. No
 /// count is enough for every schedule of a live writer. A file at rest,
 /// interrupted repair or not, never needs a second read.

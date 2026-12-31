@@ -793,7 +793,9 @@ clippy before reaching it each time. It is never a gate:
   `--no-default-features`, `--force-rust`, `--json`, `--timings`,
   `--commands` and forwarded test args. `--json` is refused because its
   trailer is a verdict a machine could read as a pass.
-- It repairs no gremlins, since it runs no gremlins phase.
+- It repairs no gremlins, since it runs no gremlins phase. A `--textlint` rule
+  that matches a file whose repair was interrupted therefore fails as
+  incomplete. The next full check that repairs the file recovers it.
 - A name that matches no entry is an error listing the known names, so a typo
   can't print a green run. It fails before the lock wait.
 - A failing selection exits 1 with no closing `[error]` echo of the phases'

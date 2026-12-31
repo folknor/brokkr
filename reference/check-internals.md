@@ -88,6 +88,14 @@ one where the marker itself was cut short. Truncating first would leave a
 bare prefix, which looks the same as someone's own edit. Recovery refuses
 such a prefix and reports the backup path.
 
+A textlint scan can meet a file that no repair ran over first: a selection
+repairs nothing, and a rule can match files outside the gremlin scope. The marker
+starts with a NUL, so the binary probe could skip the file and pass it. The scan
+therefore asks the same judgement as recovery about each file it selects
+(`TreeSnapshot::unfinished_repair`) and is incomplete when one holds neither
+version. It doesn't judge the saved original instead, because the findings would
+name lines that aren't on disk.
+
 A torn config would stop `check` before the locked run that recovers it.
 Config composition therefore reads through an unfinished repair
 (`scope::read_repairable_text`): when the text of a regular file is refused, it

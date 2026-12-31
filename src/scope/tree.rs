@@ -468,6 +468,21 @@ impl TreeSnapshot {
             .map_err(|e| DevError::io_at("cannot inspect repair", &self.root.join(rel), e))
     }
 
+    /// Why the bytes of `rel` are no version of the project's file, when an
+    /// interrupted repair left them so. Narrower than [`Self::owes_recovery`]:
+    /// a finished repair that only owes its backup's removal is fine to judge.
+    pub(crate) fn unfinished_repair(&self, rel: &Path) -> Result<Option<io::Error>, DevError> {
+        let Some(observed) = self.observe(rel)? else {
+            return Ok(None);
+        };
+        if observed.kind != FileKind::Regular {
+            return Ok(None);
+        }
+        let stamp = observed.file.borrow().stamp;
+        repair::unfinished(&observed.canonical, stamp)
+            .map_err(|e| DevError::io_at("cannot inspect repair", &self.root.join(rel), e))
+    }
+
     pub(crate) fn read_for_edit(&self, rel: &Path) -> Result<Option<EditSource>, DevError> {
         if let Some((stored, _)) = self.inspect(rel)? {
             repair::recover(&stored)
