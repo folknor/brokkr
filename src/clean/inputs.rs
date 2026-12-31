@@ -41,8 +41,11 @@ struct Input {
 /// The configured inputs, inspected once per clean.
 pub(super) struct Inputs {
     inputs: Vec<Input>,
-    /// An existing input whose identity could not be read: every removal is
-    /// kept, since none can be shown to spare it.
+    /// What a relative spelling, of an input or a candidate, starts from.
+    cwd: PathBuf,
+    /// An existing input whose identity could not be read, or a working
+    /// directory that could not be: every removal is kept, since none can be
+    /// shown to spare the inputs.
     blocked: Option<String>,
 }
 
@@ -50,6 +53,7 @@ impl Inputs {
     pub(super) fn none() -> Self {
         Self {
             inputs: Vec::new(),
+            cwd: PathBuf::new(),
             blocked: None,
         }
     }
@@ -64,16 +68,7 @@ impl Inputs {
                 .inputs(&paths.data_dir, project_root)
                 .map(|input| input.path)
         });
-        let cwd = std::env::current_dir().unwrap_or_else(|_| project_root.to_path_buf());
-        let mut out = Self::none();
-        for path in spelled {
-            match Input::inspect(path, &cwd) {
-                Ok(input) => out.inputs.push(input),
-                Err(why) => {
-                    out.blocked.get_or_insert(why);
-                }
-            }
-        }
+        let out = Self::inspect(spelled, crate::startup::cwd());
         if let Some(why) = &out.blocked {
             console.warn(&format!(
                 "{why}; clean keeps every candidate it would check"
@@ -82,7 +77,34 @@ impl Inputs {
         out
     }
 
-    /// Whether an unreadable input keeps every candidate. Already warned.
+    /// Without a working directory a relative spelling cannot be compared, so
+    /// the removals are blocked rather than judged against a guessed one.
+    fn inspect(spelled: impl IntoIterator<Item = PathBuf>, cwd: std::io::Result<&Path>) -> Self {
+        let mut out = Self::none();
+        let mut spelled = spelled.into_iter().peekable();
+        if spelled.peek().is_none() {
+            return out;
+        }
+        match cwd {
+            Ok(cwd) => out.cwd = cwd.to_path_buf(),
+            Err(e) => {
+                out.blocked = Some(format!("cannot determine the working directory: {e}"));
+                return out;
+            }
+        }
+        for path in spelled {
+            match Input::inspect(path, &out.cwd) {
+                Ok(input) => out.inputs.push(input),
+                Err(why) => {
+                    out.blocked.get_or_insert(why);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether an unreadable input or working directory keeps every
+    /// candidate. Already warned.
     pub(super) fn blocked(&self) -> bool {
         self.blocked.is_some()
     }
@@ -115,8 +137,7 @@ impl Inputs {
             Ok(ids) => ids,
             Err(e) => return Some(format!("cannot resolve it: {e}")),
         };
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let lexical = lexical(candidate, &cwd);
+        let lexical = lexical(candidate, &self.cwd);
         self.inputs
             .iter()
             .find(|input| {
@@ -198,14 +219,9 @@ mod tests {
     use super::*;
 
     fn inputs(paths: &[PathBuf]) -> Inputs {
-        let cwd = std::env::current_dir().unwrap();
-        Inputs {
-            inputs: paths
-                .iter()
-                .map(|p| Input::inspect(p.clone(), &cwd).unwrap())
-                .collect(),
-            blocked: None,
-        }
+        let inputs = Inputs::inspect(paths.iter().cloned(), crate::startup::cwd());
+        assert!(!inputs.blocked());
+        inputs
     }
 
     #[test]
@@ -259,5 +275,23 @@ mod tests {
         let spared = inputs(&[cache.join("absent.pbf")]);
         assert!(spared.sparing(&cache).is_some());
         assert!(Inputs::none().sparing(&cache).is_none());
+    }
+
+    #[test]
+    fn a_relative_input_starts_from_the_working_directory() {
+        let root = crate::test_scratch::SCRATCH.dir("clean_inputs", "relative");
+        let cache = root.join("geocode-x");
+        std::fs::create_dir_all(&cache).unwrap();
+        let spelled = PathBuf::from("geocode-x/absent-clean-input.pbf");
+        let spared = Inputs::inspect([spelled], Ok(&root));
+        assert!(!spared.blocked());
+        assert!(spared.sparing(&cache).is_some());
+    }
+
+    #[test]
+    fn an_unknown_working_directory_blocks_only_when_an_input_needs_sparing() {
+        let gone = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(Inputs::inspect([PathBuf::from("a.pbf")], gone()).blocked());
+        assert!(!Inputs::inspect([], gone()).blocked());
     }
 }
