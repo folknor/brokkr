@@ -106,8 +106,10 @@ When one of those mutexes is busy:
 This exception is for shutdown and finalization, not routine narration.
 
 When a run log write fails, brokkr closes the log and warns once on
-stderr. With the renderer already held, brokkr writes the warning there.
-Log-only writers use the bounded shutdown warning path.
+stderr. A writer that holds the renderer prints the warning itself. A
+log-only writer never touches the console, since the engine thread that
+runs tests must not wait on it: the warning goes out with the next console
+line or status, or when the log closes.
 
 ## Data output
 

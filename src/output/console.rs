@@ -51,6 +51,9 @@ pub(crate) struct ConsoleSession {
 struct ConsoleState {
     renderer: Mutex<Renderer>,
     log: Mutex<Option<LiveRunLog>>,
+    /// The warning for a failed log write, until a writer that already holds
+    /// the renderer prints it. Never held while taking another lock.
+    log_failure: Mutex<Option<Vec<u8>>>,
     /// Carried here because every removal path already has the session.
     reclaimed: crate::removal::Tally,
 }
@@ -122,8 +125,8 @@ impl ConsoleSession {
     pub(crate) fn own_lock_msg(&self, msg: &str) {
         let text = Message::Tagged(Tag::Lock, msg).frame();
         let mut renderer = lock(&self.state.renderer);
-        let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
-        self.report_log_failure(Some(&mut renderer), logged);
+        self.append_log(&text, LogPriority::Normal, MutexWait::Block);
+        self.show_log_failure(&mut renderer);
         // Under one guard, so nobody else's line goes missing meanwhile.
         let transcript = renderer.transcript.take();
         render(&mut renderer, Stream::Out, &text);
@@ -161,8 +164,18 @@ impl ConsoleSession {
         *lock(&self.state.log) = Some(LiveRunLog::new(file));
     }
 
+    /// Close the log, and print the warning for a failed write that no console
+    /// line has carried yet.
     pub fn close_run_log(&self) {
         lock(&self.state.log).take();
+        if lock(&self.state.log_failure).is_none() {
+            return;
+        }
+        if let Some(mut renderer) = lock_patiently(&self.state.renderer) {
+            self.show_log_failure(&mut renderer);
+        } else if let Some(warning) = self.take_log_failure() {
+            render_stderr(&warning);
+        }
     }
 
     /// Turn the status line on when stdout is a terminal. Off otherwise: a pipe or
@@ -192,21 +205,19 @@ impl ConsoleSession {
     /// Dropped when no log is open - so call it only from code that runs under a
     /// command that opens one (such as `check`, `test`, `bench` or `crit`); code
     /// shared with commands that do not must use [`Self::detail_or_console`].
+    /// It never touches the console, even when the log write fails.
     pub fn detail(&self, msg: &str) {
         self.emit(ConsoleEvent::LogOnly(msg));
     }
 
     /// An error for the run log only, with an error's retention priority. It
-    /// takes no renderer lock, so a stalled terminal cannot hold up a thread
-    /// that must keep going. Pair it with [`Self::error_on_screen`]: a log
-    /// may be missing, and one at its cap drops its middle. Returns whether
-    /// the log took it.
+    /// never touches the console, even when the log write fails, so a stalled
+    /// terminal cannot hold up a thread that must keep going. Pair it with
+    /// [`Self::error_on_screen`]: a log may be missing, and one at its cap
+    /// drops its middle. Returns whether the log took it.
     pub(crate) fn error_in_log(&self, msg: &str) -> bool {
         let text = Message::Tagged(Tag::Error, msg).frame();
-        let logged = self.append_log(&text, LogPriority::Error, MutexWait::Block);
-        let written = matches!(logged, Ok(true));
-        self.report_log_failure(None, logged);
-        written
+        self.append_log(&text, LogPriority::Error, MutexWait::Block)
     }
 
     /// An error for the console only: one whose text already went to the run log.
@@ -483,8 +494,8 @@ impl ConsoleSession {
         record.extend_from_slice(bytes);
         record.push(b'\n');
         let mut renderer = lock(&self.state.renderer);
-        let logged = self.append_log(&record, LogPriority::Normal, MutexWait::Block);
-        self.report_log_failure(Some(&mut renderer), logged);
+        self.append_log(&record, LogPriority::Normal, MutexWait::Block);
+        self.show_log_failure(&mut renderer);
         transcribe(&mut renderer, Stream::Out, &record);
         write_data(&record)
     }
@@ -498,25 +509,26 @@ impl ConsoleSession {
             } => {
                 let text = message.frame();
                 let mut renderer = lock(&self.state.renderer);
-                let logged = self.append_log(&text, priority, MutexWait::Block);
-                self.report_log_failure(Some(&mut renderer), logged);
+                self.append_log(&text, priority, MutexWait::Block);
+                self.show_log_failure(&mut renderer);
                 render(&mut renderer, stream, &text);
             }
             ConsoleEvent::LogOnly(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();
-                let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
-                self.report_log_failure(None, logged);
+                self.append_log(&text, LogPriority::Normal, MutexWait::Block);
             }
             ConsoleEvent::ScreenOnlyError(msg) => {
                 let text = Message::Tagged(Tag::Error, msg).frame();
-                render(&mut lock(&self.state.renderer), Stream::Out, &text);
+                let mut renderer = lock(&self.state.renderer);
+                self.show_log_failure(&mut renderer);
+                render(&mut renderer, Stream::Out, &text);
             }
             ConsoleEvent::LogOrConsole(msg) => {
                 let text = Message::Tagged(Tag::Run, msg).frame();
                 let mut renderer = lock(&self.state.renderer);
                 let logged = self.append_log(&text, LogPriority::Normal, MutexWait::Block);
-                if !matches!(logged, Ok(true)) {
-                    self.report_log_failure(Some(&mut renderer), logged);
+                self.show_log_failure(&mut renderer);
+                if !logged {
                     render(&mut renderer, Stream::Out, &text);
                 }
             }
@@ -536,61 +548,64 @@ impl ConsoleSession {
         if !renderer.status_enabled {
             return;
         }
+        self.show_log_failure(&mut renderer);
         renderer.status = Some(format!("{}{msg}", Tag::Status.prefix()));
         render(&mut renderer, Stream::Out, b"");
     }
 
-    /// Append under one log guard. A missing or busy log returns `Ok(false)`.
-    fn append_log(&self, text: &[u8], priority: LogPriority, wait: MutexWait) -> io::Result<bool> {
+    /// Append under one log guard, and return whether the log took it. A failed
+    /// write closes the log and leaves its warning for [`Self::show_log_failure`]:
+    /// a caller may be a thread that must not wait on the console.
+    fn append_log(&self, text: &[u8], priority: LogPriority, wait: MutexWait) -> bool {
         let mut guard = match wait {
             MutexWait::Block => lock(&self.state.log),
             MutexWait::Bounded => {
                 let Some(guard) = lock_patiently(&self.state.log) else {
-                    return Ok(false);
+                    return false;
                 };
                 guard
             }
         };
         let Some(log) = guard.as_mut() else {
-            return Ok(false);
+            return false;
         };
         if let Err(error) = log.append(text, matches!(priority, LogPriority::Error)) {
             guard.take();
-            return Err(error);
+            let warning = format!("could not write run log: {error}. Continuing without a run log");
+            *lock(&self.state.log_failure) = Some(Message::Tagged(Tag::Warn, &warning).frame());
+            return false;
         }
-        Ok(true)
+        true
     }
 
-    /// A failed write closed the log. Report once, directly to the console.
-    fn report_log_failure(&self, renderer: Option<&mut Renderer>, logged: io::Result<bool>) {
-        if let Err(error) = logged {
-            let warning = format!("could not write run log: {error}. Continuing without a run log");
-            let text = Message::Tagged(Tag::Warn, &warning).frame();
-            if let Some(renderer) = renderer {
-                render(renderer, Stream::Err, &text);
-            } else {
-                self.render_shutdown_warning(&text);
-            }
+    fn take_log_failure(&self) -> Option<Vec<u8>> {
+        lock(&self.state.log_failure).take()
+    }
+
+    /// Print the warning a failed log write left, once, from a caller that
+    /// holds the renderer anyway.
+    fn show_log_failure(&self, renderer: &mut Renderer) {
+        if let Some(warning) = self.take_log_failure() {
+            render(renderer, Stream::Err, &warning);
         }
     }
 
     fn emit_shutdown(&self, message: Message<'_>, priority: LogPriority) {
         let text = message.frame();
         let mut renderer = lock_patiently(&self.state.renderer);
-        let logged = self.append_log(&text, priority, MutexWait::Bounded);
-        self.report_log_failure(renderer.as_deref_mut(), logged);
-        match renderer {
-            Some(mut renderer) => render(&mut renderer, Stream::Err, &text),
-            None if matches!(priority, LogPriority::Normal) => render_stderr(&text),
+        self.append_log(&text, priority, MutexWait::Bounded);
+        match &mut renderer {
+            Some(renderer) => {
+                self.show_log_failure(renderer);
+                render(renderer, Stream::Err, &text);
+            }
+            None if matches!(priority, LogPriority::Normal) => {
+                if let Some(warning) = self.take_log_failure() {
+                    render_stderr(&warning);
+                }
+                render_stderr(&text);
+            }
             None => {}
-        }
-    }
-
-    fn render_shutdown_warning(&self, text: &[u8]) {
-        if let Some(mut renderer) = lock_patiently(&self.state.renderer) {
-            render(&mut renderer, Stream::Err, text);
-        } else {
-            render_stderr(text);
         }
     }
 }
@@ -1351,6 +1366,37 @@ mod channel_tests {
         let stdout = String::from_utf8(captured.stdout).unwrap();
         assert!(stdout.contains("first\nsecond\n"));
         assert!(!stdout.contains("could not write run log"));
+    }
+
+    /// A log-only write that fails leaves the console alone, busy or not. The
+    /// next console line carries the warning, or the close when none follows.
+    #[test]
+    fn a_failed_log_only_write_leaves_its_warning_for_the_console() {
+        let full = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap()
+        };
+        let console = ConsoleSession::new();
+        for log_only in [
+            |console: &ConsoleSession| assert!(!console.error_in_log("lost")),
+            |console: &ConsoleSession| console.detail("lost"),
+        ] {
+            console.open_run_log(full());
+            {
+                let _busy = lock(&console.state.renderer);
+                log_only(&console);
+                assert!(lock(&console.state.log_failure).is_some());
+            }
+            console.query_warn("the next line");
+            assert!(lock(&console.state.log_failure).is_none());
+
+            console.open_run_log(full());
+            log_only(&console);
+            console.close_run_log();
+            assert!(lock(&console.state.log_failure).is_none());
+        }
     }
 
     /// Exercise the real stdout/stderr and run-log boundary in an isolated
