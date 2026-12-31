@@ -197,7 +197,10 @@ impl BuildRoot {
     }
 }
 
-/// Mint both roots explicitly when a command permits an unconfigured checkout.
+/// The roots of the checkout a test process runs in, for a fixture that needs
+/// a hold. Commands take theirs from startup's [`Detection`], or from
+/// [`unconfigured_roots`] where it found none.
+#[cfg(test)]
 pub(crate) fn detect_roots() -> Result<(ProjectRoot, BuildRoot), DevError> {
     let cwd = crate::startup::cwd()?;
     let state = find_config_dir(cwd).unwrap_or_else(|| cwd.to_path_buf());

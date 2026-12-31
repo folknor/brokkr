@@ -35,13 +35,15 @@ fn configured_tree() -> Option<crate::tree_policy::TreeTarget<'static>> {
         .map(|(dir, policy)| crate::tree_policy::TreeTarget { dir, policy })
 }
 
-/// Re-enter the invocation's hold without inventing a second lock label.
-/// Root discovery uses the same startup working directory as dispatch.
+/// Another guard on the hold dispatch or [`with_worktree`] took. It never
+/// acquires one: a fresh hold needs the invocation's roots and project, which
+/// a handler that only re-enters does not have.
 pub(crate) fn reenter_command_lock(
     console: &ConsoleSession,
 ) -> Result<lockfile::LockGuard, DevError> {
-    let (project_root, build_root) = crate::project::detect_roots()?;
-    acquire_cmd_lock(console, None, &project_root, &build_root, None)
+    lockfile::require_hold(console, || {
+        DevError::Internal("this command runs under a hold taken before its handler".into())
+    })
 }
 
 /// Acquire the global per-user lock for a non-bench command.

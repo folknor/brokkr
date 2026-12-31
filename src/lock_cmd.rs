@@ -632,8 +632,9 @@ impl KillScope {
         if let Some(d) = detection {
             return Ok(Self::Project(d.project.name().to_owned()));
         }
-        let cwd = std::env::current_dir()?;
-        if let Some(dir) = crate::project::find_config_dir(&cwd) {
+        // Startup's detection also comes back empty for a config that failed to
+        // load, so this looks for the file itself.
+        if let Some(dir) = crate::project::find_config_dir(crate::startup::cwd()?) {
             return Err(DevError::Refused(format!(
                 "{}/brokkr.toml does not load, so a bare `brokkr kill` cannot know this project's \
                  key; name it with `brokkr kill --project NAME`, or stop every project's commands \
@@ -641,7 +642,7 @@ impl KillScope {
                 crate::output::path(&dir)
             )));
         }
-        let (root, _) = crate::project::detect_roots()?;
+        let (root, _) = crate::project::unconfigured_roots()?;
         Ok(Self::Unconfigured(root.as_path().to_owned()))
     }
 

@@ -323,7 +323,8 @@ fn check_routed_wrappers(
     }
 }
 
-/// Inspect a prepared build even when no compiler query used its chain.
+/// Check the guards Cargo would route through, without building the compiler
+/// chain: [`CargoProbe`] asks rustup for its cargo, and this must not.
 /// Cargo remains responsible for diagnosing unreadable configuration.
 pub(crate) fn check_cargo_guards(
     console: &ConsoleSession,

@@ -129,7 +129,7 @@ pub(crate) fn run(
     // whether a baseline may be saved.
     let fallback_roots = detection
         .is_none()
-        .then(crate::project::detect_roots)
+        .then(crate::project::unconfigured_roots)
         .transpose()?;
     let (project, project_root, build_root, tree, keep, included_config_files) =
         match (detection, fallback_roots.as_ref()) {

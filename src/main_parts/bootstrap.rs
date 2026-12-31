@@ -445,7 +445,7 @@ pub(super) fn run_program(
         runnables::warn_shadowed_bin(console, project.build_root.as_path(), alias);
     }
 
-    let fallback = project::detect_roots()?;
+    let fallback = project::unconfigured_roots()?;
     let trees = ProgramTrees::resolve(detection, &fallback);
     if request.peers.is_empty() {
         // Plain and commit-only runs let Cargo hand off the executable.
@@ -615,7 +615,7 @@ pub(super) fn run_serve(
         let project = require_detection(req.detection)?;
         runnables::warn_shadowed_bin(console, project.build_root.as_path(), alias);
     }
-    let fallback = project::detect_roots()?;
+    let fallback = project::unconfigured_roots()?;
     let trees = ProgramTrees::resolve(req.detection, &fallback);
     // Before building, when the name is known; `serve::prepare` repeats it
     // with the final name.
@@ -924,7 +924,7 @@ fn build_snapshot(
     commit: Option<&str>,
     detection: Option<&project::Detection>,
 ) -> Result<std::path::PathBuf, DevError> {
-    let fallback_roots = project::detect_roots()?;
+    let fallback_roots = project::unconfigured_roots()?;
     let (project, bin_cfg, project_root, build_root, tree, keep) = match detection {
         Some(d) => (
             Some(&d.project),
@@ -1002,7 +1002,7 @@ pub(super) fn run_clippy(
     lib: &bool,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
-    let no_config_roots = project::detect_roots()?;
+    let no_config_roots = project::unconfigured_roots()?;
     let (check_entries, lint_sweeps, clippy_cfg, project_root) = match detection {
         Some(d) => (
             d.config.check.as_slice(),

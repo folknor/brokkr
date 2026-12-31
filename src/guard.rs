@@ -510,12 +510,13 @@ fn stale_warning(console: &ConsoleSession) -> Option<String> {
 ///
 /// The enrolment is one check per process. The guards Cargo would route
 /// through for `build_root` under the process environment are checked too
-/// ([`check_routed`], reached through the chain [`CargoProbe`] builds), and
-/// so is every chain brokkr's own compiler probes build later with a lane's
-/// environment. The Cargo build preflight also checks the wrappers under
-/// the prepared environment.
+/// ([`check_routed`]), and so is every chain brokkr's own compiler probes
+/// build later with a lane's environment. The Cargo build preflight also
+/// checks the wrappers under the prepared environment.
 ///
-/// [`CargoProbe`]: crate::target_platform::CargoProbe
+/// This reads config files and runs guards, never cargo or rustup: dispatch's
+/// hold gets here before it applies the tree policy, so rustup would still see
+/// a pin the policy hides, and could install its toolchain.
 pub fn warn_if_guard_stale(console: &ConsoleSession, build_root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -524,10 +525,7 @@ pub fn warn_if_guard_stale(console: &ConsoleSession, build_root: &Path) {
         }
     });
     let env = crate::rustflags::EffectiveEnv::new(&[]);
-    let probe = crate::rustflags::read_config_files_under(build_root, env).and_then(|files| {
-        crate::target_platform::CargoProbe::for_files(console, build_root, env, &files).map(drop)
-    });
-    if let Err(error) = probe {
+    if let Err(error) = crate::target_platform::check_cargo_guards(console, build_root, env) {
         say_once(
             console,
             format!(

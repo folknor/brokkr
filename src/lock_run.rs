@@ -112,7 +112,7 @@ fn hold_and_run(
     let (project_root, build_root) = match detection {
         Some(d) => (&d.project_root, &d.build_root),
         None => {
-            fallback = project::detect_roots()?;
+            fallback = project::unconfigured_roots()?;
             (&fallback.0, &fallback.1)
         }
     };

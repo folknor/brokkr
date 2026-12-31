@@ -84,9 +84,10 @@ pub(super) fn run(
     } else {
         None
     };
-    let state_root = detection
-        .map(|d| &d.project_root)
-        .or_else(|| fallback_roots.as_ref().map(|roots| &roots.0));
+    let roots = detection
+        .map(|d| (&d.project_root, &d.build_root))
+        .or_else(|| fallback_roots.as_ref().map(|(state, build)| (state, build)));
+    let state_root = roots.map(|(state, _)| state);
     let project = detection.map(|d| d.project.clone());
     // Before project state and the run log: a check that ends here leaves
     // neither. The locked run below gets this same config.
@@ -138,17 +139,9 @@ pub(super) fn run(
     let mut lock = match lock_policy {
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking(_) => {
-            let Some(project_root) = state_root else {
+            let Some((project_root, build_root)) = roots else {
                 return Err(DevError::Internal(
-                    "locking commands resolve a state root".to_owned(),
-                ));
-            };
-            let Some(build_root) = detection
-                .map(|d| &d.build_root)
-                .or_else(|| fallback_roots.as_ref().map(|roots| &roots.1))
-            else {
-                return Err(DevError::Internal(
-                    "locking commands resolve a build root".to_owned(),
+                    "locking commands resolve their roots".to_owned(),
                 ));
             };
             let ctx = lockfile::LockContext {
@@ -210,16 +203,17 @@ pub(super) fn run(
             detection.map(|d| (d.project_root.as_path(), &d.config_sources)),
         )?;
     }
-    // Carry the detected tree even with an inactive policy so activation can
-    // recover interrupted edits. Read-only modes only carry it when a Cargo
-    // query needs a conditional hold.
+    // Carry the tree even with an inactive policy, or with no config at all,
+    // so activation can recover interrupted edits: the config that asked for
+    // them can be gone. Read-only modes only carry it when a Cargo query needs
+    // a conditional hold.
     let conditional = cli::CommandSpec::uses_conditional_tree_lock(&cli.command);
-    let tree = detection.filter(|_| !reads_only || conditional).map(|d| {
-        (
-            d.build_root.as_path().to_path_buf(),
-            crate::tree_policy::TreePolicy::of(&d.config),
-        )
-    });
+    let policy = detection
+        .map(|d| crate::tree_policy::TreePolicy::of(&d.config))
+        .unwrap_or_default();
+    let tree = roots
+        .filter(|_| !reads_only || conditional)
+        .map(|(_, build)| (build.as_path().to_path_buf(), policy.clone()));
     let needs_tree_lock = conditional
         && tree
             .as_ref()
@@ -231,35 +225,26 @@ pub(super) fn run(
     };
     if lock.is_some()
         && !historical
-        && let Some(root) = detection
-            .map(|d| &d.build_root)
-            .or_else(|| fallback_roots.as_ref().map(|roots| &roots.1))
+        && let Some((_, build)) = roots
     {
-        crate::stray::reap_after_lock(console, root.as_path());
+        // Before the edit. The one Cargo query this can make is from inside a
+        // worktree slot, and it runs in the checkout the slot was cut from,
+        // which the edit below doesn't touch in either order.
+        crate::stray::reap_after_lock(console, build.as_path());
     }
     // The edit borrows the hold, so it is undone before the hold can go.
-    let tree_edit = match (&lock, detection) {
-        (Some(lock), Some(d)) if !historical && !inspects => Some(
-            lock.edit_tree(
-                console,
-                d.build_root.as_path(),
-                &crate::tree_policy::TreePolicy::of(&d.config),
-            )
-            .inspect_err(share_failure)?,
+    let tree_edit = match (&lock, roots) {
+        (Some(lock), Some((_, build))) if !historical && !inspects => Some(
+            lock.edit_tree(console, build.as_path(), &policy)
+                .inspect_err(share_failure)?,
         ),
         _ => None,
     };
     // This hold owns tree activation and restoration for the whole request.
-    let cargo_tree_lock = detection
+    let cargo_tree_lock = roots
         .filter(|_| needs_tree_lock)
-        .map(|d| {
-            context::acquire_cmd_lock(
-                console,
-                Some(&d.project),
-                &d.project_root,
-                &d.build_root,
-                run_log.as_ref(),
-            )
+        .map(|(state, build)| {
+            context::acquire_cmd_lock(console, project.as_ref(), state, build, run_log.as_ref())
         })
         .transpose()?;
     crate::front::configure(detection.map(|d| &d.config)).inspect_err(share_failure)?;
