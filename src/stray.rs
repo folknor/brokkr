@@ -511,19 +511,23 @@ impl ReapScope<'_> {
                         .is_some_and(|id| FileId::from_path(&proc.join("exe")) == Some(id))
                         && in_destination(dirs, lock, &exe)?);
                 }
-                has_scoped_lock(&proc, self)
+                has_scoped_lock(&proc, self, name)
             }
-            Self::CompileLease { .. } => has_scoped_lock(&proc, self),
+            Self::CompileLease { .. } => has_scoped_lock(&proc, self, name),
         }
     }
 }
 
 /// A live target contains a namespace of independent Cargo destinations.
-fn in_destination(dirs: &[PathBuf], lock: &fs::Metadata, path: &Path) -> Result<bool, ScanRefusal> {
-    if !dirs.iter().any(|dir| {
+fn in_build_dirs(dirs: &[PathBuf], path: &Path) -> bool {
+    dirs.iter().any(|dir| {
         path.strip_prefix(dir)
             .is_ok_and(|relative| !relative.starts_with(crate::target_namespace::WORKTREES))
-    }) {
+    })
+}
+
+fn in_destination(dirs: &[PathBuf], lock: &fs::Metadata, path: &Path) -> Result<bool, ScanRefusal> {
+    if !in_build_dirs(dirs, path) {
         return Ok(false);
     }
     // Check the candidate's own store on both passes. A snapshot taken
@@ -552,9 +556,50 @@ fn same_user(proc: &Path) -> bool {
     fs::metadata(proc).is_ok_and(|meta| meta.uid() == uid)
 }
 
+/// Before Cargo locks a profile (and between phases), only the front
+/// end itself can qualify by the shared flock on its request directory.
+fn holds_attempt(proc: &Path, dir: &Path, id: FileId) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(meta) = dir.symlink_metadata() else {
+        return false;
+    };
+    if !meta.is_dir() || meta.dev() != id.dev || meta.ino() != id.inode {
+        return false;
+    }
+    let Some(program) = crate::front::program()
+        .ok()
+        .and_then(|path| FileId::from_path(&path))
+    else {
+        return false;
+    };
+    if FileId::from_path(&proc.join("exe")) != Some(program) {
+        return false;
+    }
+    let Some(request) = brokkr_build_store::orphan_request(dir) else {
+        return false;
+    };
+    let mut argv = Vec::new();
+    if fs::File::open(proc.join("cmdline"))
+        .and_then(|file| file.take(MAX_ARGV + 1).read_to_end(&mut argv))
+        .is_err()
+        || argv.len() as u64 > MAX_ARGV
+    {
+        return false;
+    }
+    let mut args = argv.split(|byte| *byte == 0).skip(1);
+    args.next() == Some(request.as_os_str().as_bytes())
+        && args.next() == Some(&[][..])
+        && args.next().is_none()
+}
+
 /// Check the process's own fdinfo, which also names flock grants inherited
 /// from an exited parent. /proc/locks' original owner PID can be stale.
-fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> Result<bool, ScanRefusal> {
+fn has_scoped_lock(
+    proc: &Path,
+    scope: ReapScope<'_>,
+    executable: &str,
+) -> Result<bool, ScanRefusal> {
     let Ok(entries) = fs::read_dir(proc.join("fdinfo")) else {
         return Ok(false);
     };
@@ -580,11 +625,15 @@ fn has_scoped_lock(proc: &Path, scope: ReapScope<'_>) -> Result<bool, ScanRefusa
                         continue;
                     };
                     let name = path.file_name().and_then(|name| name.to_str());
-                    matches!(
+                    let cargo = matches!(
                         name,
                         Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
-                    ) && FileId::from_path(&path) == Some(id)
-                        && in_destination(dirs, lock, &path)?
+                    ) && FileId::from_path(&path) == Some(id);
+                    let attempt = executable == brokkr_build_plan::FRONT_END
+                        && mode == "READ"
+                        && in_build_dirs(dirs, &path)
+                        && holds_attempt(proc, &path, id);
+                    (cargo || attempt) && in_destination(dirs, lock, &path)?
                 }
                 ReapScope::Host => false,
             } {
@@ -1189,7 +1238,7 @@ mod tests {
             // Establish the grant independently so a failed fixture cannot
             // make the out-of-scope cases pass.
             let info = fs::read_to_string(proc.join("fdinfo/9"));
-            let included = has_scoped_lock(&proc, scope);
+            let included = has_scoped_lock(&proc, scope, "cargo");
             drop(child.stdin.take());
             child.wait().unwrap();
 

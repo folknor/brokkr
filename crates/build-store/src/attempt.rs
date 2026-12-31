@@ -27,6 +27,28 @@ const OWNER: &str = "owner";
 const BUILD_WAIT: Duration = Duration::from_secs(3);
 const BUILD_POLL: Duration = Duration::from_millis(20);
 
+/// Identify a request for the target reap. Unlike recovery, this probe
+/// must never create an owner file or accept a missing store marker.
+pub fn orphan_request(dir: &Path) -> Option<PathBuf> {
+    let token = dir.file_name()?.to_str()?;
+    let attempts = dir.parent()?;
+    let root = attempts.parent()?;
+    if !attempts.ends_with(ATTEMPTS)
+        || !root.ends_with(crate::CONTAINER)
+        || brokkr_lock::RunToken::parse(token)?.as_str() != token
+        || !crate::marked(root).ok()?
+    {
+        return None;
+    }
+    let owner = dir.join(OWNER);
+    let request = dir.join(REQUEST);
+    if !owner.symlink_metadata().ok()?.is_file() || !request.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    File::open(owner).ok()?.try_lock().ok()?;
+    Some(request)
+}
+
 /// The owner is gone. If the front end hasn't even read the request
 /// yet, withdraw it under the same lock it must take before reading.
 /// Once there's a plan the front end has started and settlement needs

@@ -270,6 +270,10 @@ fn has_open(pid: u32, path: &Path) -> bool {
 struct Process(fs::File);
 
 impl Process {
+    #[allow(
+        clippy::print_stderr,
+        reason = "identify the executable in the test log"
+    )]
     fn open(pid: u32, name: &str) -> Self {
         // SAFETY: pidfd_open returns a new descriptor on success.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -281,6 +285,19 @@ impl Process {
                 .trim(),
             name
         );
+        if name == "brokkr-cargo" {
+            let exe = fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+            eprintln!("front end under test: {}", exe.display());
+            assert!(
+                fs::read_dir(format!("/proc/{pid}/fd"))
+                    .unwrap()
+                    .flatten()
+                    .filter_map(|entry| fs::read_link(entry.path()).ok())
+                    .any(|path| path.join("request.json").is_file()),
+                "{} has no attempt descriptor",
+                exe.display()
+            );
+        }
         let process = Self(file);
         assert!(process.alive());
         process
@@ -550,6 +567,97 @@ fn make_peer(fixture: &Compile) {
     )
     .unwrap();
     fs::write(peer.join("src/main.rs"), "fn main() {}").unwrap();
+}
+
+#[test]
+fn host_reaps_before_cargo_locks_on_first_retry() {
+    let fixture = Compile::new("early_front");
+    make_peer(&fixture);
+    let wrapper = fixture.project.join("wrapper");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+if [ "$(cat /proc/$PPID/comm)" = brokkr-cargo ] && mkdir "$HOME/once"; then
+    echo "$$ $PPID" > ids
+    mv ids probing
+    /usr/bin/sleep 30
+fi
+exec "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = brokkr(&fixture.home, &fixture.project, RUN);
+    command.env("RUSTC_WRAPPER", wrapper);
+    let mut holder = fixture.spawn(command, "holder");
+    let ready = fixture.project.join("probing");
+    holder.until("front end probe", |_| ready.exists());
+    let ids = fs::read_to_string(ready).unwrap();
+    let (script, front) = ids.trim().split_once(' ').unwrap();
+    let pid = front.parse().unwrap();
+    let mut build = Build {
+        holder,
+        front: Process::open(pid, "brokkr-cargo"),
+        script: Process::open(script.parse().unwrap(), "wrapper"),
+    };
+    for entry in fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+        if let Ok(path) = fs::read_link(entry.path()) {
+            assert!(!matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
+            ));
+        }
+    }
+    build.orphan();
+    let retry = fixture.run(
+        &fixture.home,
+        "beta",
+        &["-C", "../peer", "run", "--debug", "peer"],
+    );
+    fixture.recovered(&build, retry);
+}
+
+#[test]
+fn a_lookalike_with_a_shared_attempt_lock_survives() {
+    let fixture = Compile::new("lookalike");
+    fixture.run(&fixture.home, "warm", RUN).finish(true);
+    let dir = fixture
+        .target
+        .join(".brokkr-build/attempts/0123456789abcdef0123456789abcdef");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("owner"), "").unwrap();
+    let exe = fixture.project.join("brokkr-cargo");
+    fs::copy("/bin/sh", &exe).unwrap();
+    let request = dir.join("request.json");
+    fs::write(
+        &request,
+        r#"
+exec 9<"${0%/*}"
+flock -sn 9 || exit 1
+touch ready
+read -r line
+"#,
+    )
+    .unwrap();
+    let mut command = Command::new(exe);
+    command
+        .arg(request)
+        .current_dir(&fixture.project)
+        .stdin(Stdio::piped());
+    let mut fake = fixture.spawn(command, "fake");
+    fake.until("lookalike flock", |_| {
+        fixture.project.join("ready").exists()
+    });
+    let mut retry = fixture.run(&fixture.home, "retry", RUN);
+    retry.finish(false);
+    assert!(
+        retry
+            .output()
+            .contains("an earlier build front end still holds"),
+        "{}",
+        retry.output()
+    );
+    assert!(fake.child.try_wait().unwrap().is_none());
 }
 
 #[test]

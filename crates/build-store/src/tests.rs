@@ -610,12 +610,15 @@ fn a_live_front_end_allows_siblings_and_drains_before_recovery() {
         .begin(&fixture.work("a"), &crate::Members::new(), &mut request())
         .unwrap();
     let path = running.request();
-    let lease = File::open(path.parent().unwrap()).unwrap();
+    let dir = path.parent().unwrap();
+    let lease = File::open(dir).unwrap();
     lease.try_lock_shared().unwrap();
+    assert_eq!(orphan_request(dir), None);
     let sibling = fixture.open();
     fixture.build(&sibling, "b", &graph(1, &[("two", &[])]));
     assert!(path.exists());
     drop(running);
+    assert_eq!(orphan_request(dir).as_ref(), Some(&path));
     drop(sibling);
     drop(store);
     assert_eq!(

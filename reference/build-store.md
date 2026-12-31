@@ -188,6 +188,15 @@ Cargo releases its directory locks between planning and building.
 Another attempt can also hold the same profile's locks. The attempt
 lock identifies the front end throughout both phases and the gap.
 
+On both scans the target reap accepts a shared flock on the attempt
+directory before Cargo takes a lock or between phases. It compares the
+grant's device and inode with the directory in the marked store. The
+executable must match the file brokkr would launch by device and inode.
+Its sole argument must name the request in that directory. The reap
+probes the existing attempt owner file without creating it. Only a free
+owner lock qualifies, subject to the same destination, store and process
+checks as a Cargo lock.
+
 Recovery checks all recorded unfinished attempts without owners before
 settling the first plan. It checks each directory again in case its
 owner died during the scan or the store lost its records. Both passes

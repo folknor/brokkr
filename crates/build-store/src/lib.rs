@@ -49,7 +49,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use brokkr_lock::RunToken;
 use rusqlite::Connection;
 
-pub use attempt::{Attempt, Built, Sweep, Work};
+pub use attempt::{Attempt, Built, Sweep, Work, orphan_request};
 pub use budget::{Budget, Evicted, Space, enforce};
 pub use checkouts::{Members, artifact_target};
 pub use closures::{Census, CensusTarget, ConfiguredBuild};

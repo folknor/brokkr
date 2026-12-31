@@ -796,11 +796,16 @@ recovery. brokkr also checks running build scripts when their parent
 has already exited. Keep Cargo profile directories inside the store.
 A symlink outside it can prevent brokkr from recognizing a live build.
 
-A sandbox can hide leftover processes from the scan. Before recovering
-builds, brokkr waits up to 3s for surviving `brokkr-cargo` processes to
-release their attempt locks. If a front end still holds one, brokkr
-stops recovery and releases the global lock. Retry outside the sandbox
-with the same home and target so brokkr can see and reap the leftovers.
+Before Cargo takes its locks and between build phases, brokkr can also
+reap a visible `brokkr-cargo` holding its attempt directory lock. The
+attempt must have lost its owner. Retry outside the sandbox with the same
+home, target and front end executable. If brokkr can't verify the executable,
+request or lock, it leaves the process alone.
+
+Each recovery scan waits up to 3s for surviving front ends to release
+their attempt locks. A busy attempt stops recovery for the whole store,
+even for another project or profile. The command can take longer.
+Metadata queries and the compile lease drain can delay it before recovery.
 
 A build script or helper doesn't inherit this lock. If the front end
 also died, a hidden script can still write while another build runs.

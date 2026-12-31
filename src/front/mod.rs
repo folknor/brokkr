@@ -772,7 +772,7 @@ fn refused(error: brokkr_build_store::Error) -> DevError {
 
 /// `brokkr-cargo`, next to this brokkr or on `PATH`. The two are installed
 /// together, and the files they exchange say so when they don't match.
-fn program() -> Result<PathBuf, DevError> {
+pub(crate) fn program() -> Result<PathBuf, DevError> {
     let name = brokkr_build_plan::FRONT_END;
     let beside = crate::build_info::companions::sibling_bin_dir()?.join(name);
     if beside.is_file() {
