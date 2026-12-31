@@ -1024,7 +1024,7 @@ fn sweep_decl_from_entry(
             .target
             .as_deref()
             .map(crate::target_platform::TargetSpec::validated),
-        feature_unification: entry.feature_unification,
+        feature_unification: entry.unification(),
         entry_name: entry.name.clone(),
         // A gate sweep always lints every target; only the investigative
         // `brokkr clippy --lib` narrows, and it sets this after construction.

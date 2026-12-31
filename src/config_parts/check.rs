@@ -99,6 +99,9 @@ pub struct LintSweep {
     pub target: Option<String>,
     #[serde(default)]
     pub feature_unification: FeatureUnification,
+    /// As on [`CheckEntry`].
+    #[serde(default)]
+    pub resolve: Option<Resolve>,
     /// Which runs lint it; `always` when absent, like `[[script_check]]`.
     #[serde(default = "Cadence::always")]
     pub when: Cadence,
@@ -119,6 +122,7 @@ impl LintSweep {
             profile: self.profile,
             target: self.target.clone(),
             feature_unification: self.feature_unification,
+            resolve: self.resolve,
             ..CheckEntry::default()
         }
     }
@@ -291,6 +295,10 @@ pub struct CheckEntry {
     /// into the other.
     #[serde(default)]
     pub feature_unification: FeatureUnification,
+    /// Which packages' features are resolved together: the sweep's claim about
+    /// what its build proves. Set instead of `feature_unification`.
+    #[serde(default)]
+    pub resolve: Option<Resolve>,
     /// Which test harness runs this sweep. `libtest` (the default) is
     /// brokkr's own lanes - serial, `test_threads`, `parallel`,
     /// `isolation = "process"`. `nextest` hands the sweep to the linked
@@ -462,6 +470,39 @@ pub enum FeatureUnification {
     /// one cargo invocation per package (see
     /// [`crate::config::check::CargoUnification::Package`]).
     Package,
+}
+
+/// Which packages' features a sweep resolves together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Resolve {
+    /// Every workspace member: the workspace works together.
+    Workspace,
+    /// Exactly the sweep's `packages`: they work together with no help from
+    /// another member.
+    Group,
+    /// Each of the sweep's `packages` by itself: each works without its
+    /// siblings.
+    Alone,
+}
+
+impl Resolve {
+    /// The same choice in the vocabulary of `feature_unification`.
+    fn as_unification(self) -> FeatureUnification {
+        match self {
+            Self::Workspace => FeatureUnification::Workspace,
+            Self::Group => FeatureUnification::Selected,
+            Self::Alone => FeatureUnification::Package,
+        }
+    }
+}
+
+impl CheckEntry {
+    /// How the entry's features are resolved, whichever key says it.
+    pub fn unification(&self) -> FeatureUnification {
+        self.resolve
+            .map_or(self.feature_unification, Resolve::as_unification)
+    }
 }
 
 /// The cargo build profile a `[[check]]` entry may name. `dev` and
@@ -1211,34 +1252,7 @@ fn validate_check_entry(entry: &CheckEntry, section: &str) -> Result<(), DevErro
             entry.name
         )));
     }
-    // Package mode resolves ONE cargo invocation per selected package, so it
-    // needs an explicit positive package set to enumerate. It is also what
-    // keeps this pin and the parallel lane's workspace promotion from ever
-    // being live at once: promotion requires an empty `packages`, so a
-    // non-empty one makes the two mutually exclusive by construction rather
-    // than by a runtime check that could be forgotten.
-    if entry.feature_unification == FeatureUnification::Package && entry.packages.is_empty() {
-        return Err(DevError::Config(format!(
-            "{at} sets `feature_unification = \"package\"` with no `packages`. \
-             Package mode resolves each selected package on its own, so it needs an explicit \
-             package list to resolve - name the package(s) whose install-shape you are checking."
-        )));
-    }
-    // Contradictory selection models: package mode names packages positively
-    // and resolves each alone, while `test_exclude_packages` is a
-    // `--workspace --exclude` subtraction. The `packages` refusal above
-    // already makes this unreachable, but the diagnostic is worth having
-    // explicitly - the two keys read as compatible and are not.
-    if entry.feature_unification == FeatureUnification::Package
-        && !entry.test_exclude_packages.is_empty()
-    {
-        return Err(DevError::Config(format!(
-            "[[check]] entry '{}' sets `feature_unification = \"package\"` with \
-             `test_exclude_packages`. Package mode selects packages positively and resolves each \
-             one separately; `--workspace --exclude` is the opposite model. Use `packages`.",
-            entry.name
-        )));
-    }
+    validate_check_entry_resolve(entry, &at)?;
     validate_check_entry_harness(entry)?;
     validate_check_entry_doc_only(entry)?;
     for key in entry.env.keys() {
@@ -1268,6 +1282,54 @@ fn validate_check_entry(entry: &CheckEntry, section: &str) -> Result<(), DevErro
              shape exists to run a hand-picked subset\"; an unfiltered entry \
              is a full sweep and must stay in the coverage universe - drop \
              `curated` or add the filters that define the subset.",
+            entry.name
+        )));
+    }
+    Ok(())
+}
+
+/// What `resolve`, or `feature_unification`, needs of the entry's packages.
+fn validate_check_entry_resolve(entry: &CheckEntry, at: &str) -> Result<(), DevError> {
+    // Package mode resolves ONE cargo invocation per selected package, so it
+    // needs an explicit positive package set to enumerate. It is also what
+    // keeps this pin and the parallel lane's workspace promotion from ever
+    // being live at once: promotion requires an empty `packages`, so a
+    // non-empty one makes the two mutually exclusive by construction rather
+    // than by a runtime check that could be forgotten.
+    if let Some(resolve) = entry.resolve {
+        if entry.feature_unification != FeatureUnification::Auto {
+            return Err(DevError::Config(format!(
+                "{at} sets both `resolve` and `feature_unification`, which say the same thing. \
+                 Keep `resolve`."
+            )));
+        }
+        if resolve != Resolve::Workspace && entry.packages.is_empty() {
+            return Err(DevError::Config(format!(
+                "{at} sets `resolve = {:?}` with no `packages`; name the packages it resolves, or \
+                 use `resolve = \"workspace\"`.",
+                if resolve == Resolve::Group { "group" } else { "alone" }
+            )));
+        }
+    }
+    if entry.unification() == FeatureUnification::Package && entry.packages.is_empty() {
+        return Err(DevError::Config(format!(
+            "{at} sets `feature_unification = \"package\"` with no `packages`. \
+             Package mode resolves each selected package on its own, so it needs an explicit \
+             package list to resolve - name the package(s) whose install-shape you are checking."
+        )));
+    }
+    // Contradictory selection models: package mode names packages positively
+    // and resolves each alone, while `test_exclude_packages` is a
+    // `--workspace --exclude` subtraction. The `packages` refusal above
+    // already makes this unreachable, but the diagnostic is worth having
+    // explicitly - the two keys read as compatible and are not.
+    if entry.unification() == FeatureUnification::Package
+        && !entry.test_exclude_packages.is_empty()
+    {
+        return Err(DevError::Config(format!(
+            "[[check]] entry '{}' sets `feature_unification = \"package\"` with \
+             `test_exclude_packages`. Package mode selects packages positively and resolves each \
+             one separately; `--workspace --exclude` is the opposite model. Use `packages`.",
             entry.name
         )));
     }
@@ -1380,10 +1442,10 @@ fn validate_check_entry_harness(entry: &CheckEntry) -> Result<(), DevError> {
     // Package mode plans one cargo resolution per package; the nextest lane
     // hands the whole build to one nextest invocation and has no per-package
     // plan. Refused rather than approximated.
-    if entry.feature_unification == FeatureUnification::Package {
+    if entry.unification() == FeatureUnification::Package {
         return Err(DevError::Config(format!(
             "[[check]] entry '{}' combines `harness = \"nextest\"` with \
-             `feature_unification = \"package\"`; the nextest lane runs one build per sweep and \
+             `resolve = \"alone\"` (or `feature_unification = \"package\"`); the nextest lane runs one build per sweep and \
              cannot deliver per-package resolutions. Use a libtest entry for the package-mode \
              shape.",
             entry.name
@@ -2294,6 +2356,41 @@ mod tests {
             let src = format!("[[check]]\nname = \"x\"\nfeature_unification = \"{value}\"\n");
             let table: toml::map::Map<String, toml::Value> = toml::from_str(&src).unwrap();
             assert!(parse_check(&table).is_ok(), "{value} must parse bare");
+        }
+    }
+
+    #[test]
+    fn resolve_says_which_packages_resolve_together() {
+        let parse = |body: &str| {
+            let table: toml::map::Map<String, toml::Value> =
+                toml::from_str(&format!("[[check]]\nname = \"x\"\n{body}")).unwrap();
+            parse_check(&table)
+        };
+        for (body, expected) in [
+            ("", FeatureUnification::Auto),
+            ("resolve = \"workspace\"\n", FeatureUnification::Workspace),
+            (
+                "resolve = \"group\"\npackages = [\"a\"]\n",
+                FeatureUnification::Selected,
+            ),
+            (
+                "resolve = \"alone\"\npackages = [\"a\"]\n",
+                FeatureUnification::Package,
+            ),
+        ] {
+            assert_eq!(parse(body).unwrap()[0].unification(), expected, "{body}");
+        }
+        for (body, why) in [
+            ("resolve = \"group\"\n", "no `packages`"),
+            ("resolve = \"alone\"\n", "no `packages`"),
+            (
+                "resolve = \"workspace\"\nfeature_unification = \"workspace\"\n",
+                "both",
+            ),
+            ("resolve = \"selected\"\n", "unknown variant"),
+        ] {
+            let error = parse(body).unwrap_err().to_string();
+            assert!(error.contains(why), "{body}: {error}");
         }
     }
 

@@ -210,6 +210,22 @@ value. brokkr does not expand an `@file` response file. When the list holds
 one, a token with the 0x1f separator, or a `--cfg` with no operand, the run
 warns once per sweep that the forwarded set may differ from what rustc reads.
 
+### resolve
+
+The `resolve` key says which packages' features are resolved together, and so
+what the sweep proves:
+
+| `resolve` | Features come from | Proves |
+| --- | --- | --- |
+| `"workspace"` | every workspace member | the workspace works together |
+| `"group"` | exactly the entry's `packages`, together | they work together without another member's help |
+| `"alone"` | each of the entry's `packages` by itself | each works without its siblings |
+
+`"group"` and `"alone"` need `packages`. The key does the same as
+`feature_unification` with `"workspace"`, `"selected"` and `"package"`. Setting
+both is a load error. Without either, `feature_unification`'s default applies.
+A `[[lint_sweep]]` takes the key too.
+
 ### feature_unification
 
 The `feature_unification` key (default `"auto"`) picks the feature graph the

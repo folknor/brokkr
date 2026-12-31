@@ -5,7 +5,8 @@ that a request file describes. This page says why it exists, what it promises
 its caller, how it differs from cargo's own command line, and how to move the
 cargo it links. Read it before changing `cargo-front/` or `crates/build-plan/`.
 
-No brokkr command starts it yet, and `brokkr install` doesn't install it.
+No brokkr command starts it yet. `brokkr install` in the root installs it next
+to brokkr, through an `[[install]]` step.
 
 ## Why cargo is linked
 
@@ -40,6 +41,25 @@ brokkr -C cargo-front check
 
 `brokkr check` in the root doesn't cover it, apart from the checks that read
 tracked files.
+
+## Its C libraries
+
+Cargo downloads crates and git dependencies with libcurl and libgit2, and both
+use OpenSSL. None of the three is optional in cargo's library: running offline
+or choosing cargo's other HTTP transport still links them.
+
+So the front end enables cargo's own `all-static` feature, as the releases of
+Rust do. OpenSSL, libcurl and libgit2 are then compiled from the sources in
+their crates:
+
+- A host needs no OpenSSL headers, and the program doesn't load the system's
+  library. It needs a C compiler, `make` and `perl`.
+- A release build takes about as long as it did against the system's OpenSSL.
+- Certificates still come from the host.
+- A security fix in OpenSSL arrives by updating `openssl-src` in
+  `cargo-front/Cargo.lock` and installing again, not with the system's updates.
+
+`scripts/cargo-front-network.py` checks that a build can still download a crate.
 
 ## Request, plan and outcome
 

@@ -22,7 +22,9 @@ path = "src/main.rs"
 anyhow = "1"
 brokkr-build-plan = { path = "../crates/build-plan" }
 # The cargo of the pinned toolchain, unpatched. The three move together.
-cargo = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
+# `all-static` is how Rust's own cargo is built: its C libraries, OpenSSL among
+# them, are compiled from source instead of taken from the host.
+cargo = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137", features = ["all-static"] }
 cargo-util = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
 cargo-util-schemas = { git = "https://github.com/rust-lang/cargo", rev = "02e765c49a633093da82bc47b357e958fe0e7137" }
 # The version cargo links, for the one libgit2 setting its own program makes.
