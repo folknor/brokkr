@@ -241,7 +241,7 @@ pub(crate) fn write_env(
         );
         writeln!(
             out,
-            "{:<12} {:>9} {:>9}  {} {} {} in {sweep} {}, {}",
+            "{:<12} {:>9} {:>9}  {} {} {}, sweep {sweep}, {}, in {}",
             "",
             size(root.own),
             size(root.bytes),
