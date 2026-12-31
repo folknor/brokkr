@@ -50,7 +50,9 @@ missing or fails, never error the run, as the ccu phases do.
 `Graph` per load. The graph owns `PackageId` lookups, workspace membership
 and reverse Normal-kind adjacency. brokkr deserializes the subset deps
 needs with no extra crate dependency. A resolving query requires a graph
-with valid package and node references. The `--no-deps` query has workspace
+with valid package and node references, and a node for every listed
+package. An empty edge lookup for a listed package therefore means that it
+has no such edge. The `--no-deps` query has workspace
 facts and a null resolve field. Both queries validate the paths that
 brokkr uses and distinguish a missing package source from Cargo's null
 for local packages. Live resolved edges require both kind and target
