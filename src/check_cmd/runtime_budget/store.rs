@@ -70,7 +70,7 @@ impl Series<'_> {
     /// The latest good warm runs, newest first.
     fn samples(&self, conn: &Connection) -> Result<Vec<Sample>, DevError> {
         let mut stmt = conn.prepare(
-            "SELECT wall_us, sha, measurements, test_sample FROM runs
+            "SELECT wall_us, sha, measurements, test_sample, id FROM runs
              WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND test_sample IS NOT NULL
              ORDER BY id DESC LIMIT ?4",
         )?;
@@ -83,7 +83,7 @@ impl Series<'_> {
         let mut samples = Vec::new();
         while let Some(row) = rows.next()? {
             samples.push(Sample {
-                wall: u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default(),
+                wall: stored_wall(row.get(4)?, row.get(0)?)?,
                 sha: row.get(1)?,
                 measurements: serde_json::from_slice(&row.get::<_, Vec<u8>>(2)?)?,
                 tests: serde_json::from_slice(&row.get::<_, Vec<u8>>(3)?)?,
@@ -244,6 +244,17 @@ pub(super) fn record(
     Ok(assessment.failed)
 }
 
+/// A stored wall time. `record` never writes a negative one, so reading it as
+/// zero would pass a damaged row off as an instant run and pull the baseline
+/// down.
+fn stored_wall(id: i64, us: i64) -> Result<u64, DevError> {
+    u64::try_from(us).map_err(|_| {
+        DevError::Database(format!(
+            "check runtime history run {id} has an invalid wall time of {us} microseconds"
+        ))
+    })
+}
+
 fn create_schema(conn: &Connection, _from: i64) -> Result<(), DevError> {
     conn.execute_batch(
         "CREATE TABLE runs (
@@ -398,6 +409,16 @@ pub(super) fn total_walls(m: &Measurements) -> BTreeMap<(Work, &str, &str), u64>
     totals
 }
 
+/// How a wall is said to have grown. Work the baseline never timed ranks by its
+/// whole wall, but has no earlier time it could be up from.
+fn growth_suffix(compared: bool, timed_before: bool, increase: u64) -> String {
+    match (compared, timed_before) {
+        (true, true) => format!(", up {}", duration(increase)),
+        (true, false) => ", newly timed".into(),
+        (false, _) => String::new(),
+    }
+}
+
 fn describe_growth(
     current: &Measurements,
     baseline: Option<(&Measurements, &[TestWall])>,
@@ -418,19 +439,15 @@ fn describe_growth(
             .iter()
             .filter(|((work, _, _), _)| *work == kind)
             .filter_map(|(key, &wall)| {
-                let previous = old_walls.get(key).copied().unwrap_or_default();
-                let increase = wall.saturating_sub(previous);
-                (increase > 0).then_some((increase, key, wall))
+                let previous = old_walls.get(key).copied();
+                let increase = wall.saturating_sub(previous.unwrap_or_default());
+                (increase > 0).then_some((increase, key, wall, previous.is_some()))
             })
             .collect();
-        growth.sort_unstable_by_key(|&(increase, key, _)| (std::cmp::Reverse(increase), key));
-        for (increase, (_, phase, label), wall) in growth.into_iter().take(REPORT_LIMIT) {
+        growth.sort_unstable_by_key(|&(increase, key, ..)| (std::cmp::Reverse(increase), key));
+        for (increase, (_, phase, label), wall, matched) in growth.into_iter().take(REPORT_LIMIT) {
             let label = work_label(kind, phase, label);
-            let delta = if baseline.is_some() {
-                format!(", up {}", duration(increase))
-            } else {
-                String::new()
-            };
+            let delta = growth_suffix(baseline.is_some(), matched, increase);
             lines.push(format!("  {label}: {}{delta}", duration(wall)));
         }
     }
@@ -466,11 +483,7 @@ fn describe_growth(
         .collect();
     tests.sort_unstable_by_key(|&(increase, test, _)| (std::cmp::Reverse(increase), test.key()));
     for (increase, test, matched) in tests.into_iter().take(REPORT_LIMIT) {
-        let delta = match (baseline.is_some(), matched) {
-            (true, true) => format!(", up {}", duration(increase)),
-            (true, false) => ", newly timed".into(),
-            _ => String::new(),
-        };
+        let delta = growth_suffix(baseline.is_some(), matched, increase);
         let resolution = test
             .resolution
             .as_ref()
@@ -529,7 +542,7 @@ pub(crate) fn history(
     }
     let mut stmt = conn.prepare(
         "SELECT host, started, profile, cache, scope, sha, clean, phase_passed, wall_us,
-                measurements, assessment
+                measurements, assessment, id
          FROM (
              SELECT *, datetime(started_s, 'unixepoch') AS started,
                     row_number() OVER (PARTITION BY host ORDER BY id DESC) AS recent
@@ -550,7 +563,7 @@ pub(crate) fn history(
         let sha: Option<String> = row.get(5)?;
         let clean: Option<bool> = row.get(6)?;
         let phase_passed: bool = row.get(7)?;
-        let wall = duration(u64::try_from(row.get::<_, i64>(8)?).unwrap_or_default());
+        let wall = duration(stored_wall(row.get(11)?, row.get(8)?)?);
         let assessment: Comparison =
             serde_json::from_slice(row.get_ref(10)?.as_blob().map_err(rusqlite::Error::from)?)?;
         let tree = match clean {
@@ -699,6 +712,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 5, "older and cold samples are dropped");
+    }
+
+    #[test]
+    fn a_negative_stored_wall_is_refused() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_schema(&conn, 0).unwrap();
+        insert(&conn, 7, "warm", false);
+        conn.execute("UPDATE runs SET wall_us = -1", []).unwrap();
+        let series = Series {
+            host: "h",
+            profile: "p",
+            cache: Cache::Warm,
+        };
+        let error = series.samples(&conn).err().unwrap().to_string();
+        assert!(error.contains("run 7 has an invalid wall time"), "{error}");
+    }
+
+    /// A phase the baseline never timed is new, not up from zero.
+    #[test]
+    fn growth_tells_new_work_from_slower_work() {
+        let walls = |walls: &[(&str, u64)]| Measurements {
+            walls: walls
+                .iter()
+                .map(|&(phase, micros)| super::super::Wall {
+                    kind: Work::Phase,
+                    phase: phase.into(),
+                    label: String::new(),
+                    micros,
+                })
+                .collect(),
+            ..Measurements::default()
+        };
+        let before = walls(&[("test", 1_000_000)]);
+        let now = walls(&[("test", 3_000_000), ("rustdoc", 5_000_000)]);
+        let line = |phase: &str, wall, delta: &str| format!("  {phase}: {}{delta}", duration(wall));
+        assert_eq!(
+            describe_growth(&now, Some((&before, &[]))),
+            [
+                line("rustdoc", 5_000_000, ", newly timed"),
+                line("test", 3_000_000, &format!(", up {}", duration(2_000_000))),
+            ]
+        );
+        assert_eq!(
+            describe_growth(&now, None),
+            [line("rustdoc", 5_000_000, ""), line("test", 3_000_000, "")]
+        );
     }
 
     /// Rows stored before a field existed still read.
