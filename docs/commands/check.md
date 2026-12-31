@@ -36,7 +36,10 @@ them on a second literal `--`:
 - Tokens before it are read as `cargo test`'s: `brokkr check -- --test cli_sort`
   scopes the run to one test crate.
 - Tokens after it go to the libtest lanes. For example,
-  `brokkr check -- -- --ignored` selects ignored tests.
+  `brokkr check -- -- --ignored` selects ignored tests on libtest lanes.
+  Nextest sweeps refuse arguments after the second `--`. Put a test name
+  before it, as in `brokkr check -- --bin app NAME`, or run `brokkr test NAME`
+  to skip the other phases.
 
 With no second separator, every token is cargo-level. The leading `--` is
 required: `check` doesn't collect trailing arguments, so an unrecognised
@@ -85,7 +88,9 @@ the machine.
 holder itself over its control socket, so this works across sandboxes. When
 the holder recorded the same `CODEX_THREAD_ID` as the waiting command, the
 wait says so: the holder is almost certainly the agent's own earlier command,
-still running in another exec session.
+still running in another exec session. Wait for it or confirm that you own
+that session before stopping it. Other agents can have commands queued in
+the same project.
 
 ### Failing before the wait
 

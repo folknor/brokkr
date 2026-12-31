@@ -56,8 +56,11 @@ If a candidate's metadata lookup fails with an error such as a symbolic
 link loop, brokkr warns on stderr and continues the search. A missing
 file is skipped silently.
 
-Run `brokkr env` to see the selected path and its `project` value. If neither
-directory has a config, brokkr prints `project cfg: none found` and exits 0.
+Run `brokkr env` to see the selected path and its `project` value. The
+`checkout:` line gives the build directory's Git revision. The `tools:` line
+includes the running brokkr binary's version and build stamp.
+
+If neither directory has a config, brokkr prints `project cfg: none found` and exits 0.
 You still get the host report with tool versions and store sizes. Without a
 project, brokkr skips configured paths and datasets, so `--hash` has nothing
 to hash. If brokkr finds a config but can't load it, all modes of `env` fail.
@@ -650,8 +653,13 @@ A command in one project can evict the builds of another, so no project can set
 the limits. A project's `brokkr.toml`, or a file it includes, that sets either key
 to a value is an error naming that file.
 
-`brokkr env` shows what a target's store holds, with the roots that take the
-most. `brokkr env --builds` lists every root. Below them it names each package
+`brokkr env` shows the ten largest roots in each column, listing each root
+once. The `own` column counts units only that root needs. The `with deps`
+column counts every unit it needs, so shared units count in several rows.
+The store total counts each unit once. The last row sums only the omitted
+roots' own bytes when there are more roots.
+
+`brokkr env --builds` lists every root. Below the roots brokkr names each package
 whose test executables take a large part of the store (`brokkr man check
 output-warnings`).
 

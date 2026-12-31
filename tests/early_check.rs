@@ -316,6 +316,34 @@ fn a_tree_that_needs_a_repair_is_left_alone_until_the_lock() {
     );
 }
 
+#[test]
+fn only_a_selected_nextest_sweep_refuses_libtest_args_before_queueing() {
+    let config = r#"
+[[check]]
+name = "engine"
+resolve = "group"
+packages = ["app"]
+harness = "nextest"
+[[check]]
+name = "serial"
+resolve = "group"
+packages = ["lib"]
+"#;
+    let fixture = Fixture::new("nextest_args", config, &[]);
+    for args in [
+        &["--", "--", "name"][..],
+        &["-p", "app", "--", "--bin", "app", "--", "name"],
+    ] {
+        let (stdout, status) = fixture.check(args);
+        assert!(status.is_some_and(|code| code != 0), "{stdout}");
+        assert!(!stdout.contains(WAITING), "{stdout}");
+    }
+    fixture.queues(&["-p", "lib", "--", "--", "name"]);
+    fixture.queues(&["--no-default-features", "--", "--", "name"]);
+    fixture.queues(&["--", "--bin", "app", "name"]);
+    fixture.queues(&["--", "--"]);
+}
+
 /// `brokkr.toml` as a repair that died right after its first marker byte
 /// leaves it, with the backup that repair saved.
 #[test]

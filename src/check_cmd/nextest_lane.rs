@@ -278,6 +278,15 @@ pub(super) fn report_certifying_failure(
     }
 }
 
+pub(super) fn raw_args_error(label: &str, args: &[String]) -> DevError {
+    DevError::Config(format!(
+        "sweep '{label}' runs under the nextest engine, which takes no raw libtest args. \
+         Drop the trailing `-- {}`. For a test name, use `brokkr check -- NAME` \
+         or `brokkr test NAME`.",
+        args.join(" ")
+    ))
+}
+
 /// The engine lane's build half: its selection, `cargo metadata` and the
 /// `cargo test --no-run` artifact stream. No binary runs here.
 pub(crate) fn build_nextest(
@@ -291,12 +300,7 @@ pub(crate) fn build_nextest(
     let forwarded = ForwardedArgs::parse(extra_args);
     let libtest_extra = forwarded.libtest();
     if !libtest_extra.is_empty() {
-        return Err(DevError::Config(format!(
-            "sweep '{}' runs under the nextest engine, which takes no raw libtest args; drop \
-             the trailing `-- {}` (use the sweep's `skip`/`only`).",
-            sweep.label,
-            libtest_extra.join(" ")
-        )));
+        return Err(raw_args_error(&sweep.label, libtest_extra));
     }
     // The engine executes the prebuilt binaries itself, so the same forwarded
     // flags direct execution cannot honour are refused here (with advice that

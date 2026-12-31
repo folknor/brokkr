@@ -112,9 +112,9 @@ Phases in order: the convention checks (gremlins, header, textlint,
 manifest, script checks, dependency rules, publish cycle), then clippy,
 rustdoc and tests - plus coverage, member-check and fixture-lint where the
 profile and config ask for them. A failing phase stops the run before the next one
-starts. Extra args after `--` go to the test phase: tokens before a second
-`--` to `cargo test`, tokens after it to libtest. To run one test without
-the other phases, use `brokkr test NAME`.
+starts. Use `brokkr check -- NAME` to filter tests or `brokkr test NAME`
+to skip the other phases. Put NAME before any second `--`. Arguments after
+that separator go to libtest and nextest sweeps refuse them.
 
 Output (default text mode, no flags):
   - Gremlins: every check first rewrites the ones with a built-in
@@ -139,8 +139,8 @@ Which diagnostics are shown (every diagnostic phase):
 Examples:
   brokkr check                                     # configured checks and test sweeps
   brokkr check -- --test read_paths                # run one test file
-  brokkr check -- -- --ignored                     # run ignored tests
-  brokkr check -- --test read_paths -- --ignored   # one file, ignored only
+  brokkr check -- --bin app NAME                   # filter one binary by test name
+  brokkr check -- --test read_paths -- --ignored   # libtest only, ignored tests
   brokkr check --no-default-features               # check without default features
   brokkr check --features commands                 # check with specific features
   brokkr check --package pbfhogg-cli               # check only the CLI crate
@@ -753,8 +753,8 @@ pub(crate) struct CheckCmd {
     /// `--`); tokens after the second `--` are passed to libtest
     /// (after brokkr's default `--test-threads=1`, which a profile's
     /// `test_threads` replaces). Examples:
-    /// `brokkr check -- --test read_paths` (cargo-level filter),
-    /// `brokkr check -- -- --ignored` (libtest-level flag). Rejected
+    /// `brokkr check -- NAME` or `brokkr check -- --test read_paths NAME`.
+    /// Nextest sweeps refuse arguments after the second `--`. Rejected
     /// under a `certifies = "complete"` profile: they narrow the test
     /// run but not the plan, which would then expect tests that never
     /// ran.

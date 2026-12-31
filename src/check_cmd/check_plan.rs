@@ -690,6 +690,53 @@ fn serial_configured(i: &PlanInputs<'_>) -> bool {
     i.test_cfg.is_some_and(|c| c.serial_builds)
 }
 
+impl PlanInputs<'_> {
+    /// A nonempty tail demands a build even on a prose-only tree.
+    pub(crate) fn check_nextest_args(&self) -> Result<(), DevError> {
+        let args = ForwardedArgs::parse(self.extra_args);
+        if args.libtest().is_empty() {
+            return Ok(());
+        }
+        let run = Invocation::resolve(self)?;
+        if !run.skips(Phase::Test) {
+            for sweep in declared_sweeps(self, &run)? {
+                if matches!(sweep.lane_exec(), LaneExec::Nextest { .. })
+                    && super::selection::definitely_selected(&sweep, self.packages)
+                {
+                    return Err(super::nextest_lane::raw_args_error(
+                        &sweep.label,
+                        args.libtest(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn declared_sweeps(
+    i: &PlanInputs<'_>,
+    run: &Invocation<'_>,
+) -> Result<Vec<profile::SweepDecl>, DevError> {
+    match i.resolve {
+        Some(resolve) => sweep_of_packages(
+            i.check_entries,
+            i.test_cfg,
+            resolve,
+            i.packages,
+            i.features,
+            i.no_default_features,
+        ),
+        None => decide_active_sweeps(
+            i.check_entries,
+            i.test_cfg,
+            run.profile_name.as_deref(),
+            i.features,
+            i.no_default_features,
+        ),
+    }
+}
+
 /// Plan the tested lanes alone: the sweeps, the doctest carriers a complete
 /// claim derives from them, and the test phase's selection. `lint_labels` are
 /// the run's lint lanes', which no tested lane may take. `skipped` is the
@@ -703,23 +750,7 @@ fn plan_tests(
     skipped: bool,
     oracle: &FeatureOracle<'_>,
 ) -> Result<TestPlan, DevError> {
-    let declared = match i.resolve {
-        Some(resolve) => sweep_of_packages(
-            i.check_entries,
-            i.test_cfg,
-            resolve,
-            i.packages,
-            i.features,
-            i.no_default_features,
-        )?,
-        None => decide_active_sweeps(
-            i.check_entries,
-            i.test_cfg,
-            run.profile_name.as_deref(),
-            i.features,
-            i.no_default_features,
-        )?,
-    };
+    let declared = declared_sweeps(i, run)?;
     let mut sweeps = resolve_invocation_sweeps(
         console,
         declared,

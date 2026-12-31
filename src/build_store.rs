@@ -248,8 +248,17 @@ pub(crate) fn crowded_line(package: &str, tests: TestSpace, spending: &TestSpend
     )
 }
 
-/// `brokkr env`'s rows for the store in `target`: the totals and its roots by
-/// what each has to itself. Nothing if there is no store.
+/// The store orders roots by own bytes. Keep those leaders and add the
+/// largest closures, even when two roots share every unit.
+fn shown_roots(bytes: impl Iterator<Item = u64>, limit: usize) -> BTreeSet<usize> {
+    let mut ranked: Vec<_> = bytes.enumerate().collect();
+    ranked.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
+    let own = 0..limit.min(ranked.len());
+    own.chain(ranked.into_iter().take(limit).map(|(index, _)| index))
+        .collect()
+}
+
+/// `brokkr env`'s rows for the store in `target`. Nothing if there is no store.
 pub(crate) fn write_env(
     out: &mut impl io::Write,
     target: &Path,
@@ -270,11 +279,16 @@ pub(crate) fn write_env(
         size(usage.incremental),
         size(brokkr_build_store::trash_bytes(target)?),
     )?;
-    let shown = if all { usage.roots.len() } else { SHOWN };
+    let shown = shown_roots(usage.roots.iter().map(|root| root.bytes), SHOWN);
+    let mut rest = 0;
     if !usage.roots.is_empty() {
         writeln!(out, "{:<12} {:>9} {:>9}  root", "", "own", "with deps")?;
     }
-    for root in usage.roots.iter().take(shown) {
+    for (index, root) in usage.roots.iter().enumerate() {
+        if !all && !shown.contains(&index) {
+            rest += root.own;
+            continue;
+        }
         let sweep = root.adhoc.as_ref().map_or_else(
             || root.sweep.clone(),
             |command| format!("{} ({command} by hand)", root.sweep),
@@ -303,15 +317,14 @@ pub(crate) fn write_env(
             output::path(Path::new(&root.checkout)),
         )?;
     }
-    if usage.roots.len() > shown {
-        let rest: u64 = usage.roots[shown..].iter().map(|root| root.own).sum();
+    if !all && usage.roots.len() > shown.len() {
         writeln!(
             out,
             "{:<12} {:>9} {:>9}  {} more, listed by `brokkr env --builds`",
             "",
             size(rest),
             "",
-            output::count(usage.roots.len() - shown, "root"),
+            output::count(usage.roots.len() - shown.len(), "root"),
         )?;
     }
     let checkouts: BTreeSet<&str> = usage.roots.iter().map(|r| r.checkout.as_str()).collect();
@@ -334,6 +347,13 @@ pub(crate) fn write_env(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn the_preview_keeps_both_columns_leaders_once() {
+        let sizes = [100, 90, 50, 200];
+        assert_eq!(shown_roots(sizes.into_iter(), 2), [0, 1, 3].into());
+        assert_eq!(shown_roots(sizes.into_iter(), 10), [0, 1, 2, 3].into());
+    }
 
     #[test]
     fn many_large_test_executables_are_pointed_out() {

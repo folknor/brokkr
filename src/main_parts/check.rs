@@ -159,6 +159,32 @@ pub(super) fn run_early_check(console: &ConsoleSession, args: &[OsString]) -> Re
     run_check(console, check, CheckMode::Early, inputs)
 }
 
+fn plan_inputs<'a>(check: &'a cli::CheckCmd, inputs: CheckInputs<'a>) -> check_cmd::PlanInputs<'a> {
+    let config = inputs.config;
+    check_cmd::PlanInputs {
+        project_root: inputs.build_root.as_path(),
+        check_entries: &config.check,
+        lint_sweeps: &config.lint_sweeps,
+        quarantine: &config.quarantine,
+        test_cfg: config.test.as_ref(),
+        gated: check_cmd::GatedPhases {
+            member_check: config.member_check.as_ref(),
+            fixture_lints: &config.fixture_lints,
+        },
+        script_checks: &config.script_checks,
+        rustdoc_configured: config.rustdoc.is_some(),
+        features: &check.features,
+        no_default_features: check.no_default_features,
+        packages: &check.package,
+        resolve: check.resolve(),
+        profile_name: check.profile.as_deref(),
+        gate: check.gate,
+        force_rust: check.force_rust,
+        extra_args: &check.args,
+        tests_only: false,
+    }
+}
+
 /// What a check can settle before it queues for the lock: a name no entry has,
 /// a failure in its first seconds, or a whole selection of named entries.
 pub(super) fn check_before_lock(
@@ -176,6 +202,9 @@ pub(super) fn check_before_lock(
             &check.script_names,
         )?)
     };
+    if selected.is_none() && !check.graph && check.args.iter().any(|arg| arg == "--") {
+        plan_inputs(check, inputs).check_nextest_args()?;
+    }
     if !check_cmd::early_pass_applies(check) {
         return Ok(check_cmd::Next::Lock);
     }
@@ -230,10 +259,8 @@ pub(super) fn run_check(
     let config = inputs.config;
     let project_root = inputs.build_root.as_path();
     let state_root = inputs.project_root.as_path();
-    let gated = check_cmd::GatedPhases {
-        member_check: config.member_check.as_ref(),
-        fixture_lints: &config.fixture_lints,
-    };
+    let plan = plan_inputs(check, inputs);
+    let gated = plan.gated;
     let benches = check_cmd::Benches {
         benches: &config.benches,
         registry: config.bench_registry.as_ref(),
@@ -245,25 +272,6 @@ pub(super) fn run_check(
     // A tree without a `[lints]` config allows nothing.
     let no_lints = config::LintsConfig::default();
     let lints = config.lints.as_ref().unwrap_or(&no_lints);
-    let plan = check_cmd::PlanInputs {
-        project_root,
-        check_entries: &config.check,
-        lint_sweeps: &config.lint_sweeps,
-        quarantine: &config.quarantine,
-        test_cfg: config.test.as_ref(),
-        gated,
-        script_checks: &config.script_checks,
-        rustdoc_configured: config.rustdoc.is_some(),
-        features: &check.features,
-        no_default_features: check.no_default_features,
-        packages: &check.package,
-        resolve: check.resolve(),
-        profile_name: check.profile.as_deref(),
-        gate: check.gate,
-        force_rust: check.force_rust,
-        extra_args: &check.args,
-        tests_only: false,
-    };
     if matches!(mode, CheckMode::Audit | CheckMode::Early) {
         let policy = crate::tree_policy::TreePolicy::of(config);
         if mode == CheckMode::Early {

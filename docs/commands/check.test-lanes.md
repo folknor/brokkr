@@ -487,8 +487,10 @@ when `exclude_tests` left out a whole binary, or when it built no test binary.
 
 The lane refuses:
 
-- trailing `-- -- LIBTEST-ARGS`, since the engine takes no raw libtest argv;
-  use the sweep's filters
+- arguments after a second `--`, since the engine takes no raw libtest
+  arguments. Use `brokkr check -- NAME` or `brokkr test NAME` for a name
+  filter. When the config and command line select the lane unambiguously,
+  brokkr refuses these arguments before queueing for the lock.
 - the forwarded cargo args the parallel lane rejects
 - a `--format`-style libtest arg smuggled in through a profile
 - filterset values outside the interpolation charset

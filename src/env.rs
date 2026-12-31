@@ -22,7 +22,7 @@ use crate::project::{Detection, Project};
 
 /// Environment information for `brokkr env`.
 pub struct EnvInfo {
-    project_config: Option<(PathBuf, String)>,
+    project_config: Option<(PathBuf, String, String)>,
     pub hostname: String,
     pub kernel: crate::host::kernel::KernelInfo,
     pub cpu: crate::host::cpu::CpuInfo,
@@ -283,6 +283,7 @@ fn collect_project(
     info.project_config = Some((
         project_root.as_path().join("brokkr.toml"),
         detection.project.name().to_owned(),
+        read_git_rev(console, build_root.as_path()),
     ));
     info.drives = collect_drives(&paths);
     info.storage = collect_storage(&paths, target_dir.as_deref().ok());
@@ -449,13 +450,14 @@ fn write_header(out: &mut impl Write, info: &EnvInfo) -> io::Result<()> {
         format_optional_gib(info.memory.swap_free_mb),
     )?;
     writeln!(out, "{:<12} {}", "io_uring:", info.kernel.io_uring.status())?;
-    if let Some((path, name)) = &info.project_config {
+    if let Some((path, name, revision)) = &info.project_config {
         writeln!(
             out,
             "{:<12} {} (project = {name:?})",
             "project cfg:",
             output::path(path)
         )?;
+        writeln!(out, "{:<12} {name} HEAD {revision}", "checkout:")?;
     } else {
         writeln!(out, "project cfg: none found")?;
     }
@@ -694,8 +696,7 @@ fn push_drive(out: &mut Vec<(String, String)>, label: &str, value: Option<&str>)
 const TOOL_PROBE_LIMIT: Duration = Duration::from_secs(3);
 
 /// One version row per tool the project's applicable commands use (their
-/// command specs name them, `crate::cli::tools_in`), then the project's own
-/// git revision.
+/// command specs name them, `crate::cli::tools_in`), then the running binary.
 fn collect_tools(
     console: &ConsoleSession,
     project: Option<&Project>,
@@ -708,12 +709,7 @@ fn collect_tools(
             (name.to_owned(), format_tool_version(probe))
         })
         .collect();
-    if let Some(project) = project {
-        tools.push((
-            project.name().to_owned(),
-            read_git_rev(console, invocation_dir),
-        ));
-    }
+    tools.push(("brokkr".to_owned(), crate::cli::LONG_VERSION.to_owned()));
     tools
 }
 
@@ -862,21 +858,17 @@ mod tests {
         )?;
         let mut report = Vec::new();
         write_header(&mut report, &info)?;
+        write_tools(&mut report, &info)?;
+        let report = String::from_utf8(report)?;
         let expected = format!(
             r#"project cfg: {} (project = "brokkr")"#,
             output::path(&parent.join("brokkr.toml"))
         );
-        assert!(
-            String::from_utf8(report)?
-                .lines()
-                .any(|line| line == expected)
-        );
+        assert!(report.lines().any(|line| line == expected));
         let revision = read_git_rev(console, &child);
         assert_ne!(revision, read_git_rev(console, &parent));
-        assert_eq!(
-            info.tools.last(),
-            Some(&(detection.project.name().to_owned(), revision))
-        );
+        assert!(report.contains(&format!("checkout:    brokkr HEAD {revision}")));
+        assert!(report.contains(&format!("  brokkr {}", crate::cli::LONG_VERSION)));
         Ok(())
     }
 

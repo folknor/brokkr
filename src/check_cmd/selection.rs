@@ -1426,6 +1426,18 @@ impl Admission {
     }
 }
 
+/// Before the lock we have no workspace roster. Leave specs and globs
+/// that could affect admission to the locked planner.
+pub(super) fn definitely_selected(sweep: &SweepDecl, packages: &[String]) -> bool {
+    let rules = PackageRules::of(sweep, SelectionPhase::Test);
+    packages.is_empty()
+        || (rules.listed.is_empty() && rules.excluded.is_empty())
+        || (all_plain(packages)
+            && all_plain(rules.listed)
+            && all_plain(rules.excluded)
+            && !rules.admit(packages).kept.is_empty())
+}
+
 /// The package rules of one sweep in one phase. The exclusions come before the
 /// packages list, so a package both rule out is reported as excluded.
 struct PackageRules<'a> {
@@ -1435,7 +1447,7 @@ struct PackageRules<'a> {
 }
 
 impl<'a> PackageRules<'a> {
-    fn of(sweep: &'a PlannedSweep, phase: SelectionPhase) -> Self {
+    fn of(sweep: &'a SweepDecl, phase: SelectionPhase) -> Self {
         Self {
             excluded: if phase.honours_test_exclusions() {
                 &sweep.test_exclude_packages
