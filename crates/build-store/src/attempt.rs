@@ -29,6 +29,8 @@ const OWNER: &str = "owner";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Work {
     pub checkout: PathBuf,
+    /// Directory of the governing brokkr.toml, empty without one.
+    pub config: String,
     pub sweep: Sweep,
     /// The member of a family of domains, such as the package of a sweep that
     /// resolves each package alone. Each part has a definition of its own.
@@ -45,6 +47,15 @@ pub enum Sweep {
     /// A command-line combination. A later invocation replaces only the
     /// same sweep, part and package in this checkout. Unused roots expire.
     AdHoc { command: String, name: String },
+}
+
+impl Work {
+    pub(crate) fn scope(&self) -> &str {
+        match self.sweep {
+            Sweep::Configured(_) => &self.config,
+            Sweep::AdHoc { .. } => "",
+        }
+    }
 }
 
 impl Sweep {
@@ -126,8 +137,8 @@ impl Store {
                 .ok_or_else(|| Error::Refused(format!("{} is in use", brokkr_paths::path(&dir))))?;
             brokkr_build_plan::write(&dir.join(REQUEST), request)?;
             conn.execute(
-                "INSERT INTO attempts (token, checkout, adhoc, sweep, part, environment, session)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO attempts (token, checkout, adhoc, sweep, part, environment, session, config)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     token,
                     checkout,
@@ -136,6 +147,7 @@ impl Store {
                     work.part.as_deref().unwrap_or_default(),
                     closures::environment(&work.environment)?,
                     self.session,
+                    work.scope(),
                 ],
             )?;
             Ok(owner)
@@ -185,7 +197,7 @@ impl Store {
                     forget(conn, &token)?;
                 }
             }
-            Ok(())
+            crate::checkouts::recover_claims(conn)
         })
     }
 
@@ -308,6 +320,7 @@ fn forget(conn: &Connection, token: &str) -> Result<(), Error> {
 /// An attempt as recorded.
 pub struct Row {
     pub checkout: String,
+    pub config: String,
     pub adhoc: String,
     pub sweep: String,
     pub part: String,
@@ -320,7 +333,7 @@ impl Row {
     fn read(conn: &Connection, token: &str) -> Result<Option<Self>, Error> {
         Ok(conn
             .prepare_cached(
-                "SELECT checkout, adhoc, sweep, part, environment, session, settled
+                "SELECT checkout, adhoc, sweep, part, environment, session, settled, config
                  FROM attempts WHERE token = ?1",
             )?
             .query_row([token], |row| {
@@ -332,6 +345,7 @@ impl Row {
                     environment: row.get(4)?,
                     session: row.get(5)?,
                     settled: row.get(6)?,
+                    config: row.get(7)?,
                 })
             })
             .optional()?)

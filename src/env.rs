@@ -38,6 +38,7 @@ pub struct EnvInfo {
     pub datasets: Vec<(String, DatasetStatus)>,
     /// Where cargo builds, when that could be resolved.
     target: Option<PathBuf>,
+    workspace: Option<PathBuf>,
     /// The user-wide `brokkr.toml` layer: where it is looked for, and what it
     /// contributed. `None` when the layer is switched off (`BROKKR_USER_CONFIG=`)
     /// or no config directory can be determined. Reported because a rule that
@@ -73,6 +74,7 @@ fn collect_host(
         tools: collect_tools(console, project, invocation_dir),
         datasets: Vec::new(),
         target: None,
+        workspace: None,
         user_config: None,
     }
 }
@@ -222,7 +224,7 @@ pub(crate) fn cmd_env(
         && let Err(error) = crate::build_store::write_env(
             &mut report,
             target,
-            detection.map(|d| d.build_root.as_path()),
+            info.workspace.as_deref(),
             args.builds,
         )
     {
@@ -255,13 +257,18 @@ fn collect_project(
     // host target, which a build in the slot never uses either.
     // The origin's target root comes from the same bounded probe.
     let slot = crate::worktree::isolated_target_dir_with(build_root.as_path(), |origin| {
-        cargo_target_dir(console, origin).map_err(DevError::Config)
+        cargo_directories(console, origin)
+            .map(|(target, _)| target)
+            .map_err(DevError::Config)
     });
-    let ordinary = || {
-        resolve_target_dir(dev_config, &hostname, project_root.as_path(), || {
-            cargo_target_dir(console, build_root.as_path())
-        })
+    let mut workspace = None;
+    let mut probe = || {
+        let (target, root) = cargo_directories(console, build_root.as_path())?;
+        workspace = Some(root);
+        Ok(target)
     };
+    let mut ordinary =
+        || resolve_target_dir(dev_config, &hostname, project_root.as_path(), &mut probe);
     // Without a worktree container the tree may be a slot; the row then
     // shows ordinary placement and says so, rather than passing for it.
     let mut slot_unknown = None;
@@ -301,10 +308,11 @@ fn collect_project(
             .get(&info.hostname)
             .is_some_and(|host| host.target.is_some());
     info.target = if aliased {
-        cargo_target_dir(console, build_root.as_path()).ok()
+        probe().ok()
     } else {
         target_dir.as_ref().ok().cloned()
     };
+    info.workspace = workspace.or_else(|| Some(build_root.as_path().to_owned()));
     match target_dir {
         Ok(_) => {}
         Err(reason) => {
@@ -340,7 +348,10 @@ fn resolve_target_dir(
     }
 }
 
-fn cargo_target_dir(console: &ConsoleSession, build_root: &Path) -> Result<PathBuf, String> {
+fn cargo_directories(
+    console: &ConsoleSession,
+    build_root: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
     use crate::cargo::metadata::Query;
 
     if !build_root
@@ -355,7 +366,7 @@ fn cargo_target_dir(console: &ConsoleSession, build_root: &Path) -> Result<PathB
     let args = Query::workspace().cargo_args();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     // Keep the shared query, Cargo policy and decoder. The workspace loader
-    // has no wall limit, and this diagnostic only needs the target directory.
+    // has no wall limit, and this diagnostic only needs the two paths.
     let result = run_probe(
         console,
         "cargo",
@@ -367,16 +378,19 @@ fn cargo_target_dir(console: &ConsoleSession, build_root: &Path) -> Result<PathB
         CaptureCap::CARGO,
     )
     .map_err(|error| format!("cargo metadata {error}"))?;
-    target_dir_from_metadata(&result.stdout)
+    directories_from_metadata(&result.stdout)
 }
 
-fn target_dir_from_metadata(stdout: &[u8]) -> Result<PathBuf, String> {
+fn directories_from_metadata(stdout: &[u8]) -> Result<(PathBuf, PathBuf), String> {
     let metadata: crate::cargo::metadata::CargoMetadata = serde_json::from_slice(stdout)
         .map_err(|error| format!("cargo metadata returned invalid JSON ({error})"))?;
     if metadata.target_directory.is_empty() {
         return Err("cargo metadata did not report a target directory".to_owned());
     }
-    Ok(PathBuf::from(metadata.target_directory))
+    Ok((
+        PathBuf::from(metadata.target_directory),
+        PathBuf::from(metadata.workspace_root),
+    ))
 }
 
 /// Report the user layer recorded by startup detection. Reading its entries in
@@ -1135,17 +1149,17 @@ expected = "pass"
     #[test]
     fn metadata_requires_a_target_directory() {
         let stdout =
-            br#"{"packages":[],"workspace_members":[],"target_directory":"/cargo-target"}"#;
+            br#"{"packages":[],"workspace_members":[],"target_directory":"/cargo-target","workspace_root":"/workspace"}"#;
         assert_eq!(
-            target_dir_from_metadata(stdout).unwrap(),
-            Path::new("/cargo-target")
+            directories_from_metadata(stdout).unwrap(),
+            (PathBuf::from("/cargo-target"), PathBuf::from("/workspace"))
         );
         let stdout = br#"{"packages":[],"workspace_members":[]}"#;
         assert_eq!(
-            target_dir_from_metadata(stdout),
+            directories_from_metadata(stdout),
             Err("cargo metadata did not report a target directory".to_owned())
         );
-        assert!(target_dir_from_metadata(b"wrapper message only").is_err());
+        assert!(directories_from_metadata(b"wrapper message only").is_err());
     }
 
     // -----------------------------------------------------------------------

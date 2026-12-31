@@ -677,7 +677,8 @@ report shows.
 - **`src/front/request.rs`** parses the argv. The `--resolve` and `--group`
   flags give the domain, and `-p` picks within it. An argument it doesn't know
   is refused, never dropped.
-- **`src/front/mod.rs`** opens the store once per command, begins an attempt,
+- **`src/front/mod.rs`** opens each store once per command and reconciles
+  each workspace there with the governing config. It begins an attempt,
   starts the front end and finishes the attempt however that ended. The attempt
   is held until `release`, which dispatch calls when nothing the command built
   runs any more.

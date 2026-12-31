@@ -190,6 +190,7 @@ impl Fixture {
     fn work(&self, sweep: &str) -> Work {
         Work {
             checkout: self.checkout.clone(),
+            config: String::new(),
             sweep: Sweep::Configured(sweep.to_owned()),
             part: None,
             environment: Vec::new(),
@@ -263,6 +264,7 @@ impl Fixture {
 
 fn census(builds: &[(&str, Option<&str>, Operation, Option<Targets>)]) -> Census {
     Census {
+        config: String::new(),
         builds: builds
             .iter()
             .map(|(sweep, part, operation, targets)| ConfiguredBuild {
@@ -1299,6 +1301,38 @@ fn identical_closures_own_their_units_together() {
     }
 }
 
+fn packages(root: &Path, name: &str) -> crate::Members {
+    let mut packages = crate::Members::new();
+    packages.add(name, "0.1.0", root, true);
+    packages
+}
+
+fn legacy(store: &Store, version: i64) {
+    let db = store.db();
+    db.execute_batch(
+        "
+        ALTER TABLE configured DROP COLUMN config;
+        ALTER TABLE attempts DROP COLUMN config;
+        CREATE TABLE saved AS SELECT * FROM selections;
+        DROP TABLE selections;
+        CREATE TABLE previous AS SELECT id, checkout, adhoc, sweep, part, operation, dev, package,
+            kind, target, mode, platform, definition, session, closure, used FROM obligations;
+        DROP TABLE obligations;
+        ALTER TABLE previous RENAME TO obligations;
+        CREATE INDEX obligations_closure ON obligations(closure);
+        ALTER TABLE saved RENAME TO selections;
+        DROP TABLE shared_members;",
+    )
+    .unwrap();
+    if version == 3 {
+        db.execute_batch("DROP TABLE checkouts;").unwrap();
+    } else {
+        db.execute_batch("ALTER TABLE checkouts DROP COLUMN legacy; CREATE TABLE shared_members(package TEXT, checkout TEXT);")
+            .unwrap();
+    }
+    db.pragma_update(None, "user_version", version).unwrap();
+}
+
 #[test]
 fn a_copy_cannot_claim_existing_builds_and_leaves_no_target() {
     let fixture = Fixture::new("copies");
@@ -1309,20 +1343,30 @@ fn a_copy_cannot_claim_existing_builds_and_leaves_no_target() {
     // A store with closures and no checkout reservations.
     store
         .db()
-        .execute_batch("DROP TABLE shared_members; DROP TABLE checkouts; PRAGMA user_version = 3;")
+        .execute(
+            "UPDATE directories SET package_id = ?1",
+            [format!(
+                "path+file://{}#one@0.1.0",
+                fixture.checkout.display()
+            )],
+        )
         .unwrap();
+    legacy(&store, 3);
     drop(store);
 
     let store = fixture.open();
     let main = fixture.checkout.as_path();
     let copy = main.join("copy");
     fs::create_dir(&copy).unwrap();
-    let members = crate::Members::from([("one".into(), "path+file:///copy#1".into())]);
+    let members = packages(&copy, "one");
     let private = store.cargo_target(&copy, &members).unwrap();
     assert_ne!(private, store.target());
-    assert_eq!(store.cargo_target(main, &members).unwrap(), store.target());
+    assert_eq!(
+        store.cargo_target(main, &packages(main, "one")).unwrap(),
+        store.target()
+    );
     assert_eq!(store.usage().unwrap().bytes, bytes);
-    let unrelated = crate::Members::from([("other".into(), "path+file:///other#1".into())]);
+    let unrelated = packages(&fixture.target, "other");
     assert_eq!(
         store.cargo_target(&fixture.target, &unrelated).unwrap(),
         store.target()
@@ -1358,14 +1402,181 @@ fn a_copy_cannot_claim_existing_builds_and_leaves_no_target() {
 fn a_replacement_at_the_same_path_cannot_use_the_previous_copy() {
     let fixture = Fixture::new("replacement");
     let store = fixture.open();
-    let members = crate::Members::from([("one".into(), "path+file:///one#1".into())]);
+
     let copy = fixture.checkout.join("copy");
     fs::create_dir(&copy).unwrap();
-    store.cargo_target(&fixture.checkout, &members).unwrap();
+    let members = packages(&copy, "one");
+    store
+        .cargo_target(&fixture.checkout, &packages(&fixture.checkout, "one"))
+        .unwrap();
     let private = store.cargo_target(&copy, &members).unwrap();
     fs::rename(&copy, fixture.checkout.join("moved")).unwrap();
     fs::create_dir(&copy).unwrap();
     let reopened = fixture.open();
     assert_ne!(reopened.cargo_target(&copy, &members).unwrap(), private);
     assert!(!private.exists());
+}
+
+#[test]
+fn configured_roots_belong_to_one_config_in_one_workspace() {
+    let fixture = Fixture::new("configs");
+    let store = fixture.open();
+    let work = |config: &str| Work {
+        config: config.to_owned(),
+        ..fixture.work("same")
+    };
+    let mut census = census(&[("same", None, Operation::Build, Some(Targets::Default))]);
+    for (config, name) in [("root", "one"), ("member", "one#2")] {
+        census.config = config.into();
+        store.reconcile(&fixture.checkout, &census).unwrap();
+        fixture.build_as(&store, &work(config), request(), &graph(1, &[(name, &[])]));
+    }
+    assert_eq!(fixture.units(), ["one", "one-2"]);
+    let changed = Graph {
+        rustc: "rustc 2",
+        ..graph(1, &[("one#3", &[])])
+    };
+    fixture.build_as(&store, &work("member"), request(), &changed);
+    assert_eq!(fixture.units(), ["one", "one-3"]);
+    census.builds.clear();
+    store.reconcile(&fixture.checkout, &census).unwrap();
+    store.collect().unwrap();
+    assert_eq!(fixture.units(), ["one"]);
+}
+
+#[test]
+fn only_equal_local_paths_names_and_versions_conflict() {
+    let fixture = Fixture::new("package-keys");
+    let store = fixture.open();
+    for (dir, path, version, shared) in [
+        ("a", "lib", "1", true),
+        ("b", "nested/lib", "1", true),
+        ("c", "lib", "2", true),
+        ("d", "lib", "1", false),
+    ] {
+        let root = fixture.checkout.join(dir);
+        fs::create_dir(&root).unwrap();
+        let mut local = packages(&root, dir);
+        local.add("common", version, &root.join(path), false);
+        local.add("outside", "1", &fixture.checkout, false);
+        assert_eq!(
+            store.cargo_target(&root, &local).unwrap() == store.target(),
+            shared
+        );
+    }
+}
+
+#[test]
+fn a_member_private_target_goes_away_when_the_workspace_reserves() {
+    let fixture = Fixture::new("member-copy");
+    let store = fixture.open();
+    let root = &fixture.checkout;
+    let member = root.join("member");
+    fs::create_dir(&member).unwrap();
+    let mut members = packages(root, "root");
+    members.add("one", "0.1.0", &member, true);
+    store.cargo_target(root, &members).unwrap();
+    fixture.build(&store, "root", &graph(1, &[("one", &[])]));
+    let private = store
+        .cargo_target(&member, &packages(&member, "root"))
+        .unwrap();
+    assert_ne!(private, store.target());
+    fixture.build_as(
+        &store,
+        &Work {
+            checkout: member.clone(),
+            ..fixture.work("member")
+        },
+        request(),
+        &graph(1, &[("one", &[])]),
+    );
+    legacy(&store, 4);
+    drop(store);
+    let store = fixture.open();
+    assert_eq!(store.cargo_target(root, &members).unwrap(), store.target());
+    store.collect_if_stale().unwrap();
+    assert!(!private.exists());
+    assert_eq!(fixture.units(), ["one"]);
+}
+
+#[test]
+fn a_shared_member_build_survives_a_copy_arriving_before_its_workspace() {
+    let fixture = Fixture::new("member-first");
+    let root = &fixture.checkout;
+    let member = root.join("lib");
+    let copy = root.join("copy");
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['lib']\n").unwrap();
+    fs::create_dir(&member).unwrap();
+    fs::create_dir(&copy).unwrap();
+    fs::write(member.join("brokkr.toml"), "project='member'").unwrap();
+    let store = fixture.open();
+    let work = Work {
+        checkout: member.clone(),
+        ..fixture.work("same")
+    };
+    fixture.build_as(&store, &work, request(), &graph(1, &[("one", &[])]));
+    store
+        .db()
+        .execute(
+            "UPDATE directories SET package_id = ?1",
+            [format!("path+file://{}#one@0.1.0", member.display())],
+        )
+        .unwrap();
+    store
+        .cargo_target(&member, &packages(&member, "one"))
+        .unwrap();
+    let redundant = store.cargo_target(root, &packages(root, "one")).unwrap();
+    assert_ne!(redundant, store.target());
+    legacy(&store, 4);
+    drop(store);
+    let store = fixture.open();
+    let local = |dir: &Path| packages(&dir.join("lib"), "one");
+    let private = store.cargo_target(&copy, &local(&copy)).unwrap();
+    assert_ne!(private, store.target());
+    assert_eq!(
+        store.cargo_target(root, &local(root)).unwrap(),
+        store.target()
+    );
+    store.reconcile(root, &Census::default()).unwrap();
+    store.collect().unwrap();
+    assert!(!redundant.exists());
+    assert!(private.exists());
+    assert_eq!(fixture.units(), ["one"]);
+    let census = Census {
+        config: member.to_str().unwrap().to_owned(),
+        ..Census::default()
+    };
+    assert_eq!(store.reconcile(root, &census).unwrap(), 1);
+}
+
+#[test]
+fn migration_reserves_path_dependencies_from_an_interrupted_build() {
+    let fixture = Fixture::new("interrupted-copy");
+    let store = fixture.open();
+    let mut request = request();
+    let attempt = store
+        .begin(&fixture.work("main"), &crate::Members::new(), &mut request)
+        .unwrap();
+    let mut plan = graph(1, &[("one", &[1]), ("dep", &[])]).plan(&store.target());
+    plan.units[1].package_id = format!(
+        "path+file://{}/our%20dep#dep@1.0.0",
+        fixture.checkout.display()
+    );
+    brokkr_build_plan::write(&request.plan, &plan).unwrap();
+    for unit in &plan.units {
+        make(unit, true);
+    }
+    drop(attempt);
+    legacy(&store, 4);
+    drop(store);
+    let store = fixture.open();
+    let copy = fixture.checkout.join("copy");
+    fs::create_dir(&copy).unwrap();
+    let mut packages = packages(&copy, "other");
+    packages.add("dep", "1.0.0", &copy.join("our dep"), false);
+    assert_ne!(
+        store.cargo_target(&copy, &packages).unwrap(),
+        store.target()
+    );
+    assert_eq!(fixture.units(), ["dep", "one"]);
 }

@@ -4,7 +4,8 @@
 //! rest is records and what waits for deletion. Nothing outside it is touched.
 //!
 //! What a build proves is an *obligation*: one root (a cargo target in one mode)
-//! of one sweep and operation in one checkout. It holds a *closure*, the unit
+//! of one sweep and operation in one workspace, scoped to its config for
+//! configured builds. It holds a *closure*, the unit
 //! directories that root needs, for its current definition. A unit directory
 //! lives while a closure or a live [`Attempt`] holds it, and [`Store::collect`]
 //! moves every other one aside.

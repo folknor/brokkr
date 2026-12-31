@@ -72,3 +72,68 @@ fn shared_target_runs_each_checkouts_own_tests() -> Result<(), DevError> {
     );
     Ok(())
 }
+
+#[test]
+fn member_build_uses_workspace_target() -> Result<(), DevError> {
+    let console = ConsoleSession::new();
+    let root = crate::test_scratch::cargo_fixture("member-target");
+    let member = root.join("probe");
+    fs::create_dir_all(&member)?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['probe']\nresolver='3'\n",
+    )?;
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='probe'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+    )?;
+    fs::write(member.join("lib.rs"), "")?;
+    fs::write(member.join("brokkr.toml"), "project='probe'\n")?;
+    let target = root.join("shared");
+    let args = [
+        "build",
+        "--lib",
+        "--target-dir",
+        crate::utf8_path::path_str(&target)?,
+    ];
+    let build = |dir| run(&console, &Call::new(&args, dir, &[], Owner::entry("probe")));
+    let first = build(&root)?;
+    first.captured.check_success("root build")?;
+    let second = build(&member)?;
+    second.captured.check_success("member build")?;
+    assert_eq!(first.cargo_dir, second.cargo_dir);
+    assert!(second.outcome.expect("member build").compiled.is_empty());
+    assert_eq!(
+        first.cargo_dir,
+        super::cargo_target(&console, &member, &target)?
+    );
+    Ok(())
+}
+
+#[test]
+fn excluded_path_dependency_alone_can_require_isolation() -> Result<(), DevError> {
+    let console = ConsoleSession::new();
+    let root = crate::test_scratch::cargo_fixture("excluded-path");
+    let target = root.join("shared");
+    let mut dirs = Vec::new();
+    for name in ["first", "second"] {
+        let dir = root.join(name);
+        let dep = dir.join("dep");
+        fs::create_dir_all(&dep)?;
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[workspace]\nexclude=['dep']\n[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n[dependencies]\ndep={{path='dep',optional=true}}\n"
+            ),
+        )?;
+        fs::write(dir.join("lib.rs"), "")?;
+        fs::write(
+            dep.join("Cargo.toml"),
+            "[package]\nname='dep'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+        )?;
+        fs::write(dep.join("lib.rs"), "")?;
+        dirs.push(super::cargo_target(&console, &dir, &target)?);
+    }
+    assert_ne!(dirs[0], dirs[1]);
+    Ok(())
+}

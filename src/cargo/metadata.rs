@@ -33,6 +33,7 @@ pub(crate) struct Query {
     pub(crate) no_deps: bool,
     pub(crate) platform: Option<String>,
     pub(crate) locked: bool,
+    pub(crate) offline: bool,
     pub(crate) all_features: bool,
 }
 
@@ -66,6 +67,9 @@ impl Query {
         }
         if self.locked {
             args.push("--locked".to_owned());
+        }
+        if self.offline {
+            args.push("--offline".to_owned());
         }
         if self.all_features {
             args.push("--all-features".to_owned());

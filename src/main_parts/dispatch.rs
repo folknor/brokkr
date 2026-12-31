@@ -247,7 +247,7 @@ pub(super) fn run(
             context::acquire_cmd_lock(console, project.as_ref(), state, build, run_log.as_ref())
         })
         .transpose()?;
-    crate::front::configure(detection.map(|d| &d.config)).inspect_err(share_failure)?;
+    crate::front::configure(detection).inspect_err(share_failure)?;
     let result = match &cli.command {
         Command::Env(args) => cmd_env(console, args, detection),
         Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(console, args, cargo_tree_lock.as_ref()),

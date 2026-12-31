@@ -338,8 +338,9 @@ fn standing(
     store: usize,
     sparing: Option<&[Work]>,
 ) -> Result<Vec<(Root, bool)>, Error> {
-    let mut statement = conn
-        .prepare_cached("SELECT rowid, used, closure, checkout, adhoc, sweep FROM obligations")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT rowid, used, closure, checkout, adhoc, sweep, config FROM obligations",
+    )?;
     let rows = statement.query_map([], |row| {
         let root = Root {
             store,
@@ -349,8 +350,10 @@ fn standing(
         };
         let (checkout, adhoc, sweep): (String, String, String) =
             (row.get(3)?, row.get(4)?, row.get(5)?);
+        let config: String = row.get(6)?;
         let spared = sparing.unwrap_or_default().iter().any(|work| {
             work.checkout == Path::new(&checkout)
+                && work.scope() == config
                 && work.sweep.columns() == (adhoc.as_str(), sweep.as_str())
         });
         Ok((root, spared))

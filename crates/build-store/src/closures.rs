@@ -17,6 +17,8 @@ use crate::{Error, Store, files};
 /// What a checkout's config and workspace have now.
 #[derive(Debug, Clone, Default)]
 pub struct Census {
+    /// The same directory as Work::config.
+    pub config: String,
     /// Every build the config asks for, whichever command makes it. A
     /// configured build that isn't here is dropped.
     pub builds: Vec<ConfiguredBuild>,
@@ -76,17 +78,18 @@ impl Store {
         })?;
         let db = self.db();
         let gone = write(&db, |conn| {
-            configure(conn, checkout, &census.builds)?;
+            configure(conn, checkout, &census.config, &census.builds)?;
             let mut gone = conn.execute(
-                "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = '' AND NOT EXISTS (
+                "DELETE FROM obligations WHERE checkout = ?1 AND config = ?2 AND adhoc = '' AND NOT EXISTS (
                      SELECT 1 FROM configured WHERE configured.checkout = obligations.checkout
+                     AND configured.config = obligations.config
                      AND configured.sweep = obligations.sweep
                      AND configured.part = obligations.part
                      AND configured.operation = obligations.operation)",
-                [checkout],
+                params![checkout, census.config],
             )?;
             if let Some(targets) = &census.targets {
-                gone += drop_absent(conn, checkout, targets)?;
+                gone += drop_absent(conn, checkout, &census.config, targets)?;
             }
             Ok(gone + drop_checkouts(conn, checkout)?)
         })?;
@@ -98,11 +101,19 @@ impl Store {
 }
 
 /// Replace what the records say the config of `checkout` asks for.
-fn configure(conn: &Connection, checkout: &str, builds: &[ConfiguredBuild]) -> Result<(), Error> {
-    conn.execute("DELETE FROM configured WHERE checkout = ?1", [checkout])?;
+fn configure(
+    conn: &Connection,
+    checkout: &str,
+    config: &str,
+    builds: &[ConfiguredBuild],
+) -> Result<(), Error> {
+    conn.execute(
+        "DELETE FROM configured WHERE checkout = ?1 AND config = ?2",
+        params![checkout, config],
+    )?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO configured (checkout, sweep, part, operation, targets)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO configured (checkout, sweep, part, operation, targets, config)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
     for build in builds {
         insert.execute(params![
@@ -111,6 +122,7 @@ fn configure(conn: &Connection, checkout: &str, builds: &[ConfiguredBuild]) -> R
             build.part.as_deref().unwrap_or_default(),
             operation(&build.operation),
             build.targets.as_ref().map(digest).transpose()?,
+            config,
         ])?;
     }
     Ok(())
@@ -119,6 +131,7 @@ fn configure(conn: &Connection, checkout: &str, builds: &[ConfiguredBuild]) -> R
 fn drop_absent(
     conn: &Connection,
     checkout: &str,
+    config: &str,
     targets: &BTreeSet<CensusTarget>,
 ) -> Result<usize, Error> {
     let known: HashSet<(&str, &str, &str)> = targets
@@ -126,9 +139,9 @@ fn drop_absent(
         .map(|t| (t.package.as_str(), t.kind, t.name.as_str()))
         .collect();
     let mut statement = conn
-        .prepare_cached("SELECT id, package, kind, target FROM obligations WHERE checkout = ?1")?;
+        .prepare_cached("SELECT id, package, kind, target FROM obligations WHERE checkout = ?1 AND (config = ?2 OR adhoc <> '')")?;
     let rows = statement
-        .query_map([checkout], |row| {
+        .query_map([checkout, config], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<Result<Vec<(i64, String, String, String)>, _>>()?;
@@ -308,14 +321,15 @@ impl Settle<'_> {
         let operation = operation(&self.request.operation);
         conn.execute(
             "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-             AND part = ?4 AND operation = ?5 AND definition <> ?6",
+             AND part = ?4 AND operation = ?5 AND definition <> ?6 AND config = ?7",
             params![
                 row.checkout,
                 row.adhoc,
                 row.sweep,
                 row.part,
                 operation,
-                definition
+                definition,
+                row.config
             ],
         )?;
         let targets = digest(&self.request.targets)?;
@@ -323,19 +337,26 @@ impl Settle<'_> {
         let configured: bool = conn
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM configured WHERE checkout = ?1 AND sweep = ?2
-                 AND part = ?3 AND operation = ?4 AND targets = ?5)",
+                 AND part = ?3 AND operation = ?4 AND targets = ?5 AND config = ?6)",
             )?
             .query_row(
-                params![row.checkout, row.sweep, row.part, operation, targets],
+                params![
+                    row.checkout,
+                    row.sweep,
+                    row.part,
+                    operation,
+                    targets,
+                    row.config
+                ],
                 |row| row.get(0),
             )?;
         let mut take_back = conn.prepare_cached(
             "DELETE FROM selections WHERE obligation IN (
                  SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-                 AND part = ?4 AND operation = ?5 AND (?7 IS NULL OR package = ?7))
+                 AND part = ?4 AND operation = ?5 AND config = ?9 AND (?7 IS NULL OR package = ?7))
              AND (targets = ?6 OR (?8 AND NOT EXISTS (
                  SELECT 1 FROM configured WHERE checkout = ?1 AND sweep = ?3 AND part = ?4
-                 AND operation = ?5
+                 AND operation = ?5 AND config = ?9
                  AND (configured.targets IS NULL OR configured.targets = selections.targets))))",
         )?;
         // `None` is every package. The plan has all of the domain's roots then.
@@ -359,7 +380,8 @@ impl Settle<'_> {
                 operation,
                 targets,
                 package,
-                configured
+                configured,
+                row.config
             ])?;
         }
         Ok(())
@@ -409,8 +431,8 @@ impl Settle<'_> {
         Ok(conn
             .prepare_cached(
                 "INSERT INTO obligations (checkout, adhoc, sweep, part, operation, dev,
-             package, kind, target, mode, platform, definition, session, closure, used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             package, kind, target, mode, platform, definition, session, closure, used, config)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT DO UPDATE SET definition = excluded.definition,
              session = excluded.session, closure = excluded.closure, used = excluded.used
              RETURNING id",
@@ -432,6 +454,7 @@ impl Settle<'_> {
                     row.session,
                     closure,
                     now,
+                    row.config,
                 ],
                 |row| row.get(0),
             )?)

@@ -136,7 +136,7 @@ pub(super) fn warn_of_sizes(
         return Ok(());
     };
     let found = findings(
-        &store.test_spending(checkout)?,
+        &store.test_spending(Path::new(&metadata.workspace_root))?,
         &selected_tests(plan, sweeps),
     );
     let file = ProjectState::new(state_root).build_advice_file();

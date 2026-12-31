@@ -35,20 +35,35 @@ name without the marker, as `src/isolated_target.rs` does for its caches.
 
 ## Copies of a workspace
 
-Cargo hashes a member's path relative to the workspace. Two checkouts can
-therefore share a unit hash even when their sources differ. If both sources
-predate the first build, Cargo can accept the first binary in both trees.
+Cargo hashes local package paths relative to the workspace root.
+Two checkouts can therefore share a unit hash even when their sources
+differ. If both sources predate the first build, Cargo can accept the
+first binary in both trees.
 
-Before Cargo runs, brokkr reserves every workspace member name in the
-transaction that starts the attempt. A test lane can reserve earlier to
-set its program search path. Even a narrow build can compile other members
-as dependencies. A checkout that overlaps another in the shared directory
-gets a private directory and keeps it even if the first checkout goes away.
-Unrelated workspaces can still share dependencies.
+The checkout is the workspace root Cargo reports for the selected
+manifest. Before Cargo builds, brokkr reserves the name, version and
+workspace-relative directory of each local package. Resolving metadata
+with all features includes optional and transitive path dependencies
+outside the member list. For sources outside the workspace Cargo uses
+the absolute path, so two workspaces can share the same source.
 
-Schema version 4 keeps version 3's paths and closures. The migration takes
-shared names from existing obligations. For members built only as dependencies,
-brokkr compares the path sources of recorded units with Cargo's package IDs.
+The attempt reserves these keys in its starting transaction. A test lane
+can reserve earlier to set its program search path. A checkout that
+overlaps another in the shared directory gets a private directory and
+keeps it even if the first checkout goes away.
+
+Schema version 5 keeps the paths and closures from versions 3 and 4.
+After settling interrupted attempts, brokkr reads the package IDs in each
+closure to recover shared reservations. This includes packages built only
+as dependencies. For old working directories it also checks enclosing
+workspace manifests, in case a copy runs first.
+It looks for the governing config in the recorded directory and its parent.
+
+When Cargo identifies the workspace's members, brokkr combines their old
+checkout records under the workspace root. It keeps the shared build
+whichever directory ran first. If a copy needs a private directory, it
+keeps the root's or adopts one from a member. Collection removes redundant
+private directories once no attempts remain.
 
 Private paths include the prefix below `target/` in every record. The
 same collection and budget therefore cover both directories. Collection
@@ -64,7 +79,9 @@ These terms are used in the code:
 
 - **Root**: one cargo target in one mode for one platform, such as the unit
   tests of one library.
-- **Obligation**: a root of one sweep and operation in one checkout. A sweep
+- **Obligation**: a root of one sweep and operation in one checkout.
+  Configured obligations also name the directory of the governing
+  `brokkr.toml`, or the empty string without a config. A sweep
   that resolves each package alone has a *part* for each package. Profiles
   that set different build variables also get separate parts. Runtime settings
   such as `RUST_LOG` share a part.
@@ -115,9 +132,10 @@ resolving features only if the selection has a test, example or benchmark. The
 same root then has other units, so it is two obligations, and both are kept.
 
 `Store::reconcile` takes a census: every build the config asks for, as sweep,
-part, operation and targets, whichever command makes it. It drops every configured
-obligation that isn't in it. A census of sweep names alone would keep the builds of
-a package that left an `alone` sweep, or of an operation a sweep no longer does.
+part, operation and targets, whichever command makes it. It drops missing
+configured obligations only for that workspace and config. A census of sweep
+names alone would keep the builds of a package that left an `alone` sweep,
+or of an operation a sweep no longer does.
 It also drops the roots of targets that are gone, and checkouts that no longer
 exist.
 
@@ -275,7 +293,7 @@ A command that builds does this:
 1. Take brokkr's lock, and open the store with `build_store::open`.
 2. Reconcile it with the config.
 3. Call `build_store::fit` with `When::Before`.
-4. Begin an attempt with all workspace member names and package IDs. It
+4. Begin an attempt with all local packages and their membership. It
    fills in the request's paths, so set the rest first.
 5. Start the front end, and finish the attempt however that ended.
 6. Release the attempt when nothing runs from its directories any more.

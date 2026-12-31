@@ -23,11 +23,11 @@ use crate::build_store::{self, When};
 use crate::cargo::metadata::{self, CargoMetadata, Query};
 use crate::cargo::packages::WorkspaceMembers;
 use crate::cargo_env::Phase;
-use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::lockfile::{self, LockGuard};
 use crate::output::{self, CapturedOutput, ConsoleSession};
 use crate::process::spawn::FullEnv;
+use crate::project::Detection;
 use crate::shutdown::SigtermGuard;
 use configured::ConfiguredBuilds;
 
@@ -147,12 +147,22 @@ pub(crate) struct Built {
 }
 
 /// What the project's config asks for.
-static CONFIGURED: OnceLock<ConfiguredBuilds> = OnceLock::new();
+struct Configuration {
+    directory: String,
+    builds: ConfiguredBuilds,
+}
+
+fn config_directory() -> &'static str {
+    CONFIGURED.get().map_or("", |cfg| &cfg.directory)
+}
+
+static CONFIGURED: OnceLock<Configuration> = OnceLock::new();
 /// The host's limits, read on the first compilation.
 static BUDGET: OnceLock<Budget> = OnceLock::new();
 struct OpenStore {
     store: &'static Store,
     fitted: bool,
+    reconciled: BTreeSet<PathBuf>,
 }
 static ACTIVE: Mutex<Vec<Work>> = Mutex::new(Vec::new());
 
@@ -162,6 +172,7 @@ pub(crate) fn active(checkout: &Path, sweeps: impl IntoIterator<Item = Sweep>) {
     let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
     active.extend(sweeps.into_iter().map(|sweep| Work {
         checkout: checkout.to_owned(),
+        config: config_directory().to_owned(),
         sweep,
         part: None,
         environment: Vec::new(),
@@ -172,8 +183,17 @@ static STORES: Mutex<BTreeMap<PathBuf, OpenStore>> = Mutex::new(BTreeMap::new())
 static ATTEMPTS: Mutex<Vec<Attempt<'static>>> = Mutex::new(Vec::new());
 
 /// Take what `config` says about builds, before the command makes any.
-pub(crate) fn configure(config: Option<&DevConfig>) -> Result<(), DevError> {
-    CONFIGURED.set(ConfiguredBuilds::of(config)?).ok();
+pub(crate) fn configure(detection: Option<&Detection>) -> Result<(), DevError> {
+    let directory = detection
+        .map(|d| crate::utf8_path::path_str(d.project_root.as_path()))
+        .transpose()?
+        .unwrap_or_default();
+    CONFIGURED
+        .set(Configuration {
+            directory: directory.to_owned(),
+            builds: ConfiguredBuilds::of(detection.map(|d| &d.config))?,
+        })
+        .ok();
     Ok(())
 }
 
@@ -205,23 +225,33 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     // A forwarded manifest can select another checkout from the same
     // working directory. Keep the caller's target and config scope.
     let manifest = call.cwd.join(&request.manifest_path);
-    let other;
-    let (checkout, workspace) = if let Some(parent) = manifest.parent()
-        && parent != call.cwd
-        && parent != Path::new(&metadata.workspace_root)
-        && !metadata
-            .packages
-            .iter()
-            .any(|p| Path::new(&p.manifest_path) == manifest)
-    {
-        other = metadata::load(console, parent, Query::workspace(), call.env, call.phase)?;
-        (Path::new(&other.workspace_root), &*other)
-    } else {
-        (call.cwd, &*metadata)
-    };
+    let dir = manifest
+        .parent()
+        .filter(|parent| {
+            *parent != Path::new(&metadata.workspace_root)
+                && !metadata
+                    .packages
+                    .iter()
+                    .any(|p| Path::new(&p.manifest_path) == manifest)
+        })
+        .unwrap_or(call.cwd);
+    let workspace = metadata::load(
+        console,
+        dir,
+        Query {
+            locked: request.locked,
+            offline: request.offline,
+            ..path_query()
+        },
+        call.env,
+        call.phase,
+    )?;
+    let checkout = Path::new(&workspace.workspace_root);
+    let packages = path_packages(&workspace);
     let prepared = output::child::prepare_front_end(console, call)?;
     let work = Work {
         checkout: checkout.to_owned(),
+        config: config_directory().to_owned(),
         sweep: call.owner.sweep.clone(),
         part: call.owner.part.clone(),
         environment: if action == Action::Compile {
@@ -244,12 +274,12 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         console,
         call.hold,
         &target,
-        &work.checkout,
-        workspace,
+        &packages,
+        &workspace,
         (action == Action::Compile).then_some(&work),
     )?;
     let mut attempt = store
-        .begin(&work, &member_ids(workspace), &mut request)
+        .begin(&work, &packages, &mut request)
         .map_err(refused)?;
     let captured = output::child::run_front_end(
         console,
@@ -492,13 +522,31 @@ fn definition(cwd: &Path, env: &FullEnv) -> Result<Vec<(String, String)>, DevErr
     Ok(inputs)
 }
 
-fn member_ids(metadata: &CargoMetadata) -> brokkr_build_store::Members {
-    metadata
-        .packages
-        .iter()
-        .filter(|p| metadata.is_member(&p.id))
-        .map(|p| (p.name.clone(), p.id.to_string()))
-        .collect()
+/// Include optional and transitive path dependencies, even those excluded
+/// from workspace membership. Keep target discovery on the workspace probe,
+/// which also applies the worktree pins.
+fn path_query() -> Query {
+    Query {
+        all_features: true,
+        ..Query::resolving()
+    }
+}
+
+fn path_packages(metadata: &CargoMetadata) -> brokkr_build_store::Members {
+    let mut packages = brokkr_build_store::Members::new();
+    for package in &metadata.packages {
+        if package.source.is_none()
+            && let Some(parent) = Path::new(&package.manifest_path).parent()
+        {
+            packages.add(
+                &package.name,
+                &package.version,
+                parent,
+                metadata.is_member(&package.id),
+            );
+        }
+    }
+    packages
 }
 
 /// Reserve the build directory before constructing the sweep environment.
@@ -507,9 +555,11 @@ pub(crate) fn cargo_target(
     checkout: &Path,
     target: &Path,
 ) -> Result<PathBuf, DevError> {
-    let metadata = metadata::load(console, checkout, Query::workspace(), &[], None)?;
-    let store = store(console, None, target, checkout, &metadata, None)?;
-    Ok(store.cargo_target(checkout, &member_ids(&metadata))?)
+    let metadata = metadata::load(console, checkout, path_query(), &[], None)?;
+    let packages = path_packages(&metadata);
+    let root = Path::new(&metadata.workspace_root);
+    let store = store(console, None, target, &packages, &metadata, None)?;
+    Ok(store.cargo_target(root, &packages)?)
 }
 
 /// The variables that make the toolchain's cargo build where `artifact`, which
@@ -570,10 +620,11 @@ fn store(
     console: &ConsoleSession,
     hold: Option<&LockGuard>,
     target: &Path,
-    checkout: &Path,
+    packages: &brokkr_build_store::Members,
     metadata: &CargoMetadata,
     compile: Option<&Work>,
 ) -> Result<&'static Store, DevError> {
+    let checkout = Path::new(&metadata.workspace_root);
     let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
     let own;
     let hold = match hold {
@@ -599,19 +650,27 @@ fn store(
                     ));
                 }
             };
-            if let Some(configured) = CONFIGURED.get() {
-                let census = Census {
-                    builds: configured.list(&WorkspaceMembers::of(metadata)),
-                    targets: Some(census(metadata)),
-                };
-                store.reconcile(checkout, &census)?;
-            }
             entry.insert(OpenStore {
                 store: Box::leak(Box::new(store)),
                 fitted: false,
+                reconciled: BTreeSet::new(),
             })
         }
     };
+    if let Some(cfg) = CONFIGURED.get()
+        && !opened.reconciled.contains(checkout)
+    {
+        // Fold any old member owners before applying this config's census
+        // or protecting its builds from eviction.
+        opened.store.cargo_target(checkout, packages)?;
+        let census = Census {
+            config: cfg.directory.clone(),
+            builds: cfg.builds.list(&WorkspaceMembers::of(metadata)),
+            targets: Some(census(metadata)),
+        };
+        opened.store.reconcile(checkout, &census)?;
+        opened.reconciled.insert(checkout.to_owned());
+    }
     if let Some(work) = compile
         && !opened.fitted
         && CONFIGURED.get().is_some()
@@ -628,6 +687,14 @@ fn store(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        for pending in &mut protected {
+            // A fixture may not yet pass preflight. Its phase owns the diagnostic.
+            if let Ok(metadata) =
+                metadata::load(console, &pending.checkout, Query::workspace(), &[], None)
+            {
+                pending.checkout = PathBuf::from(&metadata.workspace_root);
+            }
+        }
         protected.push(work.clone());
         build_store::fit(
             console,

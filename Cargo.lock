@@ -301,9 +301,11 @@ dependencies = [
  "brokkr-paths",
  "brokkr-sqlite",
  "brokkr-test-scratch",
+ "percent-encoding",
  "rusqlite",
  "serde",
  "serde_json",
+ "toml",
  "xxhash-rust",
 ]
 

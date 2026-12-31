@@ -13,6 +13,7 @@ license = "Apache-2.0"
 
 # Shared by more than one member; each use site adds its own features.
 [workspace.dependencies]
+percent-encoding = "2"
 libc = "0.2.191"
 rusqlite = "0.44.0"
 serde = "1"
@@ -115,7 +116,7 @@ globset = "0.4"
 # Cargo's own matcher for package and target operands. Its grammar differs from
 # globset's, which every path glob uses (src/globs.rs).
 glob = "0.3"
-percent-encoding = "2"
+percent-encoding.workspace = true
 # The rust-lang tokenizer, as rust-analyzer republishes it: tracks current
 # token syntax (raw C strings, guarded string prefixes), which textlint's
 # region masking and `skip_test` admission must not misread.

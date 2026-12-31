@@ -14,7 +14,7 @@ use crate::Error;
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,
-    version: 4,
+    version: 5,
     legacy_version_zero: false,
     legacy: &[],
 };
@@ -65,6 +65,9 @@ CREATE TABLE closures (
     digest TEXT NOT NULL UNIQUE,
     directories BLOB NOT NULL
 ) STRICT;
+";
+
+const ROOTS: &str = "
 CREATE TABLE obligations (
     id INTEGER PRIMARY KEY,
     checkout TEXT NOT NULL,
@@ -83,7 +86,8 @@ CREATE TABLE obligations (
     session TEXT NOT NULL,
     closure INTEGER NOT NULL REFERENCES closures(id),
     used INTEGER NOT NULL,
-    UNIQUE (checkout, adhoc, sweep, part, operation, dev, package, kind, target, mode, platform)
+    config TEXT NOT NULL DEFAULT '',
+    UNIQUE (checkout, config, adhoc, sweep, part, operation, dev, package, kind, target, mode, platform)
 ) STRICT;
 CREATE INDEX obligations_closure ON obligations(closure);
 -- The target selections whose plans had the root. It is gone when none of them
@@ -93,6 +97,9 @@ CREATE TABLE selections (
     targets TEXT NOT NULL,
     PRIMARY KEY (obligation, targets)
 ) STRICT, WITHOUT ROWID;
+";
+
+const CONFIGURED: &str = "
 -- The builds the config asks for, as the last census of the checkout had them.
 -- Without targets, every selection is one the config asks for.
 CREATE TABLE configured (
@@ -105,22 +112,64 @@ CREATE TABLE configured (
 CREATE INDEX configured_build ON configured(checkout, sweep, part, operation);
 ";
 
-// Also the entire migration from version 3. Leave the units, their
-// relative paths, closures and live attempts where they are.
 const CHECKOUTS: &str = "
-CREATE TABLE shared_members (
-    package TEXT NOT NULL,
-    checkout TEXT NOT NULL,
-    PRIMARY KEY(package, checkout)
-) STRICT, WITHOUT ROWID;
-INSERT OR IGNORE INTO shared_members SELECT package, checkout FROM obligations;
 CREATE TABLE checkouts (
     checkout TEXT PRIMARY KEY,
     identity TEXT,
     token TEXT UNIQUE
 ) STRICT;
-INSERT INTO checkouts(checkout) SELECT DISTINCT checkout FROM shared_members;
+INSERT INTO checkouts(checkout) SELECT checkout FROM obligations UNION SELECT checkout FROM attempts;
 ";
+
+const PACKAGES: &str = "
+CREATE TABLE shared_members (
+    package TEXT NOT NULL,
+    version TEXT NOT NULL,
+    relative TEXT NOT NULL,
+    checkout TEXT NOT NULL,
+    PRIMARY KEY(package, version, relative, checkout)
+) STRICT, WITHOUT ROWID;
+ALTER TABLE checkouts ADD COLUMN legacy TEXT;
+UPDATE checkouts SET legacy = 'pending';
+ALTER TABLE attempts ADD COLUMN config TEXT NOT NULL DEFAULT '';
+ALTER TABLE configured ADD COLUMN config TEXT NOT NULL DEFAULT '';
+";
+
+/// Keep obligation IDs so selections still name the same roots. SQLite
+/// requires a new table to change the unique key.
+fn migrate(conn: &Connection, version: i64) -> Result<(), Error> {
+    if version < 3 {
+        conn.execute_batch(DROP)?;
+        conn.execute_batch(TABLES)?;
+        conn.execute_batch(CONFIGURED)?;
+        conn.execute_batch(ROOTS)?;
+    } else {
+        conn.execute_batch(
+            "
+            DROP INDEX obligations_closure;
+            ALTER TABLE obligations RENAME TO old_roots;
+            ALTER TABLE selections RENAME TO old_selections;",
+        )?;
+        conn.execute_batch(ROOTS)?;
+        conn.execute_batch(
+            "
+            INSERT INTO obligations SELECT *, '' FROM old_roots;
+            INSERT INTO selections SELECT * FROM old_selections;
+            DROP TABLE old_selections;
+            DROP TABLE old_roots;",
+        )?;
+    }
+    if version < 4 {
+        conn.execute_batch(CHECKOUTS)?;
+    } else {
+        conn.execute_batch("DROP TABLE shared_members")?;
+    }
+    conn.execute_batch(PACKAGES)?;
+    if version >= 3 {
+        crate::checkouts::migrate_configs(conn)?;
+    }
+    Ok(())
+}
 
 pub fn open(path: &Path) -> Result<Connection, Error> {
     match prepare(Writable::create(path)?) {
@@ -144,13 +193,7 @@ pub fn existing(path: &Path) -> Result<Option<Connection>, Error> {
 
 fn prepare(db: Writable) -> Result<Connection, Error> {
     db.prepare(SCHEMA, "wal")?;
-    db.migrate::<Error>(SCHEMA, |conn, version| {
-        if version < 3 {
-            conn.execute_batch(DROP)?;
-            conn.execute_batch(TABLES)?;
-        }
-        Ok(conn.execute_batch(CHECKOUTS)?)
-    })?;
+    db.migrate::<Error>(SCHEMA, migrate)?;
     let conn = db.into_connection();
     // A lost transaction costs a rebuild, so commits needn't wait for the disk.
     conn.pragma_update(None, "synchronous", "NORMAL")?;

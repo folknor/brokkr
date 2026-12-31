@@ -13,6 +13,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+percent-encoding.workspace = true
 brokkr-build-plan = { path = "../build-plan" }
 brokkr-lock = { path = "../lock" }
 brokkr-paths = { path = "../paths" }
@@ -20,6 +21,7 @@ brokkr-sqlite = { path = "../sqlite" }
 rusqlite = { workspace = true, features = ["bundled"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+toml.workspace = true
 xxhash-rust = { workspace = true, features = ["xxh3"] }
 
 [dev-dependencies]
