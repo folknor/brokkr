@@ -12,15 +12,22 @@ use cargo::util::{CargoResult, add_path_args};
 use cargo::workspace::profiles::PanicStrategy;
 use cargo_util::ProcessBuilder;
 
-/// The selected roots that are programs, tests included.
+use crate::domain::Selection;
+
+/// The selected roots that are programs, tests included. Cargo also lists a
+/// program that was only checked or documented, with whatever file that made.
 pub fn programs(
     bcx: &BuildContext<'_, '_>,
+    selection: &Selection,
     compilation: &Compilation<'_>,
 ) -> CargoResult<Vec<Launch>> {
     let mut launches = compilation
         .tests
         .iter()
         .chain(&compilation.binaries)
+        .filter(|output| {
+            output.unit.mode.generates_executable() && selection.roots.contains(&output.unit)
+        })
         .map(|output| {
             let UnitOutput {
                 unit,

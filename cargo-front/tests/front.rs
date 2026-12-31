@@ -6,7 +6,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use brokkr_build_plan::{
-    Action, Domain, Launch, Members, Messages, Mode, Names, Operation, Outcome, Plan, Request,
+    Action, DepKind, Domain, Launch, Members, Messages, Mode, Names, Operation, Outcome, Plan, Request,
     Select, SelectTarget, TargetKind, Targets, Unit,
 };
 
@@ -81,6 +81,8 @@ const FILES: &[(&str, &str)] = &[
         pub fn on() -> usize {
             usize::from(cfg!(feature = "x")) + usize::from(cfg!(feature = "y"))
         }
+        /// Whether cargo compiled this as a package it was asked for.
+        pub const PRIMARY: bool = option_env!("CARGO_PRIMARY_PACKAGE").is_some();
         "#,
     ),
     (
@@ -155,7 +157,11 @@ const FILES: &[(&str, &str)] = &[
         "app/src/main.rs",
         r#"
         fn main() {
-            println!("{} {}", low::on(), mid::seven());
+            println!("{} {} {}", low::on(), mid::seven(), low::PRIMARY);
+        }
+        #[test]
+        fn low_is_primary() {
+            assert!(low::PRIMARY);
         }
         "#,
     ),
@@ -594,21 +600,194 @@ fn incremental_state_lives_with_its_unit() {
     let project = Project::new("incremental");
     let request = project.request(Operation::Test);
     let (plan, _) = project.run(&request).passed();
+    incremental_as_planned(&project, &plan);
+}
+
+#[track_caller]
+fn incremental_as_planned(project: &Project, plan: &Plan) {
     let planned: BTreeSet<PathBuf> = plan
         .units
         .iter()
         .filter_map(|unit| unit.incremental.clone())
         .collect();
-    let found: BTreeSet<PathBuf> = project
-        .unit_dirs()
-        .iter()
-        .map(|dir| dir.join("incremental"))
-        .filter(|dir| dir.exists())
-        .collect();
     assert!(!planned.is_empty());
-    assert_eq!(planned, found);
+    for dir in project.unit_dirs() {
+        let own = dir.join("incremental");
+        assert_eq!(own.exists(), planned.contains(&own), "{own:?}");
+        assert!(!dir.join("artifact/incremental").exists(), "{dir:?}");
+    }
     let shared = project.target.join("debug/incremental");
     assert_eq!(fs::read_dir(shared).unwrap().count(), 0);
+}
+
+/// Rustc writes an artifact dependency elsewhere in its unit's directory.
+#[test]
+fn an_artifact_dependency_is_accounted_for() {
+    let project = Project::new("artifact");
+    let root = fs::read_to_string(project.root.join("Cargo.toml")).unwrap();
+    let root = root.replace("\"ffi\"]", "\"ffi\", \"art\"]");
+    fs::write(project.root.join("Cargo.toml"), root).unwrap();
+    fs::create_dir_all(project.root.join("art/src")).unwrap();
+    fs::write(
+        project.root.join("art/Cargo.toml"),
+        "[package]\nname = \"art\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
+         [dependencies]\napp = { path = \"../app\", artifact = \"bin\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        project.root.join("art/src/lib.rs"),
+        "pub const APP: &str = env!(\"CARGO_BIN_FILE_APP\");",
+    )
+    .unwrap();
+    let mut request = project.request(Operation::Build);
+    request.unstable = vec!["bindeps".to_owned()];
+    request.select = package("art");
+    let (plan, outcome) = project.run(&request).passed();
+    project.only_planned(&plan);
+    incremental_as_planned(&project, &plan);
+    let calls = plan.units.iter().filter(|unit| unit.mode == Mode::Build);
+    assert_eq!(outcome.compiled.len(), calls.count());
+}
+
+/// Cargo's records of what each unit was built against, followed from every
+/// root, must lead to the directories the plan gives that root.
+#[test]
+fn cargos_own_records_agree_with_the_plan() {
+    for (name, operation, targets) in [
+        ("records_test", Operation::Test, Targets::Default),
+        ("records_clippy", clippy(), Targets::All),
+    ] {
+        let project = Project::new(name);
+        let mut request = project.request(operation);
+        request.targets = targets;
+        let (plan, _) = project.run(&request).passed();
+        let mut by_print = BTreeMap::new();
+        for dir in project.unit_dirs() {
+            let Ok(records) = fs::read_dir(dir.join("fingerprint")) else {
+                // Cargo compiles no doctest, and so records none.
+                let unit = plan.units.iter().find(|unit| unit.dir == dir).unwrap();
+                assert_eq!(unit.mode, Mode::Doctest, "{unit:?}");
+                continue;
+            };
+            for entry in records {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|end| end == "json") {
+                    let record: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                    let print = fs::read_to_string(path.with_extension("")).unwrap();
+                    // Hexadecimal here, lowest byte first, and a number in the
+                    // record of a dependent.
+                    let print = u64::from_str_radix(print.trim(), 16).unwrap().swap_bytes();
+                    let deps: Vec<u64> = record["deps"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|dep| dep[3].as_u64().unwrap())
+                        .collect();
+                    by_print.insert(print, (dir.clone(), deps));
+                }
+            }
+        }
+        for root in &plan.roots {
+            let unit = plan.units.iter().find(|unit| unit.index == *root).unwrap();
+            if unit.mode == Mode::Doctest {
+                continue;
+            }
+            let mut todo: Vec<u64> = by_print
+                .iter()
+                .filter(|(_, (dir, _))| *dir == unit.dir)
+                .map(|(print, _)| *print)
+                .collect();
+            assert_eq!(todo.len(), 1, "{unit:?}");
+            let mut found = BTreeSet::new();
+            while let Some(print) = todo.pop() {
+                let (dir, deps) = &by_print[&print];
+                if found.insert(dir.as_path()) {
+                    todo.extend(deps);
+                }
+            }
+            assert_eq!(found, plan.closure(*root).unwrap(), "{unit:?}");
+        }
+    }
+}
+
+/// `low` isn't selected, but the whole domain would compile it as a package
+/// that was asked for, and it can tell.
+#[test]
+fn a_dependency_is_compiled_as_the_domain_would() {
+    let mut project = Project::new("primary");
+    for operation in [Operation::Test, Operation::Build] {
+        let mut request = project.request(operation);
+        project.target = project.root.join(format!("{:?}", request.operation));
+        request.target_dir.clone_from(&project.target);
+        request.select = package("app");
+        let (plan, outcome) = project.run(&request).passed();
+        let [app] = outcome.programs.as_slice() else {
+            panic!("{:?}", outcome.programs);
+        };
+        let output = start(app);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("2 7 true") || stdout.contains("1 passed"));
+        for root in &plan.roots {
+            let unit = plan.units.iter().find(|unit| unit.index == *root).unwrap();
+            assert_eq!(unit.package, "app");
+        }
+    }
+}
+
+#[test]
+fn an_edge_says_which_tables_declare_it() {
+    let project = Project::new("kinds");
+    let manifest = project.root.join("mid/Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("[dev-dependencies]\nlow = { path = \"../low\" }\nffi = { path = \"../ffi\" }\n");
+    fs::write(manifest, text).unwrap();
+    let mut request = project.request(Operation::Test);
+    request.action = Action::Plan;
+    request.select = package("mid");
+    let (plan, _) = project.run(&request).passed();
+    let kinds = |mode: Mode, name: &str| {
+        plan.units
+            .iter()
+            .find(|unit| unit.package == "mid" && unit.kind == TargetKind::Lib && unit.mode == mode)
+            .and_then(|unit| unit.deps.iter().find(|dep| dep.name == name))
+            .map(|dep| dep.kinds.clone())
+    };
+    assert_eq!(
+        kinds(Mode::Test, "low"),
+        Some(vec![DepKind::Normal, DepKind::Dev])
+    );
+    assert_eq!(kinds(Mode::Test, "ffi"), Some(vec![DepKind::Dev]));
+    assert_eq!(kinds(Mode::Build, "low"), Some(vec![DepKind::Normal]));
+    assert_eq!(kinds(Mode::Build, "ffi"), None);
+}
+
+#[test]
+fn only_programs_are_offered_to_start() {
+    let project = Project::new("not_programs");
+    for operation in [
+        Operation::Check,
+        clippy(),
+        Operation::Doc {
+            private_items: false,
+        },
+    ] {
+        let (_, outcome) = project.run(&project.request(operation)).passed();
+        assert_eq!(outcome.programs, []);
+    }
+}
+
+#[test]
+fn storage_outside_the_target_is_refused() {
+    let project = Project::new("shared_storage");
+    let mut request = project.request(Operation::Build);
+    request.unstable = vec!["shared-object-storage".to_owned()];
+    let run = project.run(&request);
+    assert_eq!(run.output.status.code(), Some(101));
+    let error = run.outcome.unwrap().error.unwrap();
+    assert!(error.contains("shared-object-storage"), "{error}");
+    assert!(project.unit_dirs().is_empty());
 }
 
 #[test]
@@ -663,7 +842,7 @@ fn programs_and_doctests_start_as_cargo_would_start_them() {
         panic!("{:?}", outcome.programs);
     };
     assert_eq!(app.subject, project.target.join("debug/app"));
-    assert_eq!(start(app).stdout, b"2 7\n");
+    assert_eq!(start(app).stdout, b"2 7 true\n");
 }
 
 /// Each operation with the cargo command it stands for.
@@ -755,4 +934,20 @@ fn we_find_cargos_work_fresh() {
         assert_eq!(outcome.compiled, [], "{name}");
         assert_eq!(project.unit_dirs(), cargos, "{name}");
     }
+}
+
+/// Link-time optimization is where the front end has a copy of cargo's code.
+#[test]
+fn both_cargos_agree_about_link_time_optimization() {
+    let project = Project::new("cargos_lto");
+    project.cargo(&["build", "--profile", "slim"]);
+    let cargos = project.unit_dirs();
+    let mut request = project.request(Operation::Build);
+    request.domain.profile = Some("slim".to_owned());
+    request.messages = Messages::Json;
+    let run = project.run(&request);
+    all_fresh("lto", &run.output);
+    let (plan, _) = run.passed();
+    let planned: BTreeSet<PathBuf> = plan.units.into_iter().map(|unit| unit.dir).collect();
+    assert_eq!(planned, cargos);
 }

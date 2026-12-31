@@ -90,12 +90,21 @@ The integration tests in `cargo-front/tests/` hold it to these:
 
 - A selection builds the same units as the whole domain would. Building in
   parts runs as many compilers as building at once.
+- Each of those units is compiled the same way too. Cargo tells the compiler
+  whether a package is primary, which it takes from the roots and doesn't hash.
+  So a package that is a root of the domain and needed by the selection stays
+  one for cargo, through a unit that is built anyway.
 - No unit directory appears that the plan doesn't have, also after a failed or
-  killed build. If cargo wants to compile a unit outside the plan, the build
-  stops before the first compiler.
+  killed build. Cargo's own fingerprint records, followed from each root, lead
+  to the directories the plan gives it.
+- Cargo works out each unit's hash again for the build. If it ever got another
+  one than the plan has, the build stops before any compiler, build script or
+  rustdoc runs. Cargo creates directories before that point, so empty ones
+  outside the plan can be left.
 - Everything is written below the request's target directory. The front end
   ignores `build.build-dir`, from cargo config and from the environment, and a
-  target path may have braces, which that setting can't express.
+  target path may have braces, which that setting can't express. It refuses
+  `-Zshared-object-storage`, which keeps build output in cargo's home.
 - The request alone decides which members are resolved together. The front end
   ignores `resolver.feature-unification`.
 - The toolchain's cargo finds its work fresh, and the reverse.

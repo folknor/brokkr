@@ -1,7 +1,8 @@
 //! Where cargo will put each unit, asked before anything is built.
 
 use anyhow::Context as _;
-use brokkr_build_plan::{Dep, Mode, Output, Plan, Unit as PlannedUnit};
+use brokkr_build_plan::{Dep, DepKind, Mode, Output, Plan, Unit as PlannedUnit};
+use cargo::compiler::unit_graph::UnitDep;
 use cargo::compiler::{BuildContext, BuildRunner, CompileMode, Unit};
 use cargo::util::CargoResult;
 
@@ -15,7 +16,7 @@ pub const INCREMENTAL: &str = "incremental";
 ///
 /// The runner made here compiles nothing. It is dropped on return, since it
 /// and the one that builds both take cargo's lock on the build directory.
-pub fn make(bcx: &BuildContext<'_, '_>, selection: Selection) -> CargoResult<Plan> {
+pub fn make(bcx: &BuildContext<'_, '_>, selection: &Selection) -> CargoResult<Plan> {
     let mut runner = BuildRunner::new(bcx)?;
     runner.lto = lto::generate(bcx)?;
     runner.prepare_units()?;
@@ -25,7 +26,7 @@ pub fn make(bcx: &BuildContext<'_, '_>, selection: Selection) -> CargoResult<Pla
         .map(|unit| planned(bcx, &runner, unit))
         .collect::<CargoResult<Vec<_>>>()?;
     units.sort_unstable_by_key(|unit| unit.index);
-    let mut roots: Vec<u64> = bcx
+    let mut roots: Vec<u64> = selection
         .roots
         .iter()
         .map(|root| bcx.unit_to_index[root].0)
@@ -38,7 +39,7 @@ pub fn make(bcx: &BuildContext<'_, '_>, selection: Selection) -> CargoResult<Pla
         domain_roots: selection.domain_roots,
         domain_units: selection.domain_units,
         widened: selection.widened,
-        unmatched: selection.unmatched,
+        unmatched: selection.unmatched.clone(),
         roots,
         units,
     })
@@ -87,9 +88,30 @@ fn planned(
             .map(|dep| Dep {
                 unit: bcx.unit_to_index[&dep.unit].0,
                 name: dep.extern_crate_name.to_string(),
+                kinds: dep_kinds(dep),
             })
             .collect(),
     })
+}
+
+/// Which tables of the dependent's manifest the edge comes from.
+fn dep_kinds(dep: &UnitDep) -> Vec<DepKind> {
+    let declared = dep.manifest_deps.0.as_deref().unwrap_or_default();
+    [
+        (
+            cargo::workspace::dependency::DepKind::Normal,
+            DepKind::Normal,
+        ),
+        (
+            cargo::workspace::dependency::DepKind::Development,
+            DepKind::Dev,
+        ),
+        (cargo::workspace::dependency::DepKind::Build, DepKind::Build),
+    ]
+    .into_iter()
+    .filter(|(cargos, _)| declared.iter().any(|dep| dep.kind() == *cargos))
+    .map(|(_, kind)| kind)
+    .collect()
 }
 
 fn mode(mode: CompileMode) -> Mode {

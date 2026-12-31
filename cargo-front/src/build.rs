@@ -11,7 +11,8 @@ use cargo::context::WarningHandling;
 use cargo::ops;
 use cargo::util::CargoResult;
 
-use crate::watch::Watch;
+use crate::domain::Selection;
+use crate::watch::{self, Watch};
 use crate::{domain, environment, launch, plan};
 
 /// Do what `request` asks and write the outcome. `false` means cargo or a
@@ -66,14 +67,14 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let interner = UnitInterner::new();
     let mut bcx = ops::create_bcx(&ws, &options, &interner, None)?;
     let selection = domain::select(&mut bcx, &request.domain, &request.select)?;
-    let plan = plan::make(&bcx, selection)?;
+    let plan = plan::make(&bcx, &selection)?;
     brokkr_build_plan::write(&request.plan, &plan)?;
     if request.action == Action::Plan {
         return Ok(());
     }
     let watch = Arc::new(Watch::new(&plan));
     let executor: Arc<dyn Executor> = Arc::<Watch>::clone(&watch);
-    let built = compile(&bcx, &executor);
+    let built = watch::run(|| compile(&bcx, &selection, &executor));
     // A failed build has compiled something too.
     outcome.compiled = watch.compiled();
     let built = built?;
@@ -93,11 +94,21 @@ struct Built {
     doctests: Vec<Launch>,
 }
 
-fn compile(bcx: &BuildContext<'_, '_>, executor: &Arc<dyn Executor>) -> CargoResult<Built> {
-    let compilation = BuildRunner::new(bcx)?.compile(executor)?;
+fn compile(
+    bcx: &BuildContext<'_, '_>,
+    selection: &Selection,
+    executor: &Arc<dyn Executor>,
+) -> CargoResult<Built> {
+    let mut runner = BuildRunner::new(bcx)?;
+    // Cargo reports the unused dependencies of its roots. These weren't asked
+    // for, and the whole domain wouldn't judge them by this unit.
+    for package in &selection.borrowed {
+        runner.unused_dep_state.states.shift_remove(package);
+    }
+    let compilation = runner.compile(executor)?;
     Ok(Built {
         lint_warnings: compilation.lint_warning_count,
-        programs: launch::programs(bcx, &compilation)?,
+        programs: launch::programs(bcx, selection, &compilation)?,
         doctests: launch::doctests(bcx, &compilation)?,
     })
 }

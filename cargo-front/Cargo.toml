@@ -33,6 +33,7 @@ git2 = { version = "0.21.0", default-features = false }
 [dev-dependencies]
 brokkr-test-scratch = { path = "../crates/test-scratch" }
 libc = "0.2.191"
+serde_json = "1"
 
 [lints]
 workspace = true

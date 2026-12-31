@@ -13,7 +13,7 @@ use cargo::context::{ConfigValue, FeatureUnification, JobsConfig};
 use cargo::ops::{CompileFilter, CompileOptions, FilterRule, LibRule, Packages};
 use cargo::resolver::features::CliFeatures;
 use cargo::util::CargoResult;
-use cargo::workspace::{Workspace, profiles};
+use cargo::workspace::{PackageId, Workspace, profiles};
 
 /// Load cargo's config as `cargo` does, with the request's flags on top.
 pub fn configure(gctx: &mut GlobalContext, request: &Request) -> CargoResult<()> {
@@ -33,6 +33,9 @@ pub fn configure(gctx: &mut GlobalContext, request: &Request) -> CargoResult<()>
     // braces, which cargo reads as a template with no way to escape them.
     if let Some(ConfigValue::Table(build, _)) = gctx.config_mut()?.values_mut().get_mut("build") {
         build.remove("build-dir");
+    }
+    if gctx.cli_unstable().shared_object_storage {
+        bail!("-Zshared-object-storage keeps build output in cargo's home, outside the target");
     }
     if gctx.cli_unstable().rustdoc_mergeable_info {
         bail!("-Zrustdoc-mergeable-info needs a merge step that brokkr-cargo doesn't have");
@@ -169,6 +172,10 @@ pub struct Selection {
     pub domain_units: usize,
     pub widened: bool,
     pub unmatched: Vec<Select>,
+    /// The selected roots. `bcx.roots` can have more, see [`keep_primary`].
+    pub roots: Vec<Unit>,
+    /// Packages that are roots for cargo only because of `keep_primary`.
+    pub borrowed: Vec<PackageId>,
 }
 
 /// Keep the selected roots and what they depend on. The units themselves stay
@@ -183,6 +190,8 @@ pub fn select(
         domain_units: bcx.unit_graph.len(),
         widened: false,
         unmatched: Vec::new(),
+        roots: bcx.roots.clone(),
+        borrowed: Vec::new(),
     };
     if wanted.is_empty() {
         return Ok(selection);
@@ -211,11 +220,12 @@ pub fn select(
     if selection.widened {
         return Ok(selection);
     }
-    bcx.roots
+    selection
+        .roots
         .retain(|root| wanted.iter().any(|select| matches(select, root)));
     // Cargo panics on a unit it can't reach from a root.
     let mut live: HashSet<Unit> = HashSet::new();
-    let mut todo: Vec<Unit> = bcx.roots.clone();
+    let mut todo: Vec<Unit> = selection.roots.clone();
     while let Some(unit) = todo.pop() {
         if live.insert(unit.clone()) {
             todo.extend(bcx.unit_graph[&unit].iter().map(|dep| dep.unit.clone()));
@@ -223,7 +233,34 @@ pub fn select(
     }
     bcx.unit_graph.retain(|unit, _| live.contains(unit));
     bcx.scrape_units.retain(|unit| live.contains(unit));
+    selection.borrowed = keep_primary(bcx, &live);
     Ok(selection)
+}
+
+/// Compile each package as the whole domain would. Cargo calls a package
+/// primary when one of its units is a root, and tells its compiler so: with
+/// `CARGO_PRIMARY_PACKAGE`, and by how it links a `dylib`. Neither is in the
+/// unit's hash.
+///
+/// So a root of the domain that is built anyway stays a root. A package that
+/// is needed but has no such root gets one of its needed units as a root. No
+/// unit is added to the build. Returns the packages of that second kind.
+fn keep_primary(bcx: &mut BuildContext<'_, '_>, live: &HashSet<Unit>) -> Vec<PackageId> {
+    let primary: BTreeSet<PackageId> = bcx.roots.iter().map(|r| r.pkg.package_id()).collect();
+    bcx.roots.retain(|root| live.contains(root));
+    let kept: BTreeSet<PackageId> = bcx.roots.iter().map(|r| r.pkg.package_id()).collect();
+    let mut borrowed = Vec::new();
+    for &package in primary.difference(&kept) {
+        let unit = live
+            .iter()
+            .filter(|unit| unit.pkg.package_id() == package)
+            .min_by_key(|unit| (!unit.target.is_lib(), bcx.unit_to_index[*unit].0));
+        if let Some(unit) = unit {
+            bcx.roots.push(unit.clone());
+            borrowed.push(package);
+        }
+    }
+    borrowed
 }
 
 fn matches(select: &Select, root: &Unit) -> bool {

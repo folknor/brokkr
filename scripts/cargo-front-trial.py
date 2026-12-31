@@ -15,7 +15,7 @@ import pathlib
 import subprocess
 import sys
 
-FORMAT = 1
+FORMAT = 2
 
 if len(sys.argv) < 4:
     sys.exit(__doc__)
@@ -82,7 +82,9 @@ first, planned, disk = build(f"{package}", parts, [package])
 strays = disk - planned
 rest, every, disk = build("then everything", parts, [])
 strays |= disk - planned - every
-again, _, _ = build(f"{package} again", parts, [package])
-once, _, _ = build("everything at once", whole, [])
+again, _, disk = build(f"{package} again", parts, [package])
+strays |= disk - planned - every
+once, planned, disk = build("everything at once", whole, [])
+strays |= disk - planned
 print(f"in parts {first} + {rest}, at once {once}, again {again}, unplanned {len(strays)}")
 sys.exit(first + rest != once or again != 0 or bool(strays))

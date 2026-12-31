@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use brokkr_build_plan::{
-    Action, Compiled, Dep, Domain, Members, Messages, Mode, Names, Operation, Outcome, Output,
-    Plan, Request, Select, TargetKind, Targets, Unit,
+    Action, Compiled, Dep, DepKind, Domain, Members, Messages, Mode, Names, Operation, Outcome,
+    Output, Plan, Request, Select, TargetKind, Targets, Unit,
 };
 
 use crate::*;
@@ -82,6 +82,7 @@ fn unit(target: &Path, name: &str, index: u64, deps: &[u64]) -> Unit {
             .map(|&unit| Dep {
                 unit,
                 name: String::new(),
+                kinds: vec![DepKind::Normal],
             })
             .collect(),
     }

@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of every file here. Raise it with any change to their shape or
 /// meaning.
-pub const FORMAT: u32 = 1;
+pub const FORMAT: u32 = 2;
 
 /// The front end's executable name.
 pub const FRONT_END: &str = "brokkr-cargo";
@@ -97,7 +97,8 @@ pub enum Members {
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
     Build,
-    /// Builds test programs. The front end doesn't run them.
+    /// Builds test programs. The front end doesn't run them. With the default
+    /// targets, as in `cargo test`, each library's doctests are roots too.
     Test,
     Check,
     Clippy {
@@ -242,6 +243,19 @@ pub struct Dep {
     pub unit: u64,
     /// The crate name the dependent uses.
     pub name: String,
+    /// The manifest tables of the dependent that declare it. One edge can
+    /// have several: a test uses normal and dev-dependencies alike. Empty for
+    /// an edge cargo makes itself, such as from a program to its package's
+    /// library or from a crate to its build script's run.
+    pub kinds: Vec<DepKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DepKind {
+    Normal,
+    Dev,
+    Build,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -514,6 +528,7 @@ mod tests {
                 .map(|&unit| Dep {
                     unit,
                     name: format!("p{unit}"),
+                    kinds: vec![DepKind::Normal],
                 })
                 .collect(),
         }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -17,7 +18,6 @@ use crate::plan::INCREMENTAL;
 pub struct Watch {
     /// Every planned directory, with its unit if it belongs to one alone.
     units: BTreeMap<PathBuf, Option<u64>>,
-    unplanned: Mutex<Vec<PathBuf>>,
     compiled: Mutex<Vec<Compiled>>,
 }
 
@@ -29,9 +29,19 @@ impl Watch {
                 .iter()
                 .map(|unit| (unit.dir.clone(), (!unit.shared_dir).then_some(unit.index)))
                 .collect(),
-            unplanned: Mutex::default(),
             compiled: Mutex::default(),
         }
+    }
+
+    /// The planned directory a compiler call writes below, and its unit. The
+    /// output is in `out`, or in `artifact/KIND` for an artifact dependency.
+    fn unit(&self, cmd: &ProcessBuilder) -> Option<(&Path, Option<u64>)> {
+        let mut args = cmd.get_args();
+        args.find(|arg| *arg == "--out-dir")?;
+        Path::new(args.next()?)
+            .ancestors()
+            .find_map(|dir| self.units.get_key_value(dir))
+            .map(|(dir, unit)| (dir.as_path(), *unit))
     }
 
     /// What has been compiled so far.
@@ -45,13 +55,17 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Executor for Watch {
-    /// Cargo prepares every compiler call before it starts the first, so a
-    /// unit outside the plan stops the whole build.
+    /// Cargo prepares every compiler call before it runs its first job, build
+    /// scripts and rustdoc included. This hook can't return an error, so a unit
+    /// outside the plan unwinds out of cargo to [`run`]. Everything that
+    /// depends on such a unit has another hash too, so one is seen here
+    /// whichever part of the graph went wrong.
     fn init(&self, runner: &BuildRunner<'_, '_>, unit: &Unit) {
         let fingerprint = runner.files().fingerprint_dir(unit);
         let dir = fingerprint.parent().unwrap_or(&fingerprint);
         if !self.units.contains_key(dir) {
-            held(&self.unplanned).push(dir.to_owned());
+            // Without the panic hook: this is reported as an ordinary error.
+            resume_unwind(Box::new(Unplanned(dir.to_owned())));
         }
     }
 
@@ -65,17 +79,9 @@ impl Executor for Watch {
         on_stderr_line: &mut dyn FnMut(&str) -> CargoResult<()>,
         capture_rusage: bool,
     ) -> (ExecStats, CargoResult<()>) {
-        if let Some(dir) = held(&self.unplanned).first() {
-            let error = anyhow::anyhow!(
-                "cargo wants to compile {}, which is not in the build plan. This is a defect in \
-                 brokkr-cargo",
-                dir.display()
-            );
-            return (ExecStats::default(), Err(error));
-        }
-        let dir = unit_dir(cmd);
+        let planned = self.unit(cmd);
         let mut cmd = cmd.clone();
-        if let Some(dir) = &dir {
+        if let Some((dir, _)) = planned {
             own_incremental(&mut cmd, dir);
         }
         let (stats, result) = DefaultExecutor.exec(
@@ -87,7 +93,7 @@ impl Executor for Watch {
             on_stderr_line,
             capture_rusage,
         );
-        if let Some(&Some(unit)) = dir.and_then(|dir| self.units.get(&dir)) {
+        if let Some((_, Some(unit))) = planned {
             held(&self.compiled).push(Compiled {
                 unit,
                 succeeded: result.is_ok(),
@@ -97,11 +103,21 @@ impl Executor for Watch {
     }
 }
 
-/// The unit's directory, which holds the `out` that rustc writes to.
-fn unit_dir(cmd: &ProcessBuilder) -> Option<PathBuf> {
-    let mut args = cmd.get_args();
-    args.find(|arg| *arg == "--out-dir")?;
-    Path::new(args.next()?).parent().map(Path::to_owned)
+/// A unit cargo was about to build without the plan having it.
+struct Unplanned(PathBuf);
+
+/// Run a build that [`Watch`] is watching.
+pub fn run<T>(build: impl FnOnce() -> CargoResult<T>) -> CargoResult<T> {
+    catch_unwind(AssertUnwindSafe(build)).unwrap_or_else(|payload| {
+        match payload.downcast::<Unplanned>() {
+            Ok(unplanned) => Err(anyhow::anyhow!(
+                "cargo wants to build {}, which is not in the build plan. Nothing was built. \
+                 This is a defect in brokkr-cargo",
+                unplanned.0.display()
+            )),
+            Err(payload) => resume_unwind(payload),
+        }
+    })
 }
 
 /// Point `-C incremental=DIR` into the unit's directory. Cargo passes one
@@ -127,12 +143,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_unit_is_found_from_either_output_directory() {
+        let watch = Watch {
+            units: BTreeMap::from([(PathBuf::from("/t/debug/build/p/1"), Some(4))]),
+            compiled: Mutex::default(),
+        };
+        let unit = |out: &str| {
+            let mut cmd = ProcessBuilder::new("rustc");
+            cmd.arg("--out-dir").arg(out);
+            watch.unit(&cmd).map(|(_, unit)| unit)
+        };
+        assert_eq!(unit("/t/debug/build/p/1/out"), Some(Some(4)));
+        assert_eq!(unit("/t/debug/build/p/1/artifact/bin"), Some(Some(4)));
+        assert_eq!(unit("/t/debug/build/p/2/out"), None);
+    }
+
+    #[test]
+    fn an_unplanned_unit_becomes_an_error() {
+        let result: CargoResult<()> =
+            run(|| resume_unwind(Box::new(Unplanned(PathBuf::from("/t/p/9")))));
+        assert!(result.unwrap_err().to_string().contains("/t/p/9"));
+    }
+
+    #[test]
     fn only_the_incremental_argument_moves() {
         let mut cmd = ProcessBuilder::new("rustc");
         cmd.args(&["--out-dir", "/t/debug/build/p/1/out", "-C", "debuginfo=2"]);
         cmd.args(&["-C", "incremental=/t/debug/incremental", "--cfg", "x"]);
-        let dir = unit_dir(&cmd).unwrap();
-        own_incremental(&mut cmd, &dir);
+        own_incremental(&mut cmd, Path::new("/t/debug/build/p/1"));
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert_eq!(
             args,
