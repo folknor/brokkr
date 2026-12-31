@@ -763,6 +763,10 @@ uplifted file directly, it gets none of cargo's launch environment.
 brokkr keeps a snapshot for 24 hours after it last handed out its path. After
 that, the next brokkr command that takes the lock in the project deletes it,
 unless a process that you can inspect runs it or has its path in its arguments.
+If brokkr can't list the processes in `/proc`, it keeps all snapshots for
+that pass. If it can't inspect one snapshot, it skips that snapshot and
+checks the rest.
+
 Building the same program again counts as handing it out. `brokkr clean` keeps to
 this too, since a script may be using a snapshot that you don't know of. In a tree
 without a `brokkr.toml` you can delete `.brokkr/artifacts/` yourself: it holds

@@ -36,6 +36,10 @@ pub(crate) fn hand_out(snapshot: &Path) -> Result<(), DevError> {
 /// the lock is released. Runs under a fresh hold. Nothing is touched through a
 /// link, which could lead to another project's.
 pub(crate) fn expire(console: &ConsoleSession, state: &ProjectState) {
+    expire_with_proc(console, state, Path::new("/proc"));
+}
+
+fn expire_with_proc(console: &ConsoleSession, state: &ProjectState, proc: &Path) {
     let store = state.artifacts_dir();
     match state.existing_store_dir(&store) {
         Ok(true) => {}
@@ -50,8 +54,8 @@ pub(crate) fn expire(console: &ConsoleSession, state: &ProjectState) {
         return;
     };
     let store = store.as_path();
-    let old = match expired(store, SystemTime::now()) {
-        Ok(old) => old,
+    let entries = match std::fs::read_dir(store) {
+        Ok(entries) => entries,
         Err(error) => {
             console.detail(&format!(
                 "could not look for expired snapshots in {}: {error}",
@@ -60,10 +64,20 @@ pub(crate) fn expire(console: &ConsoleSession, state: &ProjectState) {
             return;
         }
     };
+    let old = expired(console, store, entries, SystemTime::now());
     if old.is_empty() {
         return;
     }
-    let used = in_use(store);
+    let used = match in_use(store, proc) {
+        Ok(used) => used,
+        Err(error) => {
+            console.warn(&format!(
+                "keeping build snapshots because brokkr could not list {}: {error}",
+                output::path(proc)
+            ));
+            return;
+        }
+    };
     for snapshot in old {
         if used.iter().any(|path| path.starts_with(&snapshot)) {
             continue;
@@ -80,30 +94,52 @@ pub(crate) fn expire(console: &ConsoleSession, state: &ProjectState) {
 
 /// The snapshots last handed out more than [`KEEP`] ago. Those an earlier
 /// command moved aside and didn't delete are queued again.
-fn expired(store: &Path, now: SystemTime) -> io::Result<Vec<PathBuf>> {
+fn expired(
+    console: &ConsoleSession,
+    store: &Path,
+    entries: impl IntoIterator<Item = io::Result<std::fs::DirEntry>>,
+    now: SystemTime,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(store)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        if name
-            .strip_prefix(EXPIRED)
-            .is_some_and(|token| brokkr_lock::RunToken::parse(token).is_some())
-        {
-            crate::build_store::delete_later(entry.path());
-        } else if crate::runnables::is_snapshot_dir_name(name)
-            // A time in the future is no age.
-            && now
-                .duration_since(entry.metadata()?.modified()?)
-                .is_ok_and(|age| age > KEEP)
-        {
-            out.push(entry.path());
+    for entry in entries {
+        match entry {
+            Err(error) => console.warn(&format!(
+                "cannot read an entry in {}: {error}",
+                output::path(store)
+            )),
+            Ok(entry) => match is_expired(&entry, now) {
+                Ok(true) => out.push(entry.path()),
+                Ok(false) => {}
+                Err(error) => console.warn(&format!(
+                    "cannot inspect {}: {error}",
+                    output::path(&entry.path())
+                )),
+            },
         }
     }
-    Ok(out)
+    out
+}
+
+fn is_expired(entry: &std::fs::DirEntry, now: SystemTime) -> io::Result<bool> {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else {
+        return Ok(false);
+    };
+    if !entry.file_type()?.is_dir() {
+        return Ok(false);
+    }
+    if name
+        .strip_prefix(EXPIRED)
+        .is_some_and(|token| brokkr_lock::RunToken::parse(token).is_some())
+    {
+        crate::build_store::delete_later(entry.path());
+        return Ok(false);
+    }
+    // A time in the future is no age.
+    Ok(crate::runnables::is_snapshot_dir_name(name)
+        && now
+            .duration_since(entry.metadata()?.modified()?)
+            .is_ok_and(|age| age > KEEP))
 }
 
 fn retire(console: &ConsoleSession, store: &Path, snapshot: &Path) -> io::Result<PathBuf> {
@@ -117,10 +153,12 @@ fn retire(console: &ConsoleSession, store: &Path, snapshot: &Path) -> io::Result
 
 /// Every path below `store` that a process we can read runs, or has in its
 /// arguments, alone or as in `--bin=PATH`.
-fn in_use(store: &Path) -> Vec<PathBuf> {
+/// A process may exit or deny access, but an incomplete listing leaves every
+/// snapshot's use unknown.
+fn in_use(store: &Path, proc: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
-    let processes = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    for process in processes {
+    for process in std::fs::read_dir(proc)? {
+        let process = process?;
         let name = process.file_name();
         if !name.as_bytes().iter().all(u8::is_ascii_digit) {
             continue;
@@ -131,7 +169,7 @@ fn in_use(store: &Path) -> Vec<PathBuf> {
         let arguments = std::fs::read(process.path().join("cmdline")).unwrap_or_default();
         out.extend(named(&arguments, store.as_os_str().as_bytes()));
     }
-    out
+    Ok(out)
 }
 
 /// The paths that start with `store` in `text`, each up to the next NUL. One
@@ -210,13 +248,11 @@ mod tests {
         let renewed = snapshot(&store, 'c', KEEP * 2);
         std::fs::create_dir(store.join("not-a-digest")).unwrap();
         hand_out(&renewed).unwrap();
-        assert_eq!(
-            expired(&store, SystemTime::now()).unwrap(),
-            std::slice::from_ref(&old)
-        );
-        // A clock that was ahead makes nothing old.
-        assert!(expired(&store, SystemTime::UNIX_EPOCH).unwrap().is_empty());
         let console = &ConsoleSession::new();
+        let scan = |now| expired(console, &store, std::fs::read_dir(&store).unwrap(), now);
+        assert_eq!(scan(SystemTime::now()), std::slice::from_ref(&old));
+        // A clock that was ahead makes nothing old.
+        assert!(scan(SystemTime::UNIX_EPOCH).is_empty());
         expire(console, &state);
         assert!(!old.exists());
         assert!(fresh.exists() && renewed.exists());
@@ -228,6 +264,31 @@ mod tests {
         std::os::unix::fs::symlink(state.root(), there.root()).unwrap();
         expire(console, &there);
         assert!(old.exists());
+    }
+
+    #[test]
+    fn a_failed_process_listing_keeps_expired_snapshots() {
+        let (state, store) = state("missing_proc");
+        let old = snapshot(&store, 'a', KEEP * 2);
+        expire_with_proc(&ConsoleSession::new(), &state, &store.join("missing"));
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn unreadable_entries_do_not_hide_later_snapshots() {
+        let (_, store) = state("bad_entries");
+        let gone = snapshot(&store, 'a', KEEP * 2);
+        let stale = std::fs::read_dir(&store).unwrap().next().unwrap();
+        std::fs::remove_file(gone.join("app")).unwrap();
+        std::fs::remove_dir(gone).unwrap();
+        let old = snapshot(&store, 'b', KEEP * 2);
+        let entries = [Err(io::Error::other("bad entry")), stale]
+            .into_iter()
+            .chain(std::fs::read_dir(&store).unwrap());
+        assert_eq!(
+            expired(&ConsoleSession::new(), &store, entries, SystemTime::now()),
+            [old]
+        );
     }
 
     #[test]
@@ -244,7 +305,11 @@ mod tests {
             .spawn()
             .unwrap();
         // Until the exec, the child has our arguments.
-        while !in_use(&store).iter().any(|path| path.starts_with(&named)) {
+        while !in_use(&store, Path::new("/proc"))
+            .unwrap()
+            .iter()
+            .any(|path| path.starts_with(&named))
+        {
             std::thread::yield_now();
         }
         expire(&ConsoleSession::new(), &state);
