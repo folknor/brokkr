@@ -10,6 +10,8 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
+use super::service::{removal_warning, remove_file};
+use crate::output::ConsoleSession;
 use brokkr_lock::AcqId;
 use brokkr_lock::{LockLayout, PrivateDir};
 
@@ -32,7 +34,11 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    pub(super) fn start(dir: &PrivateDir, id: &AcqId) -> io::Result<Self> {
+    pub(super) fn start(
+        console: &ConsoleSession,
+        dir: &PrivateDir,
+        id: &AcqId,
+    ) -> io::Result<Self> {
         let path = path(dir, id);
         let active = File::options()
             .read(true)
@@ -51,13 +57,14 @@ impl Owner {
                 path,
             }),
             Err(error) => {
-                std::fs::remove_file(&path).ok();
+                remove_file(console, &path);
                 Err(error)
             }
         }
     }
 
-    pub(super) fn retire(self) -> io::Result<()> {
+    /// Only failure to exclude signalers requires the process to stop.
+    pub(super) fn retire(self) -> (io::Result<()>, Option<String>) {
         let Self {
             active,
             retirement,
@@ -66,10 +73,9 @@ impl Owner {
         // Close the active description while still excluding signalers.
         let excluded = byte_lock(&retirement, libc::F_OFD_SETLKW, SIGNAL);
         drop(active);
-        std::fs::remove_file(&path).ok();
-        excluded?;
+        let warning = removal_warning(&path);
         drop(retirement);
-        Ok(())
+        (excluded.map(|_| ()), warning)
     }
 }
 
@@ -124,14 +130,14 @@ impl Permit {
 }
 
 /// The layout's main flock is held while sweeping after an abnormal exit.
-pub(super) fn sweep(entry: &std::fs::DirEntry, name: &str) {
+pub(super) fn sweep(console: &ConsoleSession, entry: &std::fs::DirEntry, name: &str) {
     let valid = name.strip_suffix(SUFFIX).and_then(AcqId::parse).is_some();
     if valid && entry.file_type().is_ok_and(|kind| kind.is_file()) {
         let path = entry.path();
         if open(&path).is_ok_and(|file| {
             byte_lock(&file, libc::F_OFD_GETLK, ACTIVE).is_ok_and(|active| !active)
         }) {
-            std::fs::remove_file(path).ok();
+            remove_file(console, &path);
         }
     }
 }
@@ -149,7 +155,7 @@ mod tests {
         let root = crate::test_scratch::SCRATCH.dir("lock-termination", "retirement");
         let dir = PrivateDir::create(&root).unwrap();
         let id = AcqId::mint().unwrap();
-        let owner = Owner::start(&dir, &id).unwrap();
+        let owner = Owner::start(&ConsoleSession::new(), &dir, &id).unwrap();
         let name = path(&dir, &id);
         let permit = Permit::claim_file(open(&name).unwrap()).unwrap().unwrap();
         assert!(Permit::claim_file(open(&name).unwrap()).is_err());
@@ -168,18 +174,40 @@ mod tests {
             mpsc::RecvTimeoutError::Timeout
         );
         drop(permit);
-        finished.recv().unwrap().unwrap();
+        let (result, warning) = finished.recv().unwrap();
+        result.unwrap();
+        assert!(warning.is_none());
         release.join().unwrap();
 
         let next = AcqId::mint().unwrap();
-        let successor = Owner::start(&dir, &next).unwrap();
+        let successor = Owner::start(&ConsoleSession::new(), &dir, &next).unwrap();
         assert!(Permit::claim_file(stale).unwrap().is_none());
         assert!(
             Permit::claim_file(open(&path(&dir, &next)).unwrap())
                 .unwrap()
                 .is_some()
         );
-        successor.retire().unwrap();
+        let (result, warning) = successor.retire();
+        result.unwrap();
+        assert!(warning.is_none());
+    }
+
+    #[test]
+    fn failed_unlink_does_not_fail_the_retirement_interlock() {
+        let root = crate::test_scratch::SCRATCH.dir("lock-termination", "cleanup");
+        let dir = PrivateDir::create(&root).unwrap();
+        let id = AcqId::mint().unwrap();
+        let owner = Owner::start(&ConsoleSession::new(), &dir, &id).unwrap();
+        let name = path(&dir, &id);
+        std::fs::rename(&name, root.join("original")).unwrap();
+        std::fs::create_dir(&name).unwrap();
+        let (result, warning) = owner.retire();
+        result.unwrap();
+        assert!(
+            warning
+                .unwrap()
+                .contains(&format!("{}{SUFFIX}", id.as_str()))
+        );
     }
 
     #[test]
@@ -187,7 +215,7 @@ mod tests {
         let root = crate::test_scratch::SCRATCH.dir("lock-termination", "owner-exit");
         let dir = PrivateDir::create(&root).unwrap();
         let id = AcqId::mint().unwrap();
-        let owner = Owner::start(&dir, &id).unwrap();
+        let owner = Owner::start(&ConsoleSession::new(), &dir, &id).unwrap();
         let name = path(&dir, &id);
         let permit = Permit::claim_file(open(&name).unwrap()).unwrap().unwrap();
         drop(owner);
@@ -196,7 +224,11 @@ mod tests {
         assert!(Permit::claim_file(open(&name).unwrap()).unwrap().is_none());
         for entry in std::fs::read_dir(dir.fd_path()).unwrap() {
             let entry = entry.unwrap();
-            sweep(&entry, entry.file_name().to_str().unwrap());
+            sweep(
+                &ConsoleSession::new(),
+                &entry,
+                entry.file_name().to_str().unwrap(),
+            );
         }
         assert!(!name.exists());
     }

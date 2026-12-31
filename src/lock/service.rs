@@ -58,6 +58,7 @@ use crate::lockfile::report::Extension;
 use crate::lockfile::schema::{
     Fields, Identity, optional, parse_bool, write_acq, write_progress, write_version,
 };
+use crate::output::ConsoleSession;
 use brokkr_lock::AcqId;
 use brokkr_lock::{LockLayout, PrivateDir};
 
@@ -153,6 +154,7 @@ struct Shared {
 /// A running control socket, owned by one acquisition. Dropping it ends the
 /// acquisition's service: no stop is accepted afterwards.
 pub struct Service {
+    console: ConsoleSession,
     shared: Arc<Shared>,
     path: PathBuf,
     termination: Option<termination::Owner>,
@@ -169,9 +171,32 @@ fn socket_path(dir: &PrivateDir, id: &AcqId) -> PathBuf {
     dir.fd_path().join(format!("{}.sock", id.as_str()))
 }
 
+/// A concurrent removal already achieved the desired state. Return the
+/// diagnostic so retirement can finish before writing to the console.
+pub(super) fn removal_warning(path: &Path) -> Option<String> {
+    let error = std::fs::remove_file(path).err()?;
+    if error.kind() == io::ErrorKind::NotFound {
+        return None;
+    }
+    // The descriptor-relative name expires with the directory handle.
+    let location = path
+        .parent()
+        .and_then(|dir| Some(std::fs::read_link(dir).ok()?.join(path.file_name()?)));
+    Some(format!(
+        "cannot remove lock service file {}: {error}",
+        crate::output::path(location.as_deref().unwrap_or(path))
+    ))
+}
+
+pub(super) fn remove_file(console: &ConsoleSession, path: &Path) {
+    if let Some(warning) = removal_warning(path) {
+        console.warn(&warning);
+    }
+}
+
 /// The caller holds this layout's flock, so it can retire sockets left by
 /// previous acquisitions. Only validated socket and termination names are removed.
-fn sweep_leftovers(dir: &PrivateDir, current: &Path) {
+fn sweep_leftovers(console: &ConsoleSession, dir: &PrivateDir, current: &Path) {
     use std::os::unix::fs::FileTypeExt as _;
     let Ok(entries) = std::fs::read_dir(dir.fd_path()) else {
         return;
@@ -184,14 +209,18 @@ fn sweep_leftovers(dir: &PrivateDir, current: &Path) {
         let valid = name.strip_suffix(".sock").and_then(AcqId::parse).is_some();
         if valid && entry.path() != current && entry.file_type().is_ok_and(|kind| kind.is_socket())
         {
-            std::fs::remove_file(entry.path()).ok();
+            remove_file(console, &entry.path());
         } else {
-            termination::sweep(&entry, name);
+            termination::sweep(console, &entry, name);
         }
     }
 }
 
-fn bind(id: &AcqId, dir: PrivateDir) -> Result<(UnixListener, PathBuf, PrivateDir), DevError> {
+fn bind(
+    console: &ConsoleSession,
+    id: &AcqId,
+    dir: PrivateDir,
+) -> Result<(UnixListener, PathBuf, PrivateDir), DevError> {
     let path = socket_path(&dir, id);
     let error = |source| {
         DevError::Lock(LockError::acquisition(AcquireRefusal::SocketBind {
@@ -203,7 +232,7 @@ fn bind(id: &AcqId, dir: PrivateDir) -> Result<(UnixListener, PathBuf, PrivateDi
     if let Err(source) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
         .and_then(|()| listener.set_nonblocking(true))
     {
-        std::fs::remove_file(&path).ok();
+        remove_file(console, &path);
         return Err(error(source));
     }
     Ok((listener, path, dir))
@@ -213,6 +242,7 @@ impl Service {
     /// Bind and start serving. The socket is only reachable once this returns,
     /// so it is never published before it can answer.
     pub fn start(
+        console: &ConsoleSession,
         id: &AcqId,
         identity: Identity,
         state: &PrivateDir,
@@ -223,7 +253,7 @@ impl Service {
         crate::shutdown::launch_gate();
         let runtime = LockLayout::runtime(state, true)
             .map_err(DevError::from)
-            .and_then(|dir| bind(id, dir));
+            .and_then(|dir| bind(console, id, dir));
         let (listener, path, directory) = match runtime {
             Ok(bound) => bound,
             Err(runtime_error) => {
@@ -234,7 +264,7 @@ impl Service {
                         ),
                     }))
                 })?;
-                bind(id, dir)?
+                bind(console, id, dir)?
             }
         };
         let observed = Arc::new(Observed::new(id.clone()));
@@ -256,7 +286,7 @@ impl Service {
             .name("brokkr-lock-service".into())
             .spawn(move || serve(&listener, &serving, &reports));
         if let Err(e) = spawned {
-            std::fs::remove_file(&path).ok();
+            remove_file(console, &path);
             return Err(DevError::Lock(LockError::acquisition(
                 AcquireRefusal::ServiceThread { source: e },
             )));
@@ -269,11 +299,12 @@ impl Service {
             .spawn(move || serve_status(&pending, &reporting))
             .ok();
         Ok(Self {
+            console: console.clone(),
             shared,
             path,
             // The socket still works on filesystems without OFD locks.
             // A direct signal needs positive proof from this file.
-            termination: termination::Owner::start(&directory, id).ok(),
+            termination: termination::Owner::start(console, &directory, id).ok(),
             directory,
         })
     }
@@ -286,19 +317,21 @@ impl Service {
     /// Run after publishing the control address so a directory scan cannot
     /// delay addressing a draining holder.
     pub(crate) fn sweep_leftovers(&self) {
-        sweep_leftovers(&self.directory, &self.path);
+        sweep_leftovers(&self.console, &self.directory, &self.path);
     }
 }
 
 impl Drop for Service {
     fn drop(&mut self) {
-        if let Some(owner) = self.termination.take()
-            && owner.retire().is_err()
-        {
-            // A failed kernel interlock cannot certify that a direct stop
-            // is finished. Refuse new work or a later acquisition here.
-            crate::shutdown::commit_stop();
-        }
+        let termination_warning = self.termination.take().and_then(|owner| {
+            let (excluded, warning) = owner.retire();
+            if excluded.is_err() {
+                // A failed kernel interlock cannot certify that a direct stop
+                // is finished. Refuse new work or a later acquisition here.
+                crate::shutdown::commit_stop();
+            }
+            warning
+        });
         // Ordered against a concurrent stop by the `live` mutex: either the
         // stop committed first, or it finds the service dead and refuses.
         *self
@@ -306,7 +339,10 @@ impl Drop for Service {
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-        std::fs::remove_file(&self.path).ok();
+        let socket_warning = removal_warning(&self.path);
+        for message in [termination_warning, socket_warning].into_iter().flatten() {
+            self.console.warn_forced(&message);
+        }
     }
 }
 
@@ -1207,6 +1243,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cleanup_reports_unlink_failures_to_the_invocation_log() {
+        let root = crate::test_scratch::SCRATCH.dir("lock-service", "cleanup");
+        let dir = PrivateDir::create(&root).unwrap();
+        let console = ConsoleSession::new();
+        let log = root.join("log");
+        console.open_run_log(std::fs::File::create(&log).unwrap());
+        let socket = socket_path(&dir, &mint_id().unwrap());
+        remove_file(&console, &socket);
+        std::fs::create_dir(&socket).unwrap();
+        remove_file(&console, &socket);
+        console.close_run_log();
+        let output = std::fs::read_to_string(log).unwrap();
+        assert_eq!(output.matches("cannot remove lock service file").count(), 1);
+        assert!(output.contains(socket.file_name().unwrap().to_str().unwrap()));
+        assert!(output.contains(&io::Error::from_raw_os_error(libc::EISDIR).to_string()));
+    }
+
     /// A status request is answered over a real socket, a request naming
     /// another acquisition is told `gone`, and once the service drops the
     /// same id is no longer reachable. Scratch state also covers a long home.
@@ -1221,7 +1275,7 @@ mod tests {
         let root = crate::test_scratch::SCRATCH.dir("lock-service", "socket");
         let long = root.join("a".repeat(150));
         let state = PrivateDir::create(&long).unwrap();
-        let service = Service::start(&id, identity, &state, || {
+        let service = Service::start(&ConsoleSession::new(), &id, identity, &state, || {
             Some(Snapshot {
                 draining: false,
                 progress: Some((2, 5)),

@@ -39,6 +39,7 @@ use brokkr_lock::{AcqId, AuthHash, LockLayout, Nonce, PrivateDir};
 
 /// The control socket a fresh hold starts.
 type ServiceStart = fn(
+    &ConsoleSession,
     &AcqId,
     &Identity,
     &Arc<RecordPaths>,
@@ -133,7 +134,7 @@ pub(super) const HOST_EFFECTS_FOR_COMMAND: HoldEffects = HoldEffects {
 /// What remains is the flock, re-entry, and the lock-file metadata.
 #[cfg(test)]
 pub(super) const INERT: HoldEffects = HoldEffects {
-    service: |_, _, _| Ok(None),
+    service: |_, _, _, _| Ok(None),
     drain: |_, _, _| Ok(None),
     tree: no_tree,
     mint_capability: false,
@@ -143,6 +144,7 @@ pub(super) const INERT: HoldEffects = HoldEffects {
 };
 
 fn host_service(
+    console: &ConsoleSession,
     id: &AcqId,
     identity: &Identity,
     records: &Arc<RecordPaths>,
@@ -150,6 +152,7 @@ fn host_service(
     let my_records = Arc::clone(records);
     let my_id = id.clone();
     let service = crate::lock_service::Service::start(
+        console,
         id,
         identity.clone(),
         records.directory(),
@@ -390,7 +393,7 @@ pub(super) fn acquire_or_share(
     refuse_if_stopping(console)?;
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
-    let draining = flocked.publish_draining(identity, effects.service)?;
+    let draining = flocked.publish_draining(console, identity, effects.service)?;
     let drained = draining.drain(console, ctx, &layout, &directory, effects.drain)?;
     let authorized = drained.authorize(console, effects.tree, effects.mint_capability, ctx)?;
     let guard = authorized.into_live(console, effects.cgroup, effects.maintenance);
@@ -451,6 +454,7 @@ struct Flocked {
 impl Flocked {
     fn publish_draining(
         mut self,
+        console: &ConsoleSession,
         identity: Identity,
         start: ServiceStart,
     ) -> Result<Draining, DevError> {
@@ -464,7 +468,7 @@ impl Flocked {
         // drains; the guard reads it under its shared lease.
         brokkr_lock::auth::write(self.flock.file(), None).map_err(metadata_error)?;
         let acq_id = self.flock.id().clone();
-        self.service = start(&acq_id, &identity, &self.records.paths)?;
+        self.service = start(console, &acq_id, &identity, &self.records.paths)?;
         let state = LockState {
             identity: Arc::new(identity),
             acq_id,
