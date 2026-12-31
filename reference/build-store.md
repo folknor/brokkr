@@ -44,7 +44,8 @@ These terms are used in the code:
 - **Definition**: a digest of everything that decides the obligation's units.
   It includes the domain, cargo config, build variables from the prepared
   child environment and the versions of cargo and rustc. The request's
-  targets aren't in it.
+  targets aren't in it. Job counts, output directories and target runners
+  don't count. Cargo's `[env]` does, since build scripts can read it.
 - **Closure**: the unit directories a root needs, itself and all it depends on.
 - **Attempt**: one run of the front end, from before it starts until nothing
   uses what it built.
@@ -168,9 +169,12 @@ before their builds. Only directories that no younger root needs are taken, so
 taking an old root rarely frees all of it. The recorded sizes are used, and only
 units that an outcome says were compiled are measured again.
 
-At the first compilation, `enforce` spares the requested build and all the
-configured sweeps selected for the check or named test. It waits until the
-space is free. Planning alone triggers neither eviction nor the disk gate.
+At the first compilation, `enforce` spares the requested build and every
+sweep selected for the check or named test, including ad hoc builds under
+another profile. The command registers fixture variants, launch peers and
+programs in a stack operation under their own checkout paths, since one
+store's budget check can evict builds from another. Eviction waits until
+the space is free. Planning alone triggers neither eviction nor the disk gate.
 After a build, the deletions wait for the lock.
 
 `src/disk_gate.rs` refuses a build under a free share of its own. Before a build,

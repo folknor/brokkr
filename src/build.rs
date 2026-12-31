@@ -227,6 +227,12 @@ impl BuildConfig {
         }
     }
 
+    pub(crate) fn program_sweep(&self) -> Result<brokkr_build_store::Sweep, DevError> {
+        let args = build_selection(self, self.target()?);
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        Ok(crate::front::Owner::program(&refs).sweep)
+    }
+
     /// The build argv and the artifact lookup share one target choice.
     fn target(&self) -> Result<Target<'_>, DevError> {
         match (self.bin.as_deref(), self.example.as_deref()) {
@@ -488,6 +494,7 @@ impl BuiltArtifact {
         // probe, including the other build when launching a pair.
         with_cargo_hold(console, hold, |hold| {
             let mut args = recipe.build.args("run");
+            crate::front::pin_program_resolver(&mut args, &recipe.build.root, &recipe.env)?;
             args.extend(recipe.probe.config_args());
             // Cargo runs the program through the probe, from the build it finds.
             let mut env = recipe.env.clone();

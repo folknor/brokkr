@@ -261,6 +261,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_census_keeps_both_builds_of_a_sweep_with_two_lane_environments() {
+        let table = toml::from_str(
+            r#"
+            project = "fixture"
+            [[check]]
+            name = "all"
+            resolve = "workspace"
+            [test.profiles.first]
+            sweeps = ["all"]
+            [test.profiles.second]
+            sweeps = ["all"]
+            env = { CARGO_PROFILE_TEST_OPT_LEVEL = "1" }
+            [test.profiles.both]
+            lanes = ["first", "second"]
+        "#,
+        )
+        .unwrap();
+        let config = crate::config::parse_table_for_tests(&table).unwrap();
+        let builds = ConfiguredBuilds::of(Some(&config))
+            .unwrap()
+            .list(&WorkspaceMembers::named(&["a"]));
+        let parts: BTreeSet<_> = builds
+            .into_iter()
+            .filter(|b| b.operation == Operation::Test)
+            .map(|b| b.part)
+            .collect();
+        let profiles = crate::profile::resolve_profiles_for_validation(
+            config.test.as_ref().unwrap(),
+            &config.check,
+        )
+        .unwrap();
+        let owners: BTreeSet<_> = profiles["both"]
+            .iter()
+            .cloned()
+            .map(|lane| {
+                crate::profile::PlannedSweep::literal(lane)
+                    .owner("check", None)
+                    .part
+            })
+            .collect();
+        assert_eq!(owners.len(), 2);
+        assert_eq!(parts, owners);
+    }
+
     /// Each lane's targets are those its cargo arguments ask for.
     #[test]
     fn test_lanes_ask_for_what_their_arguments_say() {

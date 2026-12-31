@@ -241,6 +241,7 @@ pub(crate) fn cmd_check(
             let sweeps: Vec<_> = entries
                 .iter()
                 .map(|entry| advice::Planned {
+                    check: entry.section == "[[check]]",
                     entry: &entry.entry,
                     plans: &entry.plans,
                     ruled: dependency_rules
@@ -261,7 +262,10 @@ pub(crate) fn cmd_check(
         }
         // Raised here, after the conventions and before anything is built.
         plan.tests.doc_refusal()?;
-        protect_builds(&plan);
+        crate::front::active(project_root, active_builds(&plan));
+        if !plan.schedule.skips(Phase::FixtureLint) {
+            super::fixture_lint::protect_variants(project_root, &plan.selections.fixtures);
+        }
         run_build_phases(
             console,
             &build_args,
@@ -801,8 +805,8 @@ fn run_build_phases<'a>(
 
 /// Planning visits even the sweeps this invocation excludes. Spare only
 /// the entries with an actual build in at least one phase.
-fn protect_builds(plan: &CheckPlan<'_>) {
-    let mut names = Vec::new();
+pub(super) fn active_builds(plan: &CheckPlan<'_>) -> Vec<brokkr_build_store::Sweep> {
+    let mut sweeps = Vec::new();
     for (phase, lanes, selection) in [
         (Phase::Clippy, plan.linted.all(), &plan.selections.clippy),
         (Phase::Rustdoc, plan.linted.all(), &plan.selections.rustdoc),
@@ -814,11 +818,8 @@ fn protect_builds(plan: &CheckPlan<'_>) {
     ] {
         if !plan.schedule.skips(phase) {
             for (_, sweep, entry) in selection.entries().iter_with(lanes) {
-                if entry.attempt().is_some()
-                    && let brokkr_build_store::Sweep::Configured(name) =
-                        sweep.owner("check", None).sweep
-                {
-                    names.push(name);
+                if entry.attempt().is_some() {
+                    sweeps.push(sweep.owner("check", None).sweep);
                 }
             }
         }
@@ -827,9 +828,9 @@ fn protect_builds(plan: &CheckPlan<'_>) {
         plan.selections.members,
         super::selection::MemberSelection::Eligible { .. }
     ) {
-        names.push(super::MEMBER_BUILDS.to_owned());
+        sweeps.push(crate::front::Owner::entry(super::MEMBER_BUILDS).sweep);
     }
-    crate::front::active(names.into_iter());
+    sweeps
 }
 
 fn unscoped(inputs: &PlanInputs<'_>) -> bool {

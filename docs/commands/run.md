@@ -53,9 +53,10 @@ makes every resolution brokkr makes an explicit one.
 brokkr captures the build's output. Before the run, it builds the same selection
 with the output held back, announced by one `[build]` line and closed by a
 `done in` line. The program gets the features its own package asks for.
-brokkr pins `resolver.feature-unification` to `selected` for the launch too,
-even if cargo config sets it to `workspace`. This also applies to the launch
-probe for `serve`, stacks and script benches. brokkr keeps the
+If cargo config or the environment sets `resolver.feature-unification`,
+brokkr passes `selected` on cargo's command line for the launch and for the
+launch probe used by `serve`, stacks and script benches. Programs that call
+cargo themselves keep their own resolver settings. brokkr keeps the
 build in its build store, `TARGET/.brokkr-build/target/`, and `cargo run` starts
 it from there (`brokkr man config build_budget`).
 A failing build prints `cargo build failed` with Cargo's diagnostics and

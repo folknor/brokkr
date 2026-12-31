@@ -2255,6 +2255,27 @@ mod replan_tests {
         }
     }
 
+    #[test]
+    fn a_check_protects_both_selected_sweeps_before_building() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("active", &[("a", true), ("b", true)]);
+        let entries = [entry("first", &["a"]), entry("second", &["b"])];
+        let cfg = complete(&["first", "second"]);
+        let i = PlanInputs {
+            tests_only: true,
+            ..inputs(&ws, &entries, &cfg)
+        };
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        let active = crate::check_cmd::phase::active_builds(&plan);
+        for name in ["first", "second"] {
+            assert!(
+                active.contains(&crate::front::Owner::entry(name).sweep),
+                "{active:?}"
+            );
+        }
+    }
+
     /// The lanes of the profile, for one package it would refuse to scope,
     /// and no other phase.
     #[test]

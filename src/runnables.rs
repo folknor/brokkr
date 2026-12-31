@@ -380,6 +380,7 @@ pub fn cmd_run(
     }
 
     let mut cargo_args: Vec<String> = vec!["run".into(), "--quiet".into()];
+    crate::front::pin_program_resolver(&mut cargo_args, build_root, inputs.env())?;
     let prepared = match launch {
         RunLaunch::ThroughHelper(prepared) => {
             cargo_args.extend(prepared.config_args());
@@ -692,6 +693,36 @@ pub fn cmd_build(
     let mut exe = crate::build::cargo_build(console, lock, &build, build_root, Some(&ledger))?;
     exe.snapshot(console, lock, build_root, store)
         .map(|(path, _)| path)
+}
+
+/// Spare every program in a launch before building the first. Features
+/// replace a program's build and so don't enter the owner's name.
+pub(crate) fn protect_programs<'a>(
+    console: &ConsoleSession,
+    root: &Path,
+    cfg: Option<&BinConfig>,
+    programs: impl IntoIterator<Item = (TargetName<'a>, crate::build::RustProfile)>,
+) -> Result<(), DevError> {
+    let mut programs = programs.into_iter().peekable();
+    if programs.peek().is_none() {
+        return Ok(());
+    }
+    let discovered = discover(console, root, &worktree_env(console, root)?)?;
+    let mut sweeps = Vec::new();
+    for (name, profile) in programs {
+        // Leave the bare index to the launch itself.
+        if matches!(name, TargetName::Named(None))
+            && cfg.and_then(|bin| bin.default.as_ref()).is_none()
+            && discovered.runnables.len() != 1
+        {
+            continue;
+        }
+        if let Some(target) = resolve_target(console, &discovered, cfg, name)? {
+            sweeps.push(build_config(target, profile, &BuildArgs::default()).program_sweep()?);
+        }
+    }
+    crate::front::active(root, sweeps);
+    Ok(())
 }
 
 fn build_config(

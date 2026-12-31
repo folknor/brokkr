@@ -22,6 +22,7 @@ use crate::profile::PlannedSweep;
 /// A sweep of the config, and the plans of one and the same operation for it.
 #[derive(Clone, Copy)]
 pub(super) struct Planned<'a> {
+    pub(super) check: bool,
     pub(super) entry: &'a CheckEntry,
     pub(super) plans: &'a [Plan],
     /// A dependency rule is judged on this sweep, which is a reason to have it.
@@ -33,7 +34,12 @@ pub(super) struct Planned<'a> {
 pub(super) fn unexplained(sweeps: &[Planned<'_>]) -> Vec<String> {
     let full: Vec<(&str, BTreeSet<&Path>)> = sweeps
         .iter()
-        .filter(|sweep| !reduced(sweep.entry) && sweep.entry.packages.is_empty())
+        .filter(|sweep| {
+            sweep.check
+                && !filtered(sweep.entry)
+                && !reduced(sweep.entry)
+                && sweep.entry.packages.is_empty()
+        })
         .map(|sweep| (sweep.entry.name.as_str(), directories(sweep)))
         .collect();
     sweeps
@@ -45,8 +51,8 @@ pub(super) fn unexplained(sweeps: &[Planned<'_>]) -> Vec<String> {
                 .iter()
                 .find(|(_, all)| !own.is_empty() && own.is_subset(all))?;
             Some(format!(
-                "sweep '{}' builds nothing that '{name}' doesn't, and nothing says what it is \
-                 for. State the features it must do without in `without`, or remove it",
+                "sweep '{}' checks only units also checked by '{name}'. If it must keep features \
+                 out, name them in `without`",
                 sweep.entry.name
             ))
         })
@@ -67,6 +73,12 @@ fn explained(entry: &CheckEntry) -> bool {
     !entry.requires.is_empty()
         || !entry.without.is_empty()
         || !entry.env.is_empty()
+        || filtered(entry)
+}
+
+fn filtered(entry: &CheckEntry) -> bool {
+    entry.doc_only
+        || !entry.test_exclude_packages.is_empty()
         || !entry.tests.is_empty()
         || entry.lib_tests
         || !entry.exclude_tests.is_empty()
@@ -241,11 +253,13 @@ mod tests {
             let (reduced, plans) = (entry(text), [plan(dirs)]);
             unexplained(&[
                 Planned {
+                    check: true,
                     entry: &full,
                     plans: &all,
                     ruled: false,
                 },
                 Planned {
+                    check: true,
                     entry: &reduced,
                     plans: &plans,
                     ruled,
@@ -263,6 +277,28 @@ mod tests {
         assert!(lines(alone, &["a"], true).is_empty());
         assert!(lines(&format!("{alone}\nwithout = ['a/x']"), &["a"], false).is_empty());
         assert!(lines(&format!("{alone}\nlib_tests = true"), &["a"], false).is_empty());
+        assert!(lines(&format!("{alone}\ndoc_only = true"), &["a"], false).is_empty());
+        let reduced = entry(alone);
+        let mut pair = [
+            Planned {
+                check: false,
+                entry: &full,
+                plans: &all,
+                ruled: false,
+            },
+            Planned {
+                check: true,
+                entry: &reduced,
+                plans: &all,
+                ruled: false,
+            },
+        ];
+        assert!(unexplained(&pair).is_empty());
+        let mut limited = full.clone();
+        limited.test_exclude_packages.push("a".into());
+        pair[0].check = true;
+        pair[0].entry = &limited;
+        assert!(unexplained(&pair).is_empty());
         // The whole workspace's graph is no reduction.
         let part = "name = 'r'\nresolve = 'workspace'\npackages = ['a']";
         assert!(lines(part, &["a"], false).is_empty());

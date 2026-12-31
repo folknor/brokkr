@@ -316,11 +316,12 @@ Three more are advice. brokkr can see that something looks wasteful, but the
 config can have a reason it doesn't know, so none of them fails a check. A
 narrowed check (`-p`, `--features` or cargo arguments) skips them:
 
-- **A reduced sweep that isn't one**: the sweep resolves as a `group` or
-  `alone`, or sets `no_default_features`, but its all-targets check uses only
-  units that a full workspace sweep checks too. State what the sweep keeps out in
-  `without`, or remove it. A sweep with `requires`, `without`, `env` or a test
-  selection of its own, or that a dependency rule names, isn't judged.
+- **Overlapping builds**. A sweep resolves as a `group` or `alone`, or sets
+  `no_default_features`, and its all-targets check uses only units that a
+  workspace `[[check]]` with no test filters checks too. This compares
+  builds. The sweeps can still run different tests. If a feature must stay
+  out, name it in `without`. brokkr skips sweeps with `requires`, `without`,
+  `env`, a test selection of their own or a dependency rule naming them.
 - **Many large test executables**: a package's test executables, 10 or more,
   take at least 5 GB and half of what the checkout has built. Cargo links each
   file in `tests/` into a program of its own. Modules of one test target are

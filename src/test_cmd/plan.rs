@@ -186,11 +186,8 @@ impl SweepInputs {
         Ok(Self { profile, env })
     }
 
-    pub(super) fn configured_entry(&self, sweep: &PlannedSweep) -> Option<String> {
-        match build_owner(sweep, self.profile, None).sweep {
-            brokkr_build_store::Sweep::Configured(name) => Some(name),
-            brokkr_build_store::Sweep::AdHoc { .. } => None,
-        }
+    pub(super) fn build_sweep(&self, sweep: &PlannedSweep) -> brokkr_build_store::Sweep {
+        build_owner(sweep, self.profile, None).sweep
     }
 
     /// A later resolution can fail after an earlier build. Ask cargo about
@@ -1509,6 +1506,28 @@ pub(super) fn select_sweep(
 mod tests {
     #![allow(clippy::expect_used)]
     use super::*;
+
+    #[test]
+    fn an_overridden_profile_protects_each_ad_hoc_build() {
+        for label in ["first", "second"] {
+            let sweep = PlannedSweep::literal(crate::profile::SweepDecl {
+                label: label.into(),
+                ..Default::default()
+            });
+            let profile = match sweep.cargo_profile() {
+                SweepProfile::Release => SweepProfile::Dev,
+                SweepProfile::Dev => SweepProfile::Release,
+            };
+            let inputs = SweepInputs {
+                profile,
+                env: Default::default(),
+            };
+            assert_eq!(
+                inputs.build_sweep(&sweep),
+                crate::front::Owner::command("test", label).sweep
+            );
+        }
+    }
 
     #[test]
     fn option_shaped_filters_survive_rendering_as_one_literal() {

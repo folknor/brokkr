@@ -482,6 +482,7 @@ fn run_with(
     outer_root: &project::BuildRoot,
     peer_root: Option<&project::BuildRoot>,
 ) -> Result<(), DevError> {
+    trees.protect_programs(console, request, outer_root, peer_root)?;
     // Keep the configured output layout and build order. Cargo can reuse
     // one uplift path for different recipes, so a later probe can refuse
     // after a collision.
@@ -623,6 +624,7 @@ pub(super) fn run_serve(
     }
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
     trees.with_build_roots(console, request.commit, with, |outer_root, peer_root| {
+        trees.protect_programs(console, request, outer_root, peer_root)?;
         let with = with
             .map(|with| {
                 trees.build_peer(
@@ -789,6 +791,38 @@ impl<'a> ProgramTrees<'a> {
                     |outer_root| f(outer_root, Some(peer_root)),
                 )
             },
+        )
+    }
+
+    fn protect_programs(
+        &self,
+        console: &ConsoleSession,
+        request: &CargoRun<'_>,
+        outer: &project::BuildRoot,
+        peers: Option<&project::BuildRoot>,
+    ) -> Result<(), DevError> {
+        let Some(peers) = peers else { return Ok(()) };
+        let profile = request
+            .profile
+            .clone()
+            .or_else(|| self.bin.and_then(config::BinConfig::profile_choice))
+            .unwrap_or_default();
+        runnables::protect_programs(
+            console,
+            peers.as_path(),
+            self.bin,
+            request.peers.iter().map(|peer| {
+                (
+                    runnables::TargetName::Named(Some(peer.name)),
+                    profile.clone(),
+                )
+            }),
+        )?;
+        runnables::protect_programs(
+            console,
+            outer.as_path(),
+            self.bin,
+            [(request.target, profile)],
         )
     }
 

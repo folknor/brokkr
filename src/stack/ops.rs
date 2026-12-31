@@ -563,6 +563,29 @@ impl<'a> Op<'a> {
             super::ownership::admit(root, member, Some(&stack))?;
         }
         // 3.
+        let mut programs = Vec::new();
+        for member in in_order(self.plan, &set) {
+            if let Launch::Cargo {
+                bin,
+                profile,
+                peers,
+                ..
+            } = &self.plan.members[member].launch
+            {
+                for name in std::iter::once(bin).chain(peers) {
+                    programs.push((
+                        crate::runnables::TargetName::Named(Some(name.as_str())),
+                        profile.clone(),
+                    ));
+                }
+            }
+        }
+        crate::runnables::protect_programs(
+            self.cx.console,
+            self.cx.detection.build_root.as_path(),
+            self.cx.detection.config.bin.as_ref(),
+            programs,
+        )?;
         let instance_id = fresh
             .clone()
             .or_else(|| old.as_ref().map(|old| old.id.clone()))

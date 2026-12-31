@@ -110,15 +110,8 @@ fn investigate(
     // `--lib` composes with `--sweep NAME` the same way it does with ad-hoc
     // `-p`, without the borrowed entry having to know about it.
     declaration.lib_only = lib_only;
-    // The same resolution point `check` uses, so `--sweep NAME` replays the
-    // entry's graph and not just its flags: a `feature_unification =
-    // "package"` entry lints once per package under the package pin, and a
-    // parallel `auto` entry that `check` promotes to a workspace pin is
-    // promoted here too. Without this the sweep kept its unresolved `Ambient`
-    // default and linted one ambient invocation - a lint surface no gate
-    // build compiles. An ad-hoc sweep is never parallel, so it resolves to
-    // exactly what it was. The CLI scope is empty on purpose: ad-hoc `-p`
-    // lives in `sweep.packages`, where it already disqualifies promotion.
+    // Resolve the declaration as check does so --sweep replays its graph.
+    // Ad-hoc -p selections are already in sweep.packages.
     let sweep = resolve_invocation_sweeps(
         console,
         vec![declaration],

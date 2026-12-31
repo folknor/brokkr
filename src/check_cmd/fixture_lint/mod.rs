@@ -45,6 +45,19 @@ use crate::output;
 
 use super::{Phase, PhaseFailure, TargetClass, cargo_line, fmt_wall, phase_elapsed};
 
+fn variant_owner(f: &FixtureLint, variant: &crate::config::FixtureVariant) -> crate::front::Owner {
+    crate::front::Owner::command("fixture-lint", &format!("{}/{}", f.name, variant.name))
+}
+
+pub(super) fn protect_variants(root: &Path, fixtures: &[FixtureLint]) {
+    for f in fixtures {
+        // Preflight reports missing or invalid paths when the phase runs.
+        if let Ok(dir) = root.join(&f.path).canonicalize() {
+            crate::front::active(&dir, f.variants.iter().map(|v| variant_owner(f, v).sweep));
+        }
+    }
+}
+
 /// Run every selected `[[fixture_lint]]` entry; each failure is reported as
 /// it is found and the phase fails once at the end.
 pub(super) fn run_fixture_lint_phase(
@@ -656,12 +669,9 @@ impl<'a> FixtureInvocation<'a> {
                 .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect(),
             unset: variant.unset.iter().map(String::as_str).collect(),
-            // The store drops the variants of earlier runs when this one is
-            // planned, so an entry that is gone keeps nothing.
-            owner: crate::front::Owner::command(
-                "fixture-lint",
-                &format!("{}/{}", f.name, variant.name),
-            ),
+            // The next fixture lint in this directory retires earlier variants.
+            // If the entry goes away, the budget can still evict them.
+            owner: variant_owner(f, variant),
             commands,
         }
     }

@@ -153,11 +153,18 @@ struct OpenStore {
     store: &'static Store,
     fitted: bool,
 }
-static ACTIVE: OnceLock<BTreeSet<String>> = OnceLock::new();
+static ACTIVE: Mutex<Vec<Work>> = Mutex::new(Vec::new());
 
-/// All configured sweeps the command intends to compile, before its first build.
-pub(crate) fn active(names: impl Iterator<Item = String>) {
-    ACTIVE.set(names.collect()).ok();
+/// Register the builds before the first compilation. The budget covers all
+/// stores, so a peer or fixture in another checkout needs its own path.
+pub(crate) fn active(checkout: &Path, sweeps: impl IntoIterator<Item = Sweep>) {
+    let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+    active.extend(sweeps.into_iter().map(|sweep| Work {
+        checkout: checkout.to_owned(),
+        sweep,
+        part: None,
+        environment: Vec::new(),
+    }));
 }
 
 static STORES: Mutex<BTreeMap<PathBuf, OpenStore>> = Mutex::new(BTreeMap::new());
@@ -364,10 +371,12 @@ fn build_variable(key: &str) -> bool {
         && !matches!(
             key,
             "CARGO_TARGET_DIR"
+                | "CARGO_BUILD_TARGET_DIR"
                 | "CARGO_BUILD_BUILD_DIR"
                 | "CARGO_TARGET_TMPDIR"
                 | "CARGO_BUILD_JOBS"
         )
+        && !(key.starts_with("CARGO_TARGET_") && key.ends_with("_RUNNER"))
 }
 
 /// A profile can supply a second build of the same member. The census
@@ -403,10 +412,27 @@ fn definition(cwd: &Path, env: &FullEnv) -> Result<Vec<(String, String)>, DevErr
         .collect();
     let files =
         crate::rustflags::read_config_files_under(cwd, crate::rustflags::EffectiveEnv::full(env))?;
-    for (index, (path, table)) in files.iter().enumerate() {
+    for (path, mut table) in files {
+        if let Some(build) = table.get_mut("build").and_then(toml::Value::as_table_mut) {
+            for key in ["jobs", "target-dir", "build-dir"] {
+                build.remove(key);
+            }
+        }
+        if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
+            targets.retain(|_, target| {
+                if let Some(settings) = target.as_table_mut() {
+                    settings.remove("runner");
+                    !settings.is_empty()
+                } else {
+                    true
+                }
+            });
+        }
         for key in ["build", "target", "profile", "unstable", "resolver", "env"] {
-            if let Some(value) = table.get(key) {
-                inputs.push((format!("{index}:{path:?}:{key}"), value.to_string()));
+            if let Some(value) = table.get(key)
+                && !value.as_table().is_some_and(toml::Table::is_empty)
+            {
+                inputs.push((format!("{path:?}:{key}"), value.to_string()));
             }
         }
     }
@@ -449,12 +475,37 @@ fn pins(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
     Ok(
         crate::build_purpose::environment::isolated_dir_env(dir, crate::startup::var_os)
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
-            .chain([(
-                "CARGO_RESOLVER_FEATURE_UNIFICATION".to_owned(),
-                "selected".to_owned(),
-            )])
             .collect(),
     )
+}
+
+/// Match the front end's program resolution when cargo launches the binary.
+/// A command-line override stays out of the program's own environment. Cargo
+/// warns about even the default value if the unstable setting is disabled.
+pub(crate) fn pin_program_resolver(
+    args: &mut Vec<String>,
+    cwd: &Path,
+    env: &FullEnv,
+) -> Result<(), DevError> {
+    if env.contains_key(std::ffi::OsStr::new("CARGO_RESOLVER_FEATURE_UNIFICATION"))
+        || crate::rustflags::read_config_files_under(
+            cwd,
+            crate::rustflags::EffectiveEnv::full(env),
+        )?
+        .iter()
+        .any(|(_, table)| {
+            table
+                .get("resolver")
+                .and_then(|r| r.get("feature-unification"))
+                .is_some()
+        })
+    {
+        args.extend([
+            "--config".into(),
+            r#"resolver.feature-unification="selected""#.into(),
+        ]);
+    }
+    Ok(())
 }
 
 /// The store in `target`, opened once per command: that settles what killed
@@ -516,15 +567,11 @@ fn store(
                 move || budget
             }),
         };
-        let mut protected = vec![work.clone()];
-        if let Some(names) = ACTIVE.get() {
-            protected.extend(names.iter().map(|name| Work {
-                checkout: work.checkout.clone(),
-                sweep: Sweep::Configured(entry_name(name).to_owned()),
-                part: None,
-                environment: Vec::new(),
-            }));
-        }
+        let mut protected = ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        protected.push(work.clone());
         build_store::fit(
             console,
             hold,
@@ -634,6 +681,15 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         std::fs::write(
             dir.join("config.toml"),
+            "[build]\njobs = 2\ntarget-dir = 'out'\nbuild-dir = 'build'\n[target.x86_64-unknown-linux-gnu]\nrunner = 'env'\n",
+        )?;
+        env.insert(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".into(),
+            "env".into(),
+        );
+        assert_eq!(definition(&root, &env)?, initial);
+        std::fs::write(
+            dir.join("config.toml"),
             "[build]\nrustflags = ['--cfg', 'changed']\n",
         )?;
         assert_ne!(definition(&root, &env)?, initial);
@@ -642,8 +698,30 @@ mod tests {
 
     #[test]
     fn programs_pin_the_toolchain_resolver() -> Result<(), DevError> {
-        let vars: BTreeMap<_, _> = pins(Path::new("target"))?.into_iter().collect();
-        assert_eq!(vars["CARGO_RESOLVER_FEATURE_UNIFICATION"], "selected");
+        let root = crate::test_scratch::SCRATCH.dir("front", "program");
+        let mut env = FullEnv::new();
+        env.insert("CARGO_HOME".into(), root.join("home").into_os_string());
+        let mut args = Vec::new();
+        pin_program_resolver(&mut args, &root, &env)?;
+        assert!(args.is_empty());
+        env.insert(
+            "CARGO_RESOLVER_FEATURE_UNIFICATION".into(),
+            "workspace".into(),
+        );
+        pin_program_resolver(&mut args, &root, &env)?;
+        assert_eq!(
+            args,
+            ["--config", r#"resolver.feature-unification="selected""#]
+        );
+        env.remove(std::ffi::OsStr::new("CARGO_RESOLVER_FEATURE_UNIFICATION"));
+        std::fs::create_dir_all(root.join(".cargo"))?;
+        std::fs::write(
+            root.join(".cargo/config.toml"),
+            "[resolver]\nfeature-unification = 'workspace'",
+        )?;
+        let mut from_file = Vec::new();
+        pin_program_resolver(&mut from_file, &root, &env)?;
+        assert_eq!(args, from_file);
         Ok(())
     }
 
