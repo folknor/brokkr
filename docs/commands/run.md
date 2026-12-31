@@ -835,10 +835,12 @@ Build stamp) and runs the project's `[[install]]` steps (see Post-install
 steps). `cargo install --path` installs every bin the package has, so the
 selection is by package, not by target.
 
-When installing brokkr itself, the `cargo-front` step installs
-`brokkr-cargo` after the main binary. If the step fails and the two programs
-disagree on the file format, run `cargo install --locked --path .` from
-`cargo-front/` in the matching checkout before retrying `brokkr install`.
+In brokkr's checkout, `[bin] bootstrap_cargo_front = true` installs and
+stamps `brokkr-cargo` first. Plain cargo runs in `cargo-front/` with
+`--locked` and the release profile, even with `--unlocked` or a profile
+override. This works with a missing or incompatible front end. If your
+installed brokkr can't read the config, run `cargo install --locked --path .`
+in the checkout root, then `brokkr install`.
 
 Before the first package installs, brokkr checks capacity for Cargo's
 ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.

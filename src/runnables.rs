@@ -1260,6 +1260,30 @@ fn select_install_packages(
     Ok((selected, workspace_root))
 }
 
+/// Include the separate front-end workspace in both the audit and the install.
+/// Resolve it from its own directory so cargo reads its release channel.
+fn install_selection(
+    console: &ConsoleSession,
+    build_root: &Path,
+    cfg: Option<&BinConfig>,
+) -> Result<(Vec<InstallPackage>, PathBuf), DevError> {
+    let (mut packages, root) = select_install_packages(console, build_root, cfg)?;
+    if cfg.is_some_and(|c| c.bootstrap_cargo_front) {
+        let dir = root.join("cargo-front");
+        let (mut front, workspace) = select_install_packages(console, &dir, None)?;
+        if workspace != dir
+            || !matches!(front.as_slice(), [p] if p.name == brokkr_build_plan::FRONT_END)
+        {
+            return Err(DevError::Refused(
+                "expected the brokkr-cargo workspace in cargo-front/".into(),
+            ));
+        }
+        front.append(&mut packages);
+        packages = front;
+    }
+    Ok((packages, root))
+}
+
 /// Refuse `brokkr install` for a project whose `[bin] install_enabled` is
 /// `false`, whatever its selection keys say. Dispatch calls it before the
 /// lock, and answers `install --names` with an empty listing instead.
@@ -1282,7 +1306,7 @@ pub fn cmd_install_names(
     build_root: &Path,
     cfg: Option<&BinConfig>,
 ) -> Result<(), DevError> {
-    let (selected, _) = select_install_packages(console, build_root, cfg)?;
+    let (selected, _) = install_selection(console, build_root, cfg)?;
     let mut names = Vec::new();
     for package in selected {
         names.extend(package.bins?);
@@ -1329,7 +1353,7 @@ pub fn cmd_install(
     let profile = crate::build_purpose::Profile::from(crate::build_purpose::install_profile(
         console, cfg, choice,
     ));
-    let (selected, workspace_root) = select_install_packages(console, build_root, cfg)?;
+    let (selected, workspace_root) = install_selection(console, build_root, cfg)?;
     // Sampled here, under the lock and before anything installs: each
     // package's stamp names its own checkout, which need not be the build
     // root's (`crate::build_info`).
@@ -1344,7 +1368,7 @@ pub fn cmd_install(
     let plan = crate::install_step::preflight(console, lock, steps, build_root)?;
 
     // A lock cargo cannot find is a lock `--locked` would only make it abort
-    // over. Look where cargo does: every package discovered here is a member
+    // over. Look where cargo does: each regular package is a member
     // of one workspace, and `cargo install --path <member>` reads that
     // workspace's `Cargo.lock` at metadata's `workspace_root` - not the member
     // directory, and not wherever brokkr happened to be invoked from.
@@ -1361,14 +1385,23 @@ pub fn cmd_install(
     // what Cargo itself does after it replaces some bins and fails on one.
     let mut planned = Vec::with_capacity(selected.len());
     let mut needs_objcopy = false;
-    for (package, stamp) in selected.into_iter().zip(stamps) {
-        let locked = !unlocked && has_lock;
-        let (mut cargo_args, env) = install_args(&package.package_dir, &profile, locked)?;
+    for (index, (package, stamp)) in selected.into_iter().zip(stamps).enumerate() {
+        let bootstrap = index == 0 && cfg.is_some_and(|c| c.bootstrap_cargo_front);
+        let (cwd, install_profile, locked) = if bootstrap {
+            (
+                package.package_dir.clone(),
+                &crate::build_purpose::Profile::Release,
+                true,
+            )
+        } else {
+            (build_root.to_owned(), &profile, !unlocked && has_lock)
+        };
+        let (mut cargo_args, env) = install_args(&package.package_dir, install_profile, locked)?;
         let env_refs: Vec<(&str, &str)> =
             env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         // [cargo_env] cannot supply CARGO_INSTALL_ROOT or change Cargo's home.
         let root = crate::build_info::install_root(
-            build_root,
+            &cwd,
             &package.package_dir,
             crate::rustflags::EffectiveEnv::new(&env_refs),
         )?;
@@ -1390,11 +1423,11 @@ pub fn cmd_install(
             && matches!(root, crate::build_info::InstallRoot::Default(_))
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
         let publication = Publication::new(root);
-        planned.push((package, stamp, publication, cargo_args, env));
+        planned.push((package, stamp, publication, cargo_args, env, cwd, bootstrap));
     }
     check_install_publication(
         console,
-        planned.iter().map(|(_, _, publication, _, _)| publication),
+        planned.iter().map(|(_, _, publication, ..)| publication),
     )?;
     let mut objcopy = if needs_objcopy {
         Some(crate::build_info::objcopy()?)
@@ -1403,32 +1436,33 @@ pub fn cmd_install(
     };
 
     let target_dir = crate::build::project_info(console, build_root)?.target_dir;
-    for (package, stamp, publication, cargo_args, env) in planned {
-        if !unlocked && !has_lock {
+    for (package, stamp, publication, cargo_args, mut env, cwd, bootstrap) in planned {
+        if !bootstrap && !unlocked && !has_lock {
             console.run_msg(&format!(
                 "no Cargo.lock for {} - installing with cargo's own \
                  dependency resolution, not the one check validated",
                 package.name
             ));
         }
-        let locked = !unlocked && has_lock;
-        let mut env = env;
-        build_for_install(
-            console,
-            lock,
-            &package.name,
-            &profile,
-            locked,
-            &env,
-            build_root,
-        )?;
-        env.extend(crate::front::pins_for(&target_dir)?);
+        // Plain cargo install must work without any usable front end.
+        if !bootstrap {
+            build_for_install(
+                console,
+                lock,
+                &package.name,
+                &profile,
+                !unlocked && has_lock,
+                &env,
+                build_root,
+            )?;
+            env.extend(crate::front::pins_for(&target_dir)?);
+        }
         let stdout = crate::build::cargo_captured(
             console,
             lock,
             &cargo_args,
             crate::build::CargoCaptureEnv::Evaluate(&env),
-            build_root,
+            &cwd,
             &format!("cargo install failed for {}", package.name),
             crate::build::CompilerWarnings::LeaveToRun,
         )?;

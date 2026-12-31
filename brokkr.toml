@@ -3,14 +3,8 @@ project = "brokkr"
 # Several bin targets since brokkr-rustc-guard; keep bare `brokkr run` on brokkr.
 [bin]
 default = "brokkr"
-
-# The cargo front end is a workspace of its own, which `cargo install` in the
-# root can't reach. It has to be built from its directory, where cargo reads the
-# setting it needs. A step and not a new key, so that an older brokkr on a host
-# installs both when it upgrades itself.
-[[install]]
-name = "cargo-front"
-run = { command = "cd cargo-front && cargo install --locked --path ." }
+# Plain cargo must install this workspace before brokkr can build itself.
+bootstrap_cargo_front = true
 
 # The smallest script bench there is: brokkr's own startup, end to end
 # through `brokkr bench startup` (`brokkr man bench`).
@@ -26,9 +20,7 @@ debug = true
 default_package = "brokkr"
 
 # One process per test, across the cores: the suite is thousands of short
-# tests that took over a minute one at a time. This file must load in the
-# brokkr already installed on a host, or that host can't run `brokkr install`
-# to upgrade itself: use a new key here only once every host knows it.
+# tests that took over a minute one at a time.
 #
 # With a process each, no test can see global state another one leaked, so
 # this sweep can't find such a leak. `brokkr check --no-default-features` can:

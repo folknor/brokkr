@@ -5,12 +5,14 @@ that a request file describes. This page says why it exists, what it promises
 its caller, how it differs from cargo's own command line, and how to move the
 cargo it links. Read it before changing `cargo-front/` or `crates/build-plan/`.
 
-Every build brokkr makes goes through it, from `src/front/`. "Builds through
-the front end" in `reference/check-internals.md` has that side. brokkr looks
-for the program next to its own and then on `PATH`. `brokkr install` in the
-root installs it next to brokkr, through an `[[install]]` step. That step
-follows the build of brokkr itself. On a host without the front end, run
-`cargo install --locked --path .` from `cargo-front/` first.
+brokkr runs the front end from `src/front/` for builds in its build store.
+"Builds through the front end" in `reference/check-internals.md` has that
+side. brokkr looks next to its own executable and then on `PATH`.
+
+In brokkr's checkout, `[bin] bootstrap_cargo_front = true` adds the separate
+workspace to the start of the install selection, including `--names`.
+Plain cargo installs it from its own directory before the first build that
+needs it. The usual install code stamps it from cargo's artifact records.
 
 ## Why cargo is linked
 

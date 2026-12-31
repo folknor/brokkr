@@ -67,6 +67,8 @@ pub struct BinConfig {
     /// means enabled. The selection keys stay valid beside it, so `check`'s
     /// install feature gate is unaffected.
     pub install_enabled: Option<bool>,
+    /// Install the cargo front end from its own workspace before building brokkr.
+    pub bootstrap_cargo_front: bool,
 }
 
 impl BinConfig {

@@ -10,11 +10,10 @@ Built with LLMs. See [LLM.md](LLM.md).
 ```
 cd ~/Programs/brokkr
 cargo install --locked --path .
-cd cargo-front
-cargo install --locked --path .
+brokkr install
 ```
 
-The second program, `brokkr-cargo`, does brokkr's builds. It has to be built from its own directory, and needs a C compiler, `make` and `perl`. Later, `brokkr install` in brokkr's checkout updates both.
+The second program, `brokkr-cargo`, does brokkr's builds. It needs a C compiler, `make` and `perl`. In brokkr's checkout, `brokkr install` installs and stamps it before building brokkr itself.
 
 ## How it works
 
