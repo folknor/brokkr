@@ -50,6 +50,20 @@ fn entry_name(name: &str) -> &str {
 }
 
 impl Owner {
+    fn work(&self, checkout: &Path) -> Work {
+        Work {
+            checkout: checkout.to_owned(),
+            config: config_directory().to_owned(),
+            sweep: self.sweep.clone(),
+            part: match (&self.sweep, CONFIGURED.get()) {
+                (Sweep::AdHoc { .. }, Some(cfg)) => {
+                    cfg.inherited_part(self.part.as_deref(), crate::startup::environment())
+                }
+                _ => self.part.clone(),
+            },
+        }
+    }
+
     /// A combination nothing in the config names. Each part and package
     /// keeps its latest build for this command and sweep until it expires.
     pub(crate) fn command(command: &str, name: &str) -> Self {
@@ -242,6 +256,30 @@ impl Configuration {
         })
     }
 
+    fn inherited_part(
+        &self,
+        part: Option<&str>,
+        env: &BTreeMap<std::ffi::OsString, std::ffi::OsString>,
+    ) -> Option<String> {
+        let mut hash = xxhash_rust::xxh3::Xxh3::new();
+        if self.inherited.is_empty() {
+            return part.map(str::to_owned);
+        }
+        for key in &self.inherited {
+            hash.update(key.as_bytes());
+            hash.update(&[0]);
+            if let Some(value) = env.get(std::ffi::OsStr::new(key)) {
+                hash.update(value.as_encoded_bytes());
+            }
+            hash.update(&[0]);
+        }
+        Some(format!(
+            "{}@env-{:032x}",
+            part.unwrap_or_default(),
+            hash.digest128()
+        ))
+    }
+
     fn inherited_override(&self, lane: &BTreeMap<String, String>) -> Option<String> {
         let key = self.inherited.iter().find(|key| !lane.contains_key(*key))?;
         Some(format!("inherited {key}"))
@@ -333,12 +371,7 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     if checksums {
         request.use_checksums();
     }
-    let work = Work {
-        checkout: checkout.to_owned(),
-        config: config_directory().to_owned(),
-        sweep: call.owner.sweep.clone(),
-        part: call.owner.part.clone(),
-    };
+    let work = call.owner.work(checkout);
     let store = store(
         console,
         call.hold,

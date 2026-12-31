@@ -13,6 +13,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+glob.workspace = true
 percent-encoding.workspace = true
 brokkr-build-plan = { path = "../build-plan" }
 brokkr-lock = { path = "../lock" }

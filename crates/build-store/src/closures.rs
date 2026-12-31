@@ -45,6 +45,8 @@ pub struct ConfiguredBuild {
     /// `None` takes every selection for a configured one, which can only be
     /// dropped by itself.
     pub targets: Option<Targets>,
+    /// Members selected by the config before command-line narrowing.
+    pub packages: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -79,18 +81,7 @@ impl Store {
         let db = self.db();
         let gone = write(&db, |conn| {
             configure(conn, checkout, &census.config, &census.builds)?;
-            let mut gone = conn.execute(
-                "DELETE FROM obligations WHERE checkout = ?1 AND config = ?2 AND adhoc = '' AND NOT EXISTS (
-                     SELECT 1 FROM configured WHERE configured.checkout = obligations.checkout
-                     AND configured.config = obligations.config
-                     AND configured.sweep = obligations.sweep
-                     AND configured.part = obligations.part
-                     AND configured.operation = obligations.operation)",
-                params![checkout, census.config],
-            )?;
-            if let Some(targets) = &census.targets {
-                gone += drop_absent(conn, checkout, &census.config, targets)?;
-            }
+            let gone = drop_absent(conn, checkout, census)?;
             Ok(gone + drop_checkouts(conn, checkout)?)
         })?;
         if gone > 0 {
@@ -128,32 +119,57 @@ fn configure(
     Ok(())
 }
 
-fn drop_absent(
-    conn: &Connection,
-    checkout: &str,
-    config: &str,
-    targets: &BTreeSet<CensusTarget>,
-) -> Result<usize, Error> {
-    let known: HashSet<(&str, &str, &str)> = targets
-        .iter()
-        .map(|t| (t.package.as_str(), t.kind, t.name.as_str()))
-        .collect();
-    let mut statement = conn
-        .prepare_cached("SELECT id, package, kind, target FROM obligations WHERE checkout = ?1 AND (config = ?2 OR adhoc <> '')")?;
-    let rows = statement
-        .query_map([checkout, config], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
-        .collect::<Result<Vec<(i64, String, String, String)>, _>>()?;
-    let mut gone = 0;
-    for (id, package, kind, target) in rows {
-        if !known.contains(&(package.as_str(), kind.as_str(), target.as_str())) {
-            gone += conn
-                .prepare_cached("DELETE FROM obligations WHERE id = ?1")?
-                .execute([id])?;
+fn drop_absent(conn: &Connection, checkout: &str, census: &Census) -> Result<usize, Error> {
+    let mut configured = HashMap::<_, Vec<_>>::new();
+    for build in &census.builds {
+        configured
+            .entry((
+                build.sweep.as_str(),
+                build.part.as_deref().unwrap_or_default(),
+                operation(&build.operation),
+            ))
+            .or_default()
+            .push(build);
+    }
+    let known = census.targets.as_ref().map(|targets| {
+        targets
+            .iter()
+            .map(|t| (t.package.as_str(), t.kind, t.name.as_str()))
+            .collect::<HashSet<_>>()
+    });
+    let mut statement = conn.prepare_cached(
+        "SELECT id, package, kind, target, adhoc, sweep, part, operation FROM obligations
+         WHERE checkout = ?1 AND (config = ?2 OR adhoc <> '')",
+    )?;
+    let mut rows = statement.query(params![checkout, census.config])?;
+    let mut stale = Vec::new();
+    while let Some(row) = rows.next()? {
+        let field = |i: usize| row.get_ref(i)?.as_str().map_err(rusqlite::Error::from);
+        let key = (field(5)?, field(6)?, field(7)?);
+        let target = (field(1)?, field(2)?, field(3)?);
+        if known.as_ref().is_some_and(|all| !all.contains(&target))
+            || (field(4)?.is_empty()
+                && !configured.get(&key).is_some_and(|builds| {
+                    builds.iter().any(|build| {
+                        build
+                            .packages
+                            .as_ref()
+                            .is_none_or(|names| names.contains(target.0))
+                            && build
+                                .targets
+                                .as_ref()
+                                .is_none_or(|t| crate::validate::selected(t, target.1, target.2))
+                    })
+                }))
+        {
+            stale.push(row.get::<_, i64>(0)?);
         }
     }
-    Ok(gone)
+    let mut delete = conn.prepare_cached("DELETE FROM obligations WHERE id = ?1")?;
+    for id in &stale {
+        delete.execute([id])?;
+    }
+    Ok(stale.len())
 }
 
 /// Forget the checkouts, other than `current`, that aren't there any more.
@@ -295,18 +311,32 @@ impl Settle<'_> {
     fn retire_adhoc(&self, conn: &Connection, roots: &BTreeMap<RootKey, Ids>) -> Result<(), Error> {
         let row = self.row;
         let mut retire = conn.prepare_cached(
-            "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-             AND part = ?4 AND package = ?5 AND session <> ?6",
+            "DELETE FROM selections WHERE targets = ?7 AND obligation IN (
+             SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
+             AND part = ?4 AND package = ?5 AND session <> ?6 AND operation = ?8)",
         )?;
+        let targets = digest(&self.request.targets)?;
         let packages: BTreeSet<_> = roots.keys().map(|[package, ..]| package).collect();
         for package in packages {
+            if !self.plan.widened
+                && !self.request.select.is_empty()
+                && !self
+                    .request
+                    .select
+                    .iter()
+                    .any(|s| &s.package == package && s.target.is_none())
+            {
+                continue;
+            }
             retire.execute(params![
                 row.checkout,
                 row.adhoc,
                 row.sweep,
                 row.part,
                 package,
-                row.session
+                row.session,
+                targets,
+                operation(&self.request.operation)
             ])?;
         }
         Ok(())
@@ -599,7 +629,7 @@ fn operation(operation: &Operation) -> &'static str {
     }
 }
 
-fn kind_name(kind: TargetKind) -> &'static str {
+pub(crate) fn kind_name(kind: TargetKind) -> &'static str {
     match kind {
         TargetKind::Lib => "lib",
         TargetKind::Bin => "bin",

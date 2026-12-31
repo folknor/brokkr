@@ -2,7 +2,7 @@
 //! documentation and legacy build scripts, and the previous run's recorded
 //! rerun-if-changed paths for scripts with explicit inputs.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use cargo::compiler::{BuildRunner, CompileMode, Unit};
 use cargo::sources::path::list_files;
+
+/// One front-end invocation. Keep path names and traversal in each digest,
+/// but share file contents across overlapping watches and package lists.
+pub type Cache = HashMap<(u64, u64, i64, i64, u64), blake3::Hash>;
 
 pub struct Inputs {
     unit: Unit,
@@ -23,7 +27,7 @@ fn changed(meta: &fs::Metadata) -> (i64, i64) {
 }
 
 impl Inputs {
-    pub fn check(runner: &BuildRunner<'_, '_>) -> Result<Vec<Self>> {
+    pub fn check(runner: &BuildRunner<'_, '_>, cache: &mut Cache) -> Result<Vec<Self>> {
         let mut inputs = Vec::new();
         for unit in runner.bcx.unit_graph.keys() {
             if !unit.pkg.package_id().source_id().is_path()
@@ -44,7 +48,7 @@ impl Inputs {
             };
             if input.fingerprint.try_exists()? && fs::metadata(&input.fingerprint)?.len() > 0 {
                 let time = changed(&fs::metadata(&input.fingerprint)?);
-                let digest = match input.digest(runner.bcx.gctx) {
+                let digest = match input.digest(runner.bcx.gctx, cache) {
                     Ok(digest) => Some(digest),
                     // Cargo can be killed writing the fingerprint JSON.
                     Err(error) if error.is::<serde_json::Error>() => None,
@@ -85,11 +89,11 @@ impl Inputs {
     // The script can have changed its list of inputs. Only save new
     // baselines after success. A failed or killed run can leave an old
     // digest, which costs at most another rerun.
-    pub fn finish(&self, gctx: &cargo::GlobalContext) -> Result<()> {
+    pub fn finish(&self, gctx: &cargo::GlobalContext, cache: &mut Cache) -> Result<()> {
         if self.fingerprint.try_exists()?
             && self.before != Some(changed(&fs::metadata(&self.fingerprint)?))
         {
-            self.save(&self.digest(gctx)?)?;
+            self.save(&self.digest(gctx, cache)?)?;
         }
         Ok(())
     }
@@ -99,7 +103,7 @@ impl Inputs {
         Ok(())
     }
 
-    fn digest(&self, gctx: &cargo::GlobalContext) -> Result<Digest> {
+    fn digest(&self, gctx: &cargo::GlobalContext, cache: &mut Cache) -> Result<Digest> {
         let mut digest = Digest::default();
         // Another run may have replaced this unit before failing elsewhere,
         // leaving our previous stamp beside a different generation.
@@ -124,6 +128,7 @@ impl Inputs {
                                 &pkg.root()
                                     .join(path.as_str().context("invalid script input")?),
                                 true,
+                                cache,
                             )?;
                         }
                         explicit = true;
@@ -141,7 +146,7 @@ impl Inputs {
             .collect();
         entries.sort_unstable();
         for path in entries {
-            digest.add(&path, false)?;
+            digest.add(&path, false, cache)?;
         }
         Ok(digest)
     }
@@ -155,7 +160,7 @@ struct Digest {
 }
 
 impl Digest {
-    fn add(&mut self, path: &Path, recurse: bool) -> Result<()> {
+    fn add(&mut self, path: &Path, recurse: bool, cache: &mut Cache) -> Result<()> {
         self.hash
             .update(path.as_os_str().as_encoded_bytes())
             .update(&[0]);
@@ -167,16 +172,58 @@ impl Digest {
         self.latest = self.latest.max(changed(&meta));
         if meta.is_file() {
             self.hash.update(&meta.len().to_le_bytes());
-            self.hash.update_reader(fs::File::open(path)?)?;
+            let key = (
+                meta.dev(),
+                meta.ino(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.len(),
+            );
+            let hash = match cache.entry(key) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update_reader(fs::File::open(path)?)?;
+                    *entry.insert(hash.finalize())
+                }
+            };
+            self.hash.update(hash.as_bytes());
         } else if recurse && meta.is_dir() && self.visited.insert((meta.dev(), meta.ino())) {
             let mut entries = fs::read_dir(path)?
                 .map(|e| e.map(|e| e.path()))
                 .collect::<Result<Vec<_>, _>>()?;
             entries.sort_unstable();
             for child in entries {
-                self.add(&child, true)?;
+                self.add(&child, true, cache)?;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    brokkr_test_scratch::declare!(SCRATCH, root = ".");
+
+    #[test]
+    fn overlapping_watches_share_file_hashes_but_keep_their_paths() -> Result<()> {
+        let root = SCRATCH.dir("freshness", "overlap");
+        let file = root.join("data");
+        fs::write(&file, "one")?;
+        let mut cache = Cache::new();
+        let mut directory = Digest::default();
+        directory.add(&root, true, &mut cache)?;
+        let mut explicit = Digest::default();
+        explicit.add(&file, true, &mut cache)?;
+        assert_eq!(cache.len(), 1);
+        assert_ne!(directory.hash.finalize(), explicit.hash.finalize());
+        fs::write(&file, "longer")?;
+        let mut changed = Digest::default();
+        changed.add(&file, true, &mut cache)?;
+        assert_eq!(cache.len(), 2);
+        assert_ne!(changed.hash.finalize(), explicit.hash.finalize());
         Ok(())
     }
 }

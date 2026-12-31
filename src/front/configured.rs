@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use brokkr_build_plan::{Names, Operation, Targets};
 use brokkr_build_store::ConfiguredBuild;
 
-use crate::cargo::packages::WorkspaceMembers;
+use crate::cargo::packages::{PackageSelection, WorkspaceMembers};
 use crate::config::{Certifies, CheckEntry, DevConfig, Resolve};
 use crate::error::DevError;
 use crate::profile::{SweepDecl, TargetSelector};
@@ -94,15 +94,45 @@ impl ConfiguredBuilds {
         metadata: &crate::cargo::metadata::CargoMetadata,
     ) -> Result<Vec<ConfiguredBuild>, DevError> {
         let mut builds = self.list(&WorkspaceMembers::of(metadata));
+        // Alone lanes pass only the selectors each package has targets for.
+        for build in &mut builds {
+            if let (
+                Operation::Test,
+                Some(Targets::Only {
+                    lib,
+                    tests: Names::Only(names),
+                    ..
+                }),
+            ) = (&build.operation, &mut build.targets)
+                && let Some(part) = &build.part
+                && let Some(package) = metadata
+                    .packages
+                    .iter()
+                    .find(|p| metadata.is_member(&p.id) && part.split('@').next() == Some(&p.name))
+            {
+                *lib &= TargetSelector::Lib.selects_in(package);
+                names.retain(|name| {
+                    package.targets.iter().any(|target| {
+                        target.kind.iter().any(|kind| kind == "test")
+                            && crate::profile::target_selector_matches(name, &target.name)
+                    })
+                });
+                if !*lib && names.is_empty() {
+                    // Direct lanes still prebuild the default test selection.
+                    build.targets = Some(only(false, Names::All));
+                }
+            }
+        }
         if let Some(cfg) = &self.1 {
             builds.extend(
                 crate::check_cmd::configured_members(metadata, cfg)?
                     .into_iter()
-                    .map(|member| ConfiguredBuild {
+                    .map(|(member, targets)| ConfiguredBuild {
+                        packages: Some([member.clone()].into()),
                         sweep: crate::check_cmd::MEMBER_BUILDS.to_owned(),
                         part: Some(member),
                         operation: Operation::Check,
-                        targets: None,
+                        targets: Some(targets),
                     }),
             );
         }
@@ -121,7 +151,29 @@ impl Configured {
     fn builds(&self, members: &WorkspaceMembers) -> Vec<ConfiguredBuild> {
         let entry = &self.entry;
         let sweep = super::entry_name(&entry.name);
+        let group = members.expand(&entry.packages);
         let build = |part: Option<String>, (operation, targets): Asked| ConfiguredBuild {
+            packages: Some(if let Some(package) = &part {
+                [package.clone()].into()
+            } else if operation == Operation::Build {
+                members.expand(&entry.build_packages).into_iter().collect()
+            } else if !group.is_empty() {
+                group.iter().cloned().collect()
+            } else {
+                let selection = if matches!(operation, Operation::Test | Operation::Doctest)
+                    && !entry.test_exclude_packages.is_empty()
+                {
+                    PackageSelection::WorkspaceExcluding(entry.test_exclude_packages.clone())
+                } else {
+                    PackageSelection::Bare
+                };
+                members
+                    .selected(&selection)
+                    .names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }),
             sweep: sweep.to_owned(),
             part: match &self.variant {
                 Some(suffix) => Some(format!("{}{suffix}", part.unwrap_or_default())),
@@ -132,7 +184,6 @@ impl Configured {
         };
         let resolve = entry.resolve.unwrap_or_default();
         // As planning names them (`check_cmd::plan_sweep`).
-        let group = members.expand(&entry.packages);
         let parts: Vec<Option<String>> = if resolve == Resolve::Alone {
             group.iter().cloned().map(Some).collect()
         } else {
@@ -209,9 +260,6 @@ fn tests(
             if doctests {
                 asked.push(Some(Targets::Default));
             }
-        } else if entry.resolve == Some(Resolve::Alone) {
-            // Each package gets the selectors it has a target for.
-            asked.push(None);
         } else {
             let tests = selectors.iter().filter_map(|selector| match selector {
                 TargetSelector::Test(name) => Some(name.as_str().to_owned()),
@@ -275,6 +323,22 @@ mod tests {
             ),
             [None, None, part("tool")]
         );
+    }
+
+    #[test]
+    fn workspace_census_separates_support_from_test_packages() {
+        let members = WorkspaceMembers::named(&["api", "tool", "removed"]);
+        let sweep = Configured {
+            variant: None,
+            entry: toml::from_str(
+                "name='all'\nresolve='workspace'\npackages=['api']\nbuild_packages=['tool']",
+            )
+            .unwrap(),
+            asked: vec![(Operation::Test, Some(Targets::Default))],
+        };
+        let builds = sweep.builds(&members);
+        assert_eq!(builds[0].packages, Some(["api".to_owned()].into()));
+        assert_eq!(builds[1].packages, Some(["tool".to_owned()].into()));
     }
 
     #[test]
@@ -372,7 +436,7 @@ mod tests {
         assert_eq!(of(narrow), [Some(parsed(&args))]);
         assert_eq!(
             of(&format!("{narrow}resolve = 'alone'\npackages = ['p']")),
-            [None]
+            [Some(parsed(&args))]
         );
         assert!(of("name = 'a'\ndoc_only = true").is_empty());
     }

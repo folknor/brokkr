@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use brokkr_build_plan::{
-    Members, Mode, Operation, Outcome, Plan, Request, Select, TargetKind, Unit,
+    Members, Mode, Names, Operation, Outcome, Plan, Request, Select, TargetKind, Targets, Unit,
 };
 use rusqlite::Connection;
 
@@ -12,6 +12,28 @@ use crate::{Error, attempt::Row, checkouts::COPIES, closures::relative};
 
 fn invalid(reason: &str) -> Error {
     Error::Refused(format!("invalid build plan: {reason}"))
+}
+
+fn directories(base: &Path, plan: &Plan) -> Result<(), Error> {
+    for unit in &plan.units {
+        let dir = relative(base, &unit.dir)?;
+        let parts: Vec<_> = dir.split('/').collect();
+        if !matches!(parts.as_slice(),
+            [.., profile, "build", package, hash]
+            if (4..=5).contains(&parts.len()) && *profile != "doc"
+                && *package == unit.package && *hash == unit.hash && crate::collect::is_hash(hash))
+        {
+            return Err(invalid("unexpected unit directory"));
+        }
+    }
+    let dirs: HashSet<_> = plan.units.iter().map(|unit| unit.dir.as_path()).collect();
+    if dirs
+        .iter()
+        .any(|dir| dir.parent().is_some_and(|p| dirs.contains(p)))
+    {
+        return Err(invalid("overlapping unit directories"));
+    }
+    Ok(())
 }
 
 pub(crate) fn plan(
@@ -60,6 +82,7 @@ pub(crate) fn plan(
             }
         }
     }
+    directories(base, plan)?;
     let roots: HashSet<_> = plan.roots.iter().copied().collect();
     let whole = request.select.is_empty() || plan.widened;
     if roots.len() != plan.roots.len()
@@ -133,6 +156,11 @@ fn matches(select: &Select, unit: &Unit) -> bool {
 fn allowed(request: &Request, unit: &Unit) -> bool {
     if unit.kind == TargetKind::BuildScript
         || unit.std
+        || !selected(
+            &request.targets,
+            crate::closures::kind_name(unit.kind),
+            &unit.target,
+        )
         || matches!(&request.domain.members, Members::Only(names) if !names.contains(&unit.package))
     {
         return false;
@@ -148,5 +176,37 @@ fn allowed(request: &Request, unit: &Unit) -> bool {
         }
         Operation::Doc { .. } => unit.mode == Mode::Doc,
         Operation::Doctest => unit.mode == Mode::Doctest,
+    }
+}
+
+/// Plural test and bench flags can include other target kinds according
+/// to manifest flags that aren't in the plan.
+pub(crate) fn selected(targets: &Targets, kind: &str, name: &str) -> bool {
+    let Targets::Only {
+        lib,
+        bins,
+        examples,
+        tests,
+        benches,
+    } = targets
+    else {
+        return true;
+    };
+    if matches!(tests, Names::All) || matches!(benches, Names::All) {
+        return true;
+    }
+    let names = match kind {
+        "lib" => return *lib,
+        "bin" => bins,
+        "example" => examples,
+        "test" => tests,
+        "bench" => benches,
+        _ => return false,
+    };
+    match names {
+        Names::All => true,
+        Names::Only(patterns) => patterns.iter().any(|pattern| {
+            glob::Pattern::new(pattern).map_or(pattern == name, |glob| glob.matches(name))
+        }),
     }
 }

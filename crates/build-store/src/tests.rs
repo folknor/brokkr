@@ -280,6 +280,7 @@ fn census(builds: &[(&str, Option<&str>, Operation, Option<Targets>)]) -> Census
                 part: part.map(str::to_owned),
                 operation: operation.clone(),
                 targets: targets.clone(),
+                packages: None,
             })
             .collect(),
         targets: None,
@@ -372,7 +373,13 @@ fn a_narrower_choice_of_targets_leaves_other_roots_alone() {
     let one = [("one", &[1_u64][..]), ("low", &[])];
     fixture.build_as(&store, &work, narrow.clone(), &graph(1, &one));
     narrow.select.clear();
-    narrow.targets = tests(Names::Only(vec!["two".to_owned()]));
+    narrow.targets = Targets::Only {
+        lib: true,
+        bins: Names::Only(vec![]),
+        examples: Names::Only(vec![]),
+        tests: Names::Only(vec![]),
+        benches: Names::Only(vec![]),
+    };
     fixture.build_as(&store, &work, narrow.clone(), &graph(1, &[("two", &[])]));
     assert_eq!(fixture.units(), ["low", "one", "three", "two"]);
 
@@ -508,7 +515,7 @@ fn ad_hoc_replacement_matches_command_sweep_part_and_planned_package() {
     fixture.build_as(&store, &original, changed, &graph(1, &[("a#4", &[])]));
     assert_eq!(fixture.units(), ["a-1", "a-2", "a-3", "a-4", "b"]);
 
-    // A sibling operation survives this invocation, but not the next one.
+    // Operations have independent target selections.
     let mut other = request();
     other.operation = Operation::Build;
     fixture.build_as(&store, &original, other, &graph(1, &[("a#5", &[])]));
@@ -520,7 +527,7 @@ fn ad_hoc_replacement_matches_command_sweep_part_and_planned_package() {
         request(),
         &graph(1, &[("a", &[])]),
     );
-    assert_eq!(fixture.units(), ["a", "a-1", "a-2", "a-3", "b"]);
+    assert_eq!(fixture.units(), ["a", "a-1", "a-2", "a-3", "a-5", "b"]);
 }
 
 #[test]
@@ -1659,9 +1666,12 @@ fn invalid_answers_leave_the_previous_closure_alone_even_after_recovery() {
     let store = fixture.open();
     let work = fixture.work("all");
     fixture.build(&store, "all", &graph(1, &[("one", &[1]), ("good", &[])]));
-    for case in 0..13 {
+    for case in 0..15 {
         let mut request = request();
         let mut members = crate::Members::new();
+        if case == 14 {
+            request.targets = tests(Names::Only(vec!["deadline".into()]));
+        }
         if case == 12 {
             members = packages(&fixture.checkout, "different");
         } else {
@@ -1688,6 +1698,8 @@ fn invalid_answers_leave_the_previous_closure_alone_even_after_recovery() {
             9 => plan.units[0].dir = request.target_dir.join(".checkouts/other/build"),
             10 => plan.roots.clear(),
             12 => {}
+            13 => plan.units[0].dir = request.target_dir.join("debug"),
+            14 => plan.units[0].kind = TargetKind::Test,
             _ => outcome.programs.push(brokkr_build_plan::Launch {
                 unit: 9,
                 subject: request.target_dir.join("debug/app"),
@@ -1764,4 +1776,50 @@ fn lost_records_wait_for_an_unrecorded_owner() {
     drop(live);
     store.recover().unwrap();
     assert!(!program.exists());
+}
+
+#[test]
+fn inherited_flags_keep_unselected_test_executables() {
+    let fixture = Fixture::new("inherited");
+    let work = Work {
+        sweep: Sweep::AdHoc {
+            command: "test".into(),
+            name: "all".into(),
+        },
+        ..fixture.work("")
+    };
+    for narrow in [false, true] {
+        let store = fixture.open();
+        let mut req = request();
+        if narrow {
+            req.targets = tests(Names::Only(vec!["deadline".into()]));
+        }
+        let units = [("a", &[][..]), ("a#2", &[][..])];
+        let count = if narrow { 1 } else { 2 };
+        let mut attempt = fixture.start(&store, &work, req, &graph(count, &units[..count]));
+        let written: Request = brokkr_build_plan::read(&attempt.request()).unwrap();
+        let mut plan: Plan = brokkr_build_plan::read(&written.plan).unwrap();
+        for (unit, name) in plan.units.iter_mut().zip(["deadline", "harness_version"]) {
+            unit.kind = TargetKind::Test;
+            unit.target = name.into();
+        }
+        brokkr_build_plan::write(&written.plan, &plan).unwrap();
+        attempt.finish().unwrap();
+        attempt.release().unwrap();
+        assert_eq!(fixture.units(), ["a", "a-2"]);
+    }
+}
+
+#[test]
+fn census_drops_packages_and_targets_that_still_exist() {
+    let fixture = Fixture::new("removed-selection");
+    let store = fixture.open();
+    fixture.build(&store, "all", &graph(2, &[("a", &[]), ("b", &[])]));
+    let mut config = census(&[("all", None, Operation::Test, Some(Targets::Default))]);
+    config.builds[0].packages = Some(["a".into()].into());
+    assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 1);
+    store.collect().unwrap();
+    assert_eq!(fixture.units(), ["a"]);
+    config.builds[0].targets = Some(tests(Names::Only(vec!["deadline".into()])));
+    assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 1);
 }

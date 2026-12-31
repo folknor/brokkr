@@ -72,7 +72,8 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     if request.action == Action::Plan {
         return Ok(());
     }
-    let inputs = crate::freshness::Inputs::check(&runner)?;
+    let mut cache = crate::freshness::Cache::new();
+    let inputs = crate::freshness::Inputs::check(&runner, &mut cache)?;
     drop(runner);
     let watch = Arc::new(Watch::new(&plan));
     let executor: Arc<dyn Executor> = Arc::<Watch>::clone(&watch);
@@ -81,7 +82,7 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     outcome.compiled = watch.compiled();
     let built = built?;
     for input in inputs {
-        input.finish(gctx)?;
+        input.finish(gctx, &mut cache)?;
     }
     if gctx.warning_handling()? == WarningHandling::Deny
         && built.lint_warnings + manifests.lint_warning_count > 0

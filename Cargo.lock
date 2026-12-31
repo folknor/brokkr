@@ -301,6 +301,7 @@ dependencies = [
  "brokkr-paths",
  "brokkr-sqlite",
  "brokkr-test-scratch",
+ "glob",
  "percent-encoding",
  "rusqlite",
  "serde",

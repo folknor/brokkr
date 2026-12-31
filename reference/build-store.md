@@ -112,9 +112,10 @@ hours. The rules are these:
   brokkr plans a configured selection whole, it drops roots that only
   narrowings or former selections asked for.
 - For each package among the plan's roots, an ad hoc build replaces earlier
-  invocations' builds of that package in the same checkout, command, sweep
-  and part. Attempts of the same invocation can contribute several
-  operations.
+  invocations' matching selections for the same checkout, command, sweep,
+  part and operation. Selecting one test leaves the other tests alone.
+  The part includes a digest of undeclared inherited build variables,
+  including their values.
 - Collection drops ad hoc roots seven days after their last plan, whether
   or not the budget calls for eviction. Live attempts still hold their units.
 
@@ -127,12 +128,14 @@ resolving features only if the selection has a test, example or benchmark. The
 same root then has other units, so it is two obligations, and both are kept.
 
 `Store::reconcile` takes a census: every build the config asks for, as sweep,
-part, operation and targets, whichever command makes it. It drops missing
-configured obligations only for that workspace and config. A census of sweep
+part, operation, packages and targets, whichever command makes it. It drops
+missing configured obligations only for that workspace and config. A census of sweep
 names alone would keep the builds of a package that left an `alone` sweep,
 or of an operation a sweep no longer does.
-It also drops the roots of targets that are gone, and checkouts that no longer
-exist.
+The census uses the configured package and target sets before command-line
+filters. Removing a member from a workspace sweep or its support list can
+therefore retire its roots while the member still exists. The store also
+drops roots of missing targets and checkouts.
 
 Only the workspace that contains the invocation root gets a census, once
 per resolved store path. Without a project config brokkr skips the census.
@@ -206,12 +209,16 @@ starting a build or collecting.
 
 Before settlement, brokkr checks the index of every unit, root, dependency
 and outcome entry. It checks reachability, the domain counts, the selection,
-root operations and packages, and the paths under the reserved Cargo
-directory. The attempt keeps the workspace member names it was given
-so recovery can check them after a manifest edit. Doctest sources and process working directories can be outside it.
+root operations and packages, and compatibility with explicit target
+selectors. Plural test and bench selectors can include other target kinds.
+Unit directories must match Cargo's package and hash layout under the
+reserved directory. No unit in a plan can contain another. The attempt
+keeps the workspace member names it was given so recovery can check them
+after a manifest edit. Doctest sources and process working directories
+can be outside the reserved directory.
 A bad plan fails the command before any closure changes. Recovery treats it
-as missing. The check cannot infer an omitted edge if the graph still
-accounts for every unit.
+as missing. The check cannot infer an omitted edge or root when the
+remaining graph and counts agree.
 
 Under the exclusive lock, brokkr removes the request if there's no plan.
 This prevents a late start if the owner died before the front end took

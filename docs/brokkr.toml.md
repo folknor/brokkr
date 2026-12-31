@@ -655,10 +655,11 @@ build_env = ["RUSTFLAGS", "CARGO_PROFILE_DEV_OPT_LEVEL"]
 ```
 
 For ad hoc builds such as `check --alone`, brokkr keeps the latest build per
-command, sweep, part and package in each checkout. A part distinguishes
-members that resolve alone and lanes with different build settings. Changing
-features can replace a package's build. Building another package leaves it
-alone.
+command, sweep, part, package, operation and target selection in each
+checkout. A part distinguishes members that resolve alone, lane build
+settings and undeclared inherited build values. Running a single test
+leaves the other test executables in place. Changing features can replace
+a selected target's build.
 
 brokkr tracks each *root*, one library, program or test of one sweep, with
 what it depends on. When brokkr collects the store, it drops ad hoc roots it

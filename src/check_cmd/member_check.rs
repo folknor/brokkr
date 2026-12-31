@@ -81,7 +81,8 @@ fn owner(member: &MemberPlan) -> crate::front::Owner {
 pub(crate) fn configured_members(
     metadata: &crate::cargo::metadata::CargoMetadata,
     cfg: &MemberCheckConfig,
-) -> Result<Vec<String>, DevError> {
+) -> Result<Vec<(String, brokkr_build_plan::Targets)>, DevError> {
+    use brokkr_build_plan::{Names, Targets};
     if cfg.when == crate::config::Cadence::Off {
         return Ok(Vec::new());
     }
@@ -90,7 +91,21 @@ pub(crate) fn configured_members(
     Ok(plan_members(metadata, &admitted, &cfg.targets)
         .into_iter()
         .filter(|member| !member.expected.is_empty())
-        .map(|member| member.name)
+        .map(|member| {
+            let lib = member.has(TargetClass::Lib);
+            let bins = member.has(TargetClass::Bin);
+            let none = || Names::Only(Vec::new());
+            (
+                member.name,
+                Targets::Only {
+                    lib,
+                    bins: if bins { Names::All } else { none() },
+                    examples: none(),
+                    tests: none(),
+                    benches: none(),
+                },
+            )
+        })
         .collect())
 }
 
@@ -204,14 +219,18 @@ struct MemberPlan {
 }
 
 impl MemberPlan {
+    fn has(&self, class: TargetClass) -> bool {
+        self.expected.iter().any(|(c, _)| *c == class)
+    }
+
     /// The broad selectors for this member: `--lib` and/or `--bins`, only
     /// for the classes it actually has.
     fn selectors(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.expected.iter().any(|(c, _)| *c == TargetClass::Lib) {
+        if self.has(TargetClass::Lib) {
             out.push("--lib".into());
         }
-        if self.expected.iter().any(|(c, _)| *c == TargetClass::Bin) {
+        if self.has(TargetClass::Bin) {
             out.push("--bins".into());
         }
         out

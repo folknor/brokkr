@@ -139,6 +139,11 @@ scripts without explicit inputs use Cargo's package file list. For explicit
 inputs the front end reads the previous fingerprint's `RerunIfChanged`
 paths and descends into directories. Cargo checks environment variables.
 
+Within one front-end invocation the digest reuses each file's content
+hash across package lists and overlapping watches. The cache key includes
+device, inode, status change time and length. Each digest still records
+the paths it visits. Separate sweeps start separate front ends.
+
 The front end compares inputs under the planning lock before compilation.
 A change invalidates the fingerprint. For a script it also removes the
 saved standard output so Cargo marks dependents stale. After success it

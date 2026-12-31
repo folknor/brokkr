@@ -299,7 +299,7 @@ fn unit_directories(target: &Path) -> Result<Vec<String>, Error> {
 }
 
 /// Whether cargo could have named a unit's directory `name`.
-fn is_hash(name: &str) -> bool {
+pub(crate) fn is_hash(name: &str) -> bool {
     name.len() == 16
         && name
             .bytes()

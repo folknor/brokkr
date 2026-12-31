@@ -212,3 +212,65 @@ fn only_the_governed_workspace_gets_a_census() -> Result<(), DevError> {
     assert!(std::ptr::eq(first, open(&alias, &own)?));
     Ok(())
 }
+
+#[test]
+fn inherited_flags_keep_a_full_test_build_warm() -> Result<(), DevError> {
+    let console = ConsoleSession::new();
+    let root = crate::test_scratch::cargo_fixture("inherited-flags");
+    let target = root.join("target");
+    fs::create_dir_all(root.join("tests"))?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\n[package]\nname='probe'\nversion='0.1.0'\nedition='2024'\n",
+    )?;
+    for name in ["deadline", "harness_version"] {
+        fs::write(
+            root.join(format!("tests/{name}.rs")),
+            "#[test] fn passes() {}",
+        )?;
+    }
+    let cfg = super::Configuration::new(None, ["RUSTDOCFLAGS"].into_iter())?;
+    let part =
+        |value: &str| cfg.inherited_part(None, &[("RUSTDOCFLAGS".into(), value.into())].into());
+    assert_ne!(part("-Dwarnings"), part("-Awarnings"));
+    let metadata = super::metadata::load(&console, &root, super::path_query(), &[], None)?;
+    let members = super::WorkspaceMembers::of(&metadata);
+    let packages = super::path_packages(&metadata);
+    for (i, args) in [
+        &["test", "--tests"][..],
+        &["test", "--test", "deadline"],
+        &["test", "--tests"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = Owner {
+            reason: cfg.inherited_override(&Default::default()),
+            part: part("-Dwarnings"),
+            ..Owner::command("test", "all")
+        };
+        let call = Call::new(args, &root, &[("RUSTDOCFLAGS", "-Dwarnings")], owner);
+        let mut request = super::request::parse(args, &root, &members)?;
+        request.use_checksums();
+        // Reopen and release each time, as separate invocations would.
+        let store = super::Store::open(&target, &root.metadata()?)?;
+        let mut attempt = store.begin(&call.owner.work(&root), &packages, &mut request)?;
+        let prepared = crate::output::child::prepare_front_end(&console, &call)?;
+        crate::output::child::run_front_end(
+            &console,
+            &super::program()?,
+            &attempt.request(),
+            &call,
+            prepared,
+            true,
+        )?
+        .check_success("test build")?;
+        let outcome = attempt.finish()?.outcome.expect("completed");
+        assert_eq!(outcome.programs.len(), if i == 1 { 1 } else { 2 });
+        if i > 0 {
+            assert!(outcome.compiled.is_empty(), "{:?}", outcome.compiled);
+        }
+        attempt.release()?;
+    }
+    Ok(())
+}
