@@ -603,6 +603,38 @@ fn a_live_attempt_holds_what_it_planned() {
 }
 
 #[test]
+fn a_build_lease_allows_siblings_and_drains_before_recovery() {
+    let fixture = Fixture::new("build_lease");
+    let store = fixture.open();
+    let running = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request())
+        .unwrap();
+    let lease = running.build_lease().unwrap();
+    let path = running.request();
+    let sibling = fixture.open();
+    fixture.build(&sibling, "b", &graph(1, &[("two", &[])]));
+    assert!(path.exists());
+    drop(running);
+    drop(sibling);
+    drop(store);
+    assert_eq!(
+        idle_store(&fixture.target.join(CONTAINER))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let before_release = path.clone();
+    let done = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(before_release.exists());
+        drop(lease);
+    });
+    let _store = fixture.open();
+    assert!(!path.exists());
+    done.join().unwrap();
+}
+
+#[test]
 fn a_killed_build_keeps_what_it_finished() {
     let fixture = Fixture::new("killed");
     let store = fixture.open();

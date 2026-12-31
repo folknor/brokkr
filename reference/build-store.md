@@ -27,7 +27,7 @@ A store is `TARGET/.brokkr-build/`, with links in `TARGET` resolved:
 | `target/.checkouts/TOKEN/` | Cargo directory for one checkout |
 | `owner` | Device and inode of the global lock while the marker is locked |
 | `records.db` | Attempts, unit directories, closures and obligations |
-| `attempts/TOKEN/` | Request, plan and outcome of one attempt, and its lock |
+| `attempts/TOKEN/` | Request, plan and outcome of one attempt, and its locks |
 | `trash/` | Batches that wait for deletion |
 
 brokkr deletes nothing outside this directory. It refuses a directory of that
@@ -169,15 +169,31 @@ holding Cargo's directory lock.
 
 The reap retries gate contention and propagates probe errors before the
 command starts work. Clean uses the stricter `idle_store` for isolated
-leaf removal. It requires an idle marker even for the same global lock
-and keeps the gate during removal. Both probes rely on the store layout.
+leaf removal. It requires an idle marker and idle attempt directories
+even for the same global lock. It keeps the gate during removal. Both
+probes rely on the store layout.
 A profile symlink that places a Cargo lock outside the store can hide
 its association with the store.
 
-An attempt is recorded before the front end starts, and its owner locks a file in
-its directory for as long as it lives. If the lock is free and the record is
-there, the owner was killed. `Store::open` then settles the attempt by its
-plan. What the build finished is kept, since its closures have it.
+Before starting the front end, brokkr records the attempt and locks
+its `owner` file. Recovery skips attempts whose owners still hold that
+lock. This allows parallel builds under one hold.
+
+The front end inherits a separate shared flock on the attempt directory.
+Only the child clears close-on-exec. Build scripts inherit the descriptor
+even if the front end later dies. Neither the store handle nor history
+writing keeps this lock alive.
+
+Before settling an attempt, brokkr checks for an exclusive lock on its
+directory. Recovery checks all recorded writers before settling the
+first plan, then checks each directory again in case its owner died
+during the scan or the records were lost. Both passes share 3s for
+surviving writers to exit. A busy directory leaves the attempt intact
+and stops recovery before collection.
+
+An open store also checks unfinished attempts without
+owners before starting another build or collecting. This covers a child
+that survives the loss of its parent after the store opened.
 
 The result is committed before the attempt's files are deleted. If brokkr is
 killed in between, the next one finds an attempt that is settled and deletes the

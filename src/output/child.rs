@@ -1450,20 +1450,33 @@ pub(crate) fn prepare_front_end(
 pub(crate) fn run_front_end(
     console: &ConsoleSession,
     program: &Path,
-    request: &Path,
+    attempt: &brokkr_build_store::Attempt<'_>,
     call: &crate::front::Call<'_>,
     prepared: Option<crate::process::spawn::PreparedCommand>,
     compiling: bool,
 ) -> Result<CapturedOutput, DevError> {
     use crate::process::spawn::{self, ChildPolicy};
 
+    let request = attempt.request();
+    let inherit = |command: &mut std::process::Command| -> Result<(), DevError> {
+        use std::os::unix::process::CommandExt as _;
+        let lease = attempt.build_lease()?;
+        // SAFETY: the closure owns the descriptor until spawn returns.
+        // Only the child clears CLOEXEC, using fcntl.
+        unsafe {
+            command.pre_exec(move || brokkr_exec_fd::clear_close_on_exec(lease.as_raw_fd()));
+        }
+        Ok(())
+    };
     if let Some(env) = call.prepared {
         if compiling {
             crate::disk_gate::check_cargo(console, call.cwd, call.args, env)?;
         }
-        let request = crate::utf8_path::path_str(request)?;
+        let request = crate::utf8_path::path_str(&request)?;
         let isolation = ChildIsolation::Inherit;
-        let command = ChildPolicy::full_env(program, &[request], Some(call.cwd), env, isolation);
+        let mut command =
+            ChildPolicy::full_env(program, &[request], Some(call.cwd), env, isolation);
+        inherit(&mut command.inner)?;
         return run_captured_full_env(console, command, call.hold, isolation, ChildOptions::CARGO);
     }
     // Its own group, so that a limit reaches the compilers too.
@@ -1479,7 +1492,8 @@ pub(crate) fn run_front_end(
     if compiling {
         crate::disk_gate::check_prepared_cargo(console, call.cwd, call.args, &prepared)?;
     }
-    let mut command = prepared.redirected(program, request, isolation);
+    let mut command = prepared.redirected(program, &request, isolation);
+    inherit(&mut command)?;
     let start = Instant::now();
     spawn::capture_stdio(&mut command);
     let (child, registration) = spawn_tracked(console, call.hold, |notify| {

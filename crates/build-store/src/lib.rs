@@ -217,6 +217,20 @@ pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
         Ok(meta) if meta.is_file() => idle(&File::open(marker)?)?,
         Ok(_) => {}
     }
+    // A killed owner drops the marker while its children can still
+    // write to the cache. With admissions excluded no new attempts start.
+    match std::fs::read_dir(root.join(ATTEMPTS)) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    idle(&File::open(entry.path())?)?;
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     Ok(Some(gate))
 }
 

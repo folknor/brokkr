@@ -796,6 +796,13 @@ recovery. brokkr also checks running build scripts when their parent
 has already exited. Keep Cargo profile directories inside the store.
 A symlink outside it can prevent brokkr from recognizing a live build.
 
+A sandbox can hide leftover processes from the scan. Before recovering a
+build, brokkr waits up to 3s for the front end and its children to release
+their lock. If they still hold it, brokkr leaves the build in place and
+releases the global lock. Retry outside the sandbox so brokkr can see and
+reap the leftovers. A child that closes inherited descriptors can escape
+this check.
+
 A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
 not reaped automatically. Use `brokkr strays --kill` for those.
 
@@ -945,6 +952,7 @@ fills in:
 | `lock: cannot record this command in the brokkr lock queue` | brokkr couldn't join the queue. Later queue failures include a failed heartbeat, admission update or claim. | Fix the cause in the parenthesized error, then rerun. |
 | `cancelled by brokkr kill while waiting for the brokkr lock; this command did not run` | A `brokkr kill` in this command's scope cancelled it while it was queued (see "kill"). | Rerun the command. |
 | `stopped by brokkr kill; this command starts no new work` | A `brokkr kill` stopped this command, and it then tried to take the lock or start work under it. It exits 130, except that `lock run` exits 125 before launch. | Rerun the command. |
+| `an earlier build still holds PATH after 3s` | A build process still holds its lock, possibly in another PID namespace. | Retry outside the sandbox. Use `brokkr strays` there to inspect survivors. |
 | `strays: cannot verify the local PID namespace` | `brokkr strays` couldn't verify that procfs numbers its own PID namespace. | Rerun from a shell with procfs mounted for its own PID namespace. |
 | `strays: cannot check build store PATH (REASON)` | The store gate stayed busy for 5s or brokkr couldn't check ownership. | Wait for competing commands to finish, check the reported path and retry. |
 | `strays: cannot scan processes (REASON)` | The process scan failed or couldn't trace this command's parent chain. | Fix the reported cause and rerun. |

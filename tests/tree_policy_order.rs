@@ -37,7 +37,15 @@ fn checkout(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn brokkr(home: &Path, checkout: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
+    command_in(
+        Command::new(env!("CARGO_BIN_EXE_brokkr")),
+        home,
+        checkout,
+        args,
+    )
+}
+
+fn command_in(mut command: Command, home: &Path, checkout: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(checkout)
@@ -332,9 +340,13 @@ impl Drop for Compile {
 
 impl Compile {
     fn run(&self, home: &Path, name: &str, args: &[&str]) -> Run {
+        self.spawn(brokkr(home, &self.project, args), name)
+    }
+
+    fn spawn(&self, mut command: Command, name: &str) -> Run {
         let log = self.project.join(name);
         let file = fs::File::create(&log).unwrap();
-        let child = brokkr(home, &self.project, args)
+        let child = command
             .env("CARGO_TARGET_DIR", &self.target)
             .env_remove("CARGO_BUILD_BUILD_DIR")
             .env("WAIT_FOR_TEST", if name == "holder" { "yes" } else { "no" })
@@ -503,15 +515,7 @@ fn same_lock_reaps_through_history_and_gate_contention() {
     let gate = fs::File::open(&store).unwrap();
     gate.try_lock().unwrap();
     // A different project can be next in the same queue.
-    let peer = fixture.project.with_file_name("peer");
-    fs::create_dir_all(peer.join("src")).unwrap();
-    fs::write(peer.join("brokkr.toml"), "project = \"peer\"\n").unwrap();
-    fs::write(
-        peer.join("Cargo.toml"),
-        "[package]\nname = \"peer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
-    )
-    .unwrap();
-    fs::write(peer.join("src/main.rs"), "fn main() {}").unwrap();
+    make_peer(&fixture);
     let mut retry = fixture.run(
         &fixture.home,
         "retry",
@@ -523,4 +527,80 @@ fn same_lock_reaps_through_history_and_gate_contention() {
     assert!(has_open(previous.child.id(), &marker));
     assert!(tail.signal(libc::SIGCONT));
     previous.finish(true);
+}
+
+fn make_peer(fixture: &Compile) {
+    let peer = fixture.project.with_file_name("peer");
+    fs::create_dir_all(peer.join("src")).unwrap();
+    fs::write(peer.join("brokkr.toml"), "project = \"peer\"\n").unwrap();
+    fs::write(
+        peer.join("Cargo.toml"),
+        "[package]\nname = \"peer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(peer.join("src/main.rs"), "fn main() {}").unwrap();
+}
+
+#[test]
+fn sandbox_handoff_with_front() {
+    sandbox_handoff("hidden_front", false);
+}
+
+#[test]
+fn sandbox_handoff_with_script_only() {
+    sandbox_handoff("hidden_script", true);
+}
+
+fn sandbox_handoff(name: &str, script_only: bool) {
+    let fixture = Compile::new(name);
+    make_peer(&fixture);
+    let mut build = fixture.start();
+    build.orphan();
+    if script_only {
+        assert!(build.front.signal(libc::SIGKILL));
+        while build.front.alive() {
+            assert!(Instant::now() < fixture.deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let mut sandbox = Command::new("unshare");
+    sandbox.args([
+        "--user",
+        "--map-current-user",
+        "--mount",
+        "--pid",
+        "--fork",
+        "--kill-child",
+        "--mount-proc",
+        env!("CARGO_BIN_EXE_brokkr"),
+    ]);
+    let mut beta = fixture.spawn(
+        command_in(
+            sandbox,
+            &fixture.home,
+            &fixture.project,
+            &["-C", "../peer", "run", "--debug", "peer"],
+        ),
+        "beta",
+    );
+    let lock = fs::File::open(fixture.home.join(".brokkr/brokkr.lock")).unwrap();
+    beta.until("sandbox lock", |_| match lock.try_lock_shared() {
+        Err(fs::TryLockError::WouldBlock) => true,
+        Err(error) => panic!("probing the sandbox lock: {error}"),
+        Ok(()) => {
+            lock.unlock().unwrap();
+            false
+        }
+    });
+    let mut third = fixture.run(&fixture.home, "third", RUN);
+    let log = third.log.clone();
+    third.until("queued third command", |_| {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("waiting for the brokkr lock")
+    });
+    assert!(build.script.alive());
+    beta.finish(false);
+    assert!(beta.output().contains("earlier build"), "{}", beta.output());
+    fixture.recovered(&build, third);
 }
