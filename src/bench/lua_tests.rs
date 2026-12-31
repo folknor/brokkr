@@ -1,7 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use super::names::{NameCheck, check_module};
+use super::values::HANDLE_MARK;
 use super::*;
 use crate::output::ConsoleSession;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// A host that records what the script asked for and answers from fixtures.
 #[derive(Default)]
