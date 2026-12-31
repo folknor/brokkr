@@ -312,9 +312,15 @@ pub(super) fn run_check(
     let _lock = context::reenter_command_lock(console)?;
     // Charge the whole-run ceiling after the lock wait. Disarm it before
     // releasing the hold that owns the tree policy.
-    let _ceiling = check_cmd::CheckWatchdog::arm(console, check_cmd::CHECK_CEILING)?;
+    let mut ceiling = check_cmd::CheckWatchdog::arm(console, check_cmd::CHECK_CEILING)?;
+    if check.graph {
+        // The graph reaches no verdict of its own.
+        let graph = check_cmd::cmd_check_graph(console, &plan, config.rustdoc.as_ref(), lints);
+        ceiling.settle()?;
+        return graph;
+    }
     if !check.textlint_names.is_empty() || !check.script_names.is_empty() {
-        return check_cmd::cmd_check_selected(
+        let selected = check_cmd::cmd_check_selected(
             console,
             project_root,
             state_root,
@@ -323,11 +329,9 @@ pub(super) fn run_check(
             &check.textlint_names,
             &check.script_names,
         );
+        return ceiling.conclude(selected);
     }
-    if check.graph {
-        return check_cmd::cmd_check_graph(console, &plan, config.rustdoc.as_ref(), lints);
-    }
-    check_cmd::cmd_check(
+    let checked = check_cmd::cmd_check(
         console,
         inputs.project.cloned(),
         project_root,
@@ -359,7 +363,8 @@ pub(super) fn run_check(
         check.commands,
         &check.args,
         mode == CheckMode::Tests,
-    )
+    );
+    ceiling.conclude(checked)
 }
 
 /// `brokkr test -p PKG` without a name: what `check -p PKG` does in its test
