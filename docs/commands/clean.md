@@ -419,7 +419,8 @@ followed by a Git hash or abbreviation, so checkout `foo` leaves
 `foo-bar`'s worktrees in place.
 
 Unlike retention eviction, the purge doesn't spare a worktree with
-uncommitted work. Commit or copy anything you need from one first. It does
+uncommitted work, or with commits that no branch or tag holds. Commit what
+you need to a branch, or copy it out, first. It does
 spare a slot that an outstanding `brokkr serve --commit` generation was
 built in, and warns naming the serve; stop the serve, then purge again. It
 also keeps, with a warning naming the reason, a worktree Git has locked, one

@@ -26,7 +26,7 @@ use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use super::command::{checkout_root_with_deadline, relative_path};
+use super::command::{DEFAULT_PATHSPECS, checkout_root_with_deadline, relative_path};
 use super::{ReadDeadline, checkout_root, fold_nul_records, is_ignored, run_read};
 use crate::cargo_config_strip::transaction::{Names, verified_original};
 use crate::error::{ChildFailureKind, DevError};
@@ -923,7 +923,7 @@ fn listed_object(
         .iter()
         .map(std::ffi::OsStr::new)
         .chain([path.as_os_str()]);
-    let listing = run_read(console, root, operation, args, &[], deadline).ok()?;
+    let listing = run_read(console, root, operation, args, DEFAULT_PATHSPECS, deadline).ok()?;
     let line = listing.strip_suffix(b"\0")?;
     let tab = line.iter().position(|byte| *byte == b'\t')?;
     if line[tab + 1..] != *path.as_os_str().as_encoded_bytes() {
@@ -1321,6 +1321,33 @@ mod tests {
         assert!(state().for_install(console));
         std::fs::remove_file(&sidecar).expect("remove sidecar");
         assert!(state().for_reuse(console));
+    }
+
+    /// Git reads the pathspec modes from the environment, which only another
+    /// process can be given.
+    #[test]
+    fn a_callers_pathspec_modes_do_not_hide_a_moved_pin() {
+        for mode in [
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+        ] {
+            let ran = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "git::tree_state::tests::reuse_verifies_a_moved_toolchain_pin_even_if_ignored",
+                    "--nocapture",
+                ])
+                .env(mode, "1")
+                .output()
+                .expect("run the test under the mode");
+            let stdout = String::from_utf8_lossy(&ran.stdout);
+            assert!(
+                ran.status.success() && stdout.contains("1 passed"),
+                "{mode}: {stdout}{}",
+                String::from_utf8_lossy(&ran.stderr)
+            );
+        }
     }
 
     /// Tree policy edits the build directory, which can be a member below

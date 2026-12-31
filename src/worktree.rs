@@ -65,8 +65,9 @@
 //!
 //! [`remove_one`] is the one slot removal (target dir, worktree, links), used
 //! by [`purge_all`], retention eviction and `create`'s stale replacement; the
-//! last two require a readable, clean worktree first. [`list`] must be
-//! given the build root, since the checkout key derives from it.
+//! last two first require a readable worktree with no [`unsaved_work`].
+//! [`list`] must be given the build root, since the checkout key derives from
+//! it.
 
 use crate::output::ConsoleSession;
 use std::ffi::{OsStr, OsString};
@@ -522,18 +523,16 @@ impl Worktree {
         }
 
         // A missing checkout, a cut that was not admitted or a different
-        // commit makes the slot stale. Replacement goes through the same dirty
-        // rule eviction obeys, with a status failure refusing replacement.
+        // commit makes the slot stale. Replacement goes through the same rule
+        // eviction obeys, with a failed read refusing replacement.
         // remove_one below also checks active serve pins before removing it.
         if stale
             && has_checkout
-            && crate::git::TreeState::read_worktree(console, &checkout, Path::new(""))?
-                .for_deletion()
+            && let Some(work) = unsaved_work(console, git_root, &slot)?
         {
             return Err(DevError::Refused(format!(
-                "worktree at {} is not a complete checkout of {short} and has uncommitted \
-                 work; refusing to replace it. Commit or move the work, remove the directory \
-                 by hand, then rerun",
+                "worktree at {} is not a complete checkout of {short} and has {work}; refusing \
+                 to replace it. Put the work on a branch or move it out, then rerun",
                 crate::output::path(&checkout)
             )));
         }
@@ -1009,12 +1008,7 @@ fn outside_path_deps(
             "--",
             ":(top,glob)**/Cargo.toml",
         ],
-        &[
-            ("GIT_LITERAL_PATHSPECS", "0"),
-            ("GIT_GLOB_PATHSPECS", "0"),
-            ("GIT_NOGLOB_PATHSPECS", "0"),
-            ("GIT_ICASE_PATHSPECS", "0"),
-        ],
+        crate::git::DEFAULT_PATHSPECS,
         crate::git::ReadDeadline::Standard,
         Vec::new(),
         move |manifests, record| {
@@ -1511,8 +1505,8 @@ fn reported(
 ///
 /// The one removal sequence: shared by `purge_all`, by retention eviction
 /// ([`crate::worktree_record::enforce`]) and by `create`'s stale-replacement
-/// path. Callers decide *whether* to remove (eviction and `create` apply the
-/// dirty rule first; the purge does not); this decides *how*.
+/// path. Callers decide *whether* to remove (eviction and `create` ask
+/// [`unsaved_work`] first; the purge does not); this decides *how*.
 ///
 /// Only the exact destination constructed under Cargo's current target root
 /// is eligible for removal. Unverified links go with the slot itself.
@@ -1971,14 +1965,74 @@ fn remove_checkout(
     Ok(None)
 }
 
-/// Whether deletion would lose changes. Unreadable checkouts return their
-/// error so retention can distinguish them from checkouts with changes.
-pub(crate) fn is_dirty(console: &ConsoleSession, path: &Path) -> Result<bool, DevError> {
-    // The answer gates a removal, itself cleanup, so the read must also run
+/// The work deleting this slot's checkout would lose, as a phrase for a
+/// message: what eviction and stale replacement keep a slot for. A checkout
+/// that cannot be read is an error, so a caller can tell it from one with work.
+///
+/// Only the commit HEAD is at is looked at. One HEAD has moved away from is in
+/// the reflog alone, which can't tell work from what a rebase or an amend
+/// discarded.
+pub(crate) fn unsaved_work(
+    console: &ConsoleSession,
+    git_root: &Path,
+    slot: &Path,
+) -> Result<Option<String>, DevError> {
+    // The answer gates a removal, itself cleanup, so the reads must also run
     // while a stop unwinds the command.
     let _cleanup = crate::shutdown::CleanupScope::enter();
-    crate::git::TreeState::read_worktree(console, path, Path::new(""))
+    let checkout = checkout_in(git_root, slot);
+    if is_dirty(console, &checkout)? {
+        return Ok(Some("uncommitted work".to_owned()));
+    }
+    Ok(unreferenced_head(console, git_root, slot, &checkout)?
+        .map(|head| format!("commit {}, which no branch or tag holds", head.short())))
+}
+
+fn is_dirty(console: &ConsoleSession, checkout: &Path) -> Result<bool, DevError> {
+    crate::git::TreeState::read_worktree(console, checkout, Path::new(""))
         .map(|state| state.for_deletion())
+}
+
+/// The checkout's HEAD, when removing the checkout would leave nothing that
+/// keeps it from Git's collection. The slot's own commit and its ancestors are
+/// what brokkr was asked to cut, not work done here.
+fn unreferenced_head(
+    console: &ConsoleSession,
+    git_root: &Path,
+    slot: &Path,
+    checkout: &Path,
+) -> Result<Option<crate::git::Commit>, DevError> {
+    let head = crate::git::head(console, checkout, crate::git::ReadDeadline::Standard)?;
+    // A slot is named by a full ID, an abbreviation or `<ID>.<generation>`.
+    let cut = slot
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.split('.').next())
+        .filter(|id| is_slot_name(id))
+        .ok_or_else(|| DevError::Config(format!("bad worktree slot {}", output::path(slot))))?;
+    if head.as_str().starts_with(cut) {
+        return Ok(None);
+    }
+    // Asked in the origin, whose HEAD and refs outlive the slot. Without
+    // `--single-worktree`, `--all` counts every worktree's HEAD, this one's
+    // included. A cut commit Git no longer has excludes nothing.
+    let found = crate::git::run(
+        console,
+        git_root,
+        "rev-list",
+        [
+            "rev-list",
+            "--ignore-missing",
+            "--single-worktree",
+            "--max-count=1",
+            head.as_str(),
+            "--not",
+            cut,
+            "--all",
+            "--",
+        ],
+    )?;
+    Ok((!found.is_empty()).then_some(head))
 }
 
 #[cfg(test)]

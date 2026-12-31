@@ -313,9 +313,9 @@ configuration change. A link that cannot be checked, because it or Cargo's
 target root cannot be read, keeps the whole slot: it is the only route back
 to the target.
 
-The purge doesn't spare a worktree with uncommitted work, unlike retention
-eviction: it was asked for by name, and a purge that quietly kept some
-would misreport what it reclaimed.
+The purge doesn't spare a worktree with uncommitted work or with a commit no
+ref holds, unlike retention eviction: it was asked for by name, and a purge
+that quietly kept some would misreport what it reclaimed.
 
 Purge, eviction and stale replacement share one removal (`remove_one`, and
 `remove_legacy` for siblings), which takes the hold as a parameter and

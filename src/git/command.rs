@@ -45,6 +45,17 @@ impl ReadDeadline {
     }
 }
 
+/// The environment of a read that gives Git paths or magic of its own. Git
+/// takes the caller's pathspec modes over a command's arguments: it refuses
+/// `--literal-pathspecs` and `check-ignore` under a glob or case-insensitive
+/// mode, and `--literal-pathspecs` still applies over these.
+pub(crate) const DEFAULT_PATHSPECS: &[(&str, &str)] = &[
+    ("GIT_LITERAL_PATHSPECS", "0"),
+    ("GIT_GLOB_PATHSPECS", "0"),
+    ("GIT_NOGLOB_PATHSPECS", "0"),
+    ("GIT_ICASE_PATHSPECS", "0"),
+];
+
 /// The start of every Git command brokkr runs for itself. Git answers for the
 /// directory the command runs in, whatever repository the caller's environment
 /// names. A caller of this can still name one of its own.
@@ -389,7 +400,7 @@ pub(crate) fn is_ignored(
             .map(OsStr::new)
             .into_iter()
             .chain([path.as_os_str()]),
-        &[],
+        DEFAULT_PATHSPECS,
         deadline,
     ) {
         Ok(_) => Ok(true),

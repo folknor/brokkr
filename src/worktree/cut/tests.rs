@@ -393,6 +393,58 @@ fn only_brokkrs_own_generation_names_are_slots() {
     assert!(super::super::is_record_name("key/", &format!("key/{id}.2")));
 }
 
+/// Removing a worktree takes its HEAD and reflog, which can be all that keeps
+/// a commit made in it.
+#[test]
+fn a_commit_made_in_a_worktree_keeps_it_until_a_ref_holds_the_commit() {
+    let _process = crate::test_scratch::process_global_lock();
+    let fixture = Fixture::new("cut_committed_work");
+    let lock = fixture.hold();
+    let checkout = fixture.create(&lock).unwrap().checkout;
+    let in_checkout = |args: &[&str]| {
+        crate::git::run(&fixture.console, &checkout, "fixture", args.iter().copied()).unwrap();
+    };
+    let unsaved =
+        || super::super::unsaved_work(&fixture.console, &fixture.origin, &fixture.slot(1)).unwrap();
+    let evict = || {
+        let mut store = crate::worktree_record::Store::default();
+        let cutting = fixture.slot(1).with_file_name("f".repeat(40));
+        crate::worktree_record::enforce(
+            &fixture.console,
+            &mut store,
+            &lock,
+            &fixture.origin,
+            &fixture.origin,
+            1,
+            &cutting,
+        )
+        .unwrap();
+        !fixture.slot(1).exists()
+    };
+
+    in_checkout(&["commit", "--quiet", "--allow-empty", "-m", "work"]);
+    assert!(!super::super::is_dirty(&fixture.console, &checkout).unwrap());
+    let work = crate::git::resolve_commit(&fixture.console, &checkout, "HEAD").unwrap();
+    assert!(unsaved().unwrap().contains(work.short().as_str()));
+    assert!(matches!(
+        fixture.create(&lock),
+        Err(DevError::Refused(why)) if why.contains("no branch or tag")
+    ));
+    assert!(!evict());
+
+    // The commit brokkr was asked to cut is not work, whether a ref holds it
+    // or not.
+    fixture.git(&["commit", "--quiet", "--amend", "-m", "amended"]);
+    in_checkout(&["checkout", "--quiet", "--detach", fixture.commit.as_str()]);
+    assert_eq!(unsaved(), None);
+
+    in_checkout(&["checkout", "--quiet", "--detach", work.as_str()]);
+    assert!(!evict());
+    fixture.git(&["branch", "saved", work.as_str()]);
+    assert_eq!(unsaved(), None);
+    assert!(evict());
+}
+
 /// A commit whose lockfile does not fit its manifests has it amended by every
 /// build, which must neither spoil the slot nor be undone over other work.
 #[test]

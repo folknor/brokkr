@@ -297,7 +297,8 @@ impl Store {
 /// `worktrees.toml` both race a concurrent brokkr otherwise.
 ///
 /// Keeps worktrees this process has a tree edit on and requires a
-/// readable, clean checkout before eviction; [`crate::worktree::remove_one`]
+/// readable checkout without [unsaved work](crate::worktree::unsaved_work)
+/// before eviction; [`crate::worktree::remove_one`]
 /// keeps one a serve pins, Git has locked, or brokkr does not own. Other
 /// failures skip the affected worktree so the benchmark can proceed. The
 /// overage report names the reasons.
@@ -375,10 +376,10 @@ pub fn enforce(
             skipped.push(format!("{name} (in use)"));
             continue;
         }
-        match crate::worktree::is_dirty(console, &checkout) {
-            Ok(false) => {}
-            Ok(true) => {
-                skipped.push(format!("{name} (uncommitted work)"));
+        match crate::worktree::unsaved_work(console, git_root, slot) {
+            Ok(None) => {}
+            Ok(Some(work)) => {
+                skipped.push(format!("{name} ({work})"));
                 continue;
             }
             Err(error) => {

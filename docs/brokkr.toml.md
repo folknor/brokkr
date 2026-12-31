@@ -507,14 +507,18 @@ Eviction obeys four rules:
   own worktree list. A lock taken by someone else after that check can still
   stop the checkout's removal once its target dir is gone; brokkr then keeps
   the checkout and says the target went.
-- **A worktree with uncommitted work is never evicted**, whether or not git
-  would have managed to remove it. A dirty worktree is the one place where
-  removal destroys something unrecoverable. If brokkr can't read the
-  checkout's Git status, it keeps the worktree and includes the read error
+- **A worktree with unsaved work is never evicted**, whether or not git
+  would have managed to remove it. Unsaved work is an uncommitted change, or a
+  commit made in the worktree that no branch, tag or other ref holds: git can
+  delete such a commit once the worktree is gone. Put a branch on the commit
+  to let the worktree go. brokkr checks only the commit the worktree's HEAD is
+  at, not one it was moved away from. If brokkr can't read the checkout's Git
+  status or HEAD, it keeps the worktree and includes the read error
   in the retention overage report. The same rule guards
   replacement: brokkr replaces a directory at the name `--commit` wants, not
-  checked out at the requested commit, only if it is clean. A dirty or
-  unreadable one fails the run with its path rather than being force-removed.
+  checked out at the requested commit, only if it has no unsaved work. One with
+  unsaved work or an unreadable one fails the run with its path rather than
+  being force-removed.
 - **Failures skip and continue**, because housekeeping must not fail the
   measurement you asked for. Skips can hold the count above the limit, so
   brokkr reports any remaining overage each time it runs eviction before a
