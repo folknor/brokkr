@@ -23,37 +23,21 @@
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 
-/// Isolated rustflags caches for sweeps and bench recipes:
+/// Isolated rustflags caches, of bench recipes and of an older brokkr's sweeps:
 /// `.rustflags-<key>`.
 pub(crate) const RUSTFLAGS_LEAF: &str = ".rustflags-";
 
-/// Sweeps and bench recipes apply flags differently and use separate caches.
-pub(crate) enum RustflagsKeyDomain {
-    Sweep,
-    Bench,
-}
-
-impl RustflagsKeyDomain {
-    /// Encode the ordered tokens as `v1-<domain>-<digest>`. XXH3-128 hashes
-    /// `v1-<domain>` followed by a NUL, then each UTF-8 token
-    /// prefixed by its byte length as a little-endian u64.
-    pub(crate) fn key(self, tokens: &[String]) -> String {
-        let version = "v1";
-        let domain = match self {
-            Self::Sweep => "sweep",
-            Self::Bench => "bench",
-        };
-        let mut hash = xxhash_rust::xxh3::Xxh3::new();
-        hash.update(version.as_bytes());
-        hash.update(b"-");
-        hash.update(domain.as_bytes());
-        hash.update(b"\0");
-        for token in tokens {
-            hash.update(&(token.len() as u64).to_le_bytes());
-            hash.update(token.as_bytes());
-        }
-        format!("{version}-{domain}-{:032x}", hash.digest128())
+/// The key of a bench recipe's ordered rustflags: `v1-bench-<digest>`. XXH3-128
+/// hashes `v1-bench` followed by a NUL, then each UTF-8 token prefixed by its
+/// byte length as a little-endian u64.
+pub(crate) fn rustflags_key(tokens: &[String]) -> String {
+    let mut hash = xxhash_rust::xxh3::Xxh3::new();
+    hash.update(b"v1-bench\0");
+    for token in tokens {
+        hash.update(&(token.len() as u64).to_le_bytes());
+        hash.update(token.as_bytes());
     }
+    format!("v1-bench-{:032x}", hash.digest128())
 }
 
 /// Isolated feature-unification caches: `.unify-<mode>[-<hash>]`.

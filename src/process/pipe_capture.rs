@@ -1,7 +1,7 @@
 //! Cancellable pipe reads and bounded settling for child output workers.
 
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -19,14 +19,6 @@ brokkr_policy::declare! {
 use super::pipe_read;
 pub(crate) use super::pipe_read::PipeRead;
 
-pub(crate) fn read_or_idle<R: Read + AsRawFd>(
-    pipe: &mut R,
-    buf: &mut [u8],
-    cancel: &AtomicBool,
-) -> io::Result<Option<PipeRead>> {
-    pipe_read::read_or_idle(pipe, buf, || wait(cancel))
-}
-
 pub(crate) fn read<R: Read + AsRawFd>(
     pipe: &mut R,
     buf: &mut [u8],
@@ -37,12 +29,6 @@ pub(crate) fn read<R: Read + AsRawFd>(
 
 fn wait(cancel: &AtomicBool) -> Option<Duration> {
     (!cancel.load(Ordering::Acquire)).then_some(CANCEL_POLL)
-}
-
-/// A fresh observation after gate arrival. Data, hangup and errors all
-/// prevent declaring the stream idle.
-pub(crate) fn is_idle(fd: RawFd) -> bool {
-    pipe_read::poll(fd, Duration::ZERO).is_ok_and(|ready| !ready)
 }
 
 /// Settle workers owned by one run. After signalling cancellation, give

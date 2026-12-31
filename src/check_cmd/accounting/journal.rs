@@ -1197,8 +1197,6 @@ pub(crate) struct LaneTap {
 struct TapState {
     first_termination: Option<Termination>,
     failed_builds: BTreeSet<Resolution>,
-    /// Bounded by the lane's planned binaries: only attributed streams add.
-    seen_units: BTreeSet<BinaryUnit>,
     /// Failed tests since the last [`LaneTap::report_failures`].
     failures: Vec<ObservedFailure>,
     /// Every test that failed or overran, by name alone.
@@ -1396,19 +1394,10 @@ impl LaneTap {
             .run
             .upgrade()
             .is_some_and(|run| run.append_journal(&rec));
-        if let Ok(mut s) = self.state.lock() {
-            match rec {
-                JournalRecord::Terminated(t) if s.first_termination.is_none() => {
-                    s.first_termination = Some(t);
-                }
-                JournalRecord::Observed {
-                    origin: StreamOrigin::Binary { unit, .. },
-                    ..
-                } => {
-                    s.seen_units.insert(unit);
-                }
-                _ => {}
-            }
+        if let JournalRecord::Terminated(t) = rec
+            && let Ok(mut s) = self.state.lock()
+        {
+            s.first_termination.get_or_insert(t);
         }
         appended
     }
@@ -1452,14 +1441,6 @@ impl LaneTap {
             test,
             charged: None,
         }));
-    }
-
-    /// The planned binaries that presented an attributed stream so far.
-    pub(crate) fn seen_units(&self) -> BTreeSet<BinaryUnit> {
-        self.state
-            .lock()
-            .map(|s| s.seen_units.clone())
-            .unwrap_or_default()
     }
 
     /// The first termination this lane recorded: the one that decided it.
@@ -1711,8 +1692,8 @@ mod journal_tests {
     #[test]
     fn a_failure_before_a_timeout_is_reported_whole() {
         use crate::test_runner::{
-            Ceilings, LaneVerdict, Launch, LibtestArgs, LibtestEnv, LibtestInvocation, Observe,
-            RunContext, StopSignal, lane_verdict, run_libtest,
+            Ceilings, LaneVerdict, Launch, LibtestArgs, LibtestInvocation, Observe, RunContext,
+            StopSignal, lane_verdict, run_libtest,
         };
         let root = crate::test_scratch::SCRATCH.dir("accounting", "failure_then_timeout");
         std::fs::write(
@@ -1751,19 +1732,15 @@ exec sleep 30
             console,
             launch,
             LibtestInvocation {
-                args: LibtestArgs::from_argv(launch, &["harness.sh"]).unwrap(),
+                args: LibtestArgs::from_argv(&["harness.sh"]).unwrap(),
                 cwd: &root,
                 state_root: &root,
-                env: LibtestEnv::Direct(&[]),
-                context: RunContext::new(StopSignal::new(|| false), |_| {}),
+                env: &[],
+                context: RunContext::new(StopSignal::new(|| false)),
                 abort: None,
             },
             Ceilings::shared_harness_with(std::time::Duration::from_secs(1)),
-            &Observe {
-                sink: Some(sink),
-                ..Observe::default()
-            },
-            |_| {},
+            &Observe { sink: Some(sink) },
             |_| {},
             |_| {},
         )

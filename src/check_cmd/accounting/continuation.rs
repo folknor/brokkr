@@ -635,7 +635,7 @@ mod continuation_tests {
             LaneKind::Serial,
             "s".into(),
         );
-        l.inventory = Inventory::Unavailable(UnavailableReason::CargoThreaded);
+        l.inventory = Inventory::Unavailable(UnavailableReason::Stopped);
         let p = plan_of(vec![l]);
         let records = vec![JournalRecord::Terminated(Termination {
             scope: TerminationScope::Lane,

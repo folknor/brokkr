@@ -4,10 +4,11 @@
 
 use std::path::Path;
 
+use super::doctests::{DoctestLane, run_doctests};
 use super::failures::{FailedHow, Failure};
 use super::isolate::run_isolated_sweep;
 use super::nextest_lane::run_nextest_sweep;
-use super::parallel::run_parallel_sweep;
+use super::parallel::{Fan, run_parallel_sweep};
 use super::prepare::{
     LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedLane, TestAllowPlacement, drift_error,
     lane_drift_of, lane_env, prepare_lane, refuse_target_sweep_args, snapshot_drift,
@@ -15,18 +16,15 @@ use super::prepare::{
 use super::report::{describes_briefly, flush_warnings, note_failure, print_test_line};
 use super::reporter::{describe_sweep, describe_sweep_briefly};
 use super::selection::{
-    Attempt, ForwardedArgs, LaneEntry, PhaseSelection, ReachLedger, Resolution, lane_kind,
-};
-use super::serial_lane::{
-    GateCheck, SerialObserve, SerialPlan, SerialShim, run_one_test_sweep,
-    serial_shim_fallback_with_config,
+    Attempt, ForwardedArgs, LaneEntry, PhaseSelection, ReachLedger, lane_kind,
+    lane_runs_doctests_with_args, lane_selects_only_doctests,
 };
 use super::support::{SupportArtifact, run_sweep_pre_build};
 use super::watchdog::phase_elapsed;
 use super::{
     JournalRecord, LaneIdx, LaneKind, LaneTap, Lanes, Phase, Termination, TerminationCause,
-    TerminationScope, TerminationSummary, TestTiming, journal_append, lane_runs_doctests,
-    record_run_stop, runtime_budget,
+    TerminationScope, TerminationSummary, TestTiming, journal_append, record_run_stop,
+    runtime_budget,
 };
 use crate::build;
 use crate::config::{LintsConfig, SitedAllow};
@@ -161,7 +159,6 @@ pub(super) fn run_test_phase(
         certifying,
     } = *t;
     let project = t.project.clone();
-    let multi = sweeps.len() > 1;
     let allow_flags = crate::config::lints::test_phase_allow_flags(lints);
     let mut allow_notes = TestAllowNotes::new(&allow_flags, &lints.allow_exact);
     // `brokkr check`'s test phase runs `cargo test` in the dev profile
@@ -190,8 +187,8 @@ pub(super) fn run_test_phase(
     // lanes sharing a target dir overwrite each other's uplifted executables,
     // a drifted lane would rebuild beside running tests, and two lanes over
     // one package would run the same test beside itself. Disjoint
-    // package-scoped feature sweeps fold into one `feature_unification =
-    // "package"` entry instead; docs/brokkr.toml.sweeps.md says how.
+    // package-scoped feature sweeps fold into one `resolve = "alone"`
+    // entry instead; docs/brokkr.toml.sweeps.md says how.
     for (i, sweep) in sweeps.iter().enumerate() {
         // The CLI `-p` set intersected with the sweep's selection when the
         // selection was built: ruled-out packages are dropped with a note, and
@@ -230,7 +227,6 @@ pub(super) fn run_test_phase(
                 extra_args,
                 allow_flags: &allow_flags,
                 doctests,
-                multi,
                 commands,
                 certifying,
             },
@@ -367,135 +363,6 @@ fn fail_fast_casualties(
     (failed + 1..lanes).filter(|&l| attempted(l)).collect()
 }
 
-/// The ordinary (non-parallel, non-isolated) test lane: one `cargo test` per
-/// cargo RESOLUTION.
-///
-/// A package-mode sweep tests each of its packages alone, because a batched
-/// multi-`-p` run resolves a graph none of them install under. Every other mode
-/// yields a single unscoped resolution, so this is one iteration and the argv
-/// is what it always was.
-///
-/// `prepared` is the lane's plan: each resolution's harnesses attribute to it,
-/// and under a complete profile are held to it through the strict shim.
-/// `gated` is set when the lane's builds are verified at their gate rather
-/// than by a rebuild before the lane: the support executables each
-/// resolution's build is held to beside its own artifacts ([`GateCheck`]).
-#[allow(clippy::too_many_arguments)]
-fn run_sequential_resolutions(
-    console: &ConsoleSession,
-    project_root: &Path,
-    state_root: &Path,
-    sweep: &PlannedSweep,
-    attempt: &Attempt,
-    extra_args: &[String],
-    env: &LaneEnv,
-    owners: &OwnerIndex,
-    // (doctests, multi, commands, certifying)
-    flags: (bool, bool, bool, bool),
-    mut timings: Option<&mut Vec<TestTiming>>,
-    prepared: Option<&PreparedLane>,
-    gated: Option<&[SupportArtifact]>,
-    shim: &SerialShim,
-    tap: &LaneTap,
-) -> Result<bool, DevError> {
-    let mut all_passed = true;
-    // Doc-only and unattributed runs have no binary inventory to replay.
-    let selections = if let Some(lane) = prepared
-        && lane.unavailable.is_none()
-        && !lane.resolutions.is_empty()
-    {
-        attempt
-            .runs()
-            .iter()
-            .map(|run| {
-                lane.resolutions
-                    .iter()
-                    .find(|r| r.resolution == run.resolution)
-                    .map(|r| r.selection.clone())
-            })
-            .collect()
-    } else {
-        let forwarded = ForwardedArgs::parse(extra_args);
-        let defaults = super::selection::serial_target_args(sweep, flags.0, &forwarded);
-        super::prepare::lane_selections(
-            console,
-            project_root,
-            sweep,
-            attempt,
-            &forwarded,
-            env,
-            &defaults,
-            super::prepare::Untargeted::Skip,
-        )?
-    };
-    for (run, selection) in attempt.runs().iter().zip(selections) {
-        let Some(selection) = selection else {
-            continue;
-        };
-        let resolution = run.resolution.clone();
-        // A derived carrier runs exactly the resolutions that owe doctests: a
-        // package-mode lane's bin-only package has no library for `--doc`,
-        // and cargo refuses one before any rustdoc could be declined.
-        if sweep.origin.is_derived_carrier()
-            && prepared.is_some_and(|p| {
-                !p.doc_required
-                    .contains(&Resolution::from_option(resolution.as_deref()))
-            })
-        {
-            continue;
-        }
-        let plan = prepared.map(|p| SerialPlan {
-            resolution: resolution.clone(),
-            units: p.units_by_path(&resolution),
-            hashes: p.hashes_by_path(&resolution),
-            rustdoc: lane_runs_doctests(sweep, flags.0),
-            rustdoc_admission: p.rustdoc_admission.clone(),
-            strict: flags.3,
-            expected: p
-                .resolutions
-                .iter()
-                .filter(|r| r.resolution == resolution)
-                .flat_map(|r| r.binaries.iter())
-                .filter(|b| b.executed(p.include_ignored).next().is_some())
-                .map(|b| (b.binary.executable.clone(), b.unit.clone()))
-                .collect(),
-            gate: gated.map(|support| GateCheck {
-                artifacts: p
-                    .artifacts()
-                    .into_iter()
-                    .filter(|a| a.resolution == Resolution::from_option(resolution.as_deref()))
-                    .collect(),
-                target_filters: p.target_filters.clone(),
-                runtime_fingerprint: p.resolution_fingerprints.get(&resolution).cloned(),
-                support_fingerprint: p.support_fingerprint.clone(),
-                support: support.to_vec(),
-            }),
-        });
-        let passed = run_one_test_sweep(
-            console,
-            project_root,
-            state_root,
-            sweep,
-            run,
-            extra_args,
-            &env.env,
-            owners,
-            &selection,
-            flags.1,
-            flags.2,
-            timings.as_deref_mut(),
-            &SerialObserve { tap, plan },
-            shim,
-        )?;
-        // Keep going rather than returning on the first red package: the phase
-        // reports every failure it can reach in one run, and stopping here
-        // would hide a second package's failures behind the first, exactly as
-        // `--no-fail-fast` exists to prevent one binary hiding another.
-        all_passed &= passed;
-    }
-    Ok(all_passed)
-}
-
 /// What one test lane needs from the phase, bundled so the lane body can be
 /// its own function - which is what lets the phase attach the sweep's shape
 /// to every way out of it.
@@ -510,7 +377,6 @@ pub(super) struct LaneArgs<'a> {
     pub(super) extra_args: &'a [String],
     pub(super) allow_flags: &'a [String],
     pub(super) doctests: bool,
-    pub(super) multi: bool,
     pub(super) commands: bool,
     pub(super) certifying: bool,
 }
@@ -542,13 +408,12 @@ fn build_lane_support(
 }
 
 /// Run one sweep's test lane: its pre-builds (unless it runs its prepared
-/// snapshot, or verifies its own `cargo test` build at the shim), then
-/// whichever harness it names. `Ok(false)` is a failure already reported.
+/// snapshot), then whichever harness it names, then the doctests it carries.
+/// `Ok(false)` is a failure already reported.
 ///
 /// `prepared` is the lane's plan: its artifacts are verified against it before
 /// anything runs, and the lane executes exactly what it lists. Where the
-/// up-front preparation failed, the lane reports that failure once (the
-/// lanes that need a selection) or runs without an inventory (serial); it is
+/// up-front preparation failed, the lane reports that failure once; it is
 /// never prepared again. Only an inventory gone stale (artifacts replaced by
 /// another lane's build) re-prepares.
 #[allow(clippy::too_many_lines)]
@@ -564,20 +429,18 @@ pub(super) fn run_test_lane(
     let sweep = a.sweep;
     let forwarded = ForwardedArgs::parse(a.extra_args);
     refuse_target_sweep_args(sweep, &forwarded)?;
-    // A lane whose up-front preparation failed has no inventory and is not
-    // prepared a second time: preparing lists (executes) every binary, so a
-    // retry would run each listing twice in one invocation. A lane that needs a
-    // selection to execute reports the recorded failure; a serial lane runs
-    // through cargo, as it does with any other lane without an inventory.
+    let kind = if lane_selects_only_doctests(sweep, &forwarded) {
+        LaneKind::DocOnly
+    } else {
+        lane_kind(sweep)
+    };
+    // A lane whose up-front preparation failed is not prepared a second time:
+    // preparing lists (executes) every binary, so a retry would run each
+    // listing twice in one invocation.
     let prepared = match prepared {
-        Some(p) if p.prepare_failed.is_some() => {
-            if let Some(f) = &p.prepare_failed
-                && matches!(
-                    lane_kind(sweep),
-                    LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest
-                )
-            {
-                return Err(f.report(console));
+        Some(p) if let Some(failure) = &p.prepare_failed => {
+            if kind != LaneKind::DocOnly {
+                return Err(failure.report(console));
             }
             None
         }
@@ -607,32 +470,7 @@ pub(super) fn run_test_lane(
         None => lane_env(console, &inputs, sweep, &forwarded)?,
     };
     allow_notes.report(console, sweep, env.allow_placement.as_ref());
-    let kind = lane_kind(sweep);
-    let needs_selection = matches!(
-        kind,
-        LaneKind::Parallel | LaneKind::Isolated | LaneKind::Nextest
-    );
-    // Preparation used this Cargo config snapshot for its shim decision.
-    // Reuse it for the route and the launch so a second discovery cannot
-    // change the answer between listing and execution.
-    let decide_shim = || {
-        if sweep
-            .lane_exec()
-            .threads()
-            .is_some_and(crate::profile::Threads::is_cargo_mediated)
-        {
-            SerialShim::CargoThreaded
-        } else if let Some(reason) =
-            serial_shim_fallback_with_config(&forwarded, &env.launch_config)
-        {
-            SerialShim::Unavailable(reason)
-        } else if let Some(host) = env.launch_config.host.clone() {
-            SerialShim::Attach { host }
-        } else {
-            SerialShim::Unavailable("host target could not be determined".into())
-        }
-    };
-    let shim = matches!(kind, LaneKind::Serial | LaneKind::DocOnly).then(decide_shim);
+    let needs_selection = kind != LaneKind::DocOnly;
     // A stop during the reads ends the lane as a stop, not as drift.
     let snapshot_holds = |p: &PreparedLane| -> Result<bool, DevError> {
         match p.snapshot.as_ref() {
@@ -652,34 +490,12 @@ pub(super) fn run_test_lane(
         Some(p) if needs_selection && p.verify && p.unavailable.is_none() => snapshot_holds(p)?,
         _ => false,
     };
-    // A serial or doc-only lane runs `cargo test`, which builds before it runs
-    // anything, so it is the build that executes that gets verified: its own
-    // artifact stream is held to the plan when it finishes, and the shim holds
-    // every harness until it has been (`GateCheck`). No build of its own
-    // happens here - except its `build_packages` support builds when the
-    // snapshot shows something the plan listed changed, since `cargo test`
-    // never rebuilds a support package outside its selection.
-    let gated = matches!(shim, Some(SerialShim::Attach { .. }))
-        && prepared.is_some_and(|p| p.verify && p.unavailable.is_none() && p.snapshot.is_some());
-    let mut gated_support: Option<Vec<SupportArtifact>> = None;
     let own;
     let prepared = match prepared {
         Some(p) if unchanged => Some(p),
-        Some(p) if gated => {
-            gated_support = Some(if snapshot_holds(p)? {
-                p.support.clone()
-            } else {
-                build_lane_support(console, a, sweep, &env, owners)?
-            });
-            Some(p)
-        }
-        // A serial lane whose harnesses cannot be attributed: it runs through
-        // cargo, as it always has, with no plan to hold it to.
-        Some(p) if p.unavailable.is_some() => {
-            build_lane_support(console, a, sweep, &env, owners)?;
-            None
-        }
-        Some(p) if !p.verify => {
+        // Doctests have no inventory. The support builds are made again, since
+        // another lane may have put its own in their place.
+        Some(p) if !needs_selection || !p.verify => {
             build_lane_support(console, a, sweep, &env, owners)?;
             Some(p)
         }
@@ -688,7 +504,7 @@ pub(super) fn run_test_lane(
             // (re-uplifting the support binaries first) and prove it is about
             // to run what was enumerated.
             let support = build_lane_support(console, a, sweep, &env, owners)?;
-            let drift = lane_drift_of(console, &inputs, p, &support)?;
+            let drift = lane_drift_of(console, &inputs, sweep, p, &support)?;
             if drift.is_empty() {
                 Some(p)
             } else if a.certifying {
@@ -712,12 +528,8 @@ pub(super) fn run_test_lane(
                     "test {}: {reason}; the lane runs what it builds now, and its inventory is unavailable",
                     sweep.label
                 ));
-                if needs_selection {
-                    own = prepare_lane(console, &inputs, sweep, a.attempt, a.extra_args)?;
-                    Some(&own)
-                } else {
-                    None
-                }
+                own = prepare_lane(console, &inputs, sweep, a.attempt, a.extra_args)?;
+                Some(&own)
             }
         }
         None => {
@@ -731,50 +543,68 @@ pub(super) fn run_test_lane(
         }
     };
 
-    match (sweep.lane_exec(), prepared) {
+    let fan = match (sweep.lane_exec(), prepared) {
+        _ if kind == LaneKind::DocOnly => None,
         (LaneExec::Nextest { .. }, Some(p)) => {
-            run_nextest_sweep(console, sweep, a.attempt, p, tap, a.commands, timings)
+            return run_nextest_sweep(console, sweep, a.attempt, p, tap, a.commands, timings);
         }
-        (LaneExec::Parallel { budget }, Some(p)) => run_parallel_sweep(
+        (LaneExec::Parallel { budget }, Some(p)) => Some((Fan::Budget(budget), p)),
+        (LaneExec::Isolated, Some(p)) => {
+            return run_isolated_sweep(
+                console,
+                a.project_root,
+                a.state_root,
+                sweep,
+                a.attempt,
+                p,
+                tap,
+                a.commands,
+                timings,
+            );
+        }
+        (LaneExec::Serial { threads }, Some(p)) => Some((Fan::OneByOne(threads), p)),
+        (_, None) | (LaneExec::DocOnly { .. }, _) => {
+            return Err(DevError::Internal(format!(
+                "sweep '{}' reached execution without an inventory",
+                sweep.label
+            )));
+        }
+    };
+    let mut timings = timings;
+    let mut passed = true;
+    if let Some((fan, p)) = fan {
+        passed = run_parallel_sweep(
             console,
             a.project_root,
             a.state_root,
             sweep,
             a.attempt,
-            budget,
+            fan,
             p,
             tap,
             a.commands,
-            timings,
-        ),
-        (LaneExec::Isolated, Some(p)) => run_isolated_sweep(
-            console,
-            a.project_root,
-            a.state_root,
-            sweep,
-            a.attempt,
-            p,
-            tap,
-            a.commands,
-            timings,
-        ),
-        _ => run_sequential_resolutions(
-            console,
-            a.project_root,
-            a.state_root,
-            sweep,
-            a.attempt,
-            a.extra_args,
-            &env,
-            owners,
-            (a.doctests, a.multi, a.commands, a.certifying),
-            timings,
-            prepared,
-            gated_support.as_deref(),
-            &shim.unwrap_or_else(decide_shim),
-            tap,
-        ),
+            timings.as_deref_mut(),
+        )?;
     }
+    // After the tests, as cargo runs them, whatever the tests did.
+    if lane_runs_doctests_with_args(sweep, a.doctests, &forwarded) {
+        passed &= run_doctests(
+            console,
+            &DoctestLane {
+                project_root: a.project_root,
+                state_root: a.state_root,
+                sweep,
+                attempt: a.attempt,
+                forwarded: &forwarded,
+                env: &env,
+                prepared,
+                commands: a.commands,
+                tap,
+            },
+            timings,
+        )?;
+    }
+    Ok(passed)
 }
 
 #[cfg(test)]

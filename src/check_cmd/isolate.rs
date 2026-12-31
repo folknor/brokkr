@@ -338,7 +338,7 @@ fn run_one_isolated_test(
     let launch = test_runner::Launch::Direct {
         program: &case.binary.executable,
     };
-    let libtest = test_runner::LibtestArgs::from_argv(launch, &args)?;
+    let libtest = test_runner::LibtestArgs::from_argv(&args)?;
     let (cwd, env) = runtime.envelope(&case.binary, env_refs)?;
     let env_pairs: Vec<_> = env
         .iter()
@@ -346,7 +346,7 @@ fn run_one_isolated_test(
         .collect();
     let command = output::CommandLine {
         program: case.binary.executable.as_ref(),
-        args: &libtest.render(launch),
+        args: &libtest.render(),
         cwd: &cwd,
     }
     .with_environment(env_pairs.iter().map(|&(key, _)| key), &[]);
@@ -358,12 +358,7 @@ fn run_one_isolated_test(
     };
     let sink_origin = origin.clone();
     let sink = tap.sink(move |_| sink_origin.clone(), false);
-    let observe = test_runner::Observe {
-        sink: Some(sink),
-        shim: test_runner::ShimMode::Off,
-        gate: None,
-        shim_host: None,
-    };
+    let observe = test_runner::Observe { sink: Some(sink) };
     let run = test_runner::run_libtest(
         console,
         launch,
@@ -371,13 +366,12 @@ fn run_one_isolated_test(
             args: libtest,
             cwd: &cwd,
             state_root,
-            env: test_runner::LibtestEnv::Direct(&env_pairs),
-            context: test_runner::RunContext::process(console),
+            env: &env_pairs,
+            context: test_runner::RunContext::process(),
             abort: None,
         },
         test_runner::Ceilings::one_test(test_runner::TEST_TIMEOUT, name.clone()),
         &observe,
-        |_| {},
         |_| {},
         |_| {},
     );
@@ -619,10 +613,9 @@ mod tests {
         for name in ["module::case", "--", "-Z", "--list", "--test-threads=8"] {
             for ignored in [false, true] {
                 let args = isolated_args(name, ignored, &["--nocapture"]);
-                let launch = crate::test_runner::Launch::Direct { program: "harness" };
-                let rendered = crate::test_runner::LibtestArgs::from_argv(launch, &args)
+                let rendered = crate::test_runner::LibtestArgs::from_argv(&args)
                     .expect("valid isolated invocation")
-                    .render(launch);
+                    .render();
                 let tokens: Vec<_> = rendered.iter().map(String::as_str).collect();
                 let (options, selected) = if name.starts_with('-') {
                     let at = tokens

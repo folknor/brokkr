@@ -223,11 +223,6 @@ pub(crate) fn state_stores(state_root: &Path) -> Vec<Store> {
 fn user_stores() -> Vec<Store> {
     let user = [
         (
-            "harness",
-            crate::user_dirs::harness_dir(),
-            "a killed test session's goes when dispatch next takes a fresh hold",
-        ),
-        (
             "repairs",
             crate::user_dirs::repairs_dir(),
             "backups of interrupted gremlin repairs. The next brokkr check in the same checkout recovers them",

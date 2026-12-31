@@ -23,7 +23,6 @@ use std::path::{Path, PathBuf};
 use super::conventions::{print_script_notes, report_script_stage, run_script_entry};
 use super::runtime_budget;
 use super::{Phase, ScriptLedger};
-use crate::build_purpose::environment::isolated_target_dir;
 use crate::config::{ScriptCheck, Stage};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
@@ -130,11 +129,6 @@ fn build_dir_configured(
     }
 }
 
-/// The directory a sweep writes when scheduled under the workspace answer.
-pub(super) fn target_dir_key(sweep: &PlannedSweep, meta_target_dir: &Path) -> PathBuf {
-    isolated_target_dir(sweep, meta_target_dir).unwrap_or_else(|| meta_target_dir.to_path_buf())
-}
-
 /// Resolve the lane's Cargo environment before assigning a concurrent chain.
 /// An unavailable metadata answer leaves an empty key, making the phase one
 /// chain while the original Cargo command retains its own diagnostics.
@@ -150,7 +144,7 @@ pub(super) fn target_dir_key_with_env(
         sweep,
         workspace_target,
     )
-    .map_or_else(|_| PathBuf::new(), |base| target_dir_key(sweep, &base))
+    .unwrap_or_default()
 }
 
 /// Resolve through symlinked ancestors even when Cargo has not created the

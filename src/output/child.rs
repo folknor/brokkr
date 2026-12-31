@@ -639,37 +639,6 @@ pub(crate) fn run_captured_with_env_and_deadline_with_options(
     deadline_capture_without_incomplete_output(OsStr::new(program), capture, options)
 }
 
-/// As run_captured_with_env_and_deadline, but the limit is on inactivity, and
-/// the caller names the spawn profile (a cargo launch passes the cargo one).
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Keep the child launch and idle timeout policy explicit at the call sites."
-)]
-pub fn run_captured_with_idle_deadline(
-    console: &ConsoleSession,
-    program: &str,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    idle: Duration,
-    isolation: ChildIsolation<'_>,
-    profile: SpawnProfile,
-) -> Result<DeadlineCapture, DevError> {
-    run_captured_limited(
-        console,
-        program,
-        args,
-        cwd,
-        env,
-        ChildLimit::Idle(idle),
-        None,
-        isolation,
-        profile,
-        ChildOptions::CARGO,
-        false,
-    )
-}
-
 /// A consumer of raw stdout chunks on the pipe reader thread. Keep it free
 /// of blocking I/O so the supervisor can settle and join the reader.
 pub(crate) type StdoutSink = Box<dyn FnMut(&[u8]) + Send>;
@@ -1478,6 +1447,65 @@ pub(crate) fn run_cargo_unsetting(
         false,
     )?;
     captured_without_incomplete_output(OsStr::new("cargo"), dc, ChildOptions::CARGO)
+}
+
+/// Start brokkr's cargo front end on `request`, which is `call` in its own
+/// terms. `[cargo_env]` and the disk gate judge the call's cargo arguments.
+pub(crate) fn run_front_end(
+    console: &ConsoleSession,
+    program: &Path,
+    request: &Path,
+    call: &crate::front::Call<'_>,
+) -> Result<CapturedOutput, DevError> {
+    use crate::process::spawn::{self, ChildPolicy};
+
+    if let Some(env) = call.prepared {
+        crate::disk_gate::check_cargo(console, call.cwd, call.args, env)?;
+        let request = crate::utf8_path::path_str(request)?;
+        let isolation = ChildIsolation::Inherit;
+        let command = ChildPolicy::full_env(program, &[request], Some(call.cwd), env, isolation);
+        return run_captured_full_env(console, command, call.hold, isolation, ChildOptions::CARGO);
+    }
+    // Its own group, so that a limit reaches the compilers too.
+    let (isolation, limit) = match &call.idle {
+        Some((idle, signals)) => (
+            ChildIsolation::ProcessGroup(signals),
+            ChildLimit::Idle(*idle),
+        ),
+        None => (ChildIsolation::Inherit, ChildLimit::Wall(NO_WALL_DEADLINE)),
+    };
+    let prepared = ChildPolicy::cargo(call.phase).command_unsetting(
+        console,
+        "cargo",
+        call.args,
+        Some(call.cwd),
+        call.env,
+        call.unset,
+        isolation,
+    )?;
+    crate::disk_gate::check_prepared_cargo(console, call.cwd, call.args, &prepared)?;
+    let mut command = prepared.redirected(program, request, isolation);
+    let start = Instant::now();
+    spawn::capture_stdio(&mut command);
+    let (child, registration) = spawn_tracked(console, call.hold, |notify| {
+        spawn::spawn(console, command, notify)
+    })?;
+    let captured = collect_captured(
+        console,
+        child,
+        program.as_os_str(),
+        start,
+        limit,
+        isolation,
+        ChildOptions::CARGO,
+        false,
+    );
+    drop(registration);
+    let captured = captured?;
+    if captured.killed_on_deadline() {
+        return Ok(captured.captured);
+    }
+    captured_without_incomplete_output(program.as_os_str(), captured, ChildOptions::CARGO)
 }
 
 /// Shared body of the captured runners.
@@ -2940,7 +2968,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let idle = Duration::from_millis(600);
         let signal_guard = crate::shutdown::SigtermGuard::install(console);
-        let chatty = run_captured_with_idle_deadline(
+        let chatty = run_captured_limited(
             console,
             "sh",
             &[
@@ -2949,9 +2977,12 @@ mod tests {
             ],
             cwd(),
             &[],
-            idle,
+            ChildLimit::Idle(idle),
+            None,
             ChildIsolation::ProcessGroup(&signal_guard),
             SpawnProfile::Plain,
+            ChildOptions::DEFAULT,
+            false,
         )
         .unwrap();
         assert!(
@@ -2961,15 +2992,18 @@ mod tests {
         assert!(matches!(chatty.captured.ending, Ending::Exited(0)));
         assert!(chatty.captured.elapsed > idle);
 
-        let quiet = run_captured_with_idle_deadline(
+        let quiet = run_captured_limited(
             console,
             "sh",
             &["-c", "echo start; sleep 30"],
             cwd(),
             &[],
-            idle,
+            ChildLimit::Idle(idle),
+            None,
             ChildIsolation::ProcessGroup(&signal_guard),
             SpawnProfile::Plain,
+            ChildOptions::DEFAULT,
+            false,
         )
         .unwrap();
         assert!(quiet.captured.ending.is_deadline());

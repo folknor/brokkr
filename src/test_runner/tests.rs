@@ -14,7 +14,6 @@ fn hung(reason: TimeoutReason, attribution: Attribution, elapsed: u64, ceiling: 
     HungTest {
         reason,
         attribution,
-        leader: Leader::Cargo,
         elapsed: Duration::from_secs(elapsed),
         ceiling: Duration::from_secs(ceiling),
         snapshot_dir: PathBuf::from("/snap"),
@@ -43,7 +42,9 @@ fn the_hung_test_report_is_terse() {
         cwd,
     );
     assert!(
-        on_time.starts_with("test t::x exceeded the 20s per-test timeout\n"),
+        on_time.starts_with(
+            "the direct test binary running `t::x` exceeded the 20s process ceiling\n"
+        ),
         "{on_time}"
     );
     assert!(!on_time.contains("candidate"), "{on_time}");
@@ -61,7 +62,9 @@ fn the_hung_test_report_is_terse() {
         cwd,
     );
     assert!(
-        late.starts_with("test t::x ran 23s, past the 20s per-test timeout\n"),
+        late.starts_with(
+            "the direct test binary running `t::x` ran 23s, past the 20s process ceiling\n"
+        ),
         "{late}"
     );
 
@@ -115,8 +118,7 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     let tracker = Arc::new(Mutex::new(TestTracker::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (b, t, c) = (Arc::clone(&buf), Arc::clone(&tracker), Arc::clone(&cancel));
-    let drain =
-        thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, None, None, |_| {}, |_| {}));
+    let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, None, |_| {}));
     child.wait().expect("sh exits");
     let started = Instant::now();
     join_drains(
@@ -143,69 +145,6 @@ fn a_leaked_pipe_holder_does_not_hang_the_drain_join() {
     }
 }
 
-/// The build stream ends only once a shim arrived and the pipe is idle after
-/// it: lines written before the arrival all reach the callback first,
-/// however long the pipe sat idle before it, and an unframed tail is named.
-#[test]
-fn the_build_stream_ends_at_the_first_idle_pipe_after_an_arrival() {
-    use std::io::Write;
-    let (read, mut write) = std::io::pipe().expect("pipe");
-    let gate = Arc::new(BuildGate::default());
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let tracker = Arc::new(Mutex::new(TestTracker::default()));
-    let cancel = Arc::new(AtomicBool::new(false));
-    let events = Arc::new(Mutex::new(Vec::<String>::new()));
-    let (b, t, c, g) = (
-        Arc::clone(&buf),
-        Arc::clone(&tracker),
-        Arc::clone(&cancel),
-        Arc::clone(&gate),
-    );
-    let (lines, drained) = (Arc::clone(&events), Arc::clone(&events));
-    let drain = thread::spawn(move || {
-        drain_libtest_json(
-            read,
-            &b,
-            &t,
-            &c,
-            None,
-            Some(&g),
-            |line| {
-                lines
-                    .lock()
-                    .unwrap()
-                    .push(String::from_utf8_lossy(line).into_owned());
-            },
-            |partial| drained.lock().unwrap().push(format!("drained {partial}")),
-        )
-    });
-    writeln!(write, "early").unwrap();
-    // Idle with no arrival: nothing ends.
-    thread::sleep(Duration::from_millis(300));
-    writeln!(write, "late").unwrap();
-    write!(write, "tail").unwrap();
-    gate.arrive();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while events.lock().unwrap().len() < 3 {
-        assert!(
-            Instant::now() < deadline,
-            "the drain never reported the boundary"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    // Written after the boundary: forwarded, never a second boundary.
-    writeln!(write, "after").unwrap();
-    drop(write);
-    assert!(
-        drain.join().unwrap().unwrap(),
-        "the stream ended framed at EOF"
-    );
-    assert_eq!(
-        *events.lock().unwrap(),
-        ["early", "late", "drained true", "tailafter"]
-    );
-}
-
 #[test]
 fn drains_keep_cr_and_non_utf8_before_lf() {
     let mut child = Command::new("sh")
@@ -217,28 +156,26 @@ fn drains_keep_cr_and_non_utf8_before_lf() {
     let cancel = AtomicBool::new(false);
     let capture = Mutex::new(Vec::new());
     let mut lines = Vec::new();
+    let errors = Mutex::new(Vec::new());
     drain_libtest_json(
         child.stdout.take().expect("stdout"),
         &capture,
         &Mutex::new(TestTracker::default()),
         &cancel,
         None,
-        None,
         |line| lines.push(line.to_vec()),
-        |_| {},
     )
     .expect("read stdout");
     drain_stderr(
         child.stderr.take().expect("stderr"),
         &Mutex::new(Vec::new()),
         &cancel,
-        |line| lines.push(line),
-        Instant::now(),
-        None::<fn(Duration)>,
+        |line| errors.lock().expect("stderr lines").push(line),
     )
     .expect("read stderr");
     assert!(child.wait().expect("wait for fixture").success());
-    assert_eq!(lines, [b"a\xff\r".to_vec(), b"a\xff\r".to_vec()]);
+    assert_eq!(lines, [b"a\xff\r".to_vec()]);
+    assert_eq!(*errors.lock().expect("stderr lines"), [b"a\xff\r".to_vec()]);
     assert_eq!(*capture.lock().expect("stdout capture"), b"a\xff\r\n");
 }
 
@@ -266,9 +203,7 @@ fn drained_end(console: &ConsoleSession, script: &str) -> (Option<StreamEnd>, St
     let tracker = Arc::new(Mutex::new(TestTracker::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let (b, t, c) = (Arc::clone(&buf), Arc::clone(&tracker), Arc::clone(&cancel));
-    let drain = thread::spawn(move || {
-        drain_libtest_json(pipe, &b, &t, &c, Some(tap), None, |_| {}, |_| {})
-    });
+    let drain = thread::spawn(move || drain_libtest_json(pipe, &b, &t, &c, Some(tap), |_| {}));
     child.wait().expect("sh exits");
     join_drains(
         console,
@@ -314,8 +249,6 @@ fn a_libtest_pipe_error_preserves_the_os_cause_and_stream_end() -> std::io::Resu
         &Mutex::new(TestTracker::default()),
         &AtomicBool::new(false),
         Some(StreamTap::new(&sink, StreamSource::Process)),
-        None,
-        |_| {},
         |_| {},
     )
     .expect_err("the injected read must fail");
@@ -563,7 +496,6 @@ fn progress_cannot_erase_a_deadline_between_samples() {
     tracker.current.insert("first".into(), old);
     tracker.observe_result("first", true);
     tracker.observe_start("second".into());
-    tracker.retire();
     assert!(matches!(
         tracker.timed_out(TEST_TIMEOUT),
         Some(Expiry::Watched { test, elapsed }) if test == "first" && elapsed >= TEST_TIMEOUT
@@ -587,23 +519,22 @@ fn progress_cannot_erase_a_deadline_between_samples() {
 }
 
 #[test]
-fn buffered_results_check_the_budget_at_peer_exit_only_once() {
-    let mut peer = TestTracker::default();
+fn buffered_results_are_timed_against_the_exit() {
+    let clock = super::deadline::Activity::shared(Instant::now(), TEST_TIMEOUT);
+    let mut peer = TestTracker::tracking(Arc::clone(&clock));
     peer.observe_start("late".into());
     let started = Instant::now() - TEST_TIMEOUT;
     peer.current.insert("late".into(), started);
-    peer.retire();
-    let exit = peer.retired_at.expect("exit");
-    assert!(peer.timed_out(TEST_TIMEOUT).is_none());
-    peer.retire();
+    let done = Doorbell::default();
+    done.finish(&clock);
+    let exit = done.exit().expect("exit");
     peer.observe_result("late", true);
     assert_eq!(peer.completed[0].1, exit.duration_since(started));
     assert!(matches!(
         peer.timed_out(TEST_TIMEOUT),
         Some(Expiry::Watched { test, .. }) if test == "late"
     ));
-    let mut held = TestTracker::default();
-    held.retire();
+    let mut held = TestTracker::tracking(clock);
     held.observe_start("buffered".into());
     held.observe_result("buffered", true);
     assert_eq!(held.completed[0].1, Duration::ZERO);
@@ -611,21 +542,9 @@ fn buffered_results_check_the_budget_at_peer_exit_only_once() {
 }
 
 #[test]
-fn a_whole_harness_between_idle_samples_refreshes_the_gap() {
+fn a_late_suite_start_does_not_erase_the_idle_expiry() {
     use super::deadline::Activity;
     let now = Instant::now();
-    let gap = Duration::from_secs(3);
-    let clock = Activity::shared(now - IDLE_TIMEOUT + gap, TEST_TIMEOUT);
-    let mut short = TestTracker::tracking(Arc::clone(&clock));
-    short.observe_suite_start();
-    short.observe_start("quick".into());
-    short.observe_result("quick", true);
-    let finished = short.last_progress;
-    short.retire();
-    short.retire();
-    assert_eq!(clock.lock().expect("clock").idle(finished + gap), Some(gap));
-    assert!(short.timed_out(TEST_TIMEOUT).is_none());
-
     let late = Activity::shared(now - IDLE_TIMEOUT, TEST_TIMEOUT);
     let mut peer = TestTracker::tracking(Arc::clone(&late));
     peer.observe_suite_start();
@@ -657,7 +576,6 @@ fn a_delayed_watchdog_uses_the_observed_exit_even_after_reap() {
             &console,
             root.clone(),
             Arc::clone(&leader),
-            Leader::TestBinary,
             Arc::new(Mutex::new(TestTracker::default())),
             done,
             Arc::clone(&hung),
@@ -742,7 +660,6 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
                 &console,
                 root,
                 leader,
-                Leader::Cargo,
                 Arc::new(Mutex::new(TestTracker::default())),
                 done,
                 hung,
@@ -772,30 +689,6 @@ fn ringing_the_doorbell_wakes_a_sleeping_watchdog() {
         hung.lock().unwrap().is_none(),
         "a rung watchdog enforces nothing"
     );
-}
-
-/// A pidfd wait returns when the child exits, not when the timeout runs out.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_pidfd_wait_wakes_on_child_exit() {
-    let mut child = Command::new("sh")
-        .args(["-c", "sleep 0.05"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn shell");
-    let fd = harness_shim::open_pidfd(child.id()).expect("pidfd");
-    let started = Instant::now();
-    assert!(
-        harness_shim::pidfd_wait(&fd, Duration::from_secs(30)),
-        "the exit makes the pidfd readable"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "woken by the exit"
-    );
-    child.wait().ok();
 }
 
 /// The wall deadline must fire with an entirely empty tracker: no announced
@@ -833,7 +726,6 @@ fn the_wall_deadline_fires_with_no_events_at_all() {
         console,
         root.clone(),
         LeaderHandle::of(&child),
-        Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
         Arc::clone(&hung),
@@ -986,7 +878,6 @@ fn an_expired_per_test_cap_kills_even_with_the_wall_far_away() {
         console,
         root.clone(),
         LeaderHandle::of(&child),
-        Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
         Arc::clone(&hung),
@@ -1064,7 +955,6 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
         console,
         root.clone(),
         LeaderHandle::of(&child),
-        Leader::Cargo,
         Arc::clone(&tracker),
         Arc::clone(&done),
         Arc::clone(&hung),
@@ -1105,7 +995,7 @@ fn watchdog_kills_process_group_and_writes_snapshot() {
 /// Run a one-test watchdog over `sh -c 'sleep 60 & wait'` whose test is
 /// named `sh`, the shell's own thread name, and return its report.
 #[cfg(target_os = "linux")]
-fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungTest) {
+fn hung_shell(console: &ConsoleSession, name: &str) -> (u32, HungTest) {
     use std::os::unix::process::CommandExt;
 
     let root = test_root(name);
@@ -1129,7 +1019,6 @@ fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungT
         console,
         root,
         LeaderHandle::of(&child),
-        kind,
         Arc::new(Mutex::new(TestTracker::default())),
         Arc::new(Doorbell::default()),
         Arc::clone(&hung),
@@ -1146,13 +1035,12 @@ fn hung_shell(console: &ConsoleSession, name: &str, kind: Leader) -> (u32, HungT
 
 // A directly executed test binary is the hung harness itself, so its threads
 // are candidates, read before the stop: the wait channel is the shell's own
-// wait, not the stop. Cargo's shared stream maps to no one process, so it
-// names no candidate.
+// wait, not the stop.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_direct_launch_names_the_leader_threads_and_cargo_names_none() {
+fn a_hung_harness_names_its_own_threads() {
     let console = &ConsoleSession::new();
-    let (leader, direct) = hung_shell(console, "direct_leader_evidence", Leader::TestBinary);
+    let (leader, direct) = hung_shell(console, "direct_leader_evidence");
     let line = direct
         .evidence
         .iter()
@@ -1160,13 +1048,6 @@ fn a_direct_launch_names_the_leader_threads_and_cargo_names_none() {
         .unwrap_or_else(|| panic!("{:?}", direct.evidence));
     assert!(!line.contains("do_signal_stop"), "{line}");
     assert!(line.contains("after the stop request"), "{line}");
-
-    let (_, cargo) = hung_shell(console, "cargo_leader_evidence", Leader::Cargo);
-    assert!(
-        !cargo.evidence.iter().any(|l| l.contains("candidate")),
-        "{:?}",
-        cargo.evidence
-    );
 }
 
 /// Drive a JSON event stream through the reconstructor, returning the

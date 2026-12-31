@@ -10,9 +10,9 @@ use std::process::ChildStderr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use super::{CargoLine, HungTest, RunContext, StreamEnd};
+use super::{HungTest, RunContext, StreamEnd};
 use crate::error::DevError;
 use crate::process::pipe_capture::{self, PipeRead};
 
@@ -43,29 +43,6 @@ where
         }
     })?;
     Ok((buf, handle))
-}
-
-pub(super) fn spawn_cargo_process_group(
-    console: &ConsoleSession,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    context: &RunContext,
-) -> Result<std::process::Child, DevError> {
-    // The cargo spawn profile, naming the check phase in flight (if any) so a
-    // `[cargo_env]` failure is attributed to it.
-    ensure_group_can_start(context)?;
-    let policy = crate::process::spawn::ChildPolicy::cargo_test(crate::cargo_env::current_phase());
-    let cmd = policy.command(
-        console,
-        "cargo",
-        args,
-        Some(cwd),
-        env,
-        crate::shutdown::ChildIsolation::Inherit,
-    )?;
-    crate::disk_gate::check_prepared_cargo(console, cwd, args, &cmd)?;
-    spawn_group(console, cmd)
 }
 
 /// Spawn a prebuilt harness with native environment values.
@@ -118,17 +95,14 @@ pub(super) fn clone_hung(
         .map_err(|_| DevError::Build("hung-test state poisoned".into()))
 }
 
-pub(super) fn drain_stderr<F, G>(
+pub(super) fn drain_stderr<F>(
     mut pipe: ChildStderr,
     buf: &Mutex<Vec<u8>>,
     cancel: &AtomicBool,
-    mut forward_line: F,
-    start: Instant,
-    mut on_build_finished: Option<G>,
+    forward_line: F,
 ) -> io::Result<StreamEnd>
 where
-    F: FnMut(Vec<u8>),
-    G: FnOnce(Duration),
+    F: Fn(Vec<u8>),
 {
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::<u8>::new();
@@ -147,12 +121,6 @@ where
         drop(out);
         for &byte in &read_buf[..n] {
             if byte == b'\n' {
-                if on_build_finished.is_some()
-                    && CargoLine::parse(&super::line_text(&line)) == CargoLine::Finished
-                    && let Some(cb) = on_build_finished.take()
-                {
-                    cb(start.elapsed());
-                }
                 forward_line(std::mem::take(&mut line));
             } else {
                 line.push(byte);

@@ -58,34 +58,9 @@ pub const INVOCATION_ENV: &[&str] = &[MARKER_FIFO_ENV, HARNESS_ARTEFACT_DIR_ENV]
 // Deliberately in no doc, help or output.
 pub const QUEUE_FIRST_ENV: &str = "BROKKR_QUEUE_FIRST";
 
-// Cargo passes the harness shim its socket path and, for a strict session,
-// a strictness flag. An empty socket path fails to connect. Any present
-// strictness value, including empty or 0, selects strict mode. Presence
-// semantics here, for BROKKR_SERVE and the nonempty BROKKR_CARGO hatch are
-// kept deliberately: each fails toward the safer side, and a value rule would
-// change what inherited environments do today. A session whose build is held
-// to a gate also passes a gated flag, presence-based the same way: a gated
-// shim, like a strict one, never runs its program without a verdict.
-pub const HARNESS_SOCKET_ENV: &str = "BROKKR_HARNESS_SOCKET";
-pub const HARNESS_STRICT_ENV: &str = "BROKKR_HARNESS_STRICT";
-pub const HARNESS_GATED_ENV: &str = "BROKKR_HARNESS_GATED";
 pub const RUSTDOC_ENV: &str = "RUSTDOC";
 pub const RUNNER_ENV_PREFIX: &str = "CARGO_TARGET_";
 pub const RUNNER_ENV_SUFFIX: &str = "_RUNNER";
-// The shim removes its three keys and RUSTDOC when it execs the real tool, so
-// the doctest runtool rustdoc launches after its own admission keeps the
-// ungated permissive fallback.
-// RUSTDOC goes regardless of value, deliberately: a test that runs rustdoc
-// gets the toolchain's own, the documented contract, whoever set it.
-// Runner overrides go only when their value carries the shim's argv marker,
-// so an operator's own runner survives.
-pub const HARNESS_EXEC_UNSET: &[&str] = &[
-    HARNESS_SOCKET_ENV,
-    HARNESS_STRICT_ENV,
-    HARNESS_GATED_ENV,
-    RUSTDOC_ENV,
-];
-
 // The check pipeline supplies the resolved directory to test and build
 // processes. A path with no special empty-value handling.
 pub const TEST_BIN_DIR_ENV: &str = "BROKKR_TEST_BIN_DIR";

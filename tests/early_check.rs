@@ -660,7 +660,7 @@ fn only_state_that_git_lists_defers_a_selection() {
 fn a_clean_tree_and_a_skipped_phase_queue() {
     Fixture::new("clean", NO_TODO, &[("a.txt", "done\n")]).queues(&[]);
     let skipping = format!(
-        "{NO_TODO}[[check]]\nname = \"all\"\n\
+        "{NO_TODO}[[check]]\nname = \"all\"\nresolve = \"workspace\"\n\
          [test.profiles.quiet]\nsweeps = [\"all\"]\ncertifies = \"partial\"\nskip_phases = [\"textlint\"]\n"
     );
     Fixture::new("skipped", &skipping, &[("a.txt", "FIXME\n")]).queues(&["--profile", "quiet"]);

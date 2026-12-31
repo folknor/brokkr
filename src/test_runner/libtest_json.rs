@@ -5,43 +5,31 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use super::{
-    BuildGate, FailureText, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource,
-    StreamTap, TestResult, TestTracker,
+    FailureText, ObsEvent, ProtocolIssue, StreamEnd, StreamOutcome, StreamSource, StreamTap,
+    TestResult, TestTracker,
 };
 use crate::process::pipe_capture::{self, PipeRead};
 use serde_json::Value;
 
-/// Line-buffered drain of the parallel runner's stdout, which is libtest's
-/// JSON event stream (plus, in `--json` mode, cargo's own `{"reason":...}`
-/// message lines).
+/// Line-buffered drain of a harness's stdout, which is libtest's JSON event
+/// stream.
 ///
 /// Each line is fed to a [`JsonReconstructor`], which updates the shared
 /// [`TestTracker`] (so the watchdog can age in-flight tests) and turns the JSON
-/// events back into the human libtest text the downstream cargo parsers expect.
-/// The reconstructed text - not the raw JSON - is what lands in `buf`; cargo
-/// message lines and any non-JSON output pass through verbatim.
-///
-/// With a `boundary` gate, `on_drained` runs once, the first time the pipe is
-/// idle after a shim [arrived](BuildGate::arrive): the arrival is loaded
-/// first and the pipe polled fresh after it, so every byte cargo wrote
-/// before spawning that shim has been read and forwarded. Its argument says
-/// whether bytes after the last line feed were left unframed. Returns
-/// whether the stream ended at EOF on a line boundary.
-#[allow(clippy::too_many_arguments)] // One drain: its pipe, sinks, stop and boundary.
-pub(super) fn drain_libtest_json<R, F, D>(
+/// events back into the human libtest text the downstream parsers expect. The
+/// reconstructed text - not the raw JSON - is what lands in `buf`; any non-JSON
+/// output passes through verbatim.
+pub(super) fn drain_libtest_json<R, F>(
     mut pipe: R,
     buf: &Mutex<Vec<u8>>,
     tracker: &Mutex<TestTracker>,
     cancel: &AtomicBool,
     tap: Option<StreamTap>,
-    boundary: Option<&BuildGate>,
     mut forward_line: F,
-    mut on_drained: D,
-) -> io::Result<bool>
+) -> io::Result<()>
 where
     R: Read + std::os::fd::AsRawFd,
     F: FnMut(&[u8]),
-    D: FnMut(bool),
 {
     let mut recon = JsonReconstructor::new(tap);
     let emit = |out: &[Vec<u8>], buf: &Mutex<Vec<u8>>, forward_line: &mut F| {
@@ -56,22 +44,11 @@ where
 
     let mut read_buf = [0_u8; 4096];
     let mut line = Vec::<u8>::new();
-    let mut boundary = boundary;
     let end = loop {
-        let n = match pipe_capture::read_or_idle(&mut pipe, &mut read_buf, cancel) {
-            Ok(None) => {
-                if let Some(gate) = boundary
-                    && gate.arrived()
-                    && pipe_capture::is_idle(pipe.as_raw_fd())
-                {
-                    boundary = None;
-                    on_drained(!line.is_empty());
-                }
-                continue;
-            }
-            Ok(Some(PipeRead::Data(n))) => n,
-            Ok(Some(PipeRead::Eof)) => break Ok(StreamEnd::Eof),
-            Ok(Some(PipeRead::Stopped)) => break Ok(StreamEnd::Cancelled),
+        let n = match pipe_capture::read(&mut pipe, &mut read_buf, cancel) {
+            Ok(PipeRead::Data(n)) => n,
+            Ok(PipeRead::Eof) => break Ok(StreamEnd::Eof),
+            Ok(PipeRead::Stopped) => break Ok(StreamEnd::Cancelled),
             Err(error) => break Err(error),
         };
         for &byte in &read_buf[..n] {
@@ -84,15 +61,14 @@ where
             }
         }
     };
-    let framed = line.is_empty();
-    if !framed {
+    if !line.is_empty() {
         let out = recon.unframed_bytes(&line);
         emit(&out, buf, &mut forward_line);
     }
     recon.report(ObsEvent::StreamEnded {
         end: end.as_ref().copied().unwrap_or(StreamEnd::ReadError),
     });
-    end.map(|end| end == StreamEnd::Eof && framed)
+    end.map(|_| ())
 }
 
 /// Turns libtest's JSON event stream back into the human libtest text the
@@ -173,20 +149,9 @@ pub(super) struct SuiteSummary {
     passed: u64,
     failed: u64,
     ignored: u64,
-    aborted: bool,
     measured: u64,
     filtered_out: u64,
     exec_time: f64,
-}
-
-impl SuiteSummary {
-    pub(super) fn aborted(failed: u64) -> Self {
-        Self {
-            failed,
-            aborted: true,
-            ..Self::default()
-        }
-    }
 }
 
 struct Record {
@@ -229,7 +194,6 @@ impl Record {
             },
             (Some("suite"), Some(verb @ ("ok" | "failed"))) => {
                 let parsed = SuiteSummary {
-                    aborted: false,
                     passed: count("passed")?,
                     failed: count("failed")?,
                     ignored: count("ignored")?,
@@ -327,6 +291,7 @@ impl JsonReconstructor {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn suite_open(&self) -> bool {
         self.state.suite_open()
     }
@@ -468,7 +433,6 @@ impl JsonReconstructor {
             measured,
             filtered_out,
             exec_time,
-            aborted,
         } = summary;
         let mut out = Vec::new();
         if !self.failures.is_empty() {
@@ -499,11 +463,7 @@ impl JsonReconstructor {
         }
         self.failures.clear();
 
-        let verb = if *failed > 0 || *aborted {
-            "FAILED"
-        } else {
-            "ok"
-        };
+        let verb = if *failed > 0 { "FAILED" } else { "ok" };
         out.push(format!(
             "test result: {verb}. {passed} passed; {failed} failed; \
              {ignored} ignored; {measured} measured; {filtered_out} filtered out; \

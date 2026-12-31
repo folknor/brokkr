@@ -941,10 +941,23 @@ pub(super) fn run_dependency_rules(
     // Whether to judge the rules that name a sweep, which resolves its graph.
     resolve: bool,
 ) -> Result<(), DevError> {
-    if rules.is_empty() {
+    let planner = super::sweep_plans::Planner {
+        project_root,
+        checks: sweeps.0,
+        lint_sweeps: sweeps.1,
+        commands,
+        phase: Phase::DependencyRules,
+    };
+    let claims = super::feature_claims::count(&planner);
+    if rules.is_empty() && claims == 0 {
         phase_inert(console, Phase::DependencyRules);
         return Ok(());
     }
+    let unmet = if resolve && claims > 0 {
+        super::feature_claims::judge(console, &planner)?
+    } else {
+        Vec::new()
+    };
     let scopes = dependency_rules::SweepScopes::new(sweeps.0, sweeps.1);
 
     // The displayed argv is the query's own construction, so it cannot drift
@@ -987,6 +1000,7 @@ pub(super) fn run_dependency_rules(
                 .iter()
                 .map(dependency_rules::format_resolved_violation),
         )
+        .chain(unmet)
         .collect();
 
     if findings.is_empty() && report.refusal.is_none() {
@@ -1000,6 +1014,9 @@ pub(super) fn run_dependency_rules(
                 ", {} resolved",
                 output::count(report.resolved.len(), "rule")
             ));
+        }
+        if claims > 0 {
+            counts.push_str(&format!(", {}", super::feature_claims::counted(claims)));
         }
         phase_ok(console, Phase::DependencyRules.label(), Some(counts));
         return Ok(());

@@ -273,6 +273,7 @@ pub(super) fn run_check(
             features: &check.features,
             no_default_features: check.no_default_features,
             packages: &check.package,
+            resolve: check.resolve(),
             profile_name: check.profile.as_deref(),
             gate: check.gate,
             force_rust: check.force_rust,
@@ -323,6 +324,14 @@ pub(super) fn run_check(
             &check.script_names,
         );
     }
+    if check.graph {
+        return check_cmd::cmd_check_graph(
+            console,
+            project_root,
+            &config.check,
+            &config.lint_sweeps,
+        );
+    }
     check_cmd::cmd_check(
         console,
         inputs.project.cloned(),
@@ -346,6 +355,7 @@ pub(super) fn run_check(
         &check.features,
         check.no_default_features,
         &check.package,
+        check.resolve(),
         check.profile.as_deref(),
         check.gate,
         check.force_rust,

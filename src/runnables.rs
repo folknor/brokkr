@@ -344,7 +344,7 @@ pub fn cmd_run(
         profile: build_profile(console, cfg, choice).into(),
         packages: vec!["-p".into(), target.package.clone()],
         features: crate::build_purpose::Features::values(&feat.features, feat.all, feat.no_default),
-        unification: Vec::new(),
+        resolve: Vec::new(),
         targets: Vec::new(),
         env,
     });
@@ -369,7 +369,7 @@ pub fn cmd_run(
         console,
         lock,
         &build_args,
-        crate::build::CargoCaptureEnv::Prepared(&inputs),
+        crate::build::CargoCaptureEnv::Prepared(&inputs, &shape.env),
         build_root,
         "cargo build failed",
         crate::build::CompilerWarnings::LeaveToRun,
@@ -397,6 +397,18 @@ pub fn cmd_run(
         cargo_args.push("--".into());
         cargo_args.extend(args.iter().cloned());
     }
+    let pairs: Vec<(&str, &str)> = shape
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let metadata = metadata::load(console, build_root, Query::workspace(), &pairs, None)?;
+    let mut env = inputs.env().clone();
+    env.extend(
+        crate::front::pins_for(Path::new(&metadata.target_directory))?
+            .into_iter()
+            .map(|(key, value)| (key.into(), value.into())),
+    );
     // The program's own exit code is the command's: cargo has nothing of its
     // own to add once the program ran, so echoing it as a brokkr error and
     // exiting 1 only lost the code.
@@ -406,7 +418,7 @@ pub fn cmd_run(
         Path::new("cargo"),
         &arg_refs,
         build_root,
-        inputs.env(),
+        &env,
         lock,
     );
     finish_run(console, &target.name, ended, prepared.as_ref())
@@ -1270,7 +1282,6 @@ pub fn cmd_install(
     unlocked: bool,
     lock: &LockGuard,
 ) -> Result<(), DevError> {
-    let purpose = crate::build_purpose::Purpose::Install;
     // Resolve the profile once and share it across all install packages.
     let profile = crate::build_purpose::Profile::from(crate::build_purpose::install_profile(
         console, cfg, choice,
@@ -1308,32 +1319,10 @@ pub fn cmd_install(
     let mut planned = Vec::with_capacity(selected.len());
     let mut needs_objcopy = false;
     for (package, stamp) in selected.into_iter().zip(stamps) {
-        let mut cargo_args: Vec<String> = vec!["install".into()];
-        // Cargo always reinstalls a successful --path install, even when
-        // its build artifacts are fresh, so stamping sees the new file.
-        let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
-            purpose,
-            profile: profile.clone(),
-            // Cargo parses --path and --root as UTF-8. Pass the original
-            // spelling or report the path before Cargo can install elsewhere.
-            packages: vec![
-                "--path".into(),
-                crate::utf8_path::path_string(&package.package_dir)?,
-            ],
-            features: crate::build_purpose::Features::default(),
-            unification: Vec::new(),
-            targets: Vec::new(),
-            env: Vec::new(),
-        });
-        cargo_args.extend(shape.args);
-        if !unlocked && has_lock {
-            cargo_args.push("--locked".into());
-        }
-        let env_refs: Vec<(&str, &str)> = shape
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
+        let locked = !unlocked && has_lock;
+        let (mut cargo_args, env) = install_args(&package.package_dir, &profile, locked)?;
+        let env_refs: Vec<(&str, &str)> =
+            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         // [cargo_env] cannot supply CARGO_INSTALL_ROOT or change Cargo's home.
         let root = crate::build_info::install_root(
             build_root,
@@ -1358,7 +1347,7 @@ pub fn cmd_install(
             && matches!(root, crate::build_info::InstallRoot::Default(_))
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
         let publication = Publication::new(root);
-        planned.push((package, stamp, publication, cargo_args, shape.env));
+        planned.push((package, stamp, publication, cargo_args, env));
     }
     check_install_publication(
         console,
@@ -1370,6 +1359,7 @@ pub fn cmd_install(
         None
     };
 
+    let target_dir = crate::build::project_info(console, build_root)?.target_dir;
     for (package, stamp, publication, cargo_args, env) in planned {
         if !unlocked && !has_lock {
             console.run_msg(&format!(
@@ -1378,6 +1368,18 @@ pub fn cmd_install(
                 package.name
             ));
         }
+        let locked = !unlocked && has_lock;
+        let mut env = env;
+        build_for_install(
+            console,
+            lock,
+            &package.name,
+            &profile,
+            locked,
+            &env,
+            build_root,
+        )?;
+        env.extend(crate::front::pins_for(&target_dir)?);
         let stdout = crate::build::cargo_captured(
             console,
             lock,
@@ -1385,7 +1387,7 @@ pub fn cmd_install(
             crate::build::CargoCaptureEnv::Evaluate(&env),
             build_root,
             &format!("cargo install failed for {}", package.name),
-            crate::build::CompilerWarnings::Print,
+            crate::build::CompilerWarnings::LeaveToRun,
         )?;
         stamp_installed(
             console,
@@ -1397,6 +1399,72 @@ pub fn cmd_install(
         )?;
     }
     plan.execute(console, lock)
+}
+
+/// A cargo command's arguments and what it adds to the environment.
+type CargoArgs = (Vec<String>, Vec<(String, String)>);
+
+/// `cargo install` of the package in `dir`.
+fn install_args(
+    dir: &Path,
+    profile: &crate::build_purpose::Profile,
+    locked: bool,
+) -> Result<CargoArgs, DevError> {
+    let mut args: Vec<String> = vec!["install".into()];
+    // Cargo always reinstalls a successful --path install, even when its build
+    // artifacts are fresh, so stamping sees the new file.
+    let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
+        purpose: crate::build_purpose::Purpose::Install,
+        profile: profile.clone(),
+        // Cargo parses --path and --root as UTF-8. Pass the original spelling
+        // or report the path before Cargo can install elsewhere.
+        packages: vec!["--path".into(), crate::utf8_path::path_string(dir)?],
+        features: crate::build_purpose::Features::default(),
+        resolve: Vec::new(),
+        targets: Vec::new(),
+        env: Vec::new(),
+    });
+    args.extend(shape.args);
+    if locked {
+        args.push("--locked".into());
+    }
+    Ok((args, shape.env))
+}
+
+/// Build a package's programs through the front end, where cargo's own install
+/// then finds them fresh.
+fn build_for_install(
+    console: &ConsoleSession,
+    lock: &LockGuard,
+    package: &str,
+    profile: &crate::build_purpose::Profile,
+    locked: bool,
+    env: &[(String, String)],
+    build_root: &Path,
+) -> Result<(), DevError> {
+    let mut args: Vec<String> = vec![
+        "build".into(),
+        "--color=never".into(),
+        "--message-format=json".into(),
+    ];
+    args.extend(crate::build_purpose::profile_args(
+        crate::build_purpose::Purpose::Build,
+        profile,
+    ));
+    args.extend(["-p".into(), package.to_owned(), "--bins".into()]);
+    if locked {
+        args.push("--locked".into());
+    }
+    crate::build::cargo_captured(
+        console,
+        lock,
+        &args,
+        crate::build::CargoCaptureEnv::Evaluate(env),
+        build_root,
+        &format!("cargo build failed for {package}"),
+        crate::build::CompilerWarnings::Print,
+    )?;
+    Ok(())
 }
 
 enum Publication {

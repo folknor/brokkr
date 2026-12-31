@@ -405,8 +405,8 @@ mod tests {
         fs::write(
             parent.join("brokkr.toml"),
             "project = \"x\"\n\
-             [[check]]\nname = \"all\"\nenv = { A = \"{root}/a\" }\n\
-             [[lint_sweep]]\nname = \"win\"\nenv = { B = \"{root}/b\" }\n\
+             [[check]]\nname = \"all\"\nresolve = \"workspace\"\nenv = { A = \"{root}/a\" }\n\
+             [[lint_sweep]]\nname = \"win\"\nresolve = \"workspace\"\nenv = { B = \"{root}/b\" }\n\
              [test.profiles.gate]\ncertifies = \"complete\"\nsweeps = [\"all\"]\n\
              env = { C = \"{root}\" }\n\
              [[fixture_lint]]\nname = \"seal\"\npath = \"seal\"\nmanifest = \"seal/expect.toml\"\n\

@@ -392,7 +392,7 @@ impl RustflagsInjection {
         // Cargo fingerprints the compiler and effective flags for each unit
         // inside this cache. The placement probe identifies an injection layer
         // and can succeed with several configured compilation targets.
-        let key = crate::target_namespace::RustflagsKeyDomain::Bench.key(additions);
+        let key = crate::target_namespace::rustflags_key(additions);
         let target_dir = crate::isolated_target::path(
             &base,
             &format!("{}{key}", crate::target_namespace::RUSTFLAGS_LEAF),
@@ -489,9 +489,14 @@ impl BuiltArtifact {
         with_cargo_hold(console, hold, |hold| {
             let mut args = recipe.build.args("run");
             args.extend(recipe.probe.config_args());
-            let (captured, _) = recipe
-                .build
-                .capture(console, &args, Some(&recipe.env), hold)?;
+            // Cargo runs the program through the probe, from the build it finds.
+            let mut env = recipe.env.clone();
+            env.extend(
+                crate::front::pins_beside(&recipe.build.root.join(&self.path))?
+                    .into_iter()
+                    .map(|(key, value)| (key.into(), value.into())),
+            );
+            let (captured, _) = recipe.build.capture(console, &args, Some(&env), hold)?;
             if !captured.success() {
                 return Err(build_failure(
                     console,
@@ -709,7 +714,19 @@ impl BuildRecipe {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         console.build_msg(&format!("cargo {}", refs.join(" ")));
         let start = Instant::now();
-        let captured = if let Some(env) = full_env {
+        let env = self.env_pairs()?;
+        let captured = if crate::front::is_build(&refs) {
+            let owner = crate::front::Owner::program(&refs);
+            crate::front::run(
+                console,
+                &crate::front::Call {
+                    prepared: full_env,
+                    hold: Some(hold),
+                    ..crate::front::Call::new(&refs, &self.root, &env, owner)
+                },
+            )?
+            .captured
+        } else if let Some(env) = full_env {
             crate::disk_gate::check_cargo(console, &self.root, &refs, env)?;
             let isolation = crate::shutdown::ChildIsolation::Inherit;
             let cmd = crate::process::spawn::ChildPolicy::full_env(
@@ -727,7 +744,7 @@ impl BuildRecipe {
                 output::child::ChildOptions::CARGO,
             )?
         } else {
-            output::child::run_cargo_locked(console, &refs, &self.root, &self.env_pairs()?, hold)?
+            output::child::run_cargo_locked(console, &refs, &self.root, &env, hold)?
         };
         Ok((captured, start.elapsed()))
     }
@@ -781,7 +798,11 @@ pub(crate) enum CompilerWarnings {
 #[derive(Clone, Copy)]
 pub(crate) enum CargoCaptureEnv<'a> {
     Evaluate(&'a [(String, String)]),
-    Prepared(&'a crate::process::spawn::CargoInputs),
+    /// An evaluated environment, and what brokkr changed in it.
+    Prepared(
+        &'a crate::process::spawn::CargoInputs,
+        &'a [(String, String)],
+    ),
 }
 
 /// `cargo` with `args` (built `--color=never --message-format=json`) in
@@ -810,12 +831,32 @@ pub(crate) fn cargo_captured(
         let start = Instant::now();
         let isolation = ChildIsolation::Inherit;
         let captured = match env {
+            _ if crate::front::is_build(&arg_refs) => {
+                let (pairs, prepared) = match env {
+                    CargoCaptureEnv::Evaluate(env) => (env, None),
+                    CargoCaptureEnv::Prepared(inputs, changes) => (changes, Some(inputs.env())),
+                };
+                let env_refs: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                let owner = crate::front::Owner::program(&arg_refs);
+                crate::front::run(
+                    console,
+                    &crate::front::Call {
+                        prepared,
+                        hold: Some(hold),
+                        ..crate::front::Call::new(&arg_refs, project_root, &env_refs, owner)
+                    },
+                )?
+                .captured
+            }
             CargoCaptureEnv::Evaluate(env) => {
                 let env_refs: Vec<(&str, &str)> =
                     env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 output::child::run_cargo_locked(console, &arg_refs, project_root, &env_refs, hold)?
             }
-            CargoCaptureEnv::Prepared(inputs) => {
+            CargoCaptureEnv::Prepared(inputs, _) => {
                 crate::disk_gate::check_cargo(console, project_root, &arg_refs, inputs.env())?;
                 let cmd = ChildPolicy::full_env(
                     "cargo",
@@ -961,7 +1002,7 @@ fn build_selection(config: &BuildConfig, target: Target<'_>) -> Vec<String> {
             config.all_features,
             !config.default_features,
         ),
-        unification: Vec::new(),
+        resolve: Vec::new(),
         targets: target.named().map_or_else(Vec::new, |(kind, name)| {
             vec![format!("--{kind}"), name.into()]
         }),

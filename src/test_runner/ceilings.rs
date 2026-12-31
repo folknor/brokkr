@@ -26,7 +26,7 @@ brokkr_policy::declare! {
         pub(crate) const SWEEP_WALL_TIMEOUT: Seconds = 30 * 60;
             "Shared harness wall backstop";
         pub(super) const WATCHDOG_POLL: Milliseconds = 250;
-            "Test runner watchdog and harness shim poll interval";
+            "Test runner watchdog poll interval";
         pub(crate) const UNWIND_GRACE: Seconds = 20;
             "Check watchdog unwind grace after firing a ceiling";
     }

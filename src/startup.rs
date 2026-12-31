@@ -168,7 +168,6 @@ pub(crate) fn undo_probe_environment(command: &mut std::process::Command) {
 }
 
 /// The public CLI scrubs invocation-owned keys before capturing the base.
-/// The harness shim snapshots its untouched environment.
 pub(crate) fn environment() -> &'static BTreeMap<OsString, OsString> {
     inputs()
         .audit_env

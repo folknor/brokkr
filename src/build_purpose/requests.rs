@@ -113,6 +113,10 @@ impl SupportRequest {
 /// The sweep's features projected onto `selected`, with `domain` (plus
 /// `extra_domain`) the selection the tokens were written against.
 ///
+/// Only what resolves by itself gets a part of the list: each package of a sweep
+/// that resolves them alone, and a support package outside a group. Otherwise the
+/// features belong to what resolves together, whichever part of it is compiled.
+///
 /// The identity, with no metadata consulted, whenever nothing could drop:
 /// no tokens, invocation-explicit features (`brokkr check --features`
 /// names exactly what the user asked cargo for), or a selection that is
@@ -130,7 +134,10 @@ fn projected_features(
 ) -> Result<(Vec<String>, Vec<DroppedToken>), DevError> {
     let cfg = &sweep.features;
     let identity = (cfg.argv_with(&cfg.tokens), Vec::new());
-    if cfg.tokens.is_empty() || cfg.invocation_explicit {
+    let by_itself = selected
+        .packages()
+        .is_some_and(|named| named.iter().any(|name| sweep.part_of(name).is_some()));
+    if cfg.tokens.is_empty() || cfg.invocation_explicit || !by_itself {
         return Ok(identity);
     }
     if extra_domain

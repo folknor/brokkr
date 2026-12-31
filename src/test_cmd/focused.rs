@@ -75,7 +75,7 @@ pub(super) fn discover(
         &cwd,
         &env_pairs,
         LISTING_WALL_TIMEOUT,
-        &test_runner::RunContext::process(console),
+        &test_runner::RunContext::process(),
     )
     .map_err(|error| match error {
         DevError::Interrupted => DevError::Interrupted,

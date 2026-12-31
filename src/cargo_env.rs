@@ -230,11 +230,6 @@ impl Admission {
     }
 }
 
-/// The phase in flight, if any, for lower-level Cargo launch callers.
-pub(crate) fn current_phase() -> Option<Phase> {
-    crate::check_cmd::current_phase()
-}
-
 /// The invocation's first failure, including the phase when known.
 pub(crate) fn failure() -> Option<Arc<FailureRecord>> {
     active_invocation()?.failed.failure()

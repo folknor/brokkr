@@ -19,8 +19,7 @@ use crate::build_purpose::features::{DroppedToken, FeatureOracle};
 use crate::build_purpose::requests::SupportRequest;
 use crate::cargo::packages::{PackageSelection, WorkspaceMembers, is_plain_name};
 use crate::check_cmd::Phase;
-use crate::config::check::{CargoUnification, EffectiveUnification};
-use crate::config::{Certifies, FeatureUnification, SweepProfile};
+use crate::config::{Certifies, Resolve, SweepProfile};
 use crate::error::DevError;
 use crate::profile::{LaneExec, PlannedSweep, SweepDecl};
 
@@ -342,14 +341,6 @@ impl ForwardedArgs {
         )
     }
 
-    /// A package or exclusion selector narrows a bare workspace request;
-    /// `--workspace` and its alias `--all` leave it wide.
-    pub(crate) fn narrows_package_selection(&self) -> bool {
-        self.classified
-            .iter()
-            .any(|arg| matches!(arg, ForwardedCargoArg::Package(_)))
-    }
-
     /// Whether `--workspace` or its alias `--all` is forwarded.
     pub(crate) fn selects_workspace(&self) -> bool {
         self.classified
@@ -435,21 +426,6 @@ impl ForwardedArgs {
                 head != "--no-run"
             })
             .collect()
-    }
-
-    /// Whether the forwarded cargo args carry `--config` or `--target`
-    /// (either spelling), which change the config chain or the build
-    /// platform out from under anything brokkr installs into cargo.
-    pub(crate) fn changes_config_or_target(&self) -> bool {
-        self.classified.iter().any(|arg| match arg {
-            ForwardedCargoArg::Unsupported(tokens) => tokens.first().is_some_and(|token| {
-                let head = token
-                    .split_once('=')
-                    .map_or(token.as_str(), |(head, _)| head);
-                head == "--config" || head == "--target"
-            }),
-            _ => false,
-        })
     }
 
     /// A single valid-looking `--target-dir` operand in a lane that admits it.
@@ -637,68 +613,34 @@ fn short_operand(token: &str) -> Option<(char, bool)> {
     None
 }
 
-/// The one invocation-wide resolution point: package scope, forwarded
-/// cargo selectors, the lazy whole-workspace metadata fact, promotion,
-/// configured unification, and package-mode refusals are resolved before
-/// any phase can construct a cargo request.
+/// Plan every declaration for this invocation, and refuse forwarded package
+/// selectors that would change what one resolves.
 pub(crate) fn resolve_invocation_sweeps(
     console: &ConsoleSession,
     sweeps: Vec<SweepDecl>,
     project_root: &Path,
-    packages: &[String],
     forwarded: &ForwardedArgs,
 ) -> Result<Vec<PlannedSweep>, DevError> {
-    let any_candidate = sweeps.iter().any(|sweep| {
-        matches!(sweep.lane_exec(), LaneExec::Parallel { .. })
-            && sweep.packages.is_empty()
-            && sweep.test_exclude_packages.is_empty()
-            && packages.is_empty()
-            && !forwarded.narrows_package_selection()
-    });
-    let whole_workspace = if any_candidate {
-        crate::cargo::metadata::load(
-            console,
-            project_root,
-            crate::cargo::metadata::Query::workspace(),
-            &[],
-            None,
-        )?
-        .members_are_all_default()
-    } else {
-        false
-    };
-
     sweeps
         .into_iter()
         .map(|sweep| {
-            let promotion_eligible = matches!(sweep.lane_exec(), LaneExec::Parallel { .. })
-                && sweep.packages.is_empty()
-                && sweep.test_exclude_packages.is_empty()
-                && packages.is_empty()
-                && whole_workspace
-                && !forwarded.narrows_package_selection();
-            let planned = plan_sweep(console, sweep, project_root, promotion_eligible)?;
+            let planned = plan_sweep(console, sweep, project_root)?;
             reject_forwarded_package_selectors(&planned, forwarded)?;
             Ok(planned)
         })
         .collect()
 }
 
-/// Plan one declaration: its unification answer and its concrete target.
-/// Every production path from a declaration to a [`PlannedSweep`] comes
-/// through here, so a `{host_arch}` template never reaches a consumer.
+/// Plan one declaration: its concrete target. Every production path from a
+/// declaration to a [`PlannedSweep`] comes through here, so a `{host_arch}`
+/// template never reaches a consumer.
 pub(crate) fn plan_sweep(
     console: &ConsoleSession,
     declaration: SweepDecl,
     project_root: &Path,
-    promotion_eligible: bool,
 ) -> Result<PlannedSweep, DevError> {
     let target = resolve_target(console, project_root, &declaration)?;
-    Ok(resolve_planned_sweep(
-        declaration,
-        promotion_eligible,
-        target,
-    ))
+    Ok(PlannedSweep::new(declaration, target))
 }
 
 /// The concrete triple a declaration's `target` names here. A literal is
@@ -751,43 +693,13 @@ pub(crate) fn resolve_declared_target(
     spec.resolve(console, project_root, effective, &files)
 }
 
-/// Resolve the configured unification policy using the invocation's one
-/// promotion answer. This is a runtime decision: package scope, forwarded
-/// cargo selectors, and cargo metadata determine whether `auto` promotes.
-/// An explicit `selected` remains pinned on promoted sweeps because the
-/// fan-out executes the prebuilt binaries directly; it no longer needs a
-/// runner-side cargo re-entry to preserve the same graph.
-pub(crate) fn resolve_planned_sweep(
-    declaration: SweepDecl,
-    promotion_eligible: bool,
-    target: Option<String>,
-) -> PlannedSweep {
-    let effective = resolve_unification(&declaration, promotion_eligible);
-    PlannedSweep::with_effective_unification(declaration, effective, target)
-}
-
-pub(crate) fn resolve_unification(
-    sweep: &SweepDecl,
-    promotion_eligible: bool,
-) -> EffectiveUnification {
-    match sweep.feature_unification {
-        FeatureUnification::Package => EffectiveUnification::Pinned(CargoUnification::Package),
-        FeatureUnification::Workspace => EffectiveUnification::Pinned(CargoUnification::Workspace),
-        FeatureUnification::Selected => EffectiveUnification::Pinned(CargoUnification::Selected),
-        FeatureUnification::Auto if promotion_eligible => {
-            EffectiveUnification::Pinned(CargoUnification::Workspace)
-        }
-        FeatureUnification::Auto => EffectiveUnification::Ambient,
-    }
-}
-
 /// Reject forwarded package selectors that would escape a per-package
 /// cargo resolution. The parsed selector set is shared with promotion.
 pub(crate) fn reject_forwarded_package_selectors(
     sweep: &PlannedSweep,
     forwarded: &ForwardedArgs,
 ) -> Result<(), DevError> {
-    if !sweep.effective_unification().is_per_package() {
+    if !sweep.resolve.is_per_package() {
         return Ok(());
     }
     let offending = forwarded.package_mode_selectors();
@@ -795,7 +707,7 @@ pub(crate) fn reject_forwarded_package_selectors(
         return Ok(());
     }
     Err(DevError::Config(format!(
-        "[[check]] '{}' runs under `feature_unification = \"package\"`, which resolves one cargo \
+        "[[check]] '{}' runs under `resolve = \"alone\"`, which resolves one cargo \
          invocation per package, but the forwarded args carry package selectors ({}). cargo unions \
          selection flags, so these would widen a resolution that must hold exactly one package. \
          Use brokkr's own `-p`, or the entry's `packages`.",
@@ -926,8 +838,8 @@ pub(crate) fn cargo_selection_args(
     )
 }
 
-/// The profile, unification pin, and projected package request for one
-/// `build_packages` support build. Both `check` and `brokkr test` use this
+/// The profile, resolution and package request for one `build_packages`
+/// support build. Both `check` and `brokkr test` use this
 /// fragment so the support executable is built under the sweep's graph.
 pub(crate) fn support_selection_args(
     sweep: &PlannedSweep,
@@ -1056,16 +968,6 @@ impl StableEncoder {
         }
     }
 
-    fn unification(&mut self, value: EffectiveUnification) {
-        match value.describe() {
-            None => self.tag(0),
-            Some(mode) => {
-                self.tag(1);
-                self.string(mode);
-            }
-        }
-    }
-
     fn finish(self) -> Vec<u8> {
         self.0
     }
@@ -1078,7 +980,7 @@ struct CompileInputs {
     rustflags: Vec<String>,
     env: Vec<(String, String)>,
     profile: Option<SweepProfile>,
-    unification: EffectiveUnification,
+    resolve: Resolve,
     target: Option<String>,
 }
 
@@ -1092,7 +994,7 @@ impl CompileInputs {
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             profile,
-            unification: sweep.effective_unification(),
+            resolve: sweep.resolve,
             target: sweep.target().map(str::to_owned),
         }
     }
@@ -1121,16 +1023,16 @@ impl DeclaredShape {
 
     fn stable_encoding(&self) -> Vec<u8> {
         let mut out = StableEncoder::default();
-        out.string("brokkr.declared-shape.v1");
+        out.string("brokkr.declared-shape.v2");
         out.strings(&self.packages);
         out.strings(&self.test_exclude_packages);
         out.strings(&self.features);
-        // Keep the persisted v1 field order even if CompileInputs changes
+        // Keep the persisted v2 field order even if CompileInputs changes
         // for the in-memory effective comparison.
         out.strings(&self.compile.rustflags);
         out.pairs(&self.compile.env);
         out.profile(self.compile.profile);
-        out.unification(self.compile.unification);
+        out.string(self.compile.resolve.as_str());
         out.target(self.compile.target.as_deref());
         out.finish()
     }
@@ -1201,7 +1103,7 @@ impl SelectionPhase {
 pub(crate) enum Resolutions {
     /// One resolution over the whole selection.
     Combined,
-    /// One resolution per operand (`feature_unification = "package"`):
+    /// One resolution per operand (`resolve = "alone"`):
     /// a batched multi-`-p` run resolves a graph none of them install
     /// under. Always EQUAL to the selection's operand list - same set,
     /// same order, no duplicates - so a configured glob is one resolution
@@ -1232,14 +1134,14 @@ impl Resolutions {
                 p.join(", ")
             )));
         }
-        if !sweep.effective_unification().is_per_package() {
+        if !sweep.resolve.is_per_package() {
             return Ok(Self::Combined);
         }
         match selection.packages() {
             Some(p) => Ok(Self::PerPackage(p.to_vec())),
             None => Err(DevError::Config(format!(
-                "sweep '{}' resolves once per package (`feature_unification = \"package\"`), \
-                 but its {} selection names no packages; package mode needs an explicit \
+                "sweep '{}' resolves once per package (`resolve = \"alone\"`), \
+                 but its {} selection names no packages; it needs an explicit \
                  `packages` list",
                 sweep.label,
                 phase.name()
@@ -1444,7 +1346,7 @@ impl Admission {
                     .iter()
                     .all(|m| !workspace.has_doc_library(&m.name))
         };
-        let per_package = sweep.effective_unification().is_per_package();
+        let per_package = sweep.resolve.is_per_package();
         if per_package || empty(&self.kept) {
             self.kept.retain(|package| {
                 if per_package && !empty(std::slice::from_ref(package)) {
@@ -1497,7 +1399,7 @@ impl<'a> PackageRules<'a> {
                 &[]
             },
             listed: &sweep.packages,
-            per_package: sweep.effective_unification().is_per_package(),
+            per_package: sweep.resolve.is_per_package(),
         }
     }
 
@@ -2727,10 +2629,10 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    use crate::config::{FeatureUnification, ProfilePin, SweepProfile};
+    use crate::config::{ProfilePin, SweepProfile};
 
     fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
-        PlannedSweep::resolve(declaration, false)
+        PlannedSweep::literal(declaration)
     }
 
     fn with_sweep(
@@ -2767,14 +2669,14 @@ mod tests {
         // A host shape encodes exactly what it did before the key existed:
         // nothing is appended for an unset target.
         let mut expected = StableEncoder::default();
-        expected.string("brokkr.declared-shape.v1");
+        expected.string("brokkr.declared-shape.v2");
         expected.strings(&[]);
         expected.strings(&[]);
         expected.strings(&host_shape.features);
         expected.strings(&[]);
         expected.pairs(&[]);
         expected.profile(None);
-        expected.unification(host.effective_unification());
+        expected.string("workspace");
         assert_eq!(host_shape.stable_encoding(), expected.finish());
         // Every cargo run of a target sweep names the triple.
         assert_eq!(
@@ -2810,20 +2712,13 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let template = plan_sweep(
-            console,
-            decl("{host_arch}-unknown-linux-musl"),
-            &root,
-            false,
-        )
-        .unwrap();
+        let template = plan_sweep(console, decl("{host_arch}-unknown-linux-musl"), &root).unwrap();
         assert_eq!(template.target(), Some("aarch64-unknown-linux-musl"));
         assert_eq!(
             crate::build_purpose::triple_args(&template),
             s(&["--target", "aarch64-unknown-linux-musl"])
         );
-        let literal =
-            plan_sweep(console, decl("aarch64-unknown-linux-musl"), &root, false).unwrap();
+        let literal = plan_sweep(console, decl("aarch64-unknown-linux-musl"), &root).unwrap();
         assert_eq!(
             DeclaredShape::of(&template).id(),
             DeclaredShape::of(&literal).id()
@@ -2835,9 +2730,7 @@ mod tests {
             "RUSTC".into(),
             root.join("missing-rustc").display().to_string(),
         );
-        let err = plan_sweep(console, broken, &root, false)
-            .unwrap_err()
-            .to_string();
+        let err = plan_sweep(console, broken, &root).unwrap_err().to_string();
         assert!(
             err.contains("sweep 'musl'") && err.contains("{host_arch}"),
             "{err}"
@@ -2856,7 +2749,7 @@ mod tests {
 
     fn package_mode(sweep: PlannedSweep) -> PlannedSweep {
         with_sweep(sweep, |sweep| {
-            sweep.feature_unification = FeatureUnification::Package;
+            sweep.resolve = Resolve::Alone;
         })
     }
 
@@ -3091,16 +2984,14 @@ mod tests {
     }
 
     #[test]
-    fn clustered_package_flags_control_admission_and_promotion() {
+    fn clustered_package_flags_control_admission() {
         let sweep = package_mode(listed("pkg", &["a"]));
         for args in [&["-vp", "beta"][..], &["-vpbeta"], &["-vp=beta"]] {
             let forwarded = ForwardedArgs::parse(&s(args));
-            assert!(forwarded.narrows_package_selection());
             assert!(reject_forwarded_package_selectors(&sweep, &forwarded).is_err());
         }
         for args in [&["-vF", "pkg/feat"][..], &["-vFpkg/feat"], &["--", "-vp"]] {
             let forwarded = ForwardedArgs::parse(&s(args));
-            assert!(!forwarded.narrows_package_selection());
             assert!(reject_forwarded_package_selectors(&sweep, &forwarded).is_ok());
         }
     }
@@ -3110,7 +3001,6 @@ mod tests {
         let sweep = package_mode(listed("pkg", &["a"]));
         for flag in ["--workspace", "--all"] {
             let forwarded = ForwardedArgs::parse(&s(&[flag, "--lib"]));
-            assert!(!forwarded.narrows_package_selection());
             assert_eq!(forwarded.partition_targets().1, s(&[flag]));
             let error = reject_forwarded_package_selectors(&sweep, &forwarded).unwrap_err();
             assert!(error.to_string().contains(&format!("({flag})")), "{error}");
@@ -3241,6 +3131,7 @@ mod tests {
             features: &[],
             no_default_features: false,
             packages: &s(&["tool"]),
+            resolve: None,
             profile_name: None,
             gate: false,
             force_rust: true,
@@ -3481,7 +3372,7 @@ mod tests {
             &crate::profile::LaneFilters::default()
         );
         assert_eq!(carrier.packages, a.packages);
-        assert_eq!(carrier.effective_unification(), a.effective_unification());
+        assert_eq!(carrier.resolve, a.resolve);
 
         // The carrier is a test lane only: clippy and rustdoc lint its source.
         let mut all = sweeps;
@@ -3941,11 +3832,31 @@ mod tests {
         assert!(run.dropped().is_empty());
     }
 
+    /// What resolves together keeps its features, whichever part of it `-p`
+    /// compiles.
+    #[test]
+    fn dash_p_keeps_every_token_of_a_shared_resolution() {
+        let console = &crate::output::ConsoleSession::new();
+        let oracle = FeatureOracle::fixed(fixture::piners());
+        for resolve in [Resolve::Workspace, Resolve::Group] {
+            let sweeps = [with_sweep(piners_sweep(), |sweep| sweep.resolve = resolve)];
+            let phase = SelectionPhase::Test;
+            let vm = s(&["piners-vm"]);
+            let sel = PhaseSelection::for_check(console, phase, &sweeps, &vm, &oracle).unwrap();
+            let run = &sel.attempt(LaneIdx::new(0)).unwrap().runs()[0];
+            assert_eq!(
+                run.feature_args(),
+                s(&["--features", &PINERS_TOKENS.join(",")]).as_slice()
+            );
+            assert!(run.dropped().is_empty());
+        }
+    }
+
     #[test]
     fn dash_p_keeps_only_the_tokens_the_narrowed_selection_routes() {
         let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
-        let sweeps = [piners_sweep()];
+        let sweeps = [package_mode(piners_sweep())];
         // piners-strategy defines `hotpath` and depends on piners-vm, so
         // `piners-vm/opcode-counts` routes too; runner and harness do not.
         let sel = PhaseSelection::for_check(
@@ -3999,7 +3910,7 @@ mod tests {
         let oracle = FeatureOracle::fixed(fixture::piners());
         let sel = PhaseSelection::for_brokkr_test(
             console,
-            &[piners_sweep()],
+            &[package_mode(piners_sweep())],
             "piners-vm",
             TestPackageSource::Cli,
             &[],
@@ -4090,7 +4001,10 @@ mod tests {
                     "piners-runner/trace",
                 ],
             ),
-            |sweep| sweep.build_packages = s(&["piners-runner"]),
+            |sweep| {
+                sweep.build_packages = s(&["piners-runner"]);
+                sweep.resolve = Resolve::Group;
+            },
         );
         let sel = PhaseSelection::for_check(
             console,
@@ -4138,6 +4052,7 @@ mod tests {
         let build = |packages: &[&str], support: &[&str], cli: &[&str]| {
             let sweep = with_sweep(featured("spec", packages, &tokens), |sweep| {
                 sweep.build_packages = s(support);
+                sweep.resolve = Resolve::Alone;
             });
             let sweeps = std::slice::from_ref(&sweep);
             let phase = SelectionPhase::Test;
@@ -4194,12 +4109,12 @@ mod tests {
         let oracle = FeatureOracle::fixed(fixture::piners());
         // Two sweeps differing only in a token piners-vm does not route:
         // under `-p piners-vm` they compile the same thing.
-        let a = featured("a", &PINERS, &["piners-vm/opcode-counts"]);
-        let b = featured(
+        let a = package_mode(featured("a", &PINERS, &["piners-vm/opcode-counts"]));
+        let b = package_mode(featured(
             "b",
             &PINERS,
             &["piners-vm/opcode-counts", "piners-runner/trace"],
-        );
+        ));
         let sweeps = [a.clone(), b.clone()];
         let narrowed = PhaseSelection::for_check(
             console,
@@ -4234,12 +4149,12 @@ mod tests {
     fn brokkr_test_dedupes_on_projected_features() {
         let console = &crate::output::ConsoleSession::new();
         let oracle = FeatureOracle::fixed(fixture::piners());
-        let a = featured("a", &PINERS, &["piners-vm/opcode-counts"]);
-        let b = featured(
+        let a = package_mode(featured("a", &PINERS, &["piners-vm/opcode-counts"]));
+        let b = package_mode(featured(
             "b",
             &PINERS,
             &["piners-vm/opcode-counts", "piners-harness/bench"],
-        );
+        ));
         let sweeps = [a, b];
         let sel = PhaseSelection::for_brokkr_test(
             console,
@@ -4336,6 +4251,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let lane = with_sweep(featured("ffi", &["a", "b"], &["x"]), |sweep| {
             sweep.build_packages = s(&["helper"]);
+            sweep.resolve = Resolve::Group;
         });
         let lanes = |members: &[serde_json::Value]| {
             let oracle = FeatureOracle::fixed(fixture::workspace(members));
@@ -4419,7 +4335,7 @@ mod forwarded_args_tests {
             selection.attempt(LaneIdx::new(0)).unwrap().runs()[0].clone()
         };
         let owner = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            feature_unification: crate::config::FeatureUnification::Workspace,
+            resolve: crate::config::Resolve::Workspace,
             packages: vec!["pkg".into()],
             ..bare_decl()
         });
@@ -4439,9 +4355,13 @@ mod forwarded_args_tests {
             line.starts_with("failing command: (cd -- /ws && cargo test"),
             "{line}"
         );
-        assert!(line.contains("-Zfeature-unification"), "{line}");
+        assert!(line.contains("--resolve=workspace"), "{line}");
         assert!(line.contains("-p pkg --test t"), "{line}");
-        let bare = bare_sweep();
+        let bare = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+            resolve: crate::config::Resolve::Alone,
+            packages: vec!["pkg".into()],
+            ..bare_decl()
+        });
         let request = request_for(&bare);
         let plain = ReproLine::parallel_binary(
             &bare,
@@ -4453,11 +4373,7 @@ mod forwarded_args_tests {
             &[],
             &[],
         );
-        assert!(
-            !plain.as_str().contains("-Zfeature-unification"),
-            "{}",
-            plain.as_str()
-        );
+        assert!(!plain.as_str().contains("--resolve"), "{}", plain.as_str());
     }
 
     // The repro keeps the building request whole: a combined resolution
@@ -4537,7 +4453,7 @@ mod forwarded_args_tests {
     #[test]
     fn package_mode_refuses_forwarded_package_selectors() {
         let pkg = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-            feature_unification: crate::config::FeatureUnification::Package,
+            resolve: crate::config::Resolve::Alone,
             ..bare_sweep().declaration().clone()
         });
         // Every spelling cargo accepts, including the attached short form:
@@ -4571,67 +4487,6 @@ mod forwarded_args_tests {
             )
             .is_ok()
         );
-    }
-
-    // A selector forwarded after `--` narrows the selection the same way
-    // brokkr's own `-p` does, so it rules workspace promotion out
-    // (`resolve_invocation_sweeps`). Every spelling cargo accepts has to
-    // count: the attached short form is the one a hand-written scan misses,
-    // and missing it means a one-package run resolving against the whole
-    // workspace's features. (The sweep-side conditions - its own `packages`
-    // and `test_exclude_packages`, a CLI `-p`, a default-members subset - are
-    // the same resolver's, read before it asks cargo.)
-    #[test]
-    fn a_forwarded_package_selector_rules_promotion_out() {
-        for extra in [
-            vec!["-p".to_owned(), "one".to_owned()],
-            vec!["-p=one".to_owned()],
-            vec!["-pone".to_owned()],
-            vec!["--package".to_owned(), "one".to_owned()],
-            vec!["--package=one".to_owned()],
-            vec!["--exclude".to_owned(), "bad".to_owned()],
-            vec!["--exclude=bad".to_owned()],
-            // Incomplete, and cargo will reject it - but brokkr does not
-            // get to guess what it meant, so it reads as narrowing.
-            vec!["-p".to_owned()],
-        ] {
-            assert!(
-                ForwardedArgs::parse(&extra).narrows_package_selection(),
-                "{extra:?} must rule promotion out"
-            );
-        }
-
-        // Non-selection args leave the whole-workspace reading intact.
-        for extra in [
-            vec!["--no-fail-fast".to_owned()],
-            vec!["--release".to_owned()],
-            vec!["--profile=release".to_owned()],
-            vec!["--workspace".to_owned()],
-        ] {
-            assert!(
-                !ForwardedArgs::parse(&extra).narrows_package_selection(),
-                "{extra:?} must not rule promotion out"
-            );
-        }
-    }
-
-    // Promotion turns an `auto` parallel sweep's unification into the
-    // workspace pin; without eligibility it stays ambient.
-    #[test]
-    fn promotion_pins_auto_to_the_workspace() {
-        let mut parallel = bare_decl();
-        parallel.lane_exec = crate::profile::LaneExec::Parallel {
-            budget: crate::profile::LaneBudget::fixed(4),
-        };
-        let promoted = resolve_planned_sweep(parallel.clone(), true, None);
-        assert!(
-            promoted
-                .unification_args()
-                .iter()
-                .any(|a| a.contains("feature-unification"))
-        );
-        let ambient = resolve_planned_sweep(parallel, false, None);
-        assert!(ambient.unification_args().is_empty());
     }
 
     // `--test <name>` does not select a package's unit tests at all - those
@@ -5105,7 +4960,7 @@ mod doctest_selection_tests {
     /// switches cargo's doctest pass off; a direct lane never does.
     #[test]
     fn only_lanes_that_run_doctests_are_carriers() {
-        let planned = |declaration| PlannedSweep::resolve(declaration, false);
+        let planned = |declaration| PlannedSweep::literal(declaration);
         let serial = planned(SweepDecl {
             label: "serial".into(),
             ..SweepDecl::default()

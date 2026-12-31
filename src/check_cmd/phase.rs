@@ -71,6 +71,7 @@ pub(crate) fn cmd_check(
     features: &[String],
     no_default_features: bool,
     packages: &[String],
+    resolve: Option<crate::config::Resolve>,
     profile_name: Option<&str>,
     gate: bool,
     force_rust: bool,
@@ -96,6 +97,7 @@ pub(crate) fn cmd_check(
         features,
         no_default_features,
         packages,
+        resolve,
         profile_name,
         gate,
         force_rust,
@@ -844,7 +846,7 @@ fn run_test_phases(
                     ledger,
                     &mut termination,
                 );
-                // Lane-entry rechecks, rebuild comparisons and shim handshakes.
+                // Lane-entry rechecks and rebuild comparisons.
                 for line in crate::test_runner::hash_report("test") {
                     console.detail(&line);
                 }
@@ -1108,10 +1110,11 @@ fn run_prepare_phase(
     })
 }
 
-/// The two per-build-shape diagnostic phases: clippy, then rustdoc. Rustdoc
-/// comes second because it reuses clippy's compiled dependencies, and before
-/// the tests because a doc link is cheaper to fail on than a test suite.
-/// Both run over every lane, the `[[lint_sweep]]` ones included.
+/// What is judged by compiling alone: clippy, then rustdoc, then each member by
+/// itself. Rustdoc comes second because it reuses clippy's compiled
+/// dependencies, and before the tests because a doc link is cheaper to fail on
+/// than a test suite. The first two run over every lane, the `[[lint_sweep]]`
+/// ones included.
 fn run_diagnostic_phases(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
@@ -1161,12 +1164,25 @@ fn run_diagnostic_phases(
             )
         })?;
     }
+
+    // Before the tests: most checks fail there, and a feature a package
+    // forgot to ask for would stay unseen until they passed.
+    if !schedule.skips(Phase::MemberCheck) {
+        in_phase(run, console, Phase::MemberCheck, || {
+            run_member_check_phase(
+                console,
+                a.project_root,
+                &plan.selections.members,
+                &crate::config::lints::test_phase_allow_flags(a.lints),
+                a.commands,
+            )
+        })?;
+    }
     Ok(())
 }
 
 /// Everything after the test phase: the coverage audit under a complete
-/// claim, the test verdict, the post-test script checks, member-check and
-/// fixture-lint.
+/// claim, the test verdict, the post-test script checks and fixture-lint.
 fn finish_build_phases(
     console: &ConsoleSession,
     a: &BuildPhaseArgs<'_>,
@@ -1262,20 +1278,8 @@ fn finish_build_phases(
         }
     }
 
-    // Last on purpose: per-member package-mode resolves and a fixture's own
-    // dependency build are the most expensive compiles on a cold store, and
-    // the repo's ordering rule is cheap-fails-first.
-    if !schedule.skips(Phase::MemberCheck) {
-        in_phase(run, console, Phase::MemberCheck, || {
-            run_member_check_phase(
-                console,
-                a.project_root,
-                &plan.selections.members,
-                &crate::config::lints::test_phase_allow_flags(a.lints),
-                a.commands,
-            )
-        })?;
-    }
+    // Last on purpose: a fixture's own dependency build is an expensive compile
+    // on a cold store, and the repo's ordering rule is cheap-fails-first.
     if !schedule.skips(Phase::FixtureLint) {
         // Fixture preflight reads the live tree before its own Cargo work.
         // Keep it after the scripts that can prepare fixture inputs.

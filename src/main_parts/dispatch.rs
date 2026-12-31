@@ -262,6 +262,7 @@ pub(super) fn run(
             )
         })
         .transpose()?;
+    crate::front::configure(detection.map(|d| &d.config)).inspect_err(share_failure)?;
     let result = match &cli.command {
         Command::Env(args) => cmd_env(console, args, detection),
         Command::Fmt(cli::FmtCmd { args }) => cmd_fmt(console, args, cargo_tree_lock.as_ref()),
@@ -508,6 +509,7 @@ pub(super) fn run(
         ),
     };
     let result = crate::cargo_env::seal(result);
+    crate::front::release(console);
     // What undoing the edit warns about belongs to the result too.
     drop(tree_edit);
     // Under the lock: once it is free, a run without a verdict has none coming.

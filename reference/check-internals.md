@@ -2234,7 +2234,7 @@ caps, and script budgets at call sites covered by the index.
 | Test phase ceiling | 900s | Fixed | `src/test_runner/ceilings.rs` |
 | Whole-check ceiling from lock acquisition | 1500s | Fixed | `src/test_runner/ceilings.rs` |
 | Shared harness wall backstop | 1800s | Fixed | `src/test_runner/ceilings.rs` |
-| Test runner watchdog and harness shim poll interval | 250 ms | Fixed | `src/test_runner/ceilings.rs` |
+| Test runner watchdog poll interval | 250 ms | Fixed | `src/test_runner/ceilings.rs` |
 | Check watchdog unwind grace after firing a ceiling | 20s | Fixed | `src/test_runner/ceilings.rs` |
 | Check watchdog deadline poll interval | 1s | Fixed | `src/check_cmd/watchdog.rs` |
 | Check watchdog descendant sweep interval during unwind | 100 ms | Fixed | `src/check_cmd/watchdog.rs` |
@@ -2242,13 +2242,10 @@ caps, and script budgets at call sites covered by the index.
 | Check watchdog backstop budget for tree restoration and history | 5s | Fixed | `src/check_cmd/watchdog.rs` |
 | Direct harness listing exit poll interval | 10 ms | Fixed | `src/test_runner/run.rs` |
 | Test stream presentation queue per stream | 4096 | Fixed | `src/test_runner/run.rs` |
-| Serial build verifier result poll interval | 10 ms | Fixed | `src/check_cmd/serial_lane.rs` |
 | Cargo environment wall ceiling per evaluation | 30s | Fixed | `src/cargo_env.rs` |
 | Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
 | Maximum stderr retained per Cargo environment evaluation | 16384 bytes | Fixed | `src/cargo_env.rs` |
 | Artifact hash worker cap | 8 | Fixed | `src/test_runner/plan.rs` |
-| Test gate pending budget | 30s | Fixed | `src/test_runner/plan.rs` |
-| Test gate pending poll | 50 ms | Fixed | `src/test_runner/plan.rs` |
 | Per-name test timing retention | 2592000s | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file size cap | 16777216 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file read limit | 67108864 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
@@ -2272,13 +2269,6 @@ caps, and script budgets at call sites covered by the index.
 | Untimed captured child wall deadline | Unbounded | Fixed | `src/output/child.rs` |
 | Plain command output exit poll | 1 ms | Fixed | `src/output/child.rs` |
 | Command probe stream drain grace | 250 ms | Fixed | `src/output/child.rs` |
-| Harness shim hello deadline | 5s | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim pending admissions cap | 8 | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim ancestry traversal cap | 64 | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim admission poll | 10 ms | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim settle budget | 250 ms | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim settle poll | 5 ms | Fixed | `src/test_runner/harness_shim.rs` |
-| Harness shim handshake path cap | 65536 bytes | Fixed | `src/test_runner/harness_shim.rs` |
 | Hung test evidence task cap | 4096 | Fixed | `src/test_runner/evidence.rs` |
 | Hung test evidence per-file read cap | 65536 bytes | Fixed | `src/test_runner/evidence.rs` |
 | Concurrent hung test evidence collectors | 8 | Fixed | `src/test_runner/evidence.rs` |

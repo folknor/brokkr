@@ -2,7 +2,7 @@
 //! packages that sweep's own cargo would compile, transitively, rather than
 //! the manifest's declared direct edges.
 //!
-//! THE ORACLE IS CARGO'S UNIT GRAPH, NOT `cargo tree` AND NOT METADATA.
+//! THE ORACLE IS THE BUILD PLAN, NOT `cargo tree` AND NOT METADATA.
 //! `cargo metadata` resolves every workspace member together and has no `-p`,
 //! so a sibling that enables a feature leaks into every member's resolve.
 //! `cargo tree -p` resolves the selection, but its printed nodes carry no
@@ -10,11 +10,10 @@
 //! target, with equal features print identically and can even share a node
 //! inside cargo, so a graph rebuilt from its output invents or loses paths.
 //! Modelling feature activation over metadata would put cargo's resolver
-//! inside brokkr, where a wrong model fails green. `cargo check --unit-graph`
-//! asks the sweep's own cargo, under the sweep's own env, rustflags and pin,
-//! for the units it would compile, and every unit has its own index, so the
-//! identity problem cannot arise. The price is nightly cargo
-//! (`-Zunstable-options`), even for an unpinned sweep.
+//! inside brokkr, where a wrong model fails green. A plan (`crate::front`) has
+//! the units the sweep's own build would compile, under its own env, rustflags
+//! and resolution, and every unit has its own index, so the identity problem
+//! cannot arise.
 //!
 //! WHICH TARGETS. Without dev in `kinds` the graph is cargo's default target
 //! selection, the library and binaries; with dev it is `--all-targets`, so dev
@@ -83,10 +82,9 @@ impl Kinds {
     }
 }
 
-/// `cargo --unit-graph` output, the fields the projection reads.
+/// The units a build compiles, the fields the projection reads.
 #[derive(Debug, Deserialize)]
 pub struct UnitGraph {
-    version: u32,
     units: Vec<Unit>,
     roots: Vec<usize>,
 }
@@ -124,20 +122,69 @@ impl Unit {
     }
 }
 
-/// The only unit-graph format this projection understands.
-const UNIT_GRAPH_VERSION: u32 = 1;
-
 impl UnitGraph {
-    /// Decode and validate: a known version, and every index in range.
+    /// The units a build of the sweep would compile.
+    pub fn from_plan(plan: &brokkr_build_plan::Plan) -> Result<Self, String> {
+        use brokkr_build_plan::{Mode, TargetKind};
+
+        let position: BTreeMap<u64, usize> = plan
+            .units
+            .iter()
+            .enumerate()
+            .map(|(at, unit)| (unit.index, at))
+            .collect();
+        let at = |index: u64| {
+            position
+                .get(&index)
+                .copied()
+                .ok_or_else(|| format!("the build plan names unit {index} and doesn't have it"))
+        };
+        let units = plan
+            .units
+            .iter()
+            .map(|unit| {
+                Ok(Unit {
+                    pkg_id: unit.package_id.clone(),
+                    target: UnitTarget {
+                        kind: vec![match unit.kind {
+                            TargetKind::BuildScript => "custom-build".to_owned(),
+                            other => format!("{other:?}").to_lowercase(),
+                        }],
+                    },
+                    mode: if unit.mode == Mode::RunBuildScript {
+                        "run-custom-build".to_owned()
+                    } else {
+                        format!("{:?}", unit.mode).to_lowercase()
+                    },
+                    platform: Some(unit.platform.clone()),
+                    is_std: unit.std,
+                    dependencies: unit
+                        .deps
+                        .iter()
+                        .map(|dep| {
+                            Ok(UnitDep {
+                                index: at(dep.unit)?,
+                            })
+                        })
+                        .collect::<Result<_, String>>()?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            units,
+            roots: plan
+                .roots
+                .iter()
+                .map(|&root| at(root))
+                .collect::<Result<_, _>>()?,
+        })
+    }
+
+    /// Decode cargo's own unit graph: how the tests write theirs.
+    #[cfg(test)]
     pub fn parse(json: &str) -> Result<Self, String> {
         let graph: Self = serde_json::from_str(json)
             .map_err(|e| format!("cargo's unit graph did not decode: {e}"))?;
-        if graph.version != UNIT_GRAPH_VERSION {
-            return Err(format!(
-                "cargo's unit graph is version {}, and brokkr reads version {UNIT_GRAPH_VERSION}",
-                graph.version
-            ));
-        }
         let len = graph.units.len();
         if let Some(bad) = graph.roots.iter().find(|&&r| r >= len) {
             return Err(format!(

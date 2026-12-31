@@ -34,6 +34,7 @@ mod env;
 mod error;
 mod executable_artifact;
 mod fmt_cmd;
+mod front;
 mod fs_probe;
 mod fs_sync;
 mod fstrim;

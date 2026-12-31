@@ -148,10 +148,6 @@ impl VerifiedProcess {
     ) -> Result<pidfd::GroupDelivery, libc::c_int> {
         pidfd::signal_group(&self.pidfd, signal)
     }
-
-    pub fn into_pidfd(self) -> OwnedFd {
-        self.pidfd
-    }
 }
 
 /// Whether `child` is a child of the `parent` generation now. A census joins

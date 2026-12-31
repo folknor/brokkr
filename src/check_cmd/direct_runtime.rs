@@ -249,12 +249,21 @@ impl DirectRuntime {
         }
     }
 
+    /// The target runner cargo would start `executable` with: the words ahead
+    /// of the program in its launch command.
+    pub(super) fn runner_of(&self, executable: &str) -> &[String] {
+        self.index
+            .launch_of(executable)
+            .and_then(|launch| launch.argv.split_last())
+            .map_or(&[], |(_, runner)| runner)
+    }
+
     /// The wrapper `binary` is listed under, empty when it is launched
     /// itself. A target sweep's own binaries never take the host's, and a
     /// runner of their own was refused before anything built.
     fn wrapper_for(&self, binary: &TestBinary) -> Result<&[String], DevError> {
         let Some(wrapper) = &self.host_wrapper else {
-            return Ok(&[]);
+            return Ok(self.runner_of(&binary.executable));
         };
         let host = match &self.target {
             Some(roots) => roots.is_host(&root_output(Path::new(&binary.executable)))?,
@@ -303,6 +312,9 @@ impl DirectRuntime {
         binary: &TestBinary,
         env_refs: &[(&str, &str)],
     ) -> Result<(PathBuf, Vec<(String, OsString)>), DevError> {
+        if let Some(launch) = self.index.launch_of(&binary.executable) {
+            return Ok((launch.cwd.clone(), launch_env(launch, env_refs)));
+        }
         let cwd = if binary.manifest_dir.as_os_str().is_empty()
             || binary.manifest_dir == Path::new(".")
         {
@@ -381,6 +393,29 @@ impl DirectRuntime {
         let effective: std::collections::BTreeMap<String, OsString> = env.into_iter().collect();
         Ok((cwd, effective.into_iter().collect()))
     }
+}
+
+/// The environment of a program the build described, on top of brokkr's own:
+/// the lane's variables, then what cargo sets.
+pub(crate) fn launch_env(
+    launch: &brokkr_build_plan::Launch,
+    env_refs: &[(&str, &str)],
+) -> Vec<(String, OsString)> {
+    let mut env: std::collections::BTreeMap<String, OsString> = env_refs
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), value.into()))
+        .collect();
+    for (key, value) in &launch.env {
+        match value {
+            Some(value) => {
+                env.insert(key.clone(), value.into());
+            }
+            None => {
+                env.remove(key);
+            }
+        }
+    }
+    env.into_iter().collect()
 }
 
 /// A target sweep's roots under the lane's env: the target and build dirs
@@ -669,7 +704,7 @@ pub(super) fn binary_list(
             &cwd,
             &env,
             LISTING_WALL_TIMEOUT,
-            &test_runner::RunContext::process(console),
+            &test_runner::RunContext::process(),
         )
         .inspect_err(|error| {
             if !matches!(error, DevError::Interrupted) {

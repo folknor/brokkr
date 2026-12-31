@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use super::artifacts::ArtifactStream;
-use super::cargo_call::run_check_cargo;
+use super::cargo_call::run_check_build;
 use super::diagnostics::{
     note_build_warnings, owned_build_diagnostics, render_build_diagnostics,
     stderr_without_manifest_lints,
@@ -20,11 +20,9 @@ use crate::profile::PlannedSweep;
 
 /// The `cargo build` argv for one `build_packages` pre-build.
 ///
-/// The pre-build is one of the sweep's compiling paths, so it carries the
-/// sweep's pinned unification like every other: the binaries the tests spawn
-/// must come from the same feature graph as the tests themselves, or a
-/// package-mode lane runs its tests against a binary built under ambient
-/// resolution.
+/// The pre-build resolves as the sweep does, so the binaries the tests spawn
+/// come from the same feature graph as the tests themselves. A package outside
+/// a group, or of a sweep that resolves each package alone, resolves by itself.
 pub(super) fn pre_build_args(
     sweep: &PlannedSweep,
     req: &SupportRequest,
@@ -237,7 +235,8 @@ pub(super) fn run_sweep_pre_build(
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let captured = run_check_cargo(console, &arg_refs, project_root, &env_refs)?;
+    let owner = sweep.owner("check", sweep.part_of(package));
+    let captured = run_check_build(console, &arg_refs, project_root, &env_refs, &owner)?.captured;
 
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);

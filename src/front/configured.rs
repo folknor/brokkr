@@ -1,0 +1,229 @@
+//! The builds the project's config asks for: what the build store keeps until
+//! the config no longer does. A build missing here is dropped at every command,
+//! and one that says other targets than its lane requests is dropped by the
+//! next lane that plans fewer, so both have to follow what the phases build.
+
+use brokkr_build_plan::{Names, Operation, Targets};
+use brokkr_build_store::ConfiguredBuild;
+
+use crate::cargo::packages::{PackageSelection, WorkspaceMembers};
+use crate::config::{Certifies, CheckEntry, DevConfig, Resolve};
+use crate::error::DevError;
+use crate::profile::{SweepDecl, TargetSelector};
+
+/// The store ignores an operation's arguments here.
+const DOC: Operation = Operation::Doc {
+    private_items: false,
+};
+
+fn clippy() -> Operation {
+    Operation::Clippy { args: Vec::new() }
+}
+
+/// An operation and the targets it is asked for, `None` where the config
+/// doesn't settle them.
+type Asked = (Operation, Option<Targets>);
+
+/// One sweep of the config, and what brokkr builds for it.
+struct Configured {
+    entry: CheckEntry,
+    asked: Vec<Asked>,
+}
+
+pub(super) struct ConfiguredBuilds(Vec<Configured>);
+
+impl ConfiguredBuilds {
+    pub(super) fn of(config: Option<&DevConfig>) -> Result<Self, DevError> {
+        let none = [CheckEntry::default()];
+        let checks = match config.map(|c| c.check.as_slice()) {
+            None | Some([]) => none.as_slice(),
+            Some(entries) => entries,
+        };
+        let documents = config.is_some_and(|c| c.rustdoc.is_some());
+        let mut sweeps = Vec::new();
+        for entry in checks {
+            let mut asked = shape(documents);
+            asked.push((Operation::Doctest, Some(Targets::Default)));
+            let tests = tests(entry, config)?;
+            asked.extend(tests.into_iter().map(|t| (Operation::Test, t)));
+            sweeps.push(Configured {
+                entry: entry.clone(),
+                asked,
+            });
+        }
+        let lints = config.iter().flat_map(|c| &c.lint_sweeps);
+        sweeps.extend(lints.map(|lint| Configured {
+            entry: lint.as_check_entry(),
+            asked: shape(documents),
+        }));
+        Ok(Self(sweeps))
+    }
+
+    pub(super) fn list(&self, members: &WorkspaceMembers) -> Vec<ConfiguredBuild> {
+        let sweeps = self.0.iter().flat_map(|sweep| sweep.builds(members));
+        let every = PackageSelection::WorkspaceExcluding(Vec::new());
+        // Which targets a member is checked in depends on what it has.
+        let alone = names(&members.selected(&every).names())
+            .into_iter()
+            .map(|member| ConfiguredBuild {
+                sweep: crate::check_cmd::MEMBER_BUILDS.to_owned(),
+                part: Some(member),
+                operation: Operation::Check,
+                targets: None,
+            });
+        sweeps.chain(alone).collect()
+    }
+}
+
+impl Configured {
+    fn builds(&self, members: &WorkspaceMembers) -> Vec<ConfiguredBuild> {
+        let entry = &self.entry;
+        let sweep = super::entry_name(&entry.name);
+        let build = |part: Option<String>, (operation, targets): Asked| ConfiguredBuild {
+            sweep: sweep.to_owned(),
+            part,
+            operation,
+            targets,
+        };
+        let resolve = entry.resolve.unwrap_or_default();
+        let parts: Vec<Option<String>> = if resolve == Resolve::Alone {
+            // A run is named by its operand: as the entry writes it, or a
+            // member's name from the command line.
+            let mut parts = entry.packages.clone();
+            parts.extend(names(&members.matching_any(&entry.packages).names()));
+            parts.sort();
+            parts.dedup();
+            parts.into_iter().map(Some).collect()
+        } else {
+            vec![None]
+        };
+        let own = parts.into_iter().flat_map(|part| {
+            let build = &build;
+            self.asked
+                .iter()
+                .map(move |asked| build(part.clone(), asked.clone()))
+        });
+        // As `PlannedSweep::part_of`.
+        let support = entry.build_packages.iter().map(|package| {
+            let own = match resolve {
+                Resolve::Workspace => false,
+                Resolve::Group => !entry.packages.contains(package),
+                Resolve::Alone => true,
+            };
+            let asked = (Operation::Build, Some(Targets::Default));
+            build(own.then(|| package.clone()), asked)
+        });
+        own.chain(support).collect()
+    }
+}
+
+fn names(found: &[&str]) -> Vec<String> {
+    found.iter().map(|&name| name.to_owned()).collect()
+}
+
+/// What every sweep has, one that only lints too.
+fn shape(documents: bool) -> Vec<Asked> {
+    let mut asked = vec![(clippy(), Some(Targets::All))];
+    if documents {
+        asked.push((DOC, Some(Targets::Default)));
+    }
+    asked
+}
+
+/// The target selections of `entry`'s test lanes: by itself, and in each
+/// profile.
+fn tests(entry: &CheckEntry, config: Option<&DevConfig>) -> Result<Vec<Option<Targets>>, DevError> {
+    if entry.doc_only {
+        return Ok(Vec::new());
+    }
+    let test = config.and_then(|c| c.test.as_ref());
+    let doctests = test.is_some_and(|test| test.doctests);
+    let mut lanes = vec![crate::profile::sweep_from_check_entry(entry)?];
+    let mut asked = Vec::new();
+    if let Some((test, config)) = test.zip(config) {
+        let profiles = crate::profile::resolve_profiles_for_validation(test, &config.check)?;
+        for (name, sweeps) in profiles {
+            let complete =
+                test.profiles.get(&name).and_then(|p| p.certifies) == Some(Certifies::Complete);
+            if complete {
+                // A complete claim lists each shape's tests under `--tests` and
+                // what any lane of the shape selects beside it.
+                let lib = sweeps.iter().any(selects_lib);
+                asked.extend([false, lib].map(|lib| Some(only(lib, Names::All))));
+            }
+            lanes.extend(
+                sweeps
+                    .into_iter()
+                    .filter(|lane| lane.entry_name == entry.name),
+            );
+        }
+    }
+    for lane in &lanes {
+        let selectors = &lane.lane_filters().targets;
+        if selectors.is_empty() {
+            asked.push(Some(only(false, Names::All)));
+            if doctests {
+                asked.push(Some(Targets::Default));
+            }
+        } else if entry.resolve == Some(Resolve::Alone) {
+            // Each package gets the selectors it has a target for.
+            asked.push(None);
+        } else {
+            let tests = selectors.iter().filter_map(|selector| match selector {
+                TargetSelector::Test(name) => Some(name.as_str().to_owned()),
+                TargetSelector::Lib => None,
+            });
+            asked.push(Some(only(selects_lib(lane), Names::Only(tests.collect()))));
+        }
+    }
+    let mut distinct: Vec<Option<Targets>> = Vec::new();
+    for targets in asked {
+        if !distinct.contains(&targets) {
+            distinct.push(targets);
+        }
+    }
+    Ok(distinct)
+}
+
+fn selects_lib(lane: &SweepDecl) -> bool {
+    let selectors = &lane.lane_filters().targets;
+    selectors.iter().any(|s| matches!(s, TargetSelector::Lib))
+}
+
+fn only(lib: bool, tests: Names) -> Targets {
+    let none = || Names::Only(Vec::new());
+    Targets::Only {
+        lib,
+        bins: none(),
+        examples: none(),
+        tests,
+        benches: none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Each lane's targets are those its cargo arguments ask for.
+    #[test]
+    fn test_lanes_ask_for_what_their_arguments_say() {
+        let parsed = |args: &[&str]| super::super::request::tests::request(args).unwrap().targets;
+        let entry = |text: &str| -> CheckEntry { toml::from_str(text).unwrap() };
+        let of = |text: &str| tests(&entry(text), None).unwrap();
+
+        assert_eq!(of("name = 'a'"), [Some(parsed(&["test", "--tests"]))]);
+        let narrow = "name = 'a'\ntests = ['x', 'y']\nlib_tests = true\n";
+        let lane = crate::profile::sweep_from_check_entry(&entry(narrow)).unwrap();
+        let mut args = vec!["test".to_owned()];
+        args.extend(lane.lane_filters().cargo_args());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(of(narrow), [Some(parsed(&args))]);
+        assert_eq!(
+            of(&format!("{narrow}resolve = 'alone'\npackages = ['p']")),
+            [None]
+        );
+        assert!(of("name = 'a'\ndoc_only = true").is_empty());
+    }
+}

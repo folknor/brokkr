@@ -265,7 +265,8 @@ pub(crate) struct Request {
     /// the selection planner. The resolver never guesses workspace members.
     pub(crate) packages: Vec<String>,
     pub(crate) features: Features,
-    pub(crate) unification: Vec<String>,
+    /// What resolves together (`PlannedSweep::resolve_args`).
+    pub(crate) resolve: Vec<String>,
     pub(crate) targets: Vec<String>,
     pub(crate) env: Vec<(String, String)>,
 }
@@ -290,7 +291,7 @@ pub(crate) fn resolve(request: Request) -> Shape {
     let policy = request.purpose.policy();
     let mut args = Vec::new();
     args.extend(profile_args(request.purpose, &request.profile));
-    args.extend(request.unification);
+    args.extend(request.resolve);
     args.extend(request.packages);
     if policy.features {
         args.extend(request.features.0);
@@ -303,7 +304,7 @@ pub(crate) fn resolve(request: Request) -> Shape {
 }
 
 /// All sweep compilation fragments, including support builds, use the same
-/// profile/unification/package/feature resolver as standalone builds.
+/// profile/resolve/package/feature resolver as standalone builds.
 pub(crate) fn sweep_args(
     sweep: &PlannedSweep,
     packages: Vec<String>,
@@ -313,18 +314,32 @@ pub(crate) fn sweep_args(
 ) -> Vec<String> {
     // Features arrive already projected by check's selection; they pass
     // through as argv, so the resolver does not re-render them.
+    let resolves = if outside_group(sweep, &packages) {
+        Vec::new()
+    } else {
+        sweep.resolve_args()
+    };
     let mut args = resolve(Request {
         purpose: Purpose::Check,
         profile: profile.into(),
         packages,
         features: Features(features.to_vec()),
-        unification: sweep.unification_args(),
+        resolve: resolves,
         targets,
         env: Vec::new(),
     })
     .args;
     args.extend(triple_args(sweep));
     args
+}
+
+/// Whether `packages`, a package argv, names one the sweep's group doesn't.
+/// Only a support build does.
+fn outside_group(sweep: &PlannedSweep, packages: &[String]) -> bool {
+    sweep.resolve == crate::config::Resolve::Group
+        && packages
+            .chunks(2)
+            .any(|flag| matches!(flag, [p, name] if p == "-p" && !sweep.packages.contains(name)))
 }
 
 /// The `--target <triple>` a sweep's `target` key puts on every one of its
@@ -457,7 +472,7 @@ mod tests {
                 profile,
                 packages: vec!["-p".into(), "pkg".into()],
                 features: Features::values(&values, false, true),
-                unification: Vec::new(),
+                resolve: Vec::new(),
                 targets: Vec::new(),
                 env: Vec::new(),
             });

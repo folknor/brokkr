@@ -77,11 +77,6 @@ pub(crate) fn repairs_dir() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("repairs"))
 }
 
-/// Private state for isolated harness and rustdoc output.
-pub(crate) fn harness_dir() -> Option<PathBuf> {
-    brokkr_state_dir().map(|dir| dir.join("harness"))
-}
-
 /// The `[[install]]` ownership registry: one record per copy destination.
 pub(crate) fn install_registry() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("install"))

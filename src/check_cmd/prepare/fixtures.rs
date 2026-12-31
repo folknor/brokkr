@@ -16,7 +16,7 @@ use crate::profile::PlannedSweep;
 use crate::test_runner::hash_file;
 
 pub(super) fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
-    PlannedSweep::resolve(declaration, false)
+    PlannedSweep::literal(declaration)
 }
 
 pub(super) fn revise(

@@ -257,12 +257,6 @@ fn a_malformed_graph_is_refused_before_traversal() {
     assert!(UnitGraph::parse(bad_index).unwrap_err().contains("unit 4"));
     let bad_root = r#"{"version":1,"units":[],"roots":[0]}"#;
     assert!(UnitGraph::parse(bad_root).unwrap_err().contains("root 0"));
-    let bad_version = r#"{"version":2,"units":[],"roots":[]}"#;
-    assert!(
-        UnitGraph::parse(bad_version)
-            .unwrap_err()
-            .contains("version 2")
-    );
 }
 
 #[test]

@@ -28,6 +28,7 @@ pub(crate) use verdict::CHECK_VERDICT_POLICIES;
 
 pub(crate) use activation::decide_active_sweeps;
 use activation::effective_profile_name;
+use activation::sweep_of_packages;
 use conventions::{
     LazyTree, repair_gremlins, run_bench, run_dependency_rules, run_gremlins, run_header,
     run_manifest, run_publish_cycle, run_script_checks, run_textlint,
@@ -93,34 +94,28 @@ pub(crate) use selection::{
 };
 pub(crate) use selection::{CargoSelectionPurpose, cargo_selection_args, support_selection_args};
 #[cfg(test)]
-pub(crate) use selection::{Selection, SelectionPhase};
+pub(crate) use selection::SelectionPhase;
 use selection::{lane_runs_doctests, lane_runs_doctests_with_args};
 mod targets;
 pub(crate) use targets::{configured_domain, require_targets};
 mod lanes;
 pub(crate) use lanes::{LaneIdx, LaneKind, Lanes};
 #[cfg(test)]
-pub(crate) use selection::{package_args, resolve_planned_sweep, resolve_unification};
+pub(crate) use selection::package_args;
 mod artifacts;
 pub(crate) mod harness;
 #[cfg(test)]
 pub(crate) use artifacts::test_binary_for_tests;
 
-pub(crate) use artifacts::{
-    BuildRuntimeIndex, CargoRecord, TestBinary, drop_excluded, prebuilt_harnesses,
-};
+pub(crate) use artifacts::{BuildRuntimeIndex, TestBinary, drop_excluded, prebuilt_harnesses};
 mod cargo_call;
-pub(crate) use cargo_call::cargo_build_status;
-use cargo_call::is_feature_unification_refusal;
-use cargo_call::run_check_cargo;
+use cargo_call::run_check_build;
 mod support;
 pub(crate) use reporter::announce_feature_drops;
 use reporter::describe_sweep;
 pub(crate) use support::{
     SupportArtifact, checked_support_artifacts, support_fingerprint, verify_runtime_dir,
 };
-mod serial_lane;
-pub(crate) use serial_lane::BUILD_VERIFIER_POLICIES;
 
 #[cfg(test)]
 mod argv_contract_tests;
@@ -148,11 +143,17 @@ mod coverage;
 use coverage::{advisory_dead_filters, judge_policy_universes, report_dead_filters, report_policy};
 mod dependency_graphs;
 mod member_check;
+pub(crate) use member_check::BUILDS as MEMBER_BUILDS;
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;
+mod doctests;
+mod feature_claims;
+mod graph_cmd;
+pub(crate) use graph_cmd::cmd_check_graph;
 mod fixture_lint;
 mod required_tests;
-pub(crate) use direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
+mod sweep_plans;
+pub(crate) use direct_runtime::{DirectRuntime, launch_env, refuse_configured_runner_with_config};
 mod nextest_lane;
 pub(crate) use nextest_lane::{NEXTEST_LANE_POLICIES, is_generated_config_name};
 use nextest_lane::{

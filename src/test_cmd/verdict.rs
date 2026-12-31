@@ -5,15 +5,13 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::cargo_filter;
 use crate::check_cmd;
 use crate::error::{DevError, EXIT_FAILURE};
 use crate::output;
-use crate::test_runner::{self, CargoLine, LaneVerdict};
+use crate::test_runner::{self, LaneVerdict};
 
 use super::display::{
     LineSink, RepeatState, flush_sink, make_stderr_forwarder, make_stdout_forwarder,
-    suppressed_stderr_diagnostics,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,7 +19,7 @@ pub(super) enum Outcome {
     Pass,
     Fail,
     BuildFailed,
-    /// Cargo ran but no test matched the name. Could mean "wrong name" or
+    /// The build passed but no test matched the name. Could mean "wrong name" or
     /// "feature-gated out of this sweep" - only distinguishable by checking
     /// the other sweeps' outcomes. The aggregator in `run` decides how to
     /// exit based on whether any sweep saw a Pass.
@@ -301,9 +299,6 @@ pub(super) struct OneRun<'a> {
     /// The harness, for attributing failures; empty for a whole-package run.
     pub(super) target: &'a str,
     pub(super) ceilings: test_runner::Ceilings,
-    /// Print the "built in Xs; running tests" framing line (the doc-only
-    /// cargo run's; a directly run harness has no build phase).
-    pub(super) announce: bool,
     /// The names discovery matched. A direct run must report these exact
     /// names, and only these names can be selected for a rerun.
     /// Doc-only runs have no listing.
@@ -338,11 +333,8 @@ pub(super) fn aggregate_exit(
     Ok(())
 }
 
-/// Run one `cargo test` invocation. Prints the `[test]` footer and returns
-/// the run report. Err only on spawn failure. `shape.announce` gates the
-/// "test binaries built in Xs" framing line - false for `-N` repeats
-/// after the first, where the build is cached and the line is noise, and
-/// for a split run, whose prebuild already said it.
+/// Run one harness, or one library's rustdoc. Prints the `[test]` footer and
+/// returns the run report. Err only on a failure to start it.
 /// `buffered` (repeats only) routes the streamed display into a buffer
 /// that is flushed once the outcome is known - and dropped entirely when
 /// the failure set was already shown by an earlier run, leaving
@@ -354,18 +346,14 @@ pub(super) fn run_one(
     args: test_runner::LibtestArgs,
     cwd: &Path,
     state_root: &Path,
-    env: test_runner::LibtestEnv<'_>,
+    env: &[(&str, &std::ffi::OsStr)],
     shape: &OneRun<'_>,
     repeat_state: &RepeatState,
     buffered: bool,
 ) -> Result<RunReport, DevError> {
     let tag = shape.tag;
     let target = shape.target;
-    let announce = shape.announce;
-    let direct = launch != test_runner::Launch::Cargo;
     let sink: Option<LineSink> = buffered.then(LineSink::default);
-    let built_tag = tag.to_owned();
-    let mut stdout = test_stdout_forwarder(console, sink.clone(), direct);
     let run = shape.observe.run_observed(
         console,
         launch,
@@ -374,29 +362,12 @@ pub(super) fn run_one(
             cwd,
             state_root,
             env,
-            context: test_runner::RunContext::process(console),
+            context: test_runner::RunContext::process(),
             abort: None,
         },
         shape.ceilings.clone(),
-        move |event, _| {
-            if let test_runner::StdoutEvent::Line(line) = event {
-                stdout(line);
-            }
-        },
-        // A direct run has no cargo compile phase: everything on its stderr
-        // is the test talking.
-        make_stderr_forwarder(console, sink.clone(), direct),
-        {
-            let console = console.clone();
-            move |elapsed| {
-                if announce {
-                    console.test_msg(&format!(
-                        "{built_tag}: built in {}; running tests",
-                        output::format_duration(elapsed)
-                    ));
-                }
-            }
-        },
+        make_stdout_forwarder(console, sink.clone()),
+        make_stderr_forwarder(console, sink.clone()),
         |completed| {
             if let Some((sweep, out)) = shape.timings {
                 record_completed(sweep, completed, &mut out.borrow_mut());
@@ -418,33 +389,8 @@ pub(super) fn run_one(
     // only place the FAIL footer can recover the message/location from.
     let parsed = test_runner::parse_test_output_with_stderr(&stdout_lines, &stderr_lines);
 
-    // Display the test-runtime wall: total minus the cargo build phase
-    // (which the `[test] test binaries built in ...s` line already
-    // surfaces). Falls back to total if cargo never reported `Finished`.
-    let test_wall = run.build_elapsed.map_or(run.captured.elapsed, |b| {
-        run.captured.elapsed.saturating_sub(b)
-    });
-    let wall = output::format_duration(test_wall);
-
+    let wall = output::format_duration(run.captured.elapsed);
     let verdict = test_runner::lane_verdict(&run.outcome);
-    let build_status = (!direct)
-        .then(|| check_cmd::cargo_build_status(stdout_lines.iter().copied()))
-        .flatten();
-    let unannounced_stderr = (!direct
-        && (build_status == Some(Ok(true)) || run.outcome.has_test_activity())
-        && !stderr_lines.iter().copied().any(cargo_launch_banner))
-    .then(|| suppressed_stderr_diagnostics(stderr_lines.iter().copied()));
-    let replay_stderr = |show: bool| {
-        if let Some(diagnostics) = unannounced_stderr.as_deref().map(str::trim_end)
-            && !diagnostics.is_empty()
-        {
-            if show {
-                console.error(diagnostics);
-            } else {
-                console.detail(diagnostics);
-            }
-        }
-    };
     // Every failure this harness reported, not the first: the footer is how a
     // mutation check reads which tests went red, and a list cut to one entry
     // reads as "only this one".
@@ -467,7 +413,6 @@ pub(super) fn run_one(
     if verdict == LaneVerdict::BudgetBlown {
         // A timeout stops the command, so its diagnostics are always new.
         flush_sink(console, sink, false);
-        replay_stderr(true);
         let hung = run.hung.as_ref();
         if let Some(hang) = hung {
             console.error(&test_runner::format_hung_test(hang, cwd));
@@ -480,29 +425,12 @@ pub(super) fn run_one(
     if verdict == LaneVerdict::Stopped {
         return Err(DevError::Interrupted);
     }
-    if !direct
-        && !run.captured.ending.success()
-        && !run.outcome.has_test_activity()
-        && cargo_build_failed(build_status, &stderr_lines)
-    {
-        let report = doc_build_failure(tag, &wall, stderr_text.as_ref());
-        // One call: `first_build_failure` records the sighting, so asking
-        // twice would answer `true` then `false` and suppress the block it
-        // just decided to show.
-        let first = repeat_state.first_build_failure(&report.diagnostics);
-        flush_sink(console, sink, !first);
-        report.print(console, first);
-        return Ok(RunReport::bare(Outcome::BuildFailed));
-    }
-
     // A broken record and a signal both belong beside any failed tests.
     // An ordinary unsuccessful exit needs its own diagnosis only when no
     // failed test explains it.
     let red = !failures.is_empty();
-    let harness_died = !run.captured.ending.success()
-        && (!red
-            || run.captured.ending.signal().is_some()
-            || (!direct && cargo_harness_signal(&stderr_lines).is_some()));
+    let harness_died =
+        !run.captured.ending.success() && (!red || run.captured.ending.signal().is_some());
     let record_reasons = run.outcome.record_reasons();
     let exit_reasons = if harness_died {
         Vec::new()
@@ -520,8 +448,6 @@ pub(super) fn run_one(
         failures.push(harness_failure(
             target,
             &run.captured.ending,
-            direct,
-            &stderr_lines,
             &run.in_flight,
         ));
     }
@@ -538,7 +464,6 @@ pub(super) fn run_one(
         // carries the list. The state is per sweep, so the key needs no sweep.
         let first = repeat_state.first_sighting(&failure_set_key(&failures));
         flush_sink(console, sink, !first);
-        replay_stderr(first);
         print_fail_footer(console, tag, shape.test_tag, &wall, &failures);
         return Ok(RunReport {
             outcome: Outcome::Fail,
@@ -568,7 +493,6 @@ pub(super) fn run_one(
     //   say what it means rather than rely on a flag elsewhere staying put.
     if verdict == LaneVerdict::Pass && run.outcome.terminal_count() == 0 {
         flush_sink(console, sink, false);
-        replay_stderr(false);
         return Ok(RunReport::bare(Outcome::NoMatch));
     }
 
@@ -584,7 +508,6 @@ pub(super) fn run_one(
     if verdict == LaneVerdict::Incomplete {
         let reason = run.outcome.incomplete_reason();
         flush_sink(console, sink, false);
-        replay_stderr(true);
         return Ok(report_incomplete(
             console,
             tag,
@@ -596,56 +519,8 @@ pub(super) fn run_one(
     }
 
     flush_sink(console, sink, false);
-    replay_stderr(false);
     console.test_msg(&format!("PASS {tag} ({wall})"));
     Ok(RunReport::bare(Outcome::Pass))
-}
-
-/// Hide Cargo's machine records from the live display. The runner keeps
-/// them in the capture for classification. After the first build status,
-/// Cargo shares stdout with rustdoc and JSON can be ordinary test output.
-/// A proc macro's lookalike terminator, which nothing tells from cargo's,
-/// only shows the rest of the build's records live; it decides nothing.
-fn test_stdout_forwarder(
-    console: &ConsoleSession,
-    sink: Option<LineSink>,
-    direct: bool,
-) -> impl FnMut(&[u8]) + Send + 'static {
-    let mut forward = make_stdout_forwarder(console, sink);
-    let mut reading_build = !direct;
-    move |line| {
-        if reading_build
-            && let Some(record) = check_cmd::CargoRecord::parse(&test_runner::line_text(line))
-        {
-            reading_build = !matches!(record, check_cmd::CargoRecord::BuildFinished(_));
-        } else {
-            forward(line);
-        }
-    }
-}
-
-/// Cargo puts the build status before rustdoc output on the same pipe.
-/// Cargo can exit before emitting that record (for example, on argument or
-/// workspace errors). Keep the stderr fallback for that path so those failures
-/// retain their build diagnostics and footer. A complete typed replacement
-/// needs Cargo to emit an outcome for failures before build initialization.
-fn cargo_build_failed(status: Option<Result<bool, ()>>, stderr_lines: &[&str]) -> bool {
-    if let Some(Ok(succeeded)) = status {
-        return !succeeded;
-    }
-    let mut error = false;
-    for line in stderr_lines {
-        let kind = CargoLine::parse(line);
-        if kind.is_launch() || kind == CargoLine::Finished {
-            return false;
-        }
-        error |= kind == CargoLine::Error;
-    }
-    error
-}
-
-fn cargo_launch_banner(line: &str) -> bool {
-    CargoLine::parse(line).is_launch()
 }
 
 pub(super) fn record_completed(
@@ -799,37 +674,6 @@ pub(super) fn ceilings_for(exact: &Option<String>, ceiling: Duration) -> test_ru
     }
 }
 
-/// What a doc-only run that failed to build reports. Its sweep shows the
-/// diagnostics once; a later `-N` repeat failing the same way collapses to
-/// the verdict line, while different diagnostics or another sweep print in
-/// full.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct DocBuildFailure {
-    /// Stderr read into one-line diagnostics. Never empty: an unparsed
-    /// failure says so. Also the repeat-suppression key within the sweep.
-    pub(super) diagnostics: String,
-    /// The `BUILD FAILED` line, last.
-    pub(super) verdict: String,
-}
-
-pub(super) fn doc_build_failure(tag: &str, wall: &str, stderr_text: &str) -> DocBuildFailure {
-    DocBuildFailure {
-        diagnostics: cargo_filter::filter_test_build_failure(stderr_text),
-        verdict: format!("BUILD FAILED {tag} ({wall})"),
-    }
-}
-
-impl DocBuildFailure {
-    /// Print the report after the held display was flushed. `first` is the
-    /// sweep's first sighting of these diagnostics.
-    fn print(&self, console: &ConsoleSession, first: bool) {
-        if first {
-            console.error(&self.diagnostics);
-        }
-        console.test_msg(&self.verdict);
-    }
-}
-
 /// Report a run whose stream never finished describing itself.
 ///
 /// Fail, never PASS. Requiring completeness for the no-match branch and then
@@ -867,55 +711,17 @@ pub(super) fn report_incomplete(
     }
 }
 
-fn cargo_harness_exit(line: &str) -> Option<&str> {
-    let (_, suffix) = line
-        .trim_start()
-        .strip_prefix("process didn't exit successfully: `")?
-        .rsplit_once("` (")?;
-    suffix.strip_suffix(')')
-}
-
-fn cargo_harness_signal<'a>(stderr_lines: &[&'a str]) -> Option<&'a str> {
-    stderr_lines
-        .iter()
-        .rev()
-        .filter_map(|line| cargo_harness_exit(line))
-        .find(|detail| detail.starts_with("signal: "))
-}
-
 /// A harness that failed as a process rather than through a test verdict.
 ///
-/// For a directly run harness (`direct`) the status brokkr holds is the
-/// harness's own, so the detail is read from it. Under cargo the status is
-/// cargo's (101), so the detail comes from cargo's `process didn't exit
-/// successfully: ... (signal: 6, SIGABRT: process abort signal)` line when
-/// there is one. Tests still in flight are suspects based on self-reported
+/// The status brokkr holds is the harness's own, so the detail is read from
+/// it. Tests still in flight are suspects based on self-reported
 /// records. A crash before the first start names nothing.
 pub(super) fn harness_failure(
     target: &str,
     status: &crate::output::Ending,
-    direct: bool,
-    stderr_lines: &[&str],
     in_flight: &[String],
 ) -> Failure {
-    let detail = if direct || status.signal().is_some() {
-        describe_harness_status(status)
-    } else {
-        cargo_harness_signal(stderr_lines)
-            .or_else(|| {
-                stderr_lines
-                    .iter()
-                    .rev()
-                    .find_map(|line| cargo_harness_exit(line))
-            })
-            .map_or_else(
-                || match status.exit_code() {
-                    Some(code) => format!("cargo exited with code {code}"),
-                    None => "cargo exited unsuccessfully".to_owned(),
-                },
-                str::to_owned,
-            )
-    };
+    let detail = describe_harness_status(status);
     let msg = (!in_flight.is_empty()).then(|| {
         format!(
             "tests still in flight (suspects from the harness's own output): {}",
@@ -1041,108 +847,12 @@ mod tests {
         );
     }
 
-    const E0425: &str = "error[E0425]: cannot find value `x` in this scope\n --> src/lib.rs:3:5\n";
-
-    #[test]
-    fn a_doc_build_failure_reports_its_diagnostics_then_the_verdict() {
-        let report = doc_build_failure("pkg::name [doc]", "1.2s", E0425);
-        assert_eq!(report.verdict, "BUILD FAILED pkg::name [doc] (1.2s)");
-        assert_eq!(
-            report.diagnostics,
-            cargo_filter::filter_test_build_failure(E0425)
-        );
-        assert!(report.diagnostics.contains("cannot find value"));
-        // Unparsed stderr still has something to show.
-        assert!(!doc_build_failure("pkg", "0s", "").diagnostics.is_empty());
-    }
-
-    #[test]
-    fn a_doc_build_failure_collapses_only_within_its_sweep() {
-        // `run_ready` builds one state per sweep.
-        let (sweep_a, sweep_b) = (RepeatState::default(), RepeatState::default());
-        let same = doc_build_failure("a run 1/3", "1s", E0425);
-        let repeat = doc_build_failure("a run 2/3", "2s", E0425);
-        let changed = doc_build_failure("a run 3/3", "1s", "error: could not compile `pkg`\n");
-        assert!(sweep_a.first_build_failure(&same.diagnostics));
-        assert!(!sweep_a.first_build_failure(&repeat.diagnostics));
-        assert!(
-            sweep_b.first_build_failure(&same.diagnostics),
-            "another sweep failing the same way still shows its diagnostics"
-        );
-        assert!(sweep_a.first_build_failure(&changed.diagnostics));
-    }
-
     #[test]
     fn an_expired_test_budget_exits_as_a_test_failure() {
         let console = &crate::output::ConsoleSession::new();
         let result = Err(stop_for_budget(console, &[], 1));
         let verdict = ProcessVerdict::from_result(&result);
         assert!(matches!(verdict, ProcessVerdict::SilentExit(1)));
-    }
-
-    #[test]
-    fn cargo_build_status_wins_when_banners_are_missing() {
-        let passed = r#"{"reason":"build-finished","success":true}"#;
-        let failed = r#"{"reason":"build-finished","success":false}"#;
-        let error = "error[E0425]: cannot find value";
-        assert!(cargo_build_failed(
-            check_cmd::cargo_build_status([failed]),
-            &[]
-        ));
-        assert!(!cargo_build_failed(
-            check_cmd::cargo_build_status([passed]),
-            &[error]
-        ));
-        assert!(!cargo_build_failed(
-            check_cmd::cargo_build_status([passed, failed]),
-            &[error],
-        ));
-    }
-
-    #[test]
-    fn stderr_fallback_requires_an_error_and_no_launch_marker() {
-        let error = "error[E0425]: cannot find value";
-        for marker in [
-            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s",
-            "   Doc-tests my_crate",
-            "     Running unittests src/lib.rs (/target/debug/deps/my_crate)",
-        ] {
-            assert!(!cargo_build_failed(None, &[marker, error]));
-            assert!(!cargo_build_failed(None, &[error, marker]));
-        }
-        assert!(cargo_build_failed(
-            None,
-            &["   Compiling my_crate v0.1.0", error]
-        ));
-        assert!(!cargo_build_failed(
-            None,
-            &["error: test failed, to rerun pass `--doc`"]
-        ));
-    }
-
-    #[test]
-    fn cargo_machine_records_are_hidden_only_during_the_build() {
-        let console = &crate::output::ConsoleSession::new();
-        let artifact = r#"{"reason":"compiler-artifact","package_id":"example"}"#;
-        let finished = r#"{"reason":"build-finished","success":true}"#;
-        for (direct, expected) in [
-            (false, vec!["build note", artifact]),
-            (true, vec![artifact, "build note", finished, artifact]),
-        ] {
-            let sink = LineSink::default();
-            let mut forward = test_stdout_forwarder(console, Some(LineSink::clone(&sink)), direct);
-            for line in [artifact, "build note", finished, artifact] {
-                forward(line.as_bytes());
-            }
-            assert!(sink.lock().is_ok_and(|lines| {
-                lines
-                    .iter()
-                    .map(|(stream, line)| (*stream, line.as_slice()))
-                    .eq(expected
-                        .into_iter()
-                        .map(|line| (output::Stream::Out, line.as_bytes())))
-            }));
-        }
     }
 
     #[test]
@@ -1213,15 +923,5 @@ mod tests {
             let detail = failure.msg.expect("ignored names");
             assert!(detail.contains("skipped") && !detail.contains("ran"));
         }
-    }
-
-    #[test]
-    fn cargo_signal_detail_survives_an_ordinary_failure_exit() {
-        let stderr = [
-            "process didn't exit successfully: `rustdoc --test lib.rs` (signal: 6, SIGABRT)",
-            "process didn't exit successfully: `rustdoc --test other.rs` (exit status: 101)",
-        ];
-        assert_eq!(cargo_harness_signal(&stderr), Some("signal: 6, SIGABRT"));
-        assert_eq!(cargo_harness_signal(&stderr[1..]), None);
     }
 }

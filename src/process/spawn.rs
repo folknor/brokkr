@@ -185,6 +185,38 @@ impl DerefMut for PreparedCommand {
     }
 }
 
+impl PreparedCommand {
+    /// Start `program` with `arg` instead, with everything that was prepared
+    /// for the original: its environment, removals, directory and admission.
+    /// Streams are still to be set. `isolation` is the original's.
+    pub(crate) fn redirected(
+        self,
+        program: &Path,
+        arg: &Path,
+        isolation: ChildIsolation<'_>,
+    ) -> Self {
+        let mut inner = Command::new(program);
+        inner.arg(arg);
+        if let Some(cwd) = self.inner.get_current_dir() {
+            inner.current_dir(cwd);
+        }
+        for (key, value) in self.inner.get_envs() {
+            match value {
+                Some(value) => inner.env(key, value),
+                None => inner.env_remove(key),
+            };
+        }
+        if isolation.is_process_group() {
+            use std::os::unix::process::CommandExt as _;
+            inner.process_group(0);
+        }
+        Self {
+            inner,
+            admission: self.admission,
+        }
+    }
+}
+
 /// A command whose environment is supplied in full, including any brokkr
 /// variables its caller explicitly adds.
 pub(crate) struct FullEnvCommand {
@@ -341,13 +373,6 @@ impl ChildPolicy {
     pub(crate) const fn test_process() -> Self {
         Self {
             cargo: CargoProfile::Plain,
-            kind: ChildKind::TestProcess,
-        }
-    }
-
-    pub(crate) const fn cargo_test(phase: Option<Phase>) -> Self {
-        Self {
-            cargo: CargoProfile::Cargo { phase },
             kind: ChildKind::TestProcess,
         }
     }

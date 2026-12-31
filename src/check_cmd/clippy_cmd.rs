@@ -123,7 +123,6 @@ fn investigate(
         console,
         vec![declaration],
         project_root,
-        &[],
         &ForwardedArgs::parse(&[]),
     )?
     .pop()

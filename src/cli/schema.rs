@@ -74,12 +74,32 @@ const SELECTION_CONFLICTS: [&str; 10] = [
 // run (timing, logging, a verdict trailer, a selection). The flags
 // that shape a run - profile, gate, features, `-p`, `--force-rust`, forwarded
 // args - are accepted: they name the check the audit's plan explains.
-const AUDIT_CONFLICTS: [&str; 5] = [
+const AUDIT_CONFLICTS: [&str; 6] = [
+    "graph",
     "json",
     "timings",
     "commands",
     "textlint_names",
     "script_names",
+];
+
+// What `check --graph` refuses: it describes the configured sweeps, so every
+// flag that shapes a run or acts on one.
+const GRAPH_CONFLICTS: [&str; 14] = [
+    "features",
+    "no_default_features",
+    "package",
+    "group",
+    "alone",
+    "profile",
+    "gate",
+    "force_rust",
+    "json",
+    "timings",
+    "commands",
+    "textlint_names",
+    "script_names",
+    "args",
 ];
 
 #[derive(Subcommand)]
@@ -623,6 +643,17 @@ pub(crate) struct CheckCmd {
     #[arg(long, short)]
     pub(crate) package: Vec<String>,
 
+    /// Check that the packages given with `-p` work together with no help from
+    /// the rest of the workspace. Runs one sweep of exactly them, in place of
+    /// the configured ones, with the features given by `--features`.
+    #[arg(long, requires = "package", conflicts_with_all = ["alone", "profile", "gate"])]
+    pub(crate) group: bool,
+
+    /// Check that each package given with `-p` works without its siblings: like
+    /// `--group`, with a build of its own for each.
+    #[arg(long, requires = "package", conflicts_with_all = ["profile", "gate"])]
+    pub(crate) alone: bool,
+
     /// Validation profile from `[test.profiles]` in brokkr.toml.
     /// Selects sweeps, libtest filters (--include-ignored, --skip,
     /// --test-threads, etc.), and env vars for the test phase.
@@ -709,6 +740,14 @@ pub(crate) struct CheckCmd {
     #[arg(long, conflicts_with_all = AUDIT_CONFLICTS)]
     pub(crate) audit: bool,
 
+    /// Print what each configured sweep builds and stop: for clippy, rustdoc,
+    /// the tests and the doctests, every crate with its features and what it
+    /// depends on, and the programs that would run. Compiles nothing. The
+    /// output has no paths or hashes, so two versions of a config or a
+    /// workspace can be compared with `diff`.
+    #[arg(long, conflicts_with_all = GRAPH_CONFLICTS)]
+    pub(crate) graph: bool,
+
     /// Raw arguments forwarded to the test phase. Tokens before a
     /// literal `--` are passed to `cargo test` (before cargo's own
     /// `--`); tokens after the second `--` are passed to libtest
@@ -726,6 +765,17 @@ pub(crate) struct CheckCmd {
     /// unrecognised brokkr flag is a clap error instead of being
     /// silently forwarded to cargo.
     pub(crate) args: Vec<String>,
+}
+
+impl CheckCmd {
+    /// How `--group` or `--alone` resolves the packages.
+    pub(crate) fn resolve(&self) -> Option<crate::config::Resolve> {
+        match (self.group, self.alone) {
+            (true, _) => Some(crate::config::Resolve::Group),
+            (_, true) => Some(crate::config::Resolve::Alone),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Args)]

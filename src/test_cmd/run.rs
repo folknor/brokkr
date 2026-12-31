@@ -17,9 +17,9 @@ use crate::test_runner;
 use super::display::{RepeatState, lone_test_tag, show_failed_invocation, show_reproduction};
 use super::plan::{
     BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepOutcome,
-    direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags, prebuild_targets,
-    prepare_sweep, project_targets, resolve_eligible, resolve_package, resolve_sweeps,
-    run_pre_build, single_run, sweep_env, sweep_plan_line, test_argv,
+    build_doctests, direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags,
+    prebuild_targets, prepare_sweep, project_targets, resolve_eligible, resolve_package,
+    resolve_sweeps, run_pre_build, single_run, sweep_env, sweep_plan_line,
 };
 use super::verdict::{
     OneRun, Outcome, RunReport, SweepReport, aggregate_exit, ceilings_for, format_repeat_summary,
@@ -431,9 +431,9 @@ pub(super) fn run_ready<'s>(
             },
             name: cx.name,
             focused: r.focused.as_ref(),
+            doctests: &r.doctests,
             env: &env_refs,
             timings: cx.timings,
-            project_root: cx.project_root,
             state_root: cx.state_root,
             ceiling,
             sweep_label: cx.multi.then_some(r.sweep.label.as_str()),
@@ -624,6 +624,9 @@ pub(super) fn recheck_sweep(
     };
     let check = sweep_drift_check(prepared);
     let Some(plan) = &prepared.focused else {
+        if build_doctests(console, &shape, &env_refs, cx.project_root)?.is_none() {
+            return Ok(None);
+        }
         return check
             .compare_built(&[], &check_cmd::BuildRuntimeIndex::default(), &support)
             .map(Some);
@@ -911,12 +914,13 @@ pub(super) struct SweepPlan<'a> {
     pub(super) shape: BuildShape<'a>,
     pub(super) name: &'a str,
     /// The harnesses holding a match, run directly; `None` for a doc-only
-    /// sweep's single `cargo test --doc`.
+    /// sweep.
     pub(super) focused: Option<&'a FocusedPlan>,
+    /// The commands of a doc-only sweep's doctests, one for each library.
+    pub(super) doctests: &'a [brokkr_build_plan::Launch],
     pub(super) env: &'a [(&'a str, &'a str)],
     /// `--timings`' collection, when asked for.
     pub(super) timings: Option<&'a std::cell::RefCell<Vec<check_cmd::TestTiming>>>,
-    pub(super) project_root: &'a Path,
     pub(super) state_root: &'a Path,
     pub(super) ceiling: Duration,
     /// The sweep's label when several sweeps run, so its tag says which.
@@ -949,9 +953,8 @@ pub(super) fn run_iteration(
         };
         format!("{pkg}::{name}{quals}{run}")
     };
-    // Under `-N`, the invocation and build-time framing is identical every
-    // iteration - print it for run 1 only and let repeats collapse to their
-    // PASS/FAIL footer line.
+    // Under `-N`, the invocation is identical every iteration - log it for run
+    // 1 only.
     let announce = n == 1;
     // The sweep a timing is listed under, with the iteration under `-N`.
     let timing_label = if repeat > 1 {
@@ -962,74 +965,18 @@ pub(super) fn run_iteration(
     let timings = plan.timings.map(|t| (timing_label.as_str(), t));
 
     let Some(focused) = plan.focused else {
-        // A doc-only sweep: one rustdoc run over the package, the user's
+        // A doc-only sweep: rustdoc over the package's library, the user's
         // substring unchanged.
-        let s = &plan.shape;
-        let mut args = test_argv(s, name);
-        // Ask for Cargo's build status on stdout and keep rendered compiler
-        // diagnostics on stderr.
-        args.insert(1, "--message-format=json-render-diagnostics".into());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let launch = test_runner::Launch::Cargo;
-        let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
-        let command = output::CommandLine {
-            program: "cargo".as_ref(),
-            args: &libtest.render(launch),
-            cwd: plan.project_root,
-        };
-        let invocation = format!("{command} # sweep {:?}", s.sweep.label);
-        if announce {
-            console.detail(&invocation);
-        }
-        let observe = tap.map_or_else(test_runner::Observe::default, |tap| {
-            let sink = tap.sink(
-                |_| check_cmd::StreamOrigin::Unattributed {
-                    detail: "cargo stderr".into(),
-                },
-                true,
-            );
-            test_runner::Observe {
-                // This lane has no doctest inventory. Retain capture loss
-                // without treating Cargo's shared stdout as attribution.
-                sink: Some(std::sync::Arc::new(
-                    move |observation: test_runner::Observation| {
-                        matches!(
-                            observation.event,
-                            test_runner::ObsEvent::StderrCaptureLost { .. }
-                        ) && sink(observation)
-                    },
-                )),
-                ..Default::default()
+        let mut parts = Vec::new();
+        for library in plan.doctests {
+            let report = run_library(console, plan, library, n, &tag(None, name), timings, tap)?;
+            let stop = report.timed_out;
+            parts.push(report);
+            if stop {
+                break;
             }
-        });
-        let report = run_one(
-            console,
-            launch,
-            libtest,
-            plan.project_root,
-            plan.state_root,
-            test_runner::LibtestEnv::Cargo(plan.env),
-            &OneRun {
-                tag: &tag(None, name),
-                test_tag: None,
-                target: "",
-                ceilings: ceilings_for(&None, plan.ceiling),
-                announce,
-                listed: None,
-                observe,
-                timings,
-            },
-            plan.repeat_state,
-            n > 1,
-        )
-        .inspect_err(|_| show_failed_invocation(console, plan.repeat_state, &invocation))?;
-        show_reproduction(
-            console,
-            plan.repeat_state,
-            matches!(report.outcome, Outcome::Fail | Outcome::BuildFailed),
-            &invocation,
-        );
-        return Ok(report);
+        }
+        return Ok(RunReport::merge(parts));
     };
 
     if focused.runs.is_empty() {
@@ -1049,12 +996,12 @@ pub(super) fn run_iteration(
         let launch = test_runner::Launch::Direct {
             program: &run.program,
         };
-        let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
+        let libtest = test_runner::LibtestArgs::from_argv(&arg_refs)?;
         // Show the runner's effective argv and the names of the environment
         // overrides. The reconstructed values may contain credentials.
         let command = output::CommandLine {
             program: run.program.as_ref(),
-            args: &libtest.render(launch),
+            args: &libtest.render(),
             cwd: &run.cwd,
         }
         .with_environment(run.env.iter().map(|(key, _)| key.as_str()), &[]);
@@ -1081,7 +1028,6 @@ pub(super) fn run_iteration(
             };
             test_runner::Observe {
                 sink: Some(tap.sink(move |_| origin.clone(), false)),
-                ..Default::default()
             }
         });
         // Execute the original Cargo path even on repeats: verification is
@@ -1097,14 +1043,13 @@ pub(super) fn run_iteration(
             libtest,
             &run.cwd,
             plan.state_root,
-            test_runner::LibtestEnv::Direct(&env),
+            &env,
             &OneRun {
                 // Under `--timeout` each process is one test: it names it.
                 tag: &tag(Some(&run.label), filter),
                 test_tag: Some(&test_tag),
                 target: &run.label,
                 ceilings: ceilings_for(&run.exact, plan.ceiling),
-                announce: false,
                 listed: Some(&run.names),
                 observe,
                 timings,
@@ -1127,6 +1072,79 @@ pub(super) fn run_iteration(
         }
     }
     Ok(RunReport::merge(parts))
+}
+
+/// Run the matching doctests of one library, with the command the build gave.
+fn run_library(
+    console: &ConsoleSession,
+    plan: &SweepPlan<'_>,
+    library: &brokkr_build_plan::Launch,
+    n: u32,
+    tag: &str,
+    timings: Option<(&str, &std::cell::RefCell<Vec<check_cmd::TestTiming>>)>,
+    tap: Option<&check_cmd::LaneTap>,
+) -> Result<RunReport, DevError> {
+    let launch = test_runner::Launch::Command {
+        argv: &library.argv,
+        doctest: true,
+    };
+    let args = direct_libtest_args(plan.name, false);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let libtest = test_runner::LibtestArgs::from_argv(&arg_refs)?;
+    let command = output::CommandLine {
+        program: library
+            .argv
+            .first()
+            .map_or("rustdoc", String::as_str)
+            .as_ref(),
+        args: library.argv.get(1..).unwrap_or_default(),
+        cwd: &library.cwd,
+    };
+    let invocation = format!(
+        "{command} # doctests matching {:?}, sweep {:?}",
+        plan.name, plan.shape.sweep.label
+    );
+    if n == 1 {
+        console.detail(&invocation);
+    }
+    let env = check_cmd::launch_env(library, plan.env);
+    let env: Vec<_> = env
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_os_str()))
+        .collect();
+    let observe = tap.map_or_else(test_runner::Observe::default, |tap| test_runner::Observe {
+        sink: Some(tap.sink(
+            |_| check_cmd::StreamOrigin::Doctest { resolution: None },
+            false,
+        )),
+    });
+    let report = run_one(
+        console,
+        launch,
+        libtest,
+        &library.cwd,
+        plan.state_root,
+        &env,
+        &OneRun {
+            tag,
+            test_tag: None,
+            target: "",
+            ceilings: ceilings_for(&None, plan.ceiling),
+            listed: None,
+            observe,
+            timings,
+        },
+        plan.repeat_state,
+        n > 1,
+    )
+    .inspect_err(|_| show_failed_invocation(console, plan.repeat_state, &invocation))?;
+    show_reproduction(
+        console,
+        plan.repeat_state,
+        matches!(report.outcome, Outcome::Fail | Outcome::BuildFailed),
+        &invocation,
+    );
+    Ok(report)
 }
 
 #[cfg(test)]

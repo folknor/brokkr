@@ -75,18 +75,7 @@
 // direct execution would silently bypass - refuses the lane at resolution
 // time.
 //
-// The whole-workspace feature-unification promotion (`auto` ->
-// `-Zfeature-unification workspace` on an eligible sweep) is UNCHANGED, and
-// now shapes only the prebuild and enumeration: it decides which graph the
-// binaries are built from, and existing configs keep compiling the graph
-// they compiled before. What direct execution retires is the *need* for the
-// pin on any runner - so an explicit `feature_unification = "selected"` on a
-// parallel whole-workspace sweep, formerly refused as undeliverable, is now
-// simply honoured.
-//
-// Nightly-only, like the lane itself (libtest's JSON format needs
-// `-Z unstable-options`). A cargo too old for a pinned `-Zfeature-unification`
-// still fails the prebuild loudly with a named remedy.
+// A serial lane is this lane with one binary at a time ([`Fan::OneByOne`]).
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -163,12 +152,6 @@ impl BinaryRun {
     }
 }
 
-// The pin itself now lives on the sweep as `effective_unification`, resolved
-// once per invocation by `profile::resolve_unification` and read here through
-// `sweep.unification_args()`. The prebuild and every per-binary invocation take
-// it from that one field, which is what keeps them naming one graph - the
-// property this lane's local helper used to enforce by being the only caller.
-
 /// The timing store's measurement key for one binary: its resolution, the
 /// full cargo package id (a package name is ambiguous across sources and
 /// versions) and `kind:target` (a package can hold a bin and an integration
@@ -185,30 +168,65 @@ fn binary_timing_key(resolution: &Option<String>, binary: &TestBinary) -> String
     )
 }
 
-/// The libtest argv one binary of a parallel sweep is executed with,
-/// directly - no cargo half, since the fan-out runs the prebuilt executable
-/// itself.
+/// How a lane's binaries share the machine.
+#[derive(Clone, Copy)]
+pub(super) enum Fan {
+    /// Several at once, under one count of tests in flight.
+    Budget(crate::profile::LaneBudget),
+    /// One after another in plan order: the serial lane.
+    OneByOne(crate::profile::Threads),
+}
+
+/// The libtest argv of a harness in a lane without a budget: the sweep's
+/// filters, what was forwarded, and one test at a time unless either says
+/// otherwise.
+pub(super) fn harness_args(
+    sweep: &PlannedSweep,
+    threads: crate::profile::Threads,
+    libtest_extra: &[String],
+) -> Result<Vec<String>, DevError> {
+    let mut args = filter_args(sweep, libtest_extra)?;
+    if effective_test_threads(&args)?.is_none() {
+        match threads.configured_count() {
+            None => set_threads(&mut args, 1),
+            // Zero leaves the count to libtest.
+            Some(0) => {}
+            Some(count) => set_threads(&mut args, count),
+        }
+    }
+    Ok(args)
+}
+
+fn filter_args(sweep: &PlannedSweep, libtest_extra: &[String]) -> Result<Vec<String>, DevError> {
+    test_runner::LibtestArgs::validate_passthrough(libtest_extra)?;
+    let filters = sweep.lane_filters();
+    let mut args = filters.libtest_args();
+    args.extend(filters.name_filters());
+    args.extend(libtest_extra.iter().cloned());
+    Ok(args)
+}
+
+/// Ahead of a forwarded `--`, after which libtest reads every word as a
+/// positional filter.
+fn set_threads(args: &mut Vec<String>, threads: u32) {
+    let at = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(at, format!("--test-threads={threads}"));
+}
+
+/// The libtest argv one binary of a lane is executed with, directly - no cargo
+/// half, since the fan-out runs the prebuilt executable itself.
 fn direct_libtest_args(
     sweep: &PlannedSweep,
     threads: u32,
     libtest_extra: &[String],
 ) -> Result<Vec<String>, DevError> {
-    test_runner::LibtestArgs::validate_passthrough(libtest_extra)?;
-    let filters = sweep.lane_filters();
-    let mut libtest_args = filters.libtest_args();
-    libtest_args.extend(filters.name_filters());
-    libtest_args.extend(libtest_extra.iter().cloned());
-
-    // This runner is only valid for the typed parallel lane. Its budget
-    // allocates the one in-flight count passed to each prebuilt binary; the
-    // only remaining source of a competing --test-threads flag is forwarded
-    // libtest argv.
-    if !matches!(sweep.lane_exec, crate::profile::LaneExec::Parallel { .. }) {
-        return Err(DevError::Config(format!(
-            "sweep '{}' reached the parallel runner without a parallel execution policy.",
-            sweep.label
-        )));
+    if let Some(threads) = sweep.lane_exec().threads() {
+        return harness_args(sweep, threads, libtest_extra);
     }
+    let mut libtest_args = filter_args(sweep, libtest_extra)?;
     if effective_test_threads(&libtest_args)?.is_some() {
         return Err(DevError::Config(format!(
             "sweep '{}' sets `parallel.budget` and also carries a --test-threads \
@@ -217,14 +235,7 @@ fn direct_libtest_args(
             sweep.label
         )));
     }
-    // Ahead of a forwarded `--`, after which libtest reads every word as a
-    // positional filter.
-    let at = libtest_args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(libtest_args.len());
-    libtest_args.insert(at, format!("--test-threads={threads}"));
-
+    set_threads(&mut libtest_args, threads);
     Ok(libtest_args)
 }
 
@@ -287,11 +298,19 @@ fn run_one_binary(
     };
     let args = direct_libtest_args(sweep, slots, extras.libtest_extra)?;
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let launch = test_runner::Launch::Direct {
-        program: &binary.executable,
+    let argv: Vec<String> = run
+        .runtime
+        .runner_of(&binary.executable)
+        .iter()
+        .chain([&binary.executable])
+        .cloned()
+        .collect();
+    let launch = test_runner::Launch::Command {
+        argv: &argv,
+        doctest: false,
     };
-    let libtest = test_runner::LibtestArgs::from_argv(launch, &arg_refs)?;
-    let repro_args = libtest.render(launch);
+    let libtest = test_runner::LibtestArgs::from_argv(&arg_refs)?;
+    let repro_args = libtest.render();
     let (cwd, env) = run.runtime.envelope(binary, env_refs)?;
     let env_pairs: Vec<_> = env
         .iter()
@@ -300,12 +319,7 @@ fn run_one_binary(
     let sink_origin = origin.clone();
     let sink = tap.sink(move |_| sink_origin.clone(), false);
     let started = Instant::now();
-    let observe = test_runner::Observe {
-        sink: Some(sink),
-        shim: test_runner::ShimMode::Off,
-        gate: None,
-        shim_host: None,
-    };
+    let observe = test_runner::Observe { sink: Some(sink) };
     let run_result = test_runner::run_libtest(
         console,
         launch,
@@ -313,15 +327,14 @@ fn run_one_binary(
             args: libtest,
             cwd: &cwd,
             state_root,
-            env: test_runner::LibtestEnv::Direct(&env_pairs),
-            context: test_runner::RunContext::process(console),
+            env: &env_pairs,
+            context: test_runner::RunContext::process(),
             // Shared with every concurrent binary: the first to blow its
             // budget cancels the rest mid-flight.
             abort: Some(abort),
         },
         test_runner::Ceilings::shared_harness_with(test_runner::TEST_TIMEOUT),
         &observe,
-        |_| {},
         |_| {},
         |_| {},
     );
@@ -341,7 +354,17 @@ fn run_one_binary(
     let finished = run_result?;
     let finished_at = Instant::now();
     let hung = finished.hung;
-    let verdict = test_runner::lane_verdict(&finished.outcome);
+    // A custom harness reports in its own way, so its exit is all there is.
+    let verdict = match (
+        &run.planned.unlisted,
+        test_runner::lane_verdict(&finished.outcome),
+    ) {
+        (Some(_), LaneVerdict::Incomplete | LaneVerdict::Fail) if finished.captured.success() => {
+            LaneVerdict::Pass
+        }
+        (Some(_), LaneVerdict::Incomplete) => LaneVerdict::Fail,
+        (_, verdict) => verdict,
+    };
     Ok(BinaryRun {
         label: format!("{}/{}", binary.package, binary.target),
         timing_key: binary_timing_key(run.resolution, binary),
@@ -393,7 +416,7 @@ pub(super) fn run_parallel_sweep(
     state_root: &Path,
     sweep: &PlannedSweep,
     attempt: &Attempt,
-    lane_budget: crate::profile::LaneBudget,
+    fan: Fan,
     prepared: &PreparedLane,
     tap: &LaneTap,
     commands: bool,
@@ -401,7 +424,17 @@ pub(super) fn run_parallel_sweep(
 ) -> Result<bool, DevError> {
     // The cache domain supplies a slot count. Workers and test binaries
     // inherit affinity so a sweep keeps the CPU placement set by its caller.
-    let (budget, budget_provenance) = lane_budget.resolve();
+    let (budget, budget_provenance) = match fan {
+        Fan::Budget(budget) => {
+            let (count, provenance) = budget.resolve();
+            (count, provenance.clone())
+        }
+        // Each binary claims all of it, so they run one by one.
+        Fan::OneByOne(threads) => (
+            threads.configured_count().unwrap_or(1).max(1),
+            String::new(),
+        ),
+    };
     let allocation_started = Instant::now();
     announce_sweep(
         console,
@@ -439,8 +472,8 @@ pub(super) fn run_parallel_sweep(
     }
     if binaries.is_empty() {
         return Err(DevError::Config(format!(
-            "sweep '{}' has `parallel` but its selection matched no test \
-             binaries; a lane that fans out over nothing is a wrong-run.",
+            "sweep '{}': its selection matched no test binaries, so nothing would run; \
+             treat as a wrong-run.",
             sweep.label
         )));
     }
@@ -465,7 +498,7 @@ pub(super) fn run_parallel_sweep(
                 .collect();
             (b, names)
         })
-        .filter(|(_, names)| !names.is_empty())
+        .filter(|(b, names)| !names.is_empty() || b.planned.unlisted.is_some())
         .collect();
     // The store is keyed by entry name, not the lane-qualified label, so
     // `default` and `tier1/default` share the same measurements.
@@ -482,11 +515,25 @@ pub(super) fn run_parallel_sweep(
     // still two runs to launch.
     let mut by_index: Vec<Option<PlannedRun<'_>>> =
         counted.into_iter().map(|(run, _)| Some(run)).collect();
-    let planned: Vec<(PlannedRun<'_>, u32)> = allocate(&allocation_inputs, recorded, budget)
+    let claims = match fan {
+        Fan::Budget(_) => allocate(&allocation_inputs, recorded, budget),
+        Fan::OneByOne(_) => (0..by_index.len()).map(|index| (index, budget)).collect(),
+    };
+    let planned: Vec<(PlannedRun<'_>, u32)> = claims
         .into_iter()
         .filter_map(|(index, slots)| by_index.get_mut(index)?.take().map(|run| (run, slots)))
         .collect();
     if planned.is_empty() {
+        // A serial lane may have binaries that hold no tests at all. Tests a
+        // filter took away are another matter.
+        let empty = matches!(fan, Fan::OneByOne(_))
+            && sweep.lane_filters().filters.is_empty()
+            && prepared.libtest_extra.is_empty();
+        if empty {
+            note_tests(console, 0, 0, 0);
+            note_empty_unit(console, sweep.label.clone());
+            return Ok(true);
+        }
         return Err(DevError::Config(format!(
             "cargo test: zero tests ran (sweep: {}) - a profile/filter combo \
              collected no work across {} test binaries; treat as a wrong-run.",
@@ -975,7 +1022,7 @@ fn report_runs(
             &critical,
         ));
         note_tests(console, passed, ignored, 0);
-        if binaries > 1 {
+        if binaries > 1 && sweep.lane_exec().threads().is_none() {
             note_parallel_slowest(console, &sweep.label, &slowest.0, slowest.1);
         }
         // The execution unit here is the sweep, as a cargo resolution is in
@@ -1183,8 +1230,6 @@ mod tests {
     // budget owns it, so it is refused, exactly as before the rewrite.
     #[test]
     fn a_foreign_test_threads_override_is_still_refused() {
-        // A sweep that is not on the parallel lane never reaches this runner.
-        assert!(direct_libtest_args(&bare_sweep(), 3, &[]).is_err());
         let mut parallel = bare_decl();
         parallel.lane_exec = crate::profile::LaneExec::Parallel {
             budget: crate::profile::LaneBudget::fixed(4),

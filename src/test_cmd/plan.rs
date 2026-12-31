@@ -157,8 +157,10 @@ pub(super) struct ReadySweep<'s> {
     pub(super) env: Vec<(String, String)>,
     pub(super) config_args: Vec<String>,
     /// The harnesses holding a match, run directly; `None` for a doc-only
-    /// sweep's single `cargo test --doc`.
+    /// sweep.
     pub(super) focused: Option<FocusedPlan>,
+    /// The commands of a doc-only sweep's doctests, one for each library.
+    pub(super) doctests: Vec<brokkr_build_plan::Launch>,
     pub(super) support_fingerprint: Vec<String>,
     pub(super) runtime_fingerprint: Vec<String>,
 }
@@ -209,7 +211,7 @@ pub(super) fn prepare_sweep<'s>(
         }
     }
 
-    // A doc-only sweep is one rustdoc run, unchanged: ordinary discovery
+    // A doc-only sweep runs rustdoc on each library: ordinary discovery
     // cannot see doctests. Every other sweep prebuilds, has each harness
     // list itself, and runs only the harnesses holding a match - see
     // `plan_focused`.
@@ -223,7 +225,12 @@ pub(super) fn prepare_sweep<'s>(
     // Hash after the last build, which may have re-uplifted support binaries,
     // and before starting a harness's listing code.
     // `run_sweeps` refused `--timeout` for a doc-only sweep before any build.
+    let mut doctests = Vec::new();
     let (focused, runtime_fingerprint, support_fingerprint) = if sweep.lane_exec.is_doc_only() {
+        let Some(built) = build_doctests(console, &shape, &env_refs, project_root)? else {
+            return Ok(SweepOutcome::Done(RunReport::bare(Outcome::BuildFailed)));
+        };
+        doctests = built;
         (None, Vec::new(), check_cmd::support_fingerprint(&support)?)
     } else {
         // Lines that belong to one sweep say which, when several run.
@@ -256,6 +263,7 @@ pub(super) fn prepare_sweep<'s>(
         env: env_owned,
         config_args,
         focused,
+        doctests,
         support_fingerprint,
         runtime_fingerprint,
     })))
@@ -309,7 +317,7 @@ impl NoMatchNote {
 #[derive(Default)]
 pub(super) struct Searched {
     pub(super) harnesses: usize,
-    /// Sweeps that ran only `cargo test --doc`: their search is not countable.
+    /// Sweeps that ran only doctests: their search is not countable.
     pub(super) doc_only: usize,
     pub(super) labels: Vec<String>,
 }
@@ -554,17 +562,14 @@ pub(super) fn sweep_prefix(label: Option<&str>) -> String {
 /// user's substring would match nothing.
 pub(super) fn direct_libtest_args(filter: &str, exact: bool) -> Vec<String> {
     let mut args = Vec::new();
-    append_selection(&mut args, filter, exact, false);
+    append_selection(&mut args, filter, exact);
     args
 }
 
-fn append_selection(args: &mut Vec<String>, filter: &str, exact: bool, cargo: bool) {
+fn append_selection(args: &mut Vec<String>, filter: &str, exact: bool) {
     let needs_separator = test_runner::LibtestArgs::needs_separator(filter);
     if !needs_separator {
         args.push(filter.into());
-    }
-    if cargo {
-        args.push("--".into());
     }
     args.extend(["--include-ignored", "--nocapture", "--test-threads=1"].map(str::to_owned));
     if exact {
@@ -619,10 +624,19 @@ pub(super) fn run_pre_build(
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     // The command goes to the run log on success; a build that fails or errors
     // out names what it ran on the console, beside its diagnostics.
-    let captured = cargo_with_deadline(console, &arg_refs, project_root, env, "sweep pre-build")
-        .inspect_err(|_| {
-            console.run_msg(&line);
-        })?;
+    let owner = build_owner(sweep, profile, sweep.part_of(package));
+    let captured = build(
+        console,
+        &arg_refs,
+        project_root,
+        env,
+        &owner,
+        "sweep pre-build",
+    )
+    .inspect_err(|_| {
+        console.run_msg(&line);
+    })?
+    .captured;
 
     if captured.success() {
         return check_cmd::checked_support_artifacts(
@@ -720,79 +734,70 @@ impl BuildFailedReport {
     }
 }
 
-/// Capture Cargo during sweep preparation under the output inactivity limit.
-/// A read on either stream restarts [`CARGO_OUTPUT_IDLE_TIMEOUT`]. This gives
-/// a cold build room to report progress and bounds a silent lock wait without
-/// relying on Cargo's wording or message format. The `test` phase watchdog
-/// bounds wall time. Cargo runs in its own process group so the deadline or
-/// an interrupt can reach rustc too.
-pub(super) fn cargo_with_deadline(
+/// Whose build a sweep's is. The sweep's own, unless this run gave it another
+/// profile: `check` builds it in its own, and the two would retire each other's.
+fn build_owner(
+    sweep: &PlannedSweep,
+    profile: SweepProfile,
+    part: Option<&str>,
+) -> crate::front::Owner {
+    if profile == sweep.cargo_profile() {
+        sweep.owner("test", part)
+    } else {
+        crate::front::Owner::command("test", &sweep.label)
+    }
+}
+
+/// Build under the output inactivity limit: a read on either stream restarts
+/// [`CARGO_OUTPUT_IDLE_TIMEOUT`]. This gives a cold build room to report
+/// progress and bounds a silent lock wait without relying on Cargo's wording.
+/// The `test` phase watchdog bounds wall time. What the compiler said about a
+/// failed build is added to its stderr.
+fn build(
     console: &ConsoleSession,
     args: &[&str],
     project_root: &Path,
     env: &[(&str, &str)],
+    owner: &crate::front::Owner,
     what: &str,
-) -> Result<output::CapturedOutput, DevError> {
+) -> Result<crate::front::Built, DevError> {
     // Guards nest; this one is the borrow the process-group isolation needs.
-    let signal_guard = crate::shutdown::SigtermGuard::install(console);
-    let run = output::run_captured_with_idle_deadline(
+    let signals = crate::shutdown::SigtermGuard::install(console);
+    let mut built = crate::front::run(
         console,
-        "cargo",
-        args,
-        project_root,
-        env,
-        CARGO_OUTPUT_IDLE_TIMEOUT,
-        crate::shutdown::ChildIsolation::ProcessGroup(&signal_guard),
-        output::SpawnProfile::Cargo {
+        &crate::front::Call {
             phase: crate::check_cmd::current_phase(),
+            idle: Some((CARGO_OUTPUT_IDLE_TIMEOUT, &signals)),
+            ..crate::front::Call::new(args, project_root, env, owner.clone())
         },
     )?;
-    check_cargo_capture(run, args, what)
-}
-
-fn check_cargo_capture(
-    run: output::child::DeadlineCapture,
-    args: &[&str],
-    what: &str,
-) -> Result<output::CapturedOutput, DevError> {
-    if run.killed_on_deadline() {
-        let stderr = String::from_utf8_lossy(&run.captured.stderr);
+    let captured = &mut built.captured;
+    if captured.ending.is_deadline() {
         return Err(DevError::Build(format!(
             "{what} (`cargo {}`) printed nothing for {}s and was killed - cargo parked on \
              a build-directory lock held by another cargo looks exactly like this\n{}",
             args.join(" "),
             CARGO_OUTPUT_IDLE_TIMEOUT.as_secs(),
-            stderr.trim_end()
+            String::from_utf8_lossy(&captured.stderr).trim_end()
         )));
     }
-    // An incomplete capture can omit artifacts on stdout or build diagnostics
-    // on stderr. Reject it before either stream is interpreted.
-    let issues: Vec<_> = [
-        ("stdout", run.stdout_drain_issue),
-        ("stderr", run.stderr_drain_issue),
-    ]
-    .into_iter()
-    .filter_map(|(stream, issue)| issue.map(|issue| format!("{stream}: {}", issue.description())))
-    .collect();
-    if !issues.is_empty() {
-        let command = args.join(" ");
-        return Err(DevError::Build(format!(
-            "{what} (`cargo {command}`) captured incomplete output ({}). Discarding the capture",
-            issues.join(", ")
-        )));
+    if !captured.success() {
+        for message in crate::build::compiler_errors(console, &captured.stdout) {
+            captured.stderr.extend_from_slice(message.as_bytes());
+            captured.stderr.push(b'\n');
+        }
     }
-    Ok(run.captured)
+    Ok(built)
 }
 
 /// The `cargo build` argv for one sweep pre-build.
 ///
 /// It carries the same two things every other cargo command derived from the
-/// sweep carries, for the same reasons: the pinned feature unification (a
-/// package-mode sweep's pre-build otherwise resolves ambiently while its
-/// `cargo test` resolves per package - two feature graphs for one lane), and
+/// sweep carries, for the same reasons: how the sweep resolves (its tests and
+/// what they spawn would otherwise come from two feature graphs), and
 /// the `[lints] allow` `--config` share, since a pre-build compiling the crate
 /// under an unsuppressed lint the project denies fails before the test run is
-/// ever reached. `config_args` goes before the selection, as in [`test_argv`].
+/// ever reached. `config_args` goes before the selection, as in [`cargo_head`].
 pub(super) fn pre_build_argv(
     sweep: &PlannedSweep,
     req: &check_cmd::SupportRequest,
@@ -800,14 +805,9 @@ pub(super) fn pre_build_argv(
     profile: SweepProfile,
     jobs: Option<u32>,
 ) -> Vec<String> {
-    // `json-render-diagnostics`: the artifact stream on stdout names the
-    // support executables the run's inventory hashes, while compiler
-    // diagnostics are still rendered as text on stderr for the failure path.
-    // The message format does not enter cargo's fingerprint.
-    let mut args: Vec<String> = vec![
-        "build".into(),
-        "--message-format=json-render-diagnostics".into(),
-    ];
+    // The artifact stream on stdout names the support executables the run's
+    // inventory hashes. The message format does not enter cargo's fingerprint.
+    let mut args: Vec<String> = vec!["build".into(), "--message-format=json".into()];
     args.extend(config_args.iter().cloned());
     args.extend(check_cmd::support_selection_args(sweep, req, profile));
     append_jobs(&mut args, jobs);
@@ -816,7 +816,7 @@ pub(super) fn pre_build_argv(
 
 /// The one request a `brokkr test` sweep runs as. The resolved package always
 /// overrides the sweep's selection, so there is exactly one resolution under
-/// every unification mode (package mode over one package is one run).
+/// every `resolve` (`alone` over one package is one run).
 pub(super) fn single_run<'a>(
     sweep: &PlannedSweep,
     attempt: &'a check_cmd::Attempt,
@@ -890,18 +890,9 @@ fn append_jobs(args: &mut Vec<String>, jobs: Option<u32>) {
 /// `cargo test -p PKG NAME` resolves to (a positional test name with no target
 /// flag selects all test targets, not cargo's default set): the default set
 /// also builds every example merely to check it compiles, so an unrelated
-/// broken example would newly fail the build. `json-render-diagnostics` keeps
-/// the artifact records on stdout for the listing while compiler errors stay
-/// readable on stderr.
+/// broken example would newly fail the build.
 pub(super) fn prebuild_argv(shape: &BuildShape<'_>) -> Vec<String> {
-    let mut args = cargo_head(
-        shape,
-        &[
-            "test",
-            "--no-run",
-            "--message-format=json-render-diagnostics",
-        ],
-    );
+    let mut args = cargo_head(shape, &["test", "--no-run", "--message-format=json"]);
     let selectors = shape.sweep.lane_filters().cargo_args();
     if selectors.is_empty() {
         args.push("--tests".into());
@@ -911,12 +902,60 @@ pub(super) fn prebuild_argv(shape: &BuildShape<'_>) -> Vec<String> {
     args
 }
 
-/// Option-shaped names cross both Cargo's and libtest's separators.
-pub(super) fn test_argv(shape: &BuildShape<'_>, name: &str) -> Vec<String> {
-    let mut args = cargo_head(shape, &["test"]);
+/// What a doc-only sweep builds before its doctests run: the libraries they
+/// link. The doctests themselves are compiled when they run.
+pub(super) fn doctest_argv(shape: &BuildShape<'_>) -> Vec<String> {
+    let mut args = cargo_head(shape, &["test", "--message-format=json"]);
     args.push("--doc".into());
-    append_selection(&mut args, name, false, true);
     args
+}
+
+/// Build what a doc-only sweep's doctests need, and give the command that runs
+/// each library's. `Ok(None)` is a build failure, already reported.
+pub(super) fn build_doctests(
+    console: &ConsoleSession,
+    shape: &BuildShape<'_>,
+    env: &[(&str, &str)],
+    project_root: &Path,
+) -> Result<Option<Vec<brokkr_build_plan::Launch>>, DevError> {
+    let args = doctest_argv(shape);
+    Ok(build_harnesses(console, shape, &args, env, project_root)?
+        .and_then(|built| built.outcome)
+        .map(|outcome| outcome.doctests))
+}
+
+/// One build of a sweep's tests. `Ok(None)` is a build failure, already
+/// reported. The command is routine on success and goes to the run log; a
+/// build that fails or errors out names what it ran on the console, beside its
+/// diagnostics - the rule `brokkr check` follows.
+fn build_harnesses(
+    console: &ConsoleSession,
+    shape: &BuildShape<'_>,
+    args: &[String],
+    env: &[(&str, &str)],
+    project_root: &Path,
+) -> Result<Option<crate::front::Built>, DevError> {
+    let line = CapturedBuild::Harness.command_line(args, &shape.sweep.label);
+    console.detail(&line);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let owner = build_owner(shape.sweep, shape.profile, shape.run.resolution.as_deref());
+    let built =
+        build(console, &arg_refs, project_root, env, &owner, "test build").inspect_err(|_| {
+            console.run_msg(&line);
+        })?;
+    if built.captured.success() {
+        return Ok(Some(built));
+    }
+    build_failed_report(
+        CapturedBuild::Harness,
+        args,
+        shape.pkg(),
+        &shape.sweep.label,
+        &built.captured.stdout,
+        &built.captured.stderr,
+    )
+    .print(console);
+    Ok(None)
 }
 
 /// Build a sweep's test harnesses once and list them in cargo's run order,
@@ -935,40 +974,25 @@ pub(super) fn prebuild_targets(
     label: Option<&str>,
 ) -> Result<Option<(Vec<check_cmd::TestBinary>, check_cmd::BuildRuntimeIndex)>, DevError> {
     let args = prebuild_argv(shape);
-    let line = CapturedBuild::Harness.command_line(&args, &shape.sweep.label);
-    console.detail(&line);
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let started = std::time::Instant::now();
-    // The command is routine on success and goes to the run log; a build that
-    // fails or errors out names what it ran on the console, beside its
-    // diagnostics - the rule `brokkr check` follows.
-    let captured = cargo_with_deadline(console, &arg_refs, project_root, env, "test build")
-        .inspect_err(|_| {
-            console.run_msg(&line);
-        })?;
-    if !captured.success() {
-        build_failed_report(
-            CapturedBuild::Harness,
-            &args,
-            shape.pkg(),
-            &shape.sweep.label,
-            &captured.stdout,
-            &captured.stderr,
-        )
-        .print(console);
+    let Some(done) = build_harnesses(console, shape, &args, env, project_root)? else {
         return Ok(None);
-    }
+    };
     // An unrecognised stream is not an empty one: treating it as "no harnesses"
     // would SKIP every sweep and report a bad test name for what is really a
     // cargo whose output brokkr could not read.
-    let Some(built) = check_cmd::prebuilt_harnesses(&String::from_utf8_lossy(&captured.stdout))
-    else {
+    let stream = String::from_utf8_lossy(&done.captured.stdout);
+    let Some(mut built) = check_cmd::prebuilt_harnesses(&stream) else {
         return Err(DevError::Build(format!(
             "cargo exited successfully but produced no recognisable artifact stream for: cargo {} \
              - brokkr cannot tell which test harnesses exist",
             args.join(" ")
         )));
     };
+    built.1.set_launches(
+        done.outcome
+            .map_or_else(Vec::new, |outcome| outcome.programs),
+    );
     if !quiet {
         console.test_msg(&format!(
             "{}{} built in {}",
@@ -1063,12 +1087,8 @@ pub(super) type SweepEnv = (Vec<(String, String)>, Vec<String>);
 /// reads (see [`crate::rustflags`]), never both - and the sweep's cfg
 /// rustflags reach rustdoc the same way, by the rustdocflags layer.
 ///
-/// A sweep carrying `rustflags` - or package-mode `feature_unification`, on the
-/// same fingerprint-thrash grounds - gets its own isolated target dir + matching
-/// BROKKR_TEST_BIN_DIR + composed RUSTFLAGS, so running a sim sweep through
-/// `brokkr test` builds under its cfg without thrashing the plain sweeps. Both
-/// come from `check_runtime_env`, so this command and `check` place a lane's
-/// artifacts in the same directory rather than each deriving its own. The
+/// Both come from `check_runtime_env`, as `check`'s do, so the two commands build
+/// a sweep alike. The
 /// profile-declared env is merged on top of the project's always-set vars, and
 /// wins on collision so a profile can shadow defaults when it really needs to
 /// (`brokkr test` once dropped this, so a `default_profile` env didn't apply).
@@ -1305,13 +1325,10 @@ pub(super) fn decide_sweeps(
                 exclude: std::mem::take(&mut s.filters.exclude),
                 ..Default::default()
             };
-            // `brokkr test` has no parallel fan-out to promote for, so the
-            // only question is what the entry pinned. Planning the sweep here
-            // is what stops the key being silently ignored by this command
-            // while `check` honours it - the two must agree on what a lane
-            // means, or a green `brokkr test` would be evidence about a build
-            // `check` never runs. The same goes for a `{host_arch}` target.
-            check_cmd::plan_sweep(console, s, project_root, false)
+            // Planned as `check` plans it, a `{host_arch}` target included,
+            // or a green `brokkr test` would be evidence about a build
+            // `check` never runs.
+            check_cmd::plan_sweep(console, s, project_root)
         })
         .collect()
 }
@@ -1434,87 +1451,19 @@ pub(super) fn select_sweep(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::panic)]
+    #![allow(clippy::expect_used)]
     use super::*;
-    use output::child::{DeadlineCapture, DrainIssue};
 
     #[test]
     fn option_shaped_filters_survive_rendering_as_one_literal() {
         for name in ["--offline", "--exact-case", "--", "-Z"] {
-            for launch in [
-                test_runner::Launch::Cargo,
-                test_runner::Launch::Direct { program: "harness" },
-            ] {
-                let cargo = launch == test_runner::Launch::Cargo;
-                let mut args = Vec::new();
-                if cargo {
-                    args.extend(["test".into(), "--doc".into()]);
-                }
-                append_selection(&mut args, name, !cargo, cargo);
-                let refs: Vec<_> = args.iter().map(String::as_str).collect();
-                let rendered = test_runner::LibtestArgs::from_argv(launch, &refs)
-                    .expect("literal filter")
-                    .render(launch);
-                let harness = if cargo {
-                    assert_eq!(&rendered[..3], ["test", "--doc", "--"]);
-                    &rendered[3..]
-                } else {
-                    &rendered[..]
-                };
-                assert_eq!(&harness[harness.len() - 2..], ["--", name]);
-                assert_eq!(harness.iter().any(|arg| arg == "--exact"), !cargo);
-            }
-        }
-    }
-
-    #[test]
-    fn prebuild_rejects_incomplete_capture_with_the_affected_streams_and_causes() {
-        for (stdout_drain_issue, stderr_drain_issue, expected) in [
-            (
-                Some(DrainIssue::ReadFailed),
-                None,
-                Some("stdout: pipe read or poll failed"),
-            ),
-            (
-                None,
-                Some(DrainIssue::ReaderPanicked),
-                Some("stderr: pipe reader panicked"),
-            ),
-            (
-                Some(DrainIssue::GraceExpired),
-                Some(DrainIssue::ReadFailed),
-                Some(
-                    "stdout: pipe stayed open past the drain grace, stderr: pipe read or poll failed",
-                ),
-            ),
-            (None, None, None),
-        ] {
-            let run = DeadlineCapture {
-                captured: output::CapturedOutput {
-                    ending: output::Ending::Exited(0),
-                    stdout: b"artifacts".to_vec(),
-                    stderr: Vec::new(),
-                    elapsed: std::time::Duration::ZERO,
-                },
-                output_cut: stdout_drain_issue.is_some() || stderr_drain_issue.is_some(),
-                stdout_drain_issue,
-                stderr_drain_issue,
-            };
-            let checked = check_cargo_capture(run, &["test", "--no-run"], "test build");
-            if let Some(details) = expected {
-                let Err(DevError::Build(message)) = checked else {
-                    panic!("expected a build error for {details}");
-                };
-                assert_eq!(
-                    message,
-                    format!(
-                        "test build (`cargo test --no-run`) captured incomplete output ({details}). \
-                         Discarding the capture"
-                    )
-                );
-            } else {
-                assert_eq!(checked.unwrap().stdout, b"artifacts");
-            }
+            let args = direct_libtest_args(name, true);
+            let refs: Vec<_> = args.iter().map(String::as_str).collect();
+            let rendered = test_runner::LibtestArgs::from_argv(&refs)
+                .expect("literal filter")
+                .render();
+            assert_eq!(&rendered[rendered.len() - 2..], ["--", name]);
+            assert!(rendered.iter().any(|arg| arg == "--exact"));
         }
     }
 

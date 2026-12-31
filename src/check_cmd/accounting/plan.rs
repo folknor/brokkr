@@ -429,6 +429,7 @@ impl Inventory {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UnavailableReason {
+    /// This and `NoShim` are read from an older brokkr's plans, never written.
     CargoThreaded,
     NoShim(String),
     PrepareFailed(String),

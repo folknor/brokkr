@@ -894,6 +894,7 @@ worktree_keep = 13
 
 [[check]]
 name = "wide"
+resolve = "workspace"
 parallel = { budget = 21 }
 
 [litehtml]

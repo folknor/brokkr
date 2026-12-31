@@ -12,7 +12,7 @@ use crate::output::duration_ms;
 use crate::project::Project;
 use crate::{
     check_cmd, cli, config, context, deps, history_cmd, man, output, project, runnables, shutdown,
-    startup, test_runner, wc,
+    startup, wc,
 };
 use std::ffi::OsString;
 use std::path::Path;
@@ -120,30 +120,17 @@ pub(super) fn parse_cli(
 }
 
 enum InvocationMode<'a> {
-    Harness(test_runner::ShimInvocation<'a>),
     ServeSupervisor(&'a [OsString]),
     EarlyCheck(&'a [OsString]),
     Public,
 }
 
 impl<'a> InvocationMode<'a> {
-    /// Takes the raw argv, and only once. A private entry point's own words can
-    /// start with `-C` (rustdoc's codegen options do), and a public `-C DIR`
-    /// must not uncover a private word behind it.
+    /// Takes the raw argv, and only once: a public `-C DIR` must not uncover a
+    /// private word behind it.
     fn from_argv(argv: &'a [OsString]) -> Self {
-        let Some((program, args)) = argv.split_first() else {
-            return Self::Public;
-        };
-        if Path::new(program)
-            .file_name()
-            .is_some_and(|name| name == test_runner::RUSTDOC_LINK)
-        {
-            return Self::Harness(test_runner::ShimInvocation::Rustdoc(args));
-        }
+        let args = argv.get(1..).unwrap_or_default();
         match args {
-            [flag, rest @ ..] if flag == test_runner::RUNNER_ARG => {
-                Self::Harness(test_runner::ShimInvocation::Harness(rest))
-            }
             [flag, rest @ ..] if flag == crate::serve::SUPERVISOR_ARG => {
                 Self::ServeSupervisor(rest)
             }
@@ -158,8 +145,6 @@ impl<'a> InvocationMode<'a> {
 /// env overlay only sets values, so filtering the snapshot alone would let
 /// those commands inherit stale attachment keys. Retire the process scrub
 /// when nextest can launch with the filtered environment or remove its keys.
-/// The harness shim forwards its own environment to the program Cargo meant
-/// to run.
 fn shed_inherited_run_env() {
     let first = brokkr_child_env::QUEUE_FIRST_ENV;
     crate::lockfile::set_queue_first(std::env::var_os(first).is_some_and(|value| value == "1"));
@@ -184,9 +169,6 @@ pub(crate) fn main() {
     };
     startup::environment();
     match mode {
-        InvocationMode::Harness(invocation) => {
-            std::process::exit(test_runner::run_harness_shim(invocation));
-        }
         InvocationMode::ServeSupervisor(args) => {
             std::process::exit(crate::serve::run_supervisor(&console, args));
         }

@@ -970,7 +970,7 @@ mod coverage_tests {
     use crate::profile::{FilterOrigin, LaneFilters, SweepDecl};
 
     fn planned(declaration: SweepDecl) -> PlannedSweep {
-        PlannedSweep::resolve(declaration, false)
+        PlannedSweep::literal(declaration)
     }
 
     #[test]

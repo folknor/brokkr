@@ -14,7 +14,7 @@ use crate::error::DevError;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberCheckConfig {
-    #[serde(default)]
+    #[serde(default = "Cadence::always")]
     pub when: Cadence,
     /// Which production targets each member compiles. Non-empty; dev
     /// targets are deliberately unspellable (their dev-dependencies donate
@@ -46,10 +46,21 @@ pub enum InstallMembers {
     Selection(Box<BinConfig>),
 }
 
+impl Default for MemberCheckConfig {
+    fn default() -> Self {
+        Self {
+            when: Cadence::always(),
+            targets: MemberTarget::production(),
+            profile: MemberProfile::default(),
+            skip: Vec::new(),
+            only: None,
+        }
+    }
+}
+
 impl MemberCheckConfig {
-    /// What `[bin] install` has always meant to `brokkr check` without a
-    /// `[member_check]` table: its packages' bins, at the profile `brokkr
-    /// install` builds, at `install_feature_check`'s cadence.
+    /// What `[bin] install_feature_check` means to `brokkr check`: the install
+    /// packages' bins, at the profile `brokkr install` builds, at its cadence.
     ///
     /// The member check runs under dev or release only. An install under a
     /// custom profile checks under release: the phase verifies each member's
@@ -109,19 +120,20 @@ pub struct MemberSkip {
 
 /// Parse the optional `[member_check]` table.
 ///
-/// Without one, `[bin] install` keeps the meaning it has always had for
-/// `brokkr check`: its packages' bins compiled under their own resolve, at
-/// `install_feature_check`'s cadence ([`MemberCheckConfig::implied_by_install`]).
-/// A table supersedes that, so `install_feature_check` beside one is a
-/// conflict - two cadences for one phase.
+/// Without one, every member is checked on every check, in a project whose
+/// sweeps are `configured`. `[bin] install_feature_check` asks for the install
+/// packages alone instead ([`MemberCheckConfig::implied_by_install`]), so it is
+/// a conflict beside a table - two cadences for one phase.
 pub(super) fn parse(
     table: &toml::map::Map<String, toml::Value>,
     bin: Option<&BinConfig>,
+    configured: bool,
 ) -> Result<Option<MemberCheckConfig>, DevError> {
     let Some(value) = table.get("member_check") else {
         return Ok(bin
-            .filter(|b| b.selects_install())
-            .map(MemberCheckConfig::implied_by_install));
+            .filter(|b| b.selects_install() && b.install_feature_check.is_some())
+            .map(MemberCheckConfig::implied_by_install)
+            .or_else(|| configured.then(MemberCheckConfig::default)));
     };
     if bin.is_some_and(|b| b.install_feature_check.is_some()) {
         return Err(DevError::Config(

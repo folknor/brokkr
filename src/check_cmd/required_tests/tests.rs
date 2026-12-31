@@ -276,7 +276,7 @@ fn lanes_of_one_build_union_and_two_builds_do_not() {
 
     let per_package = planned(vec![SweepDecl {
         packages: vec!["core".into(), "*".into(), "other".into()],
-        feature_unification: crate::config::FeatureUnification::Package,
+        resolve: crate::config::Resolve::Alone,
         ..decl("e")
     }]);
     let owed = owed(&per_package, &[], &[]).obligations;
@@ -292,7 +292,7 @@ fn a_green_run_without_evidence_fails_and_a_red_one_waits() {
     let units = std::slice::from_ref(&suite);
     let sweeps = planned(vec![decl("a"), decl("b")]);
     let runs = || inventory(&sweeps[0], units, &[(&suite, TEST)], &[]);
-    let blind = || Inventory::Unavailable(UnavailableReason::CargoThreaded);
+    let blind = || Inventory::Unavailable(UnavailableReason::Stopped);
 
     let proven = plan(&sweeps, vec![runs(), blind()]);
     let passed = ended(&proven, Outcome::Passed);

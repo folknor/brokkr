@@ -23,10 +23,9 @@ pub(crate) enum StreamSource {
     /// Cargo's own stdout. With no harness isolated it carries every binary's
     /// suites, one after another, so a test name may recur in a later suite.
     Cargo,
-    /// A harness the shim accepted, named by the executable cargo asked the
-    /// runner to run - the shim's handshake carries it before the exec.
+    /// One harness of several, named by its executable.
     Harness { executable: String },
-    /// The rustdoc entry point the shim accepted.
+    /// A library's `rustdoc --test`.
     Rustdoc,
     /// The bundled nextest engine's event stream.
     Engine,
@@ -110,7 +109,8 @@ pub(crate) enum KillCause {
     Stopped,
 }
 
-/// Why the harness shim refused to provide an attributable stream. Variant
+/// Why the harness shim of an older brokkr refused to provide an attributable
+/// stream. Nothing writes these now, but older journals have them. Variant
 /// names and fields are part of the durable journal shape; dynamic OS error
 /// text is retained only on the I/O variants where it helps diagnose a local
 /// failure.
@@ -273,7 +273,7 @@ pub(crate) enum ObsEvent {
     RunFailed {
         reason: ExecutionFailure,
     },
-    /// The shim could not authenticate or attribute a harness.
+    /// An older brokkr's shim could not authenticate or attribute a harness.
     AttributionRefused {
         refusal: AttributionRefusal,
     },

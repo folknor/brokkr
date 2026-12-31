@@ -214,13 +214,10 @@ fn describe(
     // and the mode is the single most load-bearing fact about such a lane.
     // `auto` prints nothing: it is the status quo, and naming it on every
     // line of every ordinary run would be noise.
-    if let Some(mode) = sweep.effective_unification().describe() {
-        let isolated = if sweep.effective_unification().is_per_package() {
-            " (isolated target)"
-        } else {
-            ""
-        };
-        parts.push(format!("unification {mode}{isolated}"));
+    // The workspace is what a sweep usually resolves, so only the others are
+    // named.
+    if sweep.resolve != crate::config::Resolve::Workspace {
+        parts.push(format!("resolve {}", sweep.resolve.as_str()));
     }
 
     // Surfaced for the same reason as `rustflags`: a non-default profile

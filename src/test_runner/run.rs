@@ -1,4 +1,4 @@
-//! The shared cargo/direct libtest runner and the test-listing runner.
+//! The shared libtest runner and the test-listing runner.
 
 use crate::output::ConsoleSession;
 use std::path::Path;
@@ -6,17 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use brokkr_child_env::{HARNESS_GATED_ENV, HARNESS_SOCKET_ENV, HARNESS_STRICT_ENV, RUSTDOC_ENV};
-
-use super::harness_shim;
 use super::leader::TestLeader;
 use super::procgroup::{Drain, DrainEnd, settle_workers};
 use super::{
-    BuildGate, Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, LibtestEnv, ObsEvent,
-    Observation, ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource,
-    StreamTap, StrictPlan, TestTracker, WATCHDOG_POLL, clone_buffer, clone_hung,
-    drain_libtest_json, drain_stderr, drain_to_buffer, join_drains, spawn_cargo_process_group,
-    spawn_direct_process_group, watchdog_loop,
+    Ceilings, Doorbell, ExecutionOutcome, HungTest, KillCause, ObsEvent, Observation,
+    ObservationSink, RunContext, StderrCaptureLoss, StreamEnd, StreamSource, StreamTap,
+    TestTracker, WATCHDOG_POLL, clone_buffer, clone_hung, drain_libtest_json, drain_stderr,
+    drain_to_buffer, join_drains, spawn_direct_process_group, watchdog_loop,
 };
 use crate::error::{DevError, WaitFailure};
 use crate::output::{CapturedOutput, Ending};
@@ -31,46 +27,25 @@ brokkr_policy::declare! {
     }
 }
 
-/// Whether, and how strictly, a cargo-launched run isolates its harnesses.
-#[derive(Clone, Default)]
-pub(crate) enum ShimMode {
-    /// One shared stream.
-    #[default]
-    Off,
-    /// Isolate what can be isolated; a harness that cannot be runs on the
-    /// shared stream, as it always has.
-    Permissive,
-    /// Fail closed when the run cannot attribute a cargo-launched harness.
-    Strict(StrictPlan),
-}
-
-/// What a caller wants observed: the journal sink, the isolation policy, and
-/// the verification barrier the shim holds every connection on.
+/// What a caller wants observed.
 #[derive(Clone, Default)]
 pub(crate) struct Observe {
     pub(crate) sink: Option<ObservationSink>,
-    pub(crate) shim: ShimMode,
-    /// Set by a caller that compares the run's own build against a plan
-    /// (`BuildGate`); meaningful only with the shim on.
-    pub(crate) gate: Option<Arc<BuildGate>>,
-    /// The host triple the shim's runner key is installed under: the one the
-    /// caller's launch config approved the shim for, never probed again here.
-    pub(crate) shim_host: Option<String>,
-}
-
-/// What the process a run launched is, which decides where a hang snapshot is
-/// taken from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Leader {
-    Cargo,
-    TestBinary,
 }
 
 /// What one libtest run spawns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Launch<'a> {
-    Cargo,
-    Direct { program: &'a str },
+    Direct {
+        program: &'a str,
+    },
+    /// A command from a build's outcome: a test program with the runner cargo
+    /// would give it, or a library's `rustdoc --test`, which takes the
+    /// harness's arguments as `--test-args` pairs.
+    Command {
+        argv: &'a [String],
+        doctest: bool,
+    },
 }
 
 /// The deciding plan index and cause survive even a failed cleanup.
@@ -98,7 +73,8 @@ pub(crate) struct LibtestInvocation<'a> {
     pub(crate) args: super::LibtestArgs,
     pub(crate) cwd: &'a Path,
     pub(crate) state_root: &'a Path,
-    pub(crate) env: LibtestEnv<'a>,
+    /// On top of brokkr's own.
+    pub(crate) env: &'a [(&'a str, &'a std::ffi::OsStr)],
     pub(crate) context: RunContext,
     /// Shared by direct parallel runs from admission through the final wait.
     pub(crate) abort: Option<&'a ParallelAbort>,
@@ -108,29 +84,13 @@ pub(crate) struct LibtestRun {
     pub(crate) captured: CapturedOutput,
     pub(crate) outcome: ExecutionOutcome,
     pub(crate) hung: Option<HungTest>,
-    /// Time from cargo spawn to its `Finished` stderr line.
-    pub(crate) build_elapsed: Option<Duration>,
     /// Tests the tracker observed running to completion.
     pub(crate) completed: Vec<(String, Duration)>,
     /// Tests whose start was observed but whose result was not.
     pub(crate) in_flight: Vec<String>,
-    /// The stdout drain returned on its own at EOF with no unframed tail:
-    /// every line the run wrote was forwarded.
-    pub(crate) stdout_clean_eof: bool,
     /// A failed test's record carried no captured output, so whatever it said
     /// is on this run's stderr.
     pub(crate) uncaptured_failure: bool,
-}
-
-/// What a run's stdout drain hands its caller.
-pub(crate) enum StdoutEvent<'a, T: ?Sized = str> {
-    /// One forwarded line.
-    Line(&'a T),
-    /// The build stream is complete: a shim arrived on the run's gate and
-    /// the pipe was then found empty, so every line cargo wrote before
-    /// spawning it came first. Delivered at most once, only with a gate.
-    /// `partial` is set when bytes after the last line feed were unframed.
-    Drained { partial: bool },
 }
 
 #[cfg(test)]
@@ -146,7 +106,6 @@ struct PendingGroup<'a> {
     leader: TestLeader,
     cancel: &'a AtomicBool,
     presentation: &'a AtomicBool,
-    session: Option<&'a harness_shim::Session>,
     armed: bool,
 }
 
@@ -170,9 +129,6 @@ impl PendingGroup<'_> {
         self.armed = false;
         self.cancel.store(true, Ordering::Release);
         self.presentation.store(true, Ordering::Release);
-        if let Some(session) = self.session {
-            session.cancel_drains();
-        }
         self.leader.kill_and_reap().map(|_| ())
     }
 }
@@ -222,73 +178,10 @@ where
     Ok((send, Drain { label, thread }))
 }
 
-enum StdoutPresentation {
-    Line(Vec<u8>),
-    Drained { partial: bool },
-}
-
-enum StderrPresentation {
-    Line(Vec<u8>),
-    Built(Duration),
-}
-
-/// The `--target` triple on a cargo argv, before the `--` that hands the rest
-/// to libtest. A forwarded `--target` disables the shim, so only the sweep's
-/// single generated target reaches this scan.
-fn cargo_target<'a>(args: &[&'a str]) -> Option<&'a str> {
-    let cargo_side = args
-        .iter()
-        .position(|a| *a == "--")
-        .map_or(args, |end| &args[..end]);
-    cargo_side
-        .iter()
-        .enumerate()
-        .find_map(|(i, arg)| match arg.strip_prefix("--target") {
-            Some("") => cargo_side.get(i + 1).copied(),
-            Some(rest) => rest.strip_prefix('='),
-            None => None,
-        })
-}
-
-/// Run one libtest invocation. Cargo and direct launches share process
-/// lifecycle, JSON observation, the watchdog, drains, cancellation and
-/// outcome reduction. Reconstructed human text is captured for display only.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_libtest<Out, Err, Fin>(
-    console: &ConsoleSession,
-    launch: Launch<'_>,
-    invocation: LibtestInvocation<'_>,
-    ceilings: Ceilings,
-    observe: &Observe,
-    mut forward_stdout_line: Out,
-    forward_stderr_line: Err,
-    on_build_finished: Fin,
-) -> Result<LibtestRun, DevError>
-where
-    Out: FnMut(&str) + Send + 'static,
-    Err: FnMut(&str) + Send + 'static,
-    Fin: FnOnce(Duration) + Send + 'static,
-{
-    run_libtest_with_stdout_cancel(
-        console,
-        launch,
-        invocation,
-        ceilings,
-        observe,
-        move |event, _| {
-            if let StdoutEvent::Line(line) = event {
-                forward_stdout_line(line);
-            }
-        },
-        forward_stderr_line,
-        on_build_finished,
-    )
-}
-
-/// Like `run_libtest`, with the presentation cancellation flag available to a
-/// stdout callback that waits for work on another thread.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
+/// Run one libtest invocation: process lifecycle, JSON observation, the
+/// watchdog, drains, cancellation and outcome reduction. Reconstructed human
+/// text is captured for display only.
+pub(crate) fn run_libtest<Out, Err>(
     console: &ConsoleSession,
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
@@ -296,28 +189,18 @@ pub(crate) fn run_libtest_with_stdout_cancel<Out, Err, Fin>(
     observe: &Observe,
     mut forward_stdout_line: Out,
     mut forward_stderr_line: Err,
-    on_build_finished: Fin,
 ) -> Result<LibtestRun, DevError>
 where
-    Out: FnMut(StdoutEvent<'_>, &AtomicBool) + Send + 'static,
+    Out: FnMut(&str) + Send + 'static,
     Err: FnMut(&str) + Send + 'static,
-    Fin: FnOnce(Duration) + Send + 'static,
 {
     observe.run_observed(
         console,
         launch,
         invocation,
         ceilings,
-        move |event, cancel| match event {
-            StdoutEvent::Line(line) => {
-                forward_stdout_line(StdoutEvent::Line(&super::line_text(line)), cancel);
-            }
-            StdoutEvent::Drained { partial } => {
-                forward_stdout_line(StdoutEvent::Drained { partial }, cancel);
-            }
-        },
+        move |line| forward_stdout_line(&super::line_text(line)),
         move |line| forward_stderr_line(&super::line_text(line)),
-        on_build_finished,
         |_| {},
     )
 }
@@ -326,7 +209,7 @@ impl Observe {
     /// Deliver completed tracker rows after the drains settle, even when
     /// interruption takes precedence over returning the invocation verdict.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_observed<Out, Err, Fin>(
+    pub(crate) fn run_observed<Out, Err>(
         &self,
         console: &ConsoleSession,
         launch: Launch<'_>,
@@ -334,13 +217,11 @@ impl Observe {
         ceilings: Ceilings,
         forward_stdout_line: Out,
         forward_stderr_line: Err,
-        on_build_finished: Fin,
         on_completed: impl FnOnce(&[(String, Duration)]),
     ) -> Result<LibtestRun, DevError>
     where
-        Out: FnMut(StdoutEvent<'_, [u8]>, &AtomicBool) + Send + 'static,
+        Out: FnMut(&[u8]) + Send + 'static,
         Err: FnMut(&[u8]) + Send + 'static,
-        Fin: FnOnce(Duration) + Send + 'static,
     {
         run_with_completion(
             console,
@@ -350,14 +231,13 @@ impl Observe {
             self,
             forward_stdout_line,
             forward_stderr_line,
-            on_build_finished,
             on_completed,
         )
     }
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn run_with_completion<Out, Err, Fin>(
+fn run_with_completion<Out, Err>(
     console: &ConsoleSession,
     launch: Launch<'_>,
     invocation: LibtestInvocation<'_>,
@@ -365,13 +245,11 @@ fn run_with_completion<Out, Err, Fin>(
     observe: &Observe,
     mut forward_stdout_line: Out,
     mut forward_stderr_line: Err,
-    on_build_finished: Fin,
     on_completed: impl FnOnce(&[(String, Duration)]),
 ) -> Result<LibtestRun, DevError>
 where
-    Out: FnMut(StdoutEvent<'_, [u8]>, &AtomicBool) + Send + 'static,
+    Out: FnMut(&[u8]) + Send + 'static,
     Err: FnMut(&[u8]) + Send + 'static,
-    Fin: FnOnce(Duration) + Send + 'static,
 {
     let LibtestInvocation {
         args,
@@ -381,21 +259,9 @@ where
         context,
         abort,
     } = invocation;
-    let rendered_args = args.render(launch);
+    let rendered_args = args.render();
     let args: Vec<&str> = rendered_args.iter().map(String::as_str).collect();
     let args = args.as_slice();
-    let shim = !matches!(observe.shim, ShimMode::Off);
-    if shim && launch != Launch::Cargo {
-        return Err(DevError::Build(
-            "the harness shim is a cargo runner and cannot isolate a directly executed binary"
-                .into(),
-        ));
-    }
-    let strict = match &observe.shim {
-        ShimMode::Strict(plan) => Some(plan.clone()),
-        _ => None,
-    };
-
     let start = Instant::now();
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -419,93 +285,35 @@ where
             .as_ref()
             .is_some_and(|downstream| downstream(observation))
     });
-    let primary_source = if launch == Launch::Cargo {
-        StreamSource::Cargo
-    } else {
-        StreamSource::Process
+    let primary_source = match launch {
+        Launch::Command { doctest: true, .. } => StreamSource::Rustdoc,
+        Launch::Direct { .. } | Launch::Command { .. } => StreamSource::Process,
     };
     let primary = StreamTap::new(&sink, primary_source);
-    // Create the socket and runner environment before there is a child.
-    // The acceptor starts only after the spawned group's registration.
-    let session = shim
-        .then(|| {
-            harness_shim::Session::new(
-                console,
-                Arc::clone(&stdout_buf),
-                Some(Arc::clone(&sink)),
-                strict.clone(),
-                observe.gate.clone(),
-                context.clone(),
-                Arc::clone(&activity),
-            )
-        })
-        .transpose()?;
-
-    let runner_env;
-    let target_runner_env;
-    let socket_env;
-    let rustdoc_env;
-    let mut cargo_env: Vec<(&str, &str)> = match env {
-        LibtestEnv::Cargo(pairs) => pairs.to_vec(),
-        LibtestEnv::Direct(_) => Vec::new(),
-    };
-    if strict.is_some() {
-        cargo_env.push((HARNESS_STRICT_ENV, "1"));
-    }
-    if let Some(session) = &session {
-        let host = observe.shim_host.as_deref().ok_or_else(|| {
-            DevError::Internal("the shim was requested without an approved host triple".into())
-        })?;
-        let runner = format!(
-            "{} {}",
-            harness_shim::own_exe().display(), // display-contract: Cargo runner environment value
-            harness_shim::RUNNER_ARG
-        );
-        // Under `--target` cargo runs the target's test binaries through the
-        // triple's runner and host units (a proc-macro's test harness)
-        // through the host's, so the shim stands in for both.
-        target_runner_env = cargo_target(args)
-            .filter(|triple| *triple != host)
-            .map(|triple| (crate::rustflags::runner_env_var(triple), runner.clone()));
-        runner_env = (crate::rustflags::runner_env_var(host), runner);
-        socket_env = session.socket();
-        rustdoc_env = session.rustdoc();
-        cargo_env.push((&runner_env.0, &runner_env.1));
-        if let Some((key, value)) = &target_runner_env {
-            cargo_env.push((key, value));
-        }
-        cargo_env.push((HARNESS_SOCKET_ENV, &socket_env));
-        if observe.gate.is_some() {
-            // A shim that cannot get a verdict from a gated session must not
-            // run ahead of the build comparison, in either mode.
-            cargo_env.push((HARNESS_GATED_ENV, "1"));
-        }
-        cargo_env.push((RUSTDOC_ENV, &rustdoc_env));
-    }
-
     // Command::spawn returns the PID only after exec. Catch a stop before
     // starting the fork, then check it as soon as the group is registered.
     if abort.is_some_and(ParallelAbort::sibling_expired) {
         return Err(DevError::Interrupted);
     }
     let signals = crate::shutdown::SigtermGuard::install(console);
-    let (child, leader, program) = match (launch, env) {
-        (Launch::Cargo, LibtestEnv::Cargo(_)) => (
-            spawn_cargo_process_group(console, args, cwd, &cargo_env, &context)?,
-            Leader::Cargo,
-            "cargo".into(),
-        ),
-        (Launch::Direct { program }, LibtestEnv::Direct(pairs)) => (
-            spawn_direct_process_group(console, program, args, cwd, pairs, &context)?,
-            Leader::TestBinary,
-            harness_program(program),
-        ),
-        _ => {
-            return Err(DevError::Internal(
-                "libtest launch and environment disagree".into(),
-            ));
+    let (program, full): (&str, Vec<&str>) = match launch {
+        Launch::Direct { program } => (program, args.to_vec()),
+        Launch::Command { argv, doctest } => {
+            let Some((program, leading)) = argv.split_first() else {
+                return Err(DevError::Internal("a launch without a program".into()));
+            };
+            let mut full: Vec<&str> = leading.iter().map(String::as_str).collect();
+            for arg in args {
+                if doctest {
+                    full.push("--test-args");
+                }
+                full.push(arg);
+            }
+            (program, full)
         }
     };
+    let child = spawn_direct_process_group(console, program, &full, cwd, env, &context)?;
+    let program = harness_program(program);
     let owner = TestLeader::register(console, child, &signals, start);
     let handle = Arc::clone(owner.handle());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -515,7 +323,6 @@ where
         leader: owner,
         cancel: &cancel,
         presentation: &presentation_cancel,
-        session: session.as_ref(),
         armed: true,
     };
     let (
@@ -525,54 +332,31 @@ where
         stderr_thread,
         watchdog_thread,
         presentation_overflow,
-        build_elapsed,
     ) = pending.setup(&program, |owner| {
         if crate::shutdown::should_unwind() || context.stop.is_requested() {
             return Err(DevError::Interrupted);
         }
-        if let Some(session) = &session {
-            session.set_cargo_pid(owner.id());
-        }
         let (Some(stdout_pipe), Some(stderr_pipe)) = owner.take_pipes() else {
             return Err(DevError::Build(format!("{program} output was not piped")));
         };
-        if let Some(session) = &session {
-            session.run_acceptor(console)?;
-        }
         let presentation_overflow = Arc::new(AtomicBool::new(false));
         let (stdout_forward, stdout_presenter) = present(
             format!("{program} stdout presentation"),
             &presentation_cancel,
             &presentation_overflow,
-            move |event, cancel| match event {
-                StdoutPresentation::Line(line) => {
-                    forward_stdout_line(StdoutEvent::Line(&line), cancel);
-                }
-                StdoutPresentation::Drained { partial } => {
-                    forward_stdout_line(StdoutEvent::Drained { partial }, cancel);
-                }
-            },
+            move |line: Vec<u8>, _| forward_stdout_line(&line),
         )?;
-        let mut on_build_finished = Some(on_build_finished);
         let (stderr_forward, stderr_presenter) = present(
             format!("{program} stderr presentation"),
             &presentation_cancel,
             &presentation_overflow,
-            move |event, _| match event {
-                StderrPresentation::Line(line) => forward_stderr_line(&line),
-                StderrPresentation::Built(elapsed) => {
-                    if let Some(callback) = on_build_finished.take() {
-                        callback(elapsed);
-                    }
-                }
-            },
+            move |line: Vec<u8>, _| forward_stderr_line(&line),
         )?;
 
         let stdout_buf_t = Arc::clone(&stdout_buf);
         let tracker_t = Arc::clone(&tracker);
         let cancel_t = Arc::clone(&cancel);
         let stdout_tap = Some(primary.clone());
-        let boundary = observe.gate.clone();
         let stdout_thread = worker::start("stdout", move || {
             drain_libtest_json(
                 stdout_pipe,
@@ -580,45 +364,17 @@ where
                 &tracker_t,
                 &cancel_t,
                 stdout_tap,
-                boundary.as_deref(),
-                |line| stdout_forward(StdoutPresentation::Line(line.to_owned())),
-                |partial| stdout_forward(StdoutPresentation::Drained { partial }),
+                |line| stdout_forward(line.to_owned()),
             )
         })?;
 
-        let build_elapsed = Arc::new(Mutex::new(None::<Duration>));
-        let build_elapsed_t = Arc::clone(&build_elapsed);
         let stderr_buf_t = Arc::clone(&stderr_buf);
         let cancel_t = Arc::clone(&cancel);
-        let cargo_stderr = launch == Launch::Cargo;
         let stderr_thread = worker::start("stderr", move || {
-            drain_stderr(
-                stderr_pipe,
-                &stderr_buf_t,
-                &cancel_t,
-                |line| stderr_forward(StderrPresentation::Line(line)),
-                start,
-                cargo_stderr.then_some(|elapsed| {
-                    if let Ok(mut slot) = build_elapsed_t.lock() {
-                        *slot = Some(elapsed);
-                    }
-                    stderr_forward(StderrPresentation::Built(elapsed));
-                }),
-            )
+            drain_stderr(stderr_pipe, &stderr_buf_t, &cancel_t, stderr_forward)
         })?;
 
-        let watchdog_thread = if let Some(session) = &session {
-            session.watchdog(
-                console,
-                state_root.to_path_buf(),
-                Arc::clone(&handle),
-                Arc::clone(&tracker),
-                Arc::clone(&hung),
-                &ceilings,
-                start,
-                Some(primary.clone()),
-            )
-        } else {
+        let watchdog_thread = {
             let tap = Some(primary.clone());
             let state_root = state_root.to_path_buf();
             let tracker = Arc::clone(&tracker);
@@ -629,11 +385,10 @@ where
             let abort = abort.cloned();
             worker::start("watchdog", move || {
                 watchdog_loop(
-                    &console, state_root, handle, leader, tracker, done, hung, ceilings, start,
-                    tap, abort,
+                    &console, state_root, handle, tracker, done, hung, ceilings, start, tap, abort,
                 );
-            })
-        }?;
+            })?
+        };
 
         Ok((
             stdout_presenter,
@@ -642,19 +397,12 @@ where
             stderr_thread,
             watchdog_thread,
             presentation_overflow,
-            build_elapsed,
         ))
     })?;
 
     // The run ends for its clocks when the exit is found, before the reap and
     // the teardown can take time a watchdog would still charge to it.
-    let publish_exit = || {
-        if let Some(session) = &session {
-            session.stop_watchdog();
-        } else {
-            done.finish(&activity);
-        }
-    };
+    let publish_exit = || done.finish(&activity);
     let waited = wait_child(&mut pending.leader, &program, abort, &context, publish_exit);
     pending.armed = false;
     drop(pending);
@@ -665,14 +413,6 @@ where
         presentation_cancel.store(true, Ordering::Release);
     }
     let settled_at = Instant::now();
-    let shim_result = session.as_ref().map_or(Ok(()), |session| {
-        if waited.is_ok() {
-            session.settle();
-        } else {
-            session.cancel_drains();
-        }
-        session.finish(console)
-    });
     settle_workers(&cancel, || {
         stdout_thread.is_finished() && stderr_thread.is_finished()
     });
@@ -692,7 +432,6 @@ where
         &presentation_cancel,
     );
     let (status, stopped, cancelled) = waited?;
-    shim_result?;
     // A watchdog files its evidence after SIGKILL. Keep the event before
     // Exited, but bound the join if the evidence sink stops responding.
     pipe_capture::settle(
@@ -751,15 +490,7 @@ where
             (std::mem::take(&mut tracker.completed), in_flight)
         })
         .map_err(|_| DevError::Build("test tracker mutex poisoned".into()));
-    let snapshot = snapshot.map(|(mut completed, mut in_flight)| {
-        if let Some(session) = &session {
-            let (harness_completed, harness_in_flight) = session.totals();
-            completed.extend(harness_completed);
-            in_flight.extend(harness_in_flight);
-        }
-        on_completed(&completed);
-        (completed, in_flight)
-    });
+    let snapshot = snapshot.inspect(|(completed, _)| on_completed(completed));
     if stopped || context.stop.is_requested() {
         if !stopped {
             primary.emit(ObsEvent::Killed {
@@ -771,18 +502,17 @@ where
     }
 
     let (completed, in_flight) = snapshot?;
-    let stdout_clean_eof = match stdout_result {
-        DrainEnd::Finished(Ok(clean)) => clean,
+    match stdout_result {
+        DrainEnd::Finished(Ok(())) => {}
         DrainEnd::Finished(Err(error)) => {
             console.detail(&format!("{program} stdout read failed: {error}"));
-            false
         }
         _ => {
             return Err(DevError::Build(format!(
                 "{program} stdout capture did not finish"
             )));
         }
-    };
+    }
     if presentation_cancel.load(Ordering::Acquire)
         || presentation_overflow.load(Ordering::Acquire)
         || presentation
@@ -798,10 +528,6 @@ where
     let stdout = clone_buffer(&stdout_buf, "stdout")?;
     let stderr = clone_buffer(&stderr_buf, "stderr")?;
     let hung = clone_hung(&hung)?;
-    let build_elapsed = build_elapsed
-        .lock()
-        .map_err(|_| DevError::Build("build_elapsed mutex poisoned".into()))?
-        .take();
     let outcome = outcome
         .lock()
         .map(|outcome| outcome.clone())
@@ -816,10 +542,8 @@ where
         },
         outcome,
         hung,
-        build_elapsed,
         completed,
         in_flight,
-        stdout_clean_eof,
         uncaptured_failure: uncaptured_failure.load(Ordering::Acquire),
     })
 }
@@ -1004,7 +728,6 @@ pub(crate) fn run_listing(
         leader: TestLeader::register(console, child, &signals, start),
         cancel: &cancel,
         presentation: &cancel,
-        session: None,
         armed: true,
     };
     let (out_buf, out_thread, err_buf, err_thread) = pending.setup(&program, |owner| {
@@ -1099,7 +822,7 @@ pub(crate) fn effective_test_threads(args: &[String]) -> Result<Option<u32>, Dev
 
 #[cfg(test)]
 mod tests {
-    use super::{DrainEnd, cargo_target, present};
+    use super::{DrainEnd, present};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
@@ -1135,8 +858,7 @@ mod tests {
             crate::shutdown::ChildIsolation::Inherit,
             std::time::Instant::now(),
         );
-        let context =
-            super::super::RunContext::new(super::super::StopSignal::new(|| false), |_| {});
+        let context = super::super::RunContext::new(super::super::StopSignal::new(|| false));
         let published = std::cell::Cell::new(0);
         let waited = super::wait_child(&mut owner, &"true".into(), None, &context, || {
             assert!(leader_exited(pid).expect("still ours"));
@@ -1166,12 +888,12 @@ mod tests {
     #[test]
     fn startup_reaps_at_each_presenter_reader_and_monitor_failure() {
         use super::super::{
-            Ceilings, Launch, LibtestArgs, LibtestEnv, LibtestInvocation, Observe, RunContext,
-            StopSignal, run_libtest, run_listing,
+            Ceilings, Launch, LibtestArgs, LibtestInvocation, Observe, RunContext, StopSignal,
+            run_libtest, run_listing,
         };
         let console = crate::output::ConsoleSession::new();
         let root = crate::test_scratch::SCRATCH.dir("test-runner", "worker_failure");
-        let context = RunContext::new(StopSignal::new(|| false), |_| {});
+        let context = RunContext::new(StopSignal::new(|| false));
         for index in 0..5 {
             expect_setup_failure(index, || {
                 run_libtest(
@@ -1183,13 +905,12 @@ mod tests {
                         args: LibtestArgs::default(),
                         cwd: &root,
                         state_root: &root,
-                        env: LibtestEnv::Direct(&[]),
+                        env: &[],
                         context: context.clone(),
                         abort: None,
                     },
                     Ceilings::shared_harness(),
                     &Observe::default(),
-                    |_| {},
                     |_| {},
                     |_| {},
                 )
@@ -1244,26 +965,5 @@ mod tests {
         assert!(matches!(end, DrainEnd::Unsettled));
         release.send(())?;
         Ok(())
-    }
-
-    #[test]
-    fn cargo_target_reads_the_cargo_side_only() {
-        assert_eq!(
-            cargo_target(&[
-                "test",
-                "--target",
-                "x86_64-unknown-linux-musl",
-                "--",
-                "--target",
-                "x"
-            ]),
-            Some("x86_64-unknown-linux-musl")
-        );
-        assert_eq!(
-            cargo_target(&["test", "--target=aarch64-apple-darwin"]),
-            Some("aarch64-apple-darwin")
-        );
-        assert_eq!(cargo_target(&["test", "--target-dir", "/t"]), None);
-        assert_eq!(cargo_target(&["test", "--", "--target", "x"]), None);
     }
 }

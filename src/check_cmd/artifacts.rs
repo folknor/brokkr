@@ -121,9 +121,22 @@ pub(crate) struct BuildRuntimeIndex {
     /// `CARGO_BIN_EXE_<name>` to test processes at *runtime*, not only via
     /// `env!`, so the fan-out must be able to reproduce it.
     bin_exes: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// Executable path -> how cargo would start it.
+    launches: std::collections::HashMap<std::path::PathBuf, brokkr_build_plan::Launch>,
 }
 
 impl BuildRuntimeIndex {
+    pub(crate) fn set_launches(&mut self, launches: Vec<brokkr_build_plan::Launch>) {
+        self.launches = launches
+            .into_iter()
+            .map(|launch| (launch.subject.clone(), launch))
+            .collect();
+    }
+
+    pub(crate) fn launch_of(&self, executable: &str) -> Option<&brokkr_build_plan::Launch> {
+        self.launches.get(Path::new(executable))
+    }
+
     /// What the launch envelope is built from, as sorted lines a plan can
     /// hold and compare: every build script run's `out_dir`, a process-keyed
     /// hash of its `rustc-env` pairs and its link-search dirs, and every

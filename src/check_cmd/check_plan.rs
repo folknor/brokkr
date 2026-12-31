@@ -60,7 +60,8 @@ use super::selection::{
 };
 use super::{
     Benches, DocFacts, FeatureOracle, LaneIdx, announce_target_hosts, decide_active_sweeps,
-    effective_profile_name, lane_runs_doctests, sweep_doc_facts, workspace_doc_metadata,
+    effective_profile_name, lane_runs_doctests, sweep_doc_facts, sweep_of_packages,
+    workspace_doc_metadata,
 };
 use crate::cargo::metadata::CargoMetadata;
 use crate::config::{
@@ -160,6 +161,9 @@ pub(crate) struct PlanInputs<'a> {
     pub(crate) features: &'a [String],
     pub(crate) no_default_features: bool,
     pub(crate) packages: &'a [String],
+    /// `--group` or `--alone`: check `packages` as one sweep that resolves so,
+    /// in place of the configured ones.
+    pub(crate) resolve: Option<crate::config::Resolve>,
     pub(crate) profile_name: Option<&'a str>,
     pub(crate) gate: bool,
     pub(crate) force_rust: bool,
@@ -174,7 +178,7 @@ pub(crate) struct PlanInputs<'a> {
 pub(super) struct Invocation<'a> {
     /// The profile the run names, by `--gate` or `--profile`.
     profile_name: Option<String>,
-    /// Ad-hoc CLI features, which replace sweep selection.
+    /// Ad-hoc CLI features or a CLI group, which replace sweep selection.
     adhoc: bool,
     /// The profile that drove sweep selection; `None` for an ad-hoc,
     /// profile-less or legacy run.
@@ -200,7 +204,7 @@ impl<'a> Invocation<'a> {
         // Ad-hoc CLI features bypass profiles entirely (priority 1 in
         // decide_active_sweeps), so an ad-hoc run reports no profile even
         // when [test].default_profile is set.
-        let adhoc = !i.features.is_empty() || i.no_default_features;
+        let adhoc = !i.features.is_empty() || i.no_default_features || i.resolve.is_some();
         let profile_label = if adhoc {
             None
         } else {
@@ -699,13 +703,28 @@ fn plan_tests(
     skipped: bool,
     oracle: &FeatureOracle<'_>,
 ) -> Result<TestPlan, DevError> {
-    let mut sweeps = active_sweeps_resolved(
+    let declared = match i.resolve {
+        Some(resolve) => sweep_of_packages(
+            i.check_entries,
+            i.test_cfg,
+            resolve,
+            i.packages,
+            i.features,
+            i.no_default_features,
+        )?,
+        None => decide_active_sweeps(
+            i.check_entries,
+            i.test_cfg,
+            run.profile_name.as_deref(),
+            i.features,
+            i.no_default_features,
+        )?,
+    };
+    let mut sweeps = resolve_invocation_sweeps(
         console,
-        i.check_entries,
-        i.test_cfg,
-        run.profile_name.as_deref(),
-        (i.features, i.no_default_features),
-        (i.project_root, i.packages, i.extra_args),
+        declared,
+        i.project_root,
+        &ForwardedArgs::parse(i.extra_args),
     )?;
     profile::yield_numbers_to(&mut sweeps, i.check_entries, lint_labels);
     // The carriers are derived before anything is selected, so every phase,
@@ -1098,9 +1117,7 @@ fn lane_shape(sweep: &PlannedSweep) -> String {
     if let Some(target) = sweep.target() {
         parts.push(format!("target {target}"));
     }
-    if let Some(mode) = sweep.effective_unification().describe() {
-        parts.push(mode.to_owned());
-    }
+    parts.push(format!("resolve {}", sweep.resolve.as_str()));
     if !sweep.build_packages.is_empty() {
         parts.push(format!("builds {}", sweep.build_packages.join(", ")));
     }
@@ -1722,7 +1739,6 @@ fn lint_lanes_for_claim(
         console,
         decls,
         invocation.0,
-        invocation.1,
         &ForwardedArgs::parse(invocation.2),
     )
 }
@@ -1981,35 +1997,8 @@ fn resolve_gate_profile(
     }
 }
 
-/// Sweep selection followed immediately by unification resolution - one step,
-/// because only a `PlannedSweep` may reach a phase: a bare declaration carries
-/// no unification answer, and a phase would build cargo commands, and hash a
-/// build shape, without one.
-fn active_sweeps_resolved(
-    console: &ConsoleSession,
-    check_entries: &[CheckEntry],
-    test_cfg: Option<&TestConfig>,
-    profile_name: Option<&str>,
-    // (ad-hoc `--features`, `--no-default-features`)
-    shaping: (&[String], bool),
-    // (project root, CLI `-p` scope, forwarded args)
-    invocation: (&Path, &[String], &[String]),
-) -> Result<Vec<PlannedSweep>, DevError> {
-    let sweeps = decide_active_sweeps(check_entries, test_cfg, profile_name, shaping.0, shaping.1)?;
-    // The selection module is the one resolution point for promotion,
-    // unification and the forwarded-selector refusals (`selection.rs`).
-    resolve_invocation_sweeps(
-        console,
-        sweeps,
-        invocation.0,
-        invocation.1,
-        &ForwardedArgs::parse(invocation.2),
-    )
-}
-
 /// The certifies permission table governs CLI flags too: `-p` scopes the
-/// build, and a scoped green is not comparable to the full green (feature
-/// unification changes with the package set), so a
+/// build, and a scoped green says nothing about what it left out, so a
 /// complete profile rejects it before anything compiles.
 fn reject_scoped_complete(claim: Claim, packages: &[String]) -> Result<(), DevError> {
     if claim.refuses_scoping() && !packages.is_empty() {
@@ -2257,6 +2246,7 @@ mod replan_tests {
             features: &[],
             no_default_features: false,
             packages: &[],
+            resolve: None,
             profile_name: None,
             gate: true,
             force_rust: false,

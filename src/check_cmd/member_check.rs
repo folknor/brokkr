@@ -60,39 +60,25 @@ use std::path::Path;
 
 use super::report::failing_command;
 use super::selection::MemberSelection;
-use super::{
-    Phase, PhaseFailure, cargo_line, is_feature_unification_refusal, phase_elapsed, run_check_cargo,
-};
+use super::{Phase, PhaseFailure, cargo_line, phase_elapsed, run_check_build};
 use crate::cargo::packages::WorkspaceMembers;
 use crate::config::{InstallMembers, MemberCheckConfig, MemberProfile, MemberSkip, MemberTarget};
 use crate::diagnostic::Diagnostic;
 use crate::error::DevError;
 use crate::executable_artifact::package_name_from_id;
 use crate::output::{self, ConsoleSession, format_duration as fmt_wall};
-use crate::{build, cargo_json, rustflags};
+use crate::{cargo_json, rustflags};
 
-/// Cargo args pinning package-mode feature resolution - the resolution
-/// boundary `cargo install` uses. CLI `--config` outranks a repo's committed
-/// `.cargo/config.toml` pin (e.g. a workspace-mode pin adopted for the
-/// parallel test lane), which is what lets both coexist.
-/// One definition, shared with the `[[check]]` `feature_unification` key: this
-/// phase and a package-mode test lane must mean the same thing by "the install
-/// shape", or the lane's green would be evidence about a different build.
-fn package_unification_args() -> [String; 3] {
-    crate::config::check::CargoUnification::Package.cargo_args()
+/// Whose builds these are, in the records of the build store.
+fn owner(member: &MemberPlan) -> crate::front::Owner {
+    crate::front::Owner {
+        sweep: brokkr_build_store::Sweep::Configured(BUILDS.to_owned()),
+        part: Some(member.name.clone()),
+    }
 }
 
-/// The isolated resolve has the same cache boundary as a package-unification
-/// sweep without per-sweep rustflags. Keep it in the profile's canonical
-/// target-location model so the directory name cannot drift from
-/// `PlannedSweep::target_location`.
-fn member_target_dir(meta_target_dir: &std::path::Path) -> std::path::PathBuf {
-    crate::profile::TargetLocation::Isolated(crate::profile::IsolatedTargetKey::Unify {
-        mode: crate::config::check::CargoUnification::Package,
-        rustflags_hash: None,
-    })
-    .target_dir(meta_target_dir)
-}
+/// The name the member check's builds are kept under.
+pub(crate) const BUILDS: &str = "[member_check]";
 
 /// The names of the members the `-p` operands select. An operand that selects
 /// none stays as written, for its note.
@@ -355,11 +341,9 @@ fn explain_lost_features(
         "{p}\t{f}",
     ];
     let ws: Vec<&str> = base.iter().copied().chain(["--workspace"]).collect();
-    let unify = package_unification_args();
     let mut scoped: Vec<&str> = base.to_vec();
     scoped.push("-p");
     scoped.push(&member.id);
-    scoped.extend(unify.iter().map(String::as_str));
 
     let features_of = |args: &[&str]| -> Option<
         std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
@@ -368,7 +352,8 @@ fn explain_lost_features(
         let command = output::CommandLine::cargo(project_root, &owned)
             .with_environment(env.iter().map(|&(key, _)| key), &[]);
         cargo_line(console, commands, &command);
-        let captured = run_check_cargo(console, args, project_root, env).ok()?;
+        let phase = Some(Phase::MemberCheck);
+        let captured = output::run_cargo(console, args, project_root, env, phase).ok()?;
         if !captured.success() {
             return None;
         }
@@ -440,7 +425,6 @@ fn member_check_args(
 ) -> Vec<String> {
     let mut args: Vec<String> = vec!["check".into()];
     args.extend(allow_args.iter().cloned());
-    args.extend(package_unification_args());
     args.push("--keep-going".into());
     args.push("--locked".into());
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
@@ -452,7 +436,7 @@ fn member_check_args(
         },
         packages: vec!["-p".into(), member.id.clone()],
         features: crate::build_purpose::Features::default(),
-        unification: Vec::new(),
+        resolve: Vec::new(),
         targets: target_selector.to_vec(),
         env: Vec::new(),
     });
@@ -545,7 +529,8 @@ fn probe_missing_bin(
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
     cargo_line(console, commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
+    let captured =
+        run_check_build(console, &arg_refs, project_root, env_refs, &owner(member))?.captured;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     if captured.success() {
         if scan_artifacts(&stdout, &member.id)
@@ -630,7 +615,8 @@ fn check_one_member(
         .with_environment(env_refs.iter().map(|&(key, _)| key), &[]);
     cargo_line(console, commands, &command);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let captured = run_check_cargo(console, &arg_refs, project_root, env_refs)?;
+    let captured =
+        run_check_build(console, &arg_refs, project_root, env_refs, &owner(member))?.captured;
     let stdout = String::from_utf8_lossy(&captured.stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr);
 
@@ -642,22 +628,6 @@ fn check_one_member(
             &format!("failing command: {command}"),
             &format!("member-check {}: failed", member.name),
         ));
-        if is_feature_unification_refusal(&stderr, !errors.is_empty()) {
-            // No silent fallback: running un-pinned would recreate the
-            // workspace-unified graph this phase exists to leave. A hard
-            // stop rather than a per-member failure - it would repeat
-            // verbatim for every remaining member.
-            console.error(&stderr);
-            return Err(DevError::Build(
-                "this cargo does not support -Zfeature-unification's \
-                 \"package\" mode, which the member-check phase needs to \
-                 resolve each member the way `cargo install` will. \
-                 Update the nightly toolchain, or set \
-                 `[member_check] when = \"off\"` (`[bin] install_feature_check \
-                 = \"off\"` for the install gate)."
-                    .into(),
-            ));
-        }
         if errors.is_empty() {
             // Nothing structured to show - a spawn-level or resolve failure.
             // stderr carries cargo's own words.
@@ -792,21 +762,14 @@ pub(super) fn run_member_check_phase(
         allow_flags,
         None,
     )?;
-    let target_dir = member_target_dir(&build::project_info(console, project_root)?.target_dir);
-    crate::isolated_target::claim(console, &target_dir)?;
-    let mut env_pairs = rustflags::RustflagsEnv::process()
+    let env_pairs = rustflags::RustflagsEnv::process()
         .compose(env_allows)?
         .into_iter()
+        .chain(crate::build_purpose::environment::worktree_env(
+            console,
+            project_root,
+        )?)
         .collect::<Vec<_>>();
-    // Both the broad build and every missing-bin probe share this env, so
-    // they ask Cargo about the same package-mode artifact cache.
-    env_pairs.extend(
-        crate::build_purpose::environment::isolated_dir_env(
-            target_dir.as_os_str(),
-            crate::startup::var_os,
-        )
-        .map(|(key, value)| (key.to_owned(), value.to_string_lossy().into_owned())),
-    );
     let env_refs: Vec<(&str, &str)> = env_pairs
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -997,34 +960,6 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(scan.checked, expected);
-    }
-
-    // THE TOOLCHAIN REFUSAL ABORTS THE WHOLE PHASE, so it must be a
-    // positive identification. The first version tested for the substring
-    // "nightly", which ordinary compile output satisfies constantly.
-    #[test]
-    fn only_cargos_own_option_rejection_reads_as_an_unsupported_toolchain() {
-        assert!(is_feature_unification_refusal(
-            "error: the `-Z` flag is only accepted on the nightly channel of Cargo",
-            false
-        ));
-        assert!(is_feature_unification_refusal(
-            "error: unknown `-Z` flag specified",
-            false
-        ));
-        assert!(!is_feature_unification_refusal(
-            "error: failed to select a version for `nightly-helper`",
-            false
-        ));
-        assert!(!is_feature_unification_refusal(
-            "error[E0658]: use of unstable library feature; add `#![feature(x)]` \
-             to the crate attributes to enable (nightly only)",
-            true
-        ));
-        assert!(!is_feature_unification_refusal(
-            "error: unknown `-Z` flag specified",
-            true
-        ));
     }
 
     // One crate version under two feature sets in a single resolve is named,

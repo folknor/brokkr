@@ -1,6 +1,5 @@
 //! Process-sensitive services supplied to the test runner by its caller.
 
-use crate::output::ConsoleSession;
 use std::sync::Arc;
 
 /// A cooperative stop source. Production callers bridge this to brokkr's
@@ -22,28 +21,18 @@ impl StopSignal {
     }
 }
 
-/// The process-sensitive services used by the runner and its background
-/// drains: a stop source and the warning sink.
+/// What the runner asks of its caller while it runs: when to stop.
 #[derive(Clone)]
 pub(crate) struct RunContext {
     pub(crate) stop: StopSignal,
-    warn: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 impl RunContext {
-    pub(crate) fn new(stop: StopSignal, warn: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self {
-            stop,
-            warn: Arc::new(warn),
-        }
+    pub(crate) fn new(stop: StopSignal) -> Self {
+        Self { stop }
     }
 
-    pub(crate) fn process(console: &ConsoleSession) -> Self {
-        let console = console.clone();
-        Self::new(StopSignal::process(), move |message| console.warn(message))
-    }
-
-    pub(crate) fn warn(&self, message: &str) {
-        (self.warn)(message);
+    pub(crate) fn process() -> Self {
+        Self::new(StopSignal::process())
     }
 }

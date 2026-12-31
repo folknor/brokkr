@@ -451,12 +451,14 @@ fn build_nextest_shape(
         command,
         stdout,
         stderr,
+        ..
     } = run_test_build(
         console,
         project_root,
         &selection,
         &env_refs,
         inputs.commands,
+        &sweep.owner("check", None),
         Some(label),
     )?;
     // Cargo exited 0; did it actually say anything? Without a `build-finished`
@@ -876,7 +878,7 @@ mod nextest_lane_tests {
     use crate::test_runner::hash_file;
 
     fn planned(declaration: crate::profile::SweepDecl) -> PlannedSweep {
-        PlannedSweep::resolve(declaration, false)
+        PlannedSweep::literal(declaration)
     }
 
     #[test]

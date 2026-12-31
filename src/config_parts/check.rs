@@ -3,12 +3,13 @@
 //! unit, since lint sweeps share the check entries' label namespace and every
 //! profile names the entries it runs. Also the claim policy execution reads
 //! with the same meaning: [`Claim`], [`Cadence`], the phase-name universes,
-//! and the cargo-unification and lane-budget types a sweep resolves to.
+//! and the lane-budget types a sweep resolves to.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
+use super::feature_claims::FeatureClaim;
 use crate::error::DevError;
 
 /// The sweep sections of one config, validated against each other.
@@ -47,10 +48,10 @@ pub(super) fn complete_profile_declared(test: Option<&TestConfig>) -> bool {
 
 /// When a phase or entry runs: `off`, `gate` (only under a `certifies =
 /// "complete"` profile - the pre-landing run), or `always`. The type's
-/// default, `gate`, is what the gate-priced compiling phases (`member_check`,
-/// `fixture_lint`) take, because both compile graphs the edit loop does not:
-/// per-member package-mode resolves, and a fixture workspace's own dependency
-/// build. `[[script_check]]` defaults its `when` to `always` instead, since
+/// default, `gate`, is what `fixture_lint` takes, because it compiles a graph
+/// the edit loop does not: a fixture workspace's own dependency build.
+/// `[member_check]` defaults to `always`, since the features a sweep shares
+/// between members hide what it looks for. `[[script_check]]` defaults its `when` to `always` instead, since
 /// every script check ran on every check before the key existed, and
 /// `[[lint_sweep]]` follows it: a lint sweep is a clippy and rustdoc pass like
 /// the ones every check already runs.
@@ -64,8 +65,9 @@ pub enum Cadence {
 }
 
 impl Cadence {
-    /// The `[[lint_sweep]]` default (a serde `default` path).
-    const fn always() -> Self {
+    /// The `[[lint_sweep]]` and `[member_check]` default (a serde `default`
+    /// path).
+    pub(super) const fn always() -> Self {
         Self::Always
     }
 }
@@ -97,11 +99,15 @@ pub struct LintSweep {
     pub profile: Option<SweepProfile>,
     #[serde(default)]
     pub target: Option<String>,
-    #[serde(default)]
-    pub feature_unification: FeatureUnification,
     /// As on [`CheckEntry`].
     #[serde(default)]
     pub resolve: Option<Resolve>,
+    /// As on [`CheckEntry`].
+    #[serde(default)]
+    pub requires: Vec<FeatureClaim>,
+    /// As on [`CheckEntry`].
+    #[serde(default)]
+    pub without: Vec<FeatureClaim>,
     /// Which runs lint it; `always` when absent, like `[[script_check]]`.
     #[serde(default = "Cadence::always")]
     pub when: Cadence,
@@ -121,8 +127,9 @@ impl LintSweep {
             rustflags: self.rustflags.clone(),
             profile: self.profile,
             target: self.target.clone(),
-            feature_unification: self.feature_unification,
             resolve: self.resolve,
+            requires: self.requires.clone(),
+            without: self.without.clone(),
             ..CheckEntry::default()
         }
     }
@@ -145,7 +152,7 @@ impl LintSweep {
 /// the packages that run selects, dropping a token that only a package
 /// outside the run's selection routes (a `-p` narrowing, a package-mode
 /// resolution, a support build). See `check_cmd`'s feature routing.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckEntry {
     pub name: String,
@@ -285,20 +292,22 @@ pub struct CheckEntry {
     /// See [`ParallelBinaries`].
     #[serde(default)]
     pub parallel: Option<ParallelBinaries>,
-    /// Which feature graph this sweep resolves against. See
-    /// [`FeatureUnification`] - the default (`auto`) is what every sweep
-    /// did before this key existed.
-    ///
-    /// Part of the build shape: package and workspace resolution compile
-    /// different code for the same source, so two sweeps differing only
-    /// here are two compiles and two lint surfaces, and neither may dedupe
-    /// into the other.
-    #[serde(default)]
-    pub feature_unification: FeatureUnification,
     /// Which packages' features are resolved together: the sweep's claim about
-    /// what its build proves. Set instead of `feature_unification`.
+    /// what its build proves. Loading a config refuses an entry without it
+    /// ([`require_resolve`]).
+    ///
+    /// Part of the build shape: each choice compiles different code from the
+    /// same source.
     #[serde(default)]
     pub resolve: Option<Resolve>,
+    /// Features that must be on in what the sweep builds, whoever turned them
+    /// on. Judged before anything is built. Never part of the build shape.
+    #[serde(default)]
+    pub requires: Vec<FeatureClaim>,
+    /// Features that must be off in it. A package the sweep doesn't build has
+    /// none on.
+    #[serde(default)]
+    pub without: Vec<FeatureClaim>,
     /// Which test harness runs this sweep. `libtest` (the default) is
     /// brokkr's own lanes - serial, `test_threads`, `parallel`,
     /// `isolation = "process"`. `nextest` hands the sweep to the linked
@@ -320,7 +329,7 @@ pub struct CheckEntry {
     #[serde(default)]
     pub fail_fast: Option<bool>,
     /// This entry runs `cargo test --doc` - doctests and nothing else - with
-    /// its selection, features, unification pin and cargo profile. The
+    /// its selection, features, resolution and cargo profile. The
     /// doctest twin for a `parallel` workspace sweep: doctests live in
     /// cargo's `--doc` pseudo-target, which no binary fan-out can carry, so
     /// a project that parallelizes its main sweep pairs it with a serial
@@ -431,52 +440,13 @@ pub enum Harness {
     Nextest,
 }
 
-/// Which feature graph a sweep's cargo invocations resolve against.
-///
-/// The three explicit values mirror cargo's own `resolver.feature-unification`
-/// vocabulary exactly (`selected`, `workspace`, `package` - verified against
-/// cargo's own error text, which lists those three and nothing else), and each
-/// **pins** its value on the argv, so the resolution a sweep declares does not
-/// depend on whether the consuming repository happens to carry a matching
-/// `[resolver]` block in `.cargo/config.toml`. A CLI `--config` outranks a
-/// config file, so the pin is authoritative.
-///
-/// `auto` is brokkr's own policy rather than a cargo mode, which is why it is
-/// spelled rather than left as an absent key: it emits no flags in the ordinary
-/// case and lets the parallel lane (`src/check_cmd/parallel.rs`) promote an eligible
-/// whole-workspace fan-out to `workspace`, which is exactly what every sweep did
-/// before this key existed. Absence and `auto` mean the same thing, so a config
-/// rewrite that materializes the default cannot change behaviour.
-///
-/// The distinction that matters: `auto` DEFERS to ambient config, `selected`
-/// PINS cargo's selected mode. Spelling the policy as `selected` would promise
-/// a pin that the unpromoted case does not perform.
+/// Which packages' features a sweep resolves together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum FeatureUnification {
-    /// Brokkr policy: no flags, except the parallel lane's workspace
-    /// promotion. The pre-existing behaviour.
-    #[default]
-    Auto,
-    /// Pin cargo's default: each selected package resolved with only the
-    /// features that selection requires.
-    Selected,
-    /// Pin workspace-wide unification: every member contributes features,
-    /// whatever the selection.
-    Workspace,
-    /// Pin per-package resolution - the shape `cargo install` produces, and
-    /// the only one that catches a crate depending on features a sibling
-    /// member donates. Requires a non-empty `packages` list, and resolves
-    /// one cargo invocation per package (see
-    /// [`crate::config::check::CargoUnification::Package`]).
-    Package,
-}
-
-/// Which packages' features a sweep resolves together.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Resolve {
-    /// Every workspace member: the workspace works together.
+    /// Every workspace member: the workspace works together. What a build from
+    /// the command line does too, unless it says otherwise.
+    #[default]
     Workspace,
     /// Exactly the sweep's `packages`: they work together with no help from
     /// another member.
@@ -487,21 +457,18 @@ pub enum Resolve {
 }
 
 impl Resolve {
-    /// The same choice in the vocabulary of `feature_unification`.
-    fn as_unification(self) -> FeatureUnification {
+    /// The value as the config spells it.
+    pub fn as_str(self) -> &'static str {
         match self {
-            Self::Workspace => FeatureUnification::Workspace,
-            Self::Group => FeatureUnification::Selected,
-            Self::Alone => FeatureUnification::Package,
+            Self::Workspace => "workspace",
+            Self::Group => "group",
+            Self::Alone => "alone",
         }
     }
-}
 
-impl CheckEntry {
-    /// How the entry's features are resolved, whichever key says it.
-    pub fn unification(&self) -> FeatureUnification {
-        self.resolve
-            .map_or(self.feature_unification, Resolve::as_unification)
+    /// Whether each package is a build of its own.
+    pub fn is_per_package(self) -> bool {
+        self == Self::Alone
     }
 }
 
@@ -860,7 +827,7 @@ pub struct ProfileDef {
 /// reverse: a binary added later then shows up serial and slow rather than
 /// parallel and flaky, and a *stale* name in the enumerated list is a hard
 /// cargo error (`no test target named X`) rather than a silent shrink.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParallelBinaries {
     /// Tests allowed in flight across the sweep. Each binary claims a share
@@ -1063,6 +1030,7 @@ fn parse_check(table: &toml::map::Map<String, toml::Value>) -> Result<Vec<CheckE
         ));
     }
 
+    refuse_feature_unification(value, "[[check]]")?;
     let entries: Vec<CheckEntry> = value
         .clone()
         .try_into()
@@ -1100,6 +1068,7 @@ fn parse_lint_sweeps(
     let Some(value) = table.get("lint_sweep").filter(|value| !value.is_table()) else {
         return Ok(Vec::new());
     };
+    refuse_feature_unification(value, "[[lint_sweep]]")?;
     let entries: Vec<LintSweep> = value
         .clone()
         .try_into()
@@ -1252,7 +1221,15 @@ fn validate_check_entry(entry: &CheckEntry, section: &str) -> Result<(), DevErro
             entry.name
         )));
     }
-    validate_check_entry_resolve(entry, &at)?;
+    if let Some(resolve @ (Resolve::Group | Resolve::Alone)) = entry.resolve
+        && entry.packages.is_empty()
+    {
+        return Err(DevError::Config(format!(
+            "{at} sets `resolve = \"{}\"` with no `packages`; name the packages it resolves, or \
+             use `resolve = \"workspace\"`.",
+            resolve.as_str()
+        )));
+    }
     validate_check_entry_harness(entry)?;
     validate_check_entry_doc_only(entry)?;
     for key in entry.env.keys() {
@@ -1282,54 +1259,6 @@ fn validate_check_entry(entry: &CheckEntry, section: &str) -> Result<(), DevErro
              shape exists to run a hand-picked subset\"; an unfiltered entry \
              is a full sweep and must stay in the coverage universe - drop \
              `curated` or add the filters that define the subset.",
-            entry.name
-        )));
-    }
-    Ok(())
-}
-
-/// What `resolve`, or `feature_unification`, needs of the entry's packages.
-fn validate_check_entry_resolve(entry: &CheckEntry, at: &str) -> Result<(), DevError> {
-    // Package mode resolves ONE cargo invocation per selected package, so it
-    // needs an explicit positive package set to enumerate. It is also what
-    // keeps this pin and the parallel lane's workspace promotion from ever
-    // being live at once: promotion requires an empty `packages`, so a
-    // non-empty one makes the two mutually exclusive by construction rather
-    // than by a runtime check that could be forgotten.
-    if let Some(resolve) = entry.resolve {
-        if entry.feature_unification != FeatureUnification::Auto {
-            return Err(DevError::Config(format!(
-                "{at} sets both `resolve` and `feature_unification`, which say the same thing. \
-                 Keep `resolve`."
-            )));
-        }
-        if resolve != Resolve::Workspace && entry.packages.is_empty() {
-            return Err(DevError::Config(format!(
-                "{at} sets `resolve = {:?}` with no `packages`; name the packages it resolves, or \
-                 use `resolve = \"workspace\"`.",
-                if resolve == Resolve::Group { "group" } else { "alone" }
-            )));
-        }
-    }
-    if entry.unification() == FeatureUnification::Package && entry.packages.is_empty() {
-        return Err(DevError::Config(format!(
-            "{at} sets `feature_unification = \"package\"` with no `packages`. \
-             Package mode resolves each selected package on its own, so it needs an explicit \
-             package list to resolve - name the package(s) whose install-shape you are checking."
-        )));
-    }
-    // Contradictory selection models: package mode names packages positively
-    // and resolves each alone, while `test_exclude_packages` is a
-    // `--workspace --exclude` subtraction. The `packages` refusal above
-    // already makes this unreachable, but the diagnostic is worth having
-    // explicitly - the two keys read as compatible and are not.
-    if entry.unification() == FeatureUnification::Package
-        && !entry.test_exclude_packages.is_empty()
-    {
-        return Err(DevError::Config(format!(
-            "[[check]] entry '{}' sets `feature_unification = \"package\"` with \
-             `test_exclude_packages`. Package mode selects packages positively and resolves each \
-             one separately; `--workspace --exclude` is the opposite model. Use `packages`.",
             entry.name
         )));
     }
@@ -1439,16 +1368,129 @@ fn validate_check_entry_harness(entry: &CheckEntry) -> Result<(), DevError> {
             entry.name
         )));
     }
-    // Package mode plans one cargo resolution per package; the nextest lane
-    // hands the whole build to one nextest invocation and has no per-package
-    // plan. Refused rather than approximated.
-    if entry.unification() == FeatureUnification::Package {
+    // The nextest lane runs one build per sweep.
+    if entry.resolve == Some(Resolve::Alone) {
         return Err(DevError::Config(format!(
             "[[check]] entry '{}' combines `harness = \"nextest\"` with \
-             `resolve = \"alone\"` (or `feature_unification = \"package\"`); the nextest lane runs one build per sweep and \
-             cannot deliver per-package resolutions. Use a libtest entry for the package-mode \
-             shape.",
+             `resolve = \"alone\"`; the nextest lane runs one build per sweep, and that is one per \
+             package. Use a libtest entry.",
             entry.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a config with a sweep that doesn't say how it resolves. There is no
+/// default: what a build proves is for the config to state.
+pub(super) fn require_resolve(sweeps: &Sweeps) -> Result<(), DevError> {
+    let check = sweeps
+        .check
+        .iter()
+        .filter(|entry| entry.resolve.is_none())
+        .map(|entry| format!("[[check]] '{}'", entry.name));
+    let lint = sweeps
+        .lint_sweeps
+        .iter()
+        .filter(|entry| entry.resolve.is_none())
+        .map(|entry| format!("[[lint_sweep]] '{}'", entry.name));
+    let silent: Vec<String> = check.chain(lint).collect();
+    if silent.is_empty() {
+        return Ok(());
+    }
+    Err(DevError::Config(format!(
+        "{} must say which packages' features are resolved together. Set one of:\n  \
+         resolve = \"workspace\"  every workspace member: the workspace works together\n  \
+         resolve = \"group\"      exactly the entry's `packages`, together\n  \
+         resolve = \"alone\"      each of the entry's `packages` by itself\n\
+         `brokkr man sweeps resolve` says what each proves.",
+        silent.join(", ")
+    )))
+}
+
+/// Refuse two sweeps that do the same: everything they declare is equal but the
+/// name, and the same profiles run both. The same policy over one workspace is
+/// the same graph, so this needs no build. A dependency rule that names one of
+/// them sets it apart.
+pub(super) fn refuse_interchangeable(
+    sweeps: &Sweeps,
+    rules: &[super::DependencyRule],
+) -> Result<(), DevError> {
+    let nameless = |entry: &CheckEntry| {
+        let mut entry = entry.clone();
+        entry.name.clear();
+        for list in [
+            &mut entry.features,
+            &mut entry.packages,
+            &mut entry.test_exclude_packages,
+        ] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        entry
+    };
+    let ruled = |name: &str| rules.iter().any(|rule| rule.sweep.as_deref() == Some(name));
+    let reached = |name: &str| -> BTreeSet<&str> {
+        let profiles = sweeps.test.iter().flat_map(|test| &test.profiles);
+        profiles
+            .filter(|(_, profile)| {
+                let named = profile.sweeps.iter().flatten();
+                named.into_iter().any(|sweep| sweep == name)
+            })
+            .map(|(profile, _)| profile.as_str())
+            .collect()
+    };
+    let refuse = |section: &str, first: &str, second: &str| {
+        Err(DevError::Config(format!(
+            "{section} '{first}' and '{second}' declare the same in everything but the name, so \
+             the second proves nothing the first doesn't. Remove one, or say how they differ."
+        )))
+    };
+    for (i, entry) in sweeps.check.iter().enumerate() {
+        let same = |other: &&CheckEntry| {
+            nameless(entry) == nameless(other)
+                && reached(&entry.name) == reached(&other.name)
+                && !ruled(&entry.name)
+                && !ruled(&other.name)
+        };
+        if let Some(other) = sweeps.check[i + 1..].iter().find(same) {
+            return refuse("[[check]]", &entry.name, &other.name);
+        }
+    }
+    for (i, entry) in sweeps.lint_sweeps.iter().enumerate() {
+        let same = |other: &&LintSweep| {
+            entry.when == other.when
+                && nameless(&entry.as_check_entry()) == nameless(&other.as_check_entry())
+                && !ruled(&entry.name)
+                && !ruled(&other.name)
+        };
+        if let Some(other) = sweeps.lint_sweeps[i + 1..].iter().find(same) {
+            return refuse("[[lint_sweep]]", &entry.name, &other.name);
+        }
+    }
+    Ok(())
+}
+
+/// Name the replacement of the retired `feature_unification` key.
+fn refuse_feature_unification(value: &toml::Value, section: &str) -> Result<(), DevError> {
+    let entries = value.as_array().into_iter().flatten();
+    for entry in entries.filter_map(toml::Value::as_table) {
+        let Some(mode) = entry.get("feature_unification") else {
+            continue;
+        };
+        let resolve = match mode.as_str() {
+            Some("package") => "alone",
+            Some("workspace") => "workspace",
+            _ if entry.contains_key("packages") => "group",
+            _ => "workspace",
+        };
+        return Err(DevError::Config(format!(
+            "{section} '{}' sets `feature_unification`, which `resolve` replaced. The nearest \
+             choice is `resolve = \"{resolve}\"`; `brokkr man sweeps resolve` says what each \
+             proves.",
+            entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_default()
         )));
     }
     Ok(())
@@ -1997,78 +2039,6 @@ fn validate_complete_universe(
     Ok(())
 }
 
-/// A cargo feature-unification mode, with brokkr's `auto` policy resolved
-/// away. This is what actually reaches an argv.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum CargoUnification {
-    Selected,
-    Workspace,
-    Package,
-}
-
-impl CargoUnification {
-    /// The value as cargo spells it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Selected => "selected",
-            Self::Workspace => "workspace",
-            Self::Package => "package",
-        }
-    }
-
-    /// The argv fragment that pins this mode. Both halves are required:
-    /// the config key is unstable, so the `-Z` must accompany it unless the
-    /// consuming repo carries `[unstable] feature-unification = true` - and
-    /// relying on that is the same class of ambient accident this mode
-    /// exists to catch.
-    pub fn cargo_args(self) -> [String; 3] {
-        [
-            "-Zfeature-unification".into(),
-            "--config".into(),
-            format!("resolver.feature-unification=\"{}\"", self.as_str()),
-        ]
-    }
-}
-
-/// The resolved unification policy for one sweep in one invocation.
-///
-/// `Ambient` is not a cargo mode - it is the absence of a pin, which leaves
-/// whatever the config chain says in force. Keeping it distinct from
-/// `Pinned(Selected)` is what lets `auto` preserve existing behaviour byte
-/// for byte while explicit `selected` makes a real promise.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum EffectiveUnification {
-    /// No pin. The default, and what `auto` resolves to outside the parallel
-    /// lane's promotion - i.e. what every sweep did before this key existed.
-    #[default]
-    Ambient,
-    Pinned(CargoUnification),
-}
-
-impl EffectiveUnification {
-    /// The argv fragment, empty when nothing is pinned.
-    pub fn cargo_args(self) -> Vec<String> {
-        match self {
-            Self::Ambient => Vec::new(),
-            Self::Pinned(mode) => mode.cargo_args().to_vec(),
-        }
-    }
-
-    /// Whether this mode requires one cargo resolution per package.
-    pub fn is_per_package(self) -> bool {
-        self == Self::Pinned(CargoUnification::Package)
-    }
-
-    /// How the mode reads in a run line. `Ambient` prints nothing - it is
-    /// the status quo and naming it on every line would be noise.
-    pub fn describe(self) -> Option<&'static str> {
-        match self {
-            Self::Ambient => None,
-            Self::Pinned(mode) => Some(mode.as_str()),
-        }
-    }
-}
-
 impl CheckEntry {
     /// The entry's `profile` and `profile_required` as one value. Loading
     /// refuses `profile_required` without a `profile`, the one pair this
@@ -2109,15 +2079,6 @@ impl SweepProfile {
             &crate::build_purpose::Profile::from(self),
         )
     }
-}
-
-/// Stable key suffix for sweeps with the same configured rustflags tokens.
-/// An empty list adds no rustflags isolation.
-/// The suffix addresses the sweep recipe. Cargo fingerprints the effective
-/// compiler flags inside that directory, including placement and lint allows.
-pub fn rustflags_target_key(rustflags: &[String]) -> Option<String> {
-    (!rustflags.is_empty())
-        .then(|| crate::target_namespace::RustflagsKeyDomain::Sweep.key(rustflags))
 }
 
 impl ParallelBinaries {
@@ -2330,67 +2291,66 @@ mod tests {
     }
 
     #[test]
-    fn parse_check_rejects_package_unification_without_packages() {
-        // Package mode resolves one cargo invocation per selected package, so
-        // an empty package list gives it nothing to resolve. The refusal is
-        // also what keeps this pin and the parallel lane's workspace promotion
-        // from ever being live at once: promotion requires an empty
-        // `packages`, so a non-empty one makes them exclusive by construction.
-        let table: toml::map::Map<String, toml::Value> =
-            toml::from_str("[[check]]\nname = \"daemon\"\nfeature_unification = \"package\"\n")
-                .unwrap();
-        let err = parse_check(&table).unwrap_err().to_string();
-        assert!(err.contains("no `packages`"), "got: {err}");
-
-        // With a package list it parses, and the other three values are
-        // accepted unconditionally - only `package` carries this requirement.
-        let table: toml::map::Map<String, toml::Value> = toml::from_str(
-            "[[check]]\nname = \"daemon\"\npackages = [\"d\"]\nfeature_unification = \"package\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            parse_check(&table).unwrap()[0].feature_unification,
-            FeatureUnification::Package
-        );
-        for value in ["auto", "selected", "workspace"] {
-            let src = format!("[[check]]\nname = \"x\"\nfeature_unification = \"{value}\"\n");
-            let table: toml::map::Map<String, toml::Value> = toml::from_str(&src).unwrap();
-            assert!(parse_check(&table).is_ok(), "{value} must parse bare");
-        }
+    fn two_sweeps_that_do_the_same_are_refused() {
+        let load = |body: &str, ruled: Option<&str>| {
+            let table: toml::Table = toml::from_str(body).unwrap();
+            let rule = ruled.map(|sweep| {
+                format!("[[dependency_rule]]\nfrom = \"a\"\nforbid = \"b\"\nsweep = \"{sweep}\"\n")
+            });
+            let rules: toml::Table = toml::from_str(&rule.unwrap_or_default()).unwrap();
+            let rules = super::super::dependency_rules::parse(&rules).unwrap();
+            refuse_interchangeable(&parse(&table).unwrap(), &rules)
+        };
+        let pair = |second: &str| {
+            format!(
+                "[[check]]\nname = \"one\"\nresolve = \"group\"\npackages = [\"a\", \"b\"]\n\
+                 [[check]]\nname = \"two\"\nresolve = \"group\"\npackages = [\"b\", \"a\"]\n{second}"
+            )
+        };
+        let error = load(&pair(""), None).unwrap_err().to_string();
+        assert!(error.contains("'one' and 'two'"), "{error}");
+        assert!(load(&pair("without = [\"serde/rc\"]\n"), None).is_ok());
+        assert!(load(&pair("skip = [\"slow\"]\n"), None).is_ok());
+        assert!(load(&pair(""), Some("two")).is_ok());
+        let split =
+            "[test.profiles.p]\nsweeps = [\"one\"]\n[test.profiles.q]\nsweeps = [\"two\"]\n";
+        assert!(load(&pair(split), None).is_ok());
     }
 
     #[test]
-    fn resolve_says_which_packages_resolve_together() {
-        let parse = |body: &str| {
-            let table: toml::map::Map<String, toml::Value> =
-                toml::from_str(&format!("[[check]]\nname = \"x\"\n{body}")).unwrap();
-            parse_check(&table)
+    fn every_sweep_says_how_it_resolves() {
+        let load = |body: &str| {
+            let table: toml::Table = toml::from_str(body).unwrap();
+            let sweeps = parse(&table)?;
+            require_resolve(&sweeps)?;
+            Ok::<_, DevError>(sweeps)
         };
-        for (body, expected) in [
-            ("", FeatureUnification::Auto),
-            ("resolve = \"workspace\"\n", FeatureUnification::Workspace),
+        let sweeps = load(
+            "[[check]]\nname = \"x\"\nresolve = \"group\"\npackages = [\"a\"]\n\
+             [[lint_sweep]]\nname = \"y\"\nresolve = \"workspace\"\n",
+        )
+        .unwrap();
+        assert_eq!(sweeps.check[0].resolve, Some(Resolve::Group));
+        assert_eq!(sweeps.lint_sweeps[0].resolve, Some(Resolve::Workspace));
+        for (body, names) in [
             (
-                "resolve = \"group\"\npackages = [\"a\"]\n",
-                FeatureUnification::Selected,
+                "[[check]]\nname = \"x\"\n",
+                &["[[check]] 'x'", "\"alone\""][..],
+            ),
+            ("[[lint_sweep]]\nname = \"y\"\n", &["[[lint_sweep]] 'y'"]),
+            (
+                "[[check]]\nname = \"x\"\nresolve = \"alone\"\n",
+                &["no `packages`"],
             ),
             (
-                "resolve = \"alone\"\npackages = [\"a\"]\n",
-                FeatureUnification::Package,
+                "[[check]]\nname = \"x\"\nfeature_unification = \"package\"\n",
+                &["feature_unification", "resolve = \"alone\""],
             ),
         ] {
-            assert_eq!(parse(body).unwrap()[0].unification(), expected, "{body}");
-        }
-        for (body, why) in [
-            ("resolve = \"group\"\n", "no `packages`"),
-            ("resolve = \"alone\"\n", "no `packages`"),
-            (
-                "resolve = \"workspace\"\nfeature_unification = \"workspace\"\n",
-                "both",
-            ),
-            ("resolve = \"selected\"\n", "unknown variant"),
-        ] {
-            let error = parse(body).unwrap_err().to_string();
-            assert!(error.contains(why), "{body}: {error}");
+            let error = load(body).map(|_| ()).unwrap_err().to_string();
+            for name in names {
+                assert!(error.contains(name), "{body}: {error}");
+            }
         }
     }
 
@@ -2434,18 +2394,6 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("CARGO_BUILD_TARGET"), "{err}");
-    }
-
-    #[test]
-    fn check_entry_defaults_to_auto_unification() {
-        // Absence and `auto` mean the same thing, so a config rewrite that
-        // materializes the default cannot change behaviour.
-        let table: toml::map::Map<String, toml::Value> =
-            toml::from_str("[[check]]\nname = \"plain\"\n").unwrap();
-        assert_eq!(
-            parse_check(&table).unwrap()[0].feature_unification,
-            FeatureUnification::Auto
-        );
     }
 
     #[test]
@@ -2595,18 +2543,6 @@ mod tests {
             assert!(all.contains(&p), "{p} is a real phase");
             assert!(!skippable.contains(&p), "{p} is not skippable");
         }
-    }
-
-    #[test]
-    fn rustflags_target_key_is_stable_and_content_keyed() {
-        // Deterministic across calls and shared by identical flag lists;
-        // different flags key to a different dir; empty -> no isolation.
-        let a = rustflags_target_key(&["--cfg".into(), "madsim".into()]).unwrap();
-        let b = rustflags_target_key(&["--cfg".into(), "madsim".into()]).unwrap();
-        assert_eq!(a, b);
-        let c = rustflags_target_key(&["--cfg".into(), "turmoil".into()]).unwrap();
-        assert_ne!(a, c);
-        assert!(rustflags_target_key(&[]).is_none());
     }
 
     #[test]
@@ -2980,7 +2916,7 @@ sweeps = ["all"]
     #[test]
     fn lint_sweep_is_a_build_shape_defaulting_to_always_and_a_table_stays_a_host() {
         let cfg = parse_dev_config(&root_table(
-            "[[lint_sweep]]\nname = \"aarch64\"\ntarget = \"aarch64-unknown-linux-gnu\"\n\
+            "[[lint_sweep]]\nname = \"aarch64\"\nresolve = \"workspace\"\ntarget = \"aarch64-unknown-linux-gnu\"\n\
              features = [\"simd\"]\n",
         ))
         .unwrap();
@@ -3020,7 +2956,7 @@ sweeps = ["all"]
         let msg = err("[[lint_sweep]]\nname = \"tier1/a\"\n");
         assert!(msg.contains("`/`"), "{msg}");
         // The shared [[check]] validator, speaking as the lint table.
-        let msg = err("[[lint_sweep]]\nname = \"a\"\nfeature_unification = \"package\"\n");
+        let msg = err("[[lint_sweep]]\nname = \"a\"\nresolve = \"alone\"\n");
         assert!(msg.contains("[[lint_sweep]] entry 'a'"), "{msg}");
         let msg = err("[[lint_sweep]]\nname = \"a\"\ntarget = \"spec.json\"\n");
         assert!(msg.contains("[[lint_sweep]] entry 'a'"), "{msg}");
@@ -3033,44 +2969,48 @@ sweeps = ["all"]
     #[test]
     fn profile_required_needs_a_profile_and_a_check_entry() {
         let parse = |src: &str| parse_dev_config(&root_table(src));
-        let msg = parse("[[check]]\nname = \"a\"\nprofile_required = true\n")
-            .unwrap_err()
-            .to_string();
+        let msg =
+            parse("[[check]]\nname = \"a\"\nresolve = \"workspace\"\nprofile_required = true\n")
+                .unwrap_err()
+                .to_string();
         assert!(
             msg.contains("[[check]] entry 'a'") && msg.contains("no `profile`"),
             "{msg}"
         );
         let cfg =
-            parse("[[check]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n").unwrap();
+            parse("[[check]]\nname = \"a\"\nresolve = \"workspace\"\nprofile = \"dev\"\nprofile_required = true\n").unwrap();
         assert_eq!(
             cfg.check[0].profile_pin(),
             ProfilePin::Required(SweepProfile::Dev)
         );
         // Absent, and false, keep today's overridable pin.
-        let cfg = parse("[[check]]\nname = \"a\"\nprofile = \"dev\"\n").unwrap();
+        let cfg =
+            parse("[[check]]\nname = \"a\"\nresolve = \"workspace\"\nprofile = \"dev\"\n").unwrap();
         assert_eq!(
             cfg.check[0].profile_pin(),
             ProfilePin::Pinned(SweepProfile::Dev)
         );
-        let cfg = parse("[[check]]\nname = \"a\"\nprofile_required = false\n").unwrap();
+        let cfg =
+            parse("[[check]]\nname = \"a\"\nresolve = \"workspace\"\nprofile_required = false\n")
+                .unwrap();
         assert_eq!(cfg.check[0].profile_pin(), ProfilePin::Unset);
         assert!(
-            parse("[[lint_sweep]]\nname = \"a\"\nprofile = \"dev\"\nprofile_required = true\n")
+            parse("[[lint_sweep]]\nname = \"a\"\nresolve = \"workspace\"\nprofile = \"dev\"\nprofile_required = true\n")
                 .is_err()
         );
     }
 
     #[test]
     fn a_gate_lint_sweep_needs_a_complete_profile() {
-        const GATE: &str = "[[lint_sweep]]\nname = \"arm\"\nwhen = \"gate\"\n\n\
-                            [[lint_sweep]]\nname = \"spare\"\nwhen = \"off\"\n";
+        const GATE: &str = "[[lint_sweep]]\nname = \"arm\"\nresolve = \"workspace\"\nwhen = \"gate\"\n\n\
+                            [[lint_sweep]]\nname = \"spare\"\nresolve = \"workspace\"\nwhen = \"off\"\n";
         let msg = parse_dev_config(&root_table(GATE)).unwrap_err().to_string();
         assert!(
             msg.contains("'arm'") && msg.contains("clippy only"),
             "{msg}"
         );
         let partial = format!(
-            "{GATE}\n[[check]]\nname = \"d\"\n\n[test.profiles.quick]\nsweeps = [\"d\"]\ncertifies = \"partial\"\n"
+            "{GATE}\n[[check]]\nname = \"d\"\nresolve = \"workspace\"\n\n[test.profiles.quick]\nsweeps = [\"d\"]\ncertifies = \"partial\"\n"
         );
         assert!(parse_dev_config(&root_table(&partial)).is_err());
         let complete = partial.replace("\"partial\"", "\"complete\"");

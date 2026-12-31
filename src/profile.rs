@@ -15,14 +15,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
 
 use crate::config::ParallelBinaries;
 pub use crate::config::check::LaneBudget;
-use crate::config::check::{CargoUnification, EffectiveUnification, rustflags_target_key};
 use crate::config::{
-    CheckEntry, FeatureUnification, Harness, Isolation, ProfileDef, SkipSpec, SweepProfile,
-    TestConfig,
+    CheckEntry, Harness, Isolation, ProfileDef, Resolve, SkipSpec, SweepProfile, TestConfig,
 };
 use crate::error::DevError;
 
@@ -85,10 +82,8 @@ pub struct SweepDecl {
     /// `--target` and the one the build shape encodes. Read nowhere past
     /// planning, though a planned sweep's deref still reaches it.
     pub target_spec: Option<crate::target_platform::TargetSpec>,
-    /// The `[[check]]` entry's `feature_unification`, as configured. Policy,
-    /// not yet an answer: `auto` resolves differently depending on CLI scope
-    /// and parallel eligibility, which are invocation facts.
-    pub feature_unification: FeatureUnification,
+    /// Which packages' features are resolved together. Part of the build shape.
+    pub resolve: Resolve,
     /// The bare `[[check]]` entry name, NEVER lane-qualified - `label` becomes
     /// `tier1/default` under a lanes profile, this stays `default`. The key
     /// for state that belongs to the entry rather than the run, today the
@@ -137,14 +132,12 @@ impl SweepOrigin {
     }
 }
 
-/// A sweep ready for execution in one invocation. Construction resolves the
-/// configured unification policy exactly once, after the invocation's scope
-/// and parallel eligibility are known. There is deliberately no `Default`:
-/// every planned sweep has crossed that resolution boundary.
+/// A sweep ready for execution in one invocation, its target resolved for this
+/// host. There is deliberately no `Default`: every planned sweep has been
+/// through that.
 #[derive(Debug, Clone)]
 pub struct PlannedSweep {
     declaration: SweepDecl,
-    effective_unification: EffectiveUnification,
     /// The declaration's `target_spec` resolved on this host: the concrete
     /// triple, never a template.
     target: Option<String>,
@@ -165,30 +158,47 @@ impl PlannedSweep {
     /// [`crate::check_cmd::plan_sweep`], which resolve a `{host_arch}`
     /// template against the host.
     #[cfg(test)]
-    pub fn resolve(declaration: SweepDecl, promotion_eligible: bool) -> Self {
+    pub fn literal(declaration: SweepDecl) -> Self {
         let target = declaration.target_spec.as_ref().map(|spec| {
             assert!(!spec.is_template(), "fixtures plan literal targets only");
             spec.configured().to_owned()
         });
-        crate::check_cmd::resolve_planned_sweep(declaration, promotion_eligible, target)
+        Self::new(declaration, target)
     }
 
-    /// Construct a planned sweep after invocation selection has resolved its
-    /// effective feature-unification answer and its concrete target.
-    pub(crate) fn with_effective_unification(
-        declaration: SweepDecl,
-        effective_unification: EffectiveUnification,
-        target: Option<String>,
-    ) -> Self {
+    /// `target` is the declaration's `target_spec` resolved on this host.
+    pub(crate) fn new(declaration: SweepDecl, target: Option<String>) -> Self {
         Self {
             declaration,
-            effective_unification,
             target,
         }
     }
 
-    pub fn effective_unification(&self) -> EffectiveUnification {
-        self.effective_unification
+    /// Whose build this sweep's is, in the records of the build store. `part`
+    /// is the package, where each one resolves alone. A sweep the command line
+    /// made up belongs to its `command`.
+    pub(crate) fn owner(&self, command: &str, part: Option<&str>) -> crate::front::Owner {
+        let owner = if self.features.invocation_explicit || self.lib_only {
+            crate::front::Owner::command(command, &self.label)
+        } else {
+            crate::front::Owner::entry(&self.entry_name)
+        };
+        crate::front::Owner {
+            part: part.map(str::to_owned),
+            ..owner
+        }
+    }
+
+    /// The part of this sweep a build of `package` by name is, for
+    /// [`Self::owner`]: its own where the package resolves by itself, as one
+    /// outside a group does.
+    pub(crate) fn part_of<'a>(&self, package: &'a str) -> Option<&'a str> {
+        let own = match self.resolve {
+            Resolve::Workspace => false,
+            Resolve::Group => !self.packages.iter().any(|name| name == package),
+            Resolve::Alone => true,
+        };
+        own.then_some(package)
     }
 
     /// The concrete triple every cargo run of this sweep passes as
@@ -205,7 +215,6 @@ impl PlannedSweep {
         declaration.filters.targets = targets;
         Self {
             declaration,
-            effective_unification: self.effective_unification,
             target: self.target.clone(),
         }
     }
@@ -231,7 +240,6 @@ impl PlannedSweep {
         declaration.required_tests = Vec::new();
         Self {
             declaration,
-            effective_unification: self.effective_unification,
             target: self.target.clone(),
         }
     }
@@ -261,13 +269,10 @@ impl PlannedSweep {
     }
 }
 
-/// Test fixtures: a declaration planned as a non-promotable lane. Production
-/// code goes through [`PlannedSweep::resolve`], which is told whether the
-/// invocation makes the lane promotion-eligible.
 #[cfg(test)]
 impl From<SweepDecl> for PlannedSweep {
     fn from(declaration: SweepDecl) -> Self {
-        Self::resolve(declaration, false)
+        Self::literal(declaration)
     }
 }
 
@@ -481,64 +486,6 @@ impl LaneExec {
         match self {
             Self::Serial { threads } | Self::DocOnly { threads } => Some(threads),
             _ => None,
-        }
-    }
-}
-
-/// Whether a sweep shares cargo's target directory or owns an isolated one.
-/// The key is also the sole source of the isolated directory's stable name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TargetLocation {
-    Shared,
-    Isolated(IsolatedTargetKey),
-}
-
-/// The input that makes a sweep's build incompatible with cargo's shared
-/// cache. `Rustflags` preserves the established directory name; package
-/// unification qualifies that hash because it resolves a different graph.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum IsolatedTargetKey {
-    Rustflags(String),
-    Unify {
-        mode: CargoUnification,
-        rustflags_hash: Option<String>,
-    },
-}
-
-impl TargetLocation {
-    pub(crate) fn is_isolated(&self) -> bool {
-        matches!(self, Self::Isolated(_))
-    }
-
-    /// The cargo target dir this location denotes, using cargo metadata's
-    /// resolved directory as the base for both shared and isolated builds.
-    pub(crate) fn target_dir(&self, meta_target_dir: &Path) -> PathBuf {
-        match self {
-            Self::Shared => meta_target_dir.to_path_buf(),
-            Self::Isolated(key) => {
-                crate::isolated_target::path(meta_target_dir, &key.directory_name())
-            }
-        }
-    }
-}
-
-impl IsolatedTargetKey {
-    fn directory_name(&self) -> String {
-        match self {
-            Self::Rustflags(hash) => {
-                format!("{}{hash}", crate::target_namespace::RUSTFLAGS_LEAF)
-            }
-            Self::Unify {
-                mode,
-                rustflags_hash,
-            } => match rustflags_hash {
-                Some(hash) => format!(
-                    "{}{}-{hash}",
-                    crate::target_namespace::UNIFY_LEAF,
-                    mode.as_str()
-                ),
-                None => format!("{}{}", crate::target_namespace::UNIFY_LEAF, mode.as_str()),
-            },
         }
     }
 }
@@ -912,44 +859,25 @@ impl PlannedSweep {
                 .collect(),
             self.build_packages.clone(),
             self.profile(),
-            self.effective_unification,
+            self.resolve,
         )
     }
 
-    /// The one target-location decision for this sweep. Its isolated key
-    /// determines both whether the caller needs cargo's metadata target dir
-    /// and the directory path built phases use.
-    ///
-    /// Isolation exists to stop two builds that cannot share a cache from
-    /// alternating in one directory and rebuilding each other: `rustflags`
-    /// re-fingerprint every unit, and package-mode unification resolves a
-    /// different feature graph for the same source. Pinned `selected` and
-    /// `workspace` deliberately do NOT isolate - ambient resolution is already
-    /// one of those in any given repo, so isolating them would split the common
-    /// cache for no gain. Package mode shares ONE directory across its
-    /// per-package resolutions, because a lane exports a single
-    /// `BROKKR_TEST_BIN_DIR`.
-    pub(crate) fn target_location(&self) -> TargetLocation {
-        let rustflags_hash = rustflags_target_key(&self.rustflags);
-        if self.effective_unification.is_per_package() {
-            TargetLocation::Isolated(IsolatedTargetKey::Unify {
-                mode: CargoUnification::Package,
-                rustflags_hash,
-            })
-        } else if let Some(hash) = rustflags_hash {
-            TargetLocation::Isolated(IsolatedTargetKey::Rustflags(hash))
-        } else {
-            TargetLocation::Shared
+    /// The flags that say what this sweep's builds resolve (`crate::front`).
+    /// Every build of the sweep carries them, or the audit describes a build
+    /// that never ran.
+    pub(crate) fn resolve_args(&self) -> Vec<String> {
+        match self.resolve {
+            Resolve::Workspace => vec![crate::front::RESOLVE_WORKSPACE.to_owned()],
+            Resolve::Group => std::iter::once(crate::front::RESOLVE_GROUP.to_owned())
+                .chain(
+                    self.packages
+                        .iter()
+                        .map(|package| format!("{}{package}", crate::front::GROUP)),
+                )
+                .collect(),
+            Resolve::Alone => Vec::new(),
         }
-    }
-
-    /// The cargo argv fragment pinning this sweep's resolution, empty under
-    /// `auto` where nothing is pinned. Every cargo invocation derived from the
-    /// sweep must carry it - clippy, the pre-build, the test run, the parallel
-    /// prebuild and its per-binary re-entries, the isolation lane, and the
-    /// coverage enumeration - or the audit describes a build that never ran.
-    pub fn unification_args(&self) -> Vec<String> {
-        self.effective_unification.cargo_args()
     }
 }
 
@@ -962,7 +890,7 @@ type BuildShapeKey = (
     Vec<(String, String)>,
     Vec<String>,
     Option<SweepProfile>,
-    EffectiveUnification,
+    Resolve,
 );
 
 /// Synthesize a `SweepDecl` from a `CheckEntry` alone, with no
@@ -1024,7 +952,7 @@ fn sweep_decl_from_entry(
             .target
             .as_deref()
             .map(crate::target_platform::TargetSpec::validated),
-        feature_unification: entry.unification(),
+        resolve: entry.resolve.unwrap_or_default(),
         entry_name: entry.name.clone(),
         // A gate sweep always lints every target; only the investigative
         // `brokkr clippy --lib` narrows, and it sets this after construction.
@@ -1560,10 +1488,9 @@ mod tests {
         clippy::too_many_lines
     )]
     use super::*;
-    use crate::check_cmd::resolve_unification;
 
     fn plan_decl(declaration: SweepDecl) -> PlannedSweep {
-        PlannedSweep::resolve(declaration, false)
+        PlannedSweep::literal(declaration)
     }
 
     /// Parse the body of a fake `brokkr.toml`-shaped fragment into
@@ -1852,149 +1779,25 @@ skip = [{ package = "a", pattern = "slow" }]
     }
 
     #[test]
-    fn unification_mode_is_part_of_the_build_shape() {
-        // Two lanes identical in every other field. Package and workspace
-        // resolution enable different features, so they compile different
-        // source and present different lint surfaces - deduping either into
-        // the other would lint one build and run the other, which is the
-        // whole argument the coverage phase is built on.
-        let base = plan_decl(SweepDecl::default());
-        let pkg = plan_decl(SweepDecl {
-            feature_unification: FeatureUnification::Package,
-            ..base.declaration().clone()
-        });
-        let ws = plan_decl(SweepDecl {
-            feature_unification: FeatureUnification::Workspace,
-            ..base.declaration().clone()
-        });
-        assert_ne!(pkg.build_shape_key(), ws.build_shape_key());
-        assert_ne!(pkg.build_shape_key(), base.build_shape_key());
-        // And an unpinned lane is not the same shape as one pinned to
-        // cargo's default: `Ambient` defers to the config chain, which is a
-        // different promise even where it lands on the same answer.
-        let sel = plan_decl(SweepDecl {
-            feature_unification: FeatureUnification::Selected,
-            ..base.declaration().clone()
-        });
-        assert_ne!(sel.build_shape_key(), base.build_shape_key());
-    }
-
-    #[test]
-    fn auto_preserves_the_pre_existing_behaviour_in_both_directions() {
-        // The compatibility contract: `auto` un-promoted pins nothing at all,
-        // which is what every sweep did before this key existed...
-        let auto = SweepDecl::default();
-        assert_eq!(
-            resolve_unification(&auto, false),
-            EffectiveUnification::Ambient
-        );
-        assert!(plan_decl(auto.clone()).unification_args().is_empty());
-        // ...and `auto` on a promotion-eligible parallel sweep still pins
-        // workspace, which is what the parallel lane did before it.
-        assert_eq!(
-            resolve_unification(&auto, true),
-            EffectiveUnification::Pinned(CargoUnification::Workspace)
-        );
-    }
-
-    #[test]
-    fn explicit_selected_is_honoured_even_on_a_promotion_eligible_sweep() {
-        let sweep = SweepDecl {
-            label: "lane".into(),
-            feature_unification: FeatureUnification::Selected,
-            ..SweepDecl::default()
+    fn how_a_sweep_resolves_is_part_of_its_build() {
+        let of = |resolve| {
+            plan_decl(SweepDecl {
+                resolve,
+                packages: vec!["a".into(), "b".into()],
+                ..SweepDecl::default()
+            })
         };
-        // This was a refusal when the fan-out re-entered cargo per binary -
-        // selected mode let a runner resolve a different graph from its
-        // prebuild. Direct execution runs the prebuilt binaries themselves,
-        // so the request is deliverable everywhere and is simply pinned.
+        let [workspace, group, alone] =
+            [Resolve::Workspace, Resolve::Group, Resolve::Alone].map(of);
+        assert_ne!(workspace.build_shape_key(), group.build_shape_key());
+        assert_ne!(group.build_shape_key(), alone.build_shape_key());
+        assert_eq!(workspace.resolve_args(), ["--resolve=workspace"]);
         assert_eq!(
-            resolve_unification(&sweep, true),
-            EffectiveUnification::Pinned(CargoUnification::Selected)
+            group.resolve_args(),
+            ["--resolve=group", "--group=a", "--group=b"]
         );
-        assert_eq!(
-            resolve_unification(&sweep, false),
-            EffectiveUnification::Pinned(CargoUnification::Selected)
-        );
-    }
-
-    #[test]
-    fn only_package_mode_and_rustflags_isolate_the_target_dir() {
-        // The default must keep cargo's own dir, or every existing tree pays
-        // a cold rebuild for a feature it does not use.
-        assert_eq!(
-            plan_decl(SweepDecl::default()).target_location(),
-            TargetLocation::Shared
-        );
-        // A pinned selected/workspace sweep resolves what ambient already
-        // resolves in any given repo, so splitting the cache buys nothing.
-        for mode in [CargoUnification::Selected, CargoUnification::Workspace] {
-            assert_eq!(
-                plan_decl(SweepDecl {
-                    feature_unification: match mode {
-                        CargoUnification::Selected => FeatureUnification::Selected,
-                        CargoUnification::Workspace => FeatureUnification::Workspace,
-                        CargoUnification::Package => FeatureUnification::Package,
-                    },
-                    ..SweepDecl::default()
-                })
-                .target_location(),
-                TargetLocation::Shared,
-            );
-        }
-        // Package mode isolates even with no rustflags: it resolves a
-        // different graph and would otherwise thrash against every ordinary
-        // sweep, in both directions, on every run.
-        let pkg = plan_decl(SweepDecl {
-            feature_unification: FeatureUnification::Package,
-            ..SweepDecl::default()
-        });
-        assert_eq!(
-            pkg.target_location(),
-            TargetLocation::Isolated(IsolatedTargetKey::Unify {
-                mode: CargoUnification::Package,
-                rustflags_hash: None,
-            })
-        );
-        assert_eq!(
-            pkg.target_location().target_dir(Path::new("/target")),
-            PathBuf::from("/target/.brokkr-targets/.unify-package")
-        );
-
-        // A rustflags-only sweep has its own leaf.
-        let flags = vec!["--cfg".to_owned(), "madsim".to_owned()];
-        let plain = plan_decl(SweepDecl {
-            rustflags: flags.clone(),
-            ..SweepDecl::default()
-        });
-        let hash = crate::config::check::rustflags_target_key(&flags).unwrap();
-        assert_eq!(
-            plain.target_location(),
-            TargetLocation::Isolated(IsolatedTargetKey::Rustflags(hash.clone()))
-        );
-        assert_eq!(
-            plain.target_location().target_dir(Path::new("/target")),
-            PathBuf::from(format!("/target/.brokkr-targets/.rustflags-{hash}"))
-        );
-        // ...and the two inputs compose rather than colliding: a package-mode
-        // sweep carrying the same flags gets its own dir, not the plain one.
-        let pkg_with_flags = plan_decl(SweepDecl {
-            rustflags: flags,
-            ..pkg.declaration().clone()
-        });
-        assert_eq!(
-            pkg_with_flags.target_location(),
-            TargetLocation::Isolated(IsolatedTargetKey::Unify {
-                mode: CargoUnification::Package,
-                rustflags_hash: Some(hash.clone()),
-            })
-        );
-        assert_eq!(
-            pkg_with_flags
-                .target_location()
-                .target_dir(Path::new("/target")),
-            PathBuf::from(format!("/target/.brokkr-targets/.unify-package-{hash}"))
-        );
+        // Each package is then a build of its own, named by `-p`.
+        assert!(alone.resolve_args().is_empty());
     }
 
     #[test]
@@ -2298,10 +2101,7 @@ sweeps = ["all", "all"]
 "#,
         );
         let resolved = resolve(&cfg, &checks, "twice").unwrap();
-        let mut planned: Vec<_> = resolved
-            .into_iter()
-            .map(|decl| PlannedSweep::resolve(decl, false))
-            .collect();
+        let mut planned: Vec<_> = resolved.into_iter().map(PlannedSweep::literal).collect();
         let labels = |sweeps: &[PlannedSweep]| -> Vec<String> {
             sweeps.iter().map(|s| s.label.clone()).collect()
         };

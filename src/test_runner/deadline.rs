@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::evidence::{self, LIVE_ALLOWANCE, Pass, Presampler, Root, STOP_ALLOWANCE};
 use super::hung::{Candidate, Filed, Gathered, record_hung_test};
 use super::leader::LeaderHandle;
-use super::{KillCause, Leader, ObsEvent, StreamTap};
+use super::{KillCause, ObsEvent, StreamTap};
 use crate::process::owned_child::SignalOutcome;
 
 /// Why the shared deadline machinery declared a run over budget. This carries
@@ -290,7 +290,6 @@ pub(super) struct Enforcement<'a> {
     pub(super) exited: bool,
     pub(super) state_root: &'a Path,
     pub(super) leader: &'a LeaderHandle,
-    pub(super) kind: Leader,
     pub(super) candidates: Vec<Candidate>,
     pub(super) live_harnesses: Option<usize>,
     pub(super) presampler: Presampler,
@@ -352,7 +351,6 @@ pub(super) fn enforce_deadline(
         console,
         e.state_root,
         Filed {
-            leader: e.kind,
             leader_pid: e.leader.pgid(),
             reason: verdict.reason,
             attribution: verdict.attribution,
@@ -370,7 +368,6 @@ pub(super) fn enforce_deadline(
 pub(crate) struct HungTest {
     pub(crate) reason: TimeoutReason,
     pub(crate) attribution: Attribution,
-    pub(crate) leader: Leader,
     pub(crate) elapsed: Duration,
     pub(crate) ceiling: Duration,
     pub(crate) snapshot_dir: PathBuf,
@@ -387,7 +384,8 @@ pub(crate) struct HungTest {
 /// lock, so a whole harness between watchdog samples still counts.
 pub(super) struct Activity {
     since: Instant,
-    active: usize,
+    /// Whether execution has begun: from then on the tests' own clocks decide.
+    active: bool,
     expired: Option<Duration>,
     timeout: Duration,
     exit: Option<Instant>,
@@ -401,37 +399,34 @@ impl Activity {
     fn new(since: Instant, timeout: Duration) -> Self {
         Self {
             since,
-            active: 0,
+            active: false,
             expired: None,
             timeout,
             exit: None,
         }
     }
 
-    fn progress(&mut self, now: Instant, entering: bool) {
+    fn progress(&mut self, now: Instant) {
         if let Some(idle) = self.idle(now).filter(|d| *d >= IDLE_TIMEOUT) {
             self.expired = Some(idle);
         }
-        if entering {
-            self.active += 1;
-        }
+        self.active = true;
         self.since = self.since.max(now);
     }
 
     pub(super) fn idle(&self, now: Instant) -> Option<Duration> {
         self.expired
-            .or_else(|| (self.active == 0).then(|| now.saturating_duration_since(self.since)))
+            .or_else(|| (!self.active).then(|| now.saturating_duration_since(self.since)))
     }
 }
 
 pub(super) struct TestTracker {
     pub(super) activity: Arc<Mutex<Activity>>,
     pub(super) expired: Option<Expiry>,
-    pub(super) retired_at: Option<Instant>,
     pub(super) current: HashMap<String, Instant>,
     pub(super) completed: Vec<(String, Duration)>,
     /// Whether this stream has reported that execution began. From then
-    /// until the runner retires its tracker, the no-completion clock covers
+    /// on, the no-completion clock covers
     /// tests whose start events might have been lost.
     pub(super) executing: bool,
     /// The last accepted suite start, test start or terminal record.
@@ -449,7 +444,6 @@ impl TestTracker {
         Self {
             activity,
             expired: None,
-            retired_at: None,
             current: HashMap::new(),
             completed: Vec::new(),
             executing: false,
@@ -463,43 +457,13 @@ impl TestTracker {
             .activity
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let now = match (self.retired_at, clock.exit) {
-            (Some(peer), Some(cargo)) => peer.min(cargo),
-            (peer, cargo) => peer.or(cargo).unwrap_or_else(Instant::now),
-        };
+        // The run may have exited with validated records still in the drain.
+        let now = clock.exit.unwrap_or_else(Instant::now);
         if self.expired.is_none() && self.executing {
             self.expired = self.execution_expiry(clock.timeout, now);
         }
-        // An exited peer can still have validated records in the drain.
-        // Credit them without adding the peer back to the live set.
-        clock.progress(now, self.retired_at.is_none() && !self.executing);
+        clock.progress(now);
         now
-    }
-
-    pub(super) fn observed_live(&self, now: Instant) {
-        if self.executing && self.retired_at.is_none() {
-            let mut clock = self
-                .activity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            clock.since = clock.since.max(now);
-        }
-    }
-
-    /// Freeze this peer alone. Its pipe may outlive it and its last result
-    /// must still check the preceding interval against the execution budget.
-    pub(super) fn retire(&mut self) {
-        if self.retired_at.is_some() {
-            return;
-        }
-        if self.executing {
-            let mut clock = self
-                .activity
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            clock.active -= 1;
-        }
-        self.retired_at = Some(Instant::now());
     }
 
     /// The protocol reducer has admitted the start. Age the test from the
@@ -591,7 +555,7 @@ impl TestTracker {
     }
 
     fn expiry_at(&self, timeout: Duration, now: Instant) -> Option<Expiry> {
-        if self.retired_at.is_some() || self.expired.is_some() {
+        if self.expired.is_some() {
             return self.expired.clone();
         }
         self.execution_expiry(timeout, now).or_else(|| {
@@ -667,6 +631,7 @@ impl Doorbell {
         self.ring_at(Instant::now());
     }
 
+    #[cfg(test)]
     pub(super) fn ring_at(&self, at: Instant) {
         self.rung().get_or_insert(at);
         self.bell.notify_all();
@@ -710,7 +675,6 @@ pub(super) fn watchdog_loop(
     console: &ConsoleSession,
     state_root: PathBuf,
     leader: Arc<LeaderHandle>,
-    kind: Leader,
     tracker: Arc<Mutex<TestTracker>>,
     done: Arc<Doorbell>,
     hung: Arc<Mutex<Option<HungTest>>>,
@@ -723,7 +687,6 @@ pub(super) fn watchdog_loop(
         console,
         state_root,
         leader,
-        kind,
         tracker,
         done,
         hung,
@@ -741,7 +704,6 @@ pub(super) fn watchdog_loop_with_timing(
     console: &ConsoleSession,
     state_root: PathBuf,
     leader: Arc<LeaderHandle>,
-    kind: Leader,
     tracker: Arc<Mutex<TestTracker>>,
     done: Arc<Doorbell>,
     hung: Arc<Mutex<Option<HungTest>>>,
@@ -761,7 +723,7 @@ pub(super) fn watchdog_loop_with_timing(
     evidence::ensure_dispatcher();
     let mut presampler = Presampler::default();
     // A direct test binary is the harness itself, so its stream maps to it.
-    let harness = (kind == Leader::TestBinary).then_some(leader.root());
+    let harness = Some(leader.root());
     loop {
         // Sleep to the nearest known deadline rather than a flat interval, so the
         // wake-up lands ON the ceiling instead of up to one poll past it. A flat
@@ -809,7 +771,6 @@ pub(super) fn watchdog_loop_with_timing(
                 exited: done.exit().is_some(),
                 state_root: &state_root,
                 leader: &leader,
-                kind,
                 candidates,
                 live_harnesses: None,
                 presampler,

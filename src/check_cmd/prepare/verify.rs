@@ -23,7 +23,6 @@ use super::super::{ArtifactFingerprint, PlannedArtifact, artifact_drift};
 use super::{LaneInputs, PreparedLane, PreparedResolution};
 use crate::error::DevError;
 use crate::output::ConsoleSession;
-#[cfg(test)]
 use crate::profile::PlannedSweep;
 use crate::test_runner::{HashSite, hash_file_at};
 
@@ -45,7 +44,7 @@ use crate::test_runner::{HashSite, hash_file_at};
 /// artifact stream names. A serial or doc-only lane comes here only when its
 /// harnesses cannot go through the shim; otherwise its own `cargo test` build
 /// is held to the plan when it finishes
-/// ([`super::super::serial_lane::GateCheck`]), the same comparison over the
+/// the same comparison over the
 /// build that actually executes, and nothing is rebuilt first.
 ///
 /// `support` is what the lane's `build_packages` pre-builds just produced
@@ -59,6 +58,7 @@ use crate::test_runner::{HashSite, hash_file_at};
 pub(crate) fn lane_drift_of(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
+    sweep: &PlannedSweep,
     prepared: &PreparedLane,
     support: &[SupportArtifact],
 ) -> Result<Vec<String>, DevError> {
@@ -73,6 +73,7 @@ pub(crate) fn lane_drift_of(
                 &r.selection,
                 &env_refs,
                 inputs.commands,
+                &sweep.owner("check", r.resolution.as_deref()),
                 // The build being repeated has said its warnings.
                 None,
             )

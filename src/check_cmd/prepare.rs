@@ -79,7 +79,7 @@ use std::path::{Path, PathBuf};
 
 use super::artifacts::{BuildRuntimeIndex, TestBinary, parse_test_binaries};
 use super::cargo_call::test_binaries_as_selected;
-use super::concurrency::{run_grouped, target_dir_key, target_dir_key_with_env};
+use super::concurrency::{run_grouped, target_dir_key_with_env};
 use super::direct_runtime::{DirectRuntime, refuse_configured_runner_with_config};
 use super::phase_type::Phase;
 use super::runtime_budget;
@@ -89,7 +89,6 @@ use super::selection::{
     lane_selects_only_doctests, reject_direct_execution_args, reject_forwarded_package_selectors,
     serial_target_args,
 };
-use super::serial_lane::serial_shim_fallback_with_config;
 use super::support::{
     SupportArtifact, run_sweep_pre_build, support_fingerprint_with, verify_support_paths,
 };
@@ -373,14 +372,6 @@ impl PreparedLane {
         }
     }
 
-    /// A lane with no inventory, and why.
-    fn without_inventory(env: LaneEnv, reason: UnavailableReason) -> Self {
-        Self {
-            unavailable: Some(reason),
-            ..Self::bare(env)
-        }
-    }
-
     pub(super) fn runtime_for(
         &self,
         resolution: &Option<String>,
@@ -390,29 +381,6 @@ impl PreparedLane {
                 "missing launch environment for resolution {resolution:?}"
             ))
         })
-    }
-
-    /// The executable path -> unit index of one resolution: how a harness's
-    /// handshake is attributed. A path from another lane or resolution does
-    /// not resolve here, which is the point.
-    pub(crate) fn units_by_path(&self, resolution: &Option<String>) -> HashMap<String, BinaryUnit> {
-        self.resolutions
-            .iter()
-            .filter(|r| &r.resolution == resolution)
-            .flat_map(|r| r.binaries.iter())
-            .map(|b| (b.binary.executable.clone(), b.unit.clone()))
-            .collect()
-    }
-
-    /// The executable path -> planned content hash of one resolution, which
-    /// the strict shim checks a harness against at its handshake.
-    pub(crate) fn hashes_by_path(&self, resolution: &Option<String>) -> HashMap<String, String> {
-        self.resolutions
-            .iter()
-            .filter(|r| &r.resolution == resolution)
-            .flat_map(|r| r.binaries.iter())
-            .map(|b| (b.binary.executable.clone(), b.hash.clone()))
-            .collect()
     }
 
     pub(crate) fn artifacts(&self) -> Vec<PlannedArtifact> {
@@ -679,9 +647,6 @@ fn prepare_lane_from(
             prepare_nextest(console, inputs, sweep, attempt, extra_args, env)?,
         ),
         (LaneKind::DocOnly, _) => {
-            if inputs.certifying {
-                refuse_unattributable_serial(sweep, env, extra_args)?;
-            }
             let mut prepared = PreparedLane::bare(env.clone());
             if sweep.origin.is_derived_carrier() {
                 // Derived only where some resolution owes doctests; it owes
@@ -818,6 +783,7 @@ impl CargoBuilt {
 fn build_resolutions(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
+    sweep: &PlannedSweep,
     attempt: &Attempt,
     env_refs: &[(&str, &str)],
     warn: Option<&str>,
@@ -838,6 +804,7 @@ fn build_resolutions(
             &selection,
             env_refs,
             inputs.commands,
+            &sweep.owner("check", run.resolution.as_deref()),
             warn.map(|sweep| (sweep, inputs.owners)),
         )?;
         by_resolution.push((run.resolution.clone(), idx));
@@ -849,74 +816,7 @@ fn build_resolutions(
     })
 }
 
-/// Why a serial lane's harnesses cannot be attributed, as the short reason
-/// the inventory reports and the longer refusal a certifying claim fails with.
-struct Unattributable {
-    reason: UnavailableReason,
-    refusal: String,
-}
-
-/// The two shapes of serial lane whose harnesses cannot be told apart:
-/// certification needs every harness on its own stream, and neither gives it.
-///
-/// - Cargo-mediated parallelism (`test_threads` 0 or above 1) runs many tests
-///   on one stream with no per-harness isolation; the parallel-binaries lane
-///   (`parallel = { budget = N }`) runs them concurrently AND attributably.
-/// - A shape where the shim cannot be installed (a configured runner, a cross
-///   target, a configured rustdoc - `serial_shim_fallback_with_config`) leaves every
-///   harness on cargo's one stream.
-fn serial_unattributable(
-    sweep: &PlannedSweep,
-    env: &LaneEnv,
-    extra_args: &[String],
-) -> Option<Unattributable> {
-    if matches!(
-        sweep.lane_exec(),
-        crate::profile::LaneExec::Serial { threads } if threads.is_cargo_mediated()
-    ) {
-        return Some(Unattributable {
-            reason: UnavailableReason::CargoThreaded,
-            refusal: format!(
-                "sweep '{}' runs its tests in parallel through cargo (`test_threads` other than 1), \
-                 which shares one output stream across tests and harnesses, so its executions cannot \
-                 be attributed under a \"complete\" claim. Use `parallel = {{ budget = N }}` on the \
-                 [[check]] entry instead - the parallel-binaries lane runs the binaries concurrently \
-                 with each one on its own stream, and the claim still runs the lane's doctests, in \
-                 the doctest carrier it derives for any tested build no `doc_only` entry carries.",
-                sweep.label
-            ),
-        });
-    }
-    let forwarded = ForwardedArgs::parse(extra_args);
-    serial_shim_fallback_with_config(&forwarded, &env.launch_config).map(
-        |reason| Unattributable {
-            reason: UnavailableReason::NoShim(reason.clone()),
-            refusal: format!(
-                "sweep '{}' cannot isolate its test harnesses ({reason}), so its executions cannot be \
-                 attributed and a \"complete\" claim cannot be certified. Remove the override, or run \
-                 this lane under a profile that certifies nothing.",
-                sweep.label
-            ),
-        },
-    )
-}
-
-/// Refuse, under a complete profile, a serial lane whose harnesses cannot be
-/// attributed ([`serial_unattributable`]).
-fn refuse_unattributable_serial(
-    sweep: &PlannedSweep,
-    env: &LaneEnv,
-    extra_args: &[String],
-) -> Result<(), DevError> {
-    match serial_unattributable(sweep, env, extra_args) {
-        Some(u) => Err(DevError::Config(u.refusal)),
-        None => Ok(()),
-    }
-}
-
-/// The serial lane's preparation: the same build `cargo test` will do, listed.
-/// A lane whose harnesses cannot be attributed is refused under a certifying
-/// claim and has no inventory otherwise - it still runs, through cargo.
+/// The serial lane's preparation: its build, listed.
 #[allow(clippy::too_many_arguments)]
 fn prepare_serial(
     console: &ConsoleSession,
@@ -928,12 +828,6 @@ fn prepare_serial(
     prebuilt: Option<CargoBuilt>,
     digests: Digests<'_>,
 ) -> Result<PreparedLane, DevError> {
-    if let Some(u) = serial_unattributable(sweep, env, extra_args) {
-        if inputs.certifying {
-            return Err(DevError::Config(u.refusal));
-        }
-        return Ok(PreparedLane::without_inventory(env.clone(), u.reason));
-    }
     let forwarded = ForwardedArgs::parse(extra_args);
     let libtest_extra = forwarded_harness_args(&forwarded);
     let libtest_extra = libtest_extra.as_slice();
@@ -998,10 +892,8 @@ fn prepare_serial(
     Ok(prepared)
 }
 
-/// The serial lane's build: exactly the cargo-level argv `run_one_test_sweep`
-/// hands `cargo test`, target args included ([`serial_target_args`]), so the
-/// prebuild names the same units, its artifact stream is the one the run's
-/// build will carry, and the run is a no-op rebuild.
+/// The serial lane's build. A package that has none of the targets the sweep
+/// selects is left out ([`Untargeted::Skip`]).
 fn build_serial(
     console: &ConsoleSession,
     inputs: &LaneInputs<'_>,
@@ -1022,8 +914,16 @@ fn build_serial(
         &defaults,
         Untargeted::Skip,
     )?;
-    // The lane's own `cargo test` says this build's warnings.
-    build_resolutions(console, inputs, attempt, &env.refs(), None, selections)
+    let warn = Some(sweep.label.as_str());
+    build_resolutions(
+        console,
+        inputs,
+        sweep,
+        attempt,
+        &env.refs(),
+        warn,
+        selections,
+    )
 }
 
 /// What the direct lanes refuse before building anything.
@@ -1069,7 +969,15 @@ fn build_direct(
         Untargeted::Build,
     )?;
     let warn = Some(sweep.label.as_str());
-    build_resolutions(console, inputs, attempt, &env.refs(), warn, selections)
+    build_resolutions(
+        console,
+        inputs,
+        sweep,
+        attempt,
+        &env.refs(),
+        warn,
+        selections,
+    )
 }
 
 /// The direct-execution lanes' preparation (parallel and isolated): prebuild
@@ -1226,7 +1134,7 @@ pub(crate) fn build_profile(
         .map(|(i, s)| {
             // One chain anyway: skip the per-lane metadata probe.
             let key = if serial_builds {
-                target_dir_key(s, inputs.target_dir)
+                inputs.target_dir.to_path_buf()
             } else {
                 target_dir_key_with_env(console, inputs.project_root, s, inputs.target_dir)
             };
@@ -1345,7 +1253,6 @@ fn build_lane(
         LaneKind::Parallel | LaneKind::Isolated => Some(ShapeBuild::Cargo(build_direct(
             console, inputs, sweep, attempt, extra_args, &env,
         )?)),
-        LaneKind::Serial if serial_unattributable(sweep, &env, extra_args).is_some() => None,
         LaneKind::Serial => Some(ShapeBuild::Cargo(build_serial(
             console, inputs, sweep, attempt, extra_args, &env,
         )?)),
@@ -2322,7 +2229,6 @@ mod prepare_tests {
                 extra_args: &[],
                 allow_flags: &[],
                 doctests: false,
-                multi: false,
                 commands: false,
                 certifying: false,
             },
@@ -2413,36 +2319,6 @@ mod prepare_tests {
         assert!(err.contains("support build"), "{err}");
     }
 
-    /// Validation case: cargo-mediated parallelism on the serial lane is
-    /// refused under a complete claim, pointing at the attributable lane.
-    #[test]
-    fn cargo_mediated_parallelism_is_refused_under_complete() {
-        let parallel_serial = planned(crate::profile::SweepDecl {
-            label: "threaded".into(),
-            lane_exec: crate::profile::LaneExec::Serial {
-                threads: crate::profile::Threads::CargoDefault,
-            },
-            ..Default::default()
-        });
-        let err = refuse_unattributable_serial(&parallel_serial, &LaneEnv::default(), &[])
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("parallel = { budget = N }"), "{err}");
-        let serial = planned(crate::profile::SweepDecl {
-            label: "serial".into(),
-            lane_exec: crate::profile::LaneExec::Serial {
-                threads: crate::profile::Threads::Watchdogged,
-            },
-            ..Default::default()
-        });
-        // The serial sweep passes the parallelism check; whether the shim can
-        // run on this host is the second check, decided by the environment.
-        let second = refuse_unattributable_serial(&serial, &LaneEnv::default(), &[]);
-        assert!(
-            second.as_ref().is_ok() || second.unwrap_err().to_string().contains("cannot isolate")
-        );
-    }
-
     /// brokkr#48 end to end: a non-certifying run whose lane carries an
     /// unfiltered listing keeps a skip naming a test that no longer exists on
     /// the prepared profile, where it fails a green test phase, and not as
@@ -2515,10 +2391,10 @@ mod prepare_tests {
             _: &PlannedSweep,
             _: &Attempt,
         ) -> Result<PreparedLane, DevError> {
-            Ok(PreparedLane::without_inventory(
-                LaneEnv::default(),
-                UnavailableReason::CargoThreaded,
-            ))
+            Ok(PreparedLane {
+                unavailable: Some(UnavailableReason::PrepareFailed("no inventory".into())),
+                ..PreparedLane::bare(LaneEnv::default())
+            })
         }
         fn universe(
             &mut self,
@@ -2614,13 +2490,13 @@ mod prepare_tests {
                 .unavailable_reason()
                 .unwrap()
                 .to_string()
-                .contains("one output stream")
+                .contains("no inventory")
         );
         assert!(lane.inventory.executions().is_empty() && lane.inventory.artifacts().is_empty());
         assert!(!prep.plan.complete, "a plan with a blind lane is not whole");
         assert!(
             prep.lanes.get(LaneIdx::new(0)).unwrap().is_some(),
-            "the lane still runs, through cargo"
+            "the lane still runs"
         );
     }
 
@@ -2763,7 +2639,7 @@ mod package_prebuild_tests {
         let sweep = PlannedSweep::from(SweepDecl {
             label: "pkg".into(),
             packages: vec!["a".into(), "b".into()],
-            feature_unification: crate::config::FeatureUnification::Package,
+            resolve: crate::config::Resolve::Alone,
             filters: LaneFilters {
                 targets: vec![TargetSelector::Test(TargetName::new("stack"))],
                 ..Default::default()
@@ -2841,7 +2717,7 @@ mod package_prebuild_tests {
             let sweep = PlannedSweep::from(SweepDecl {
                 label: "pkg".into(),
                 packages: packages.iter().map(|p| (*p).to_owned()).collect(),
-                feature_unification: crate::config::FeatureUnification::Package,
+                resolve: crate::config::Resolve::Alone,
                 filters: LaneFilters {
                     targets: vec![TargetSelector::Test(TargetName::new("stack"))],
                     ..Default::default()

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::evidence::{PassRecord, Root, TaskRow};
-use super::{Attribution, HungTest, Leader, TimeoutReason};
+use super::{Attribution, HungTest, TimeoutReason};
 use crate::clean::layout::TEST_HUNG_SNAPSHOTS_KEPT;
 use crate::process::owned_child::SignalOutcome;
 use brokkr_lock::RunToken;
@@ -20,9 +20,8 @@ const EVIDENCE_FILE: &str = "evidence.txt";
 const WRITING_MARKER: &str = ".writing";
 
 /// A process whose threads may be the charged test's, with the test names
-/// its own stream had in flight. Only a process brokkr verified (a direct
-/// test binary, or a shim peer by its admitted identity) is a candidate, and
-/// its threads are named only where a reading's process start matches.
+/// its own stream had in flight. Only the process brokkr
+/// started is a candidate, and its threads are named only where a reading's process start matches.
 #[derive(Clone, Debug)]
 pub(super) struct Candidate {
     pub(super) root: Root,
@@ -46,7 +45,6 @@ pub(super) struct Gathered {
 
 /// The verdict a record is filed under.
 pub(super) struct Filed {
-    pub(super) leader: Leader,
     pub(super) leader_pid: u32,
     pub(super) reason: TimeoutReason,
     pub(super) attribution: Attribution,
@@ -116,7 +114,6 @@ pub(super) fn record_hung_test(
     HungTest {
         reason: filed.reason,
         attribution: filed.attribution,
-        leader: filed.leader,
         elapsed: filed.elapsed,
         ceiling: filed.ceiling,
         snapshot_dir,
@@ -694,16 +691,7 @@ fn snapshot_line(hung: &HungTest, cwd: &Path) -> String {
     }
 }
 
-fn idle_cause(leader: Leader) -> &'static str {
-    match leader {
-        Leader::Cargo => {
-            "cargo produced no test progress before the first test or after the last; a build-directory lock held by another cargo can cause this"
-        }
-        Leader::TestBinary => {
-            "the directly run test binary produced no test progress before the first test or after the last"
-        }
-    }
-}
+const IDLE_CAUSE: &str = "the directly run test binary produced no test progress before the first test or after the last";
 
 fn wall_context(blamed: &[String]) -> String {
     match blamed {
@@ -763,9 +751,8 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
             }
         }
         (TimeoutReason::Idle, _) => {
-            let cause = idle_cause(hung.leader);
             format!(
-                "no test in flight for {ran}s ({}) - {cause}",
+                "no test in flight for {ran}s ({}) - {IDLE_CAUSE}",
                 if ran == limit {
                     "the idle ceiling".to_owned()
                 } else {
@@ -774,18 +761,10 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
             )
         }
         (TimeoutReason::NoCompletion, Attribution::Exact { name }) => {
-            if hung.leader == Leader::TestBinary {
-                format!(
-                    "the direct test binary running `{name}` {} with no completion record observed",
-                    timing("process ceiling"),
-                )
-            } else {
-                format!(
-                    "{} {} with no completion record observed",
-                    named(name),
-                    timing("per-test timeout"),
-                )
-            }
+            format!(
+                "the direct test binary running `{name}` {} with no completion record observed",
+                timing("process ceiling"),
+            )
         }
         (TimeoutReason::NoCompletion, _) => format!(
             "no test completed for {ran}s ({}) - the test in progress could not be named",
@@ -796,14 +775,10 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
             },
         ),
         (TimeoutReason::Watched | TimeoutReason::OneTestWall, Attribution::Exact { name }) => {
-            if hung.leader == Leader::TestBinary {
-                format!(
-                    "the direct test binary running `{name}` {}",
-                    timing("process ceiling")
-                )
-            } else {
-                format!("{} {}", named(name), timing("per-test timeout"))
-            }
+            format!(
+                "the direct test binary running `{name}` {}",
+                timing("process ceiling")
+            )
         }
         (
             TimeoutReason::Watched | TimeoutReason::OneTestWall,
@@ -814,18 +789,14 @@ pub(crate) fn format_hung_test(hung: &HungTest, cwd: &Path) -> String {
         }
         (TimeoutReason::Wall { .. }, _) => "the run wall deadline expired".to_owned(),
     };
-    let group = match hung.leader {
-        Leader::Cargo => "cargo process group",
-        Leader::TestBinary => "the direct test binary's process group",
-    };
     // A sent signal is the kernel accepting it for the group, not an
     // observed exit; the children are those a reading saw in the group.
     let mut out = format!(
-        "{headline}\n  {} {group} (pgid {}); {child_text}",
+        "{headline}\n  {} the direct test binary's process group (pgid {}); {child_text}",
         if hung.killed {
-            "SIGKILL sent to the"
+            "SIGKILL sent to"
         } else {
-            "no confirmed SIGKILL to the"
+            "no confirmed SIGKILL to"
         },
         hung.leader_pid,
     );

@@ -414,12 +414,12 @@ from = "a"
             "{err}"
         );
         let known = root_table(
-            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
+            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\nresolve = \"workspace\"\n[[dependency_rule]]\nsweep = \"core\"\nfrom = \"a\"\nforbid = \"b\"\n",
         );
         let config = parse_dev_config(&known);
         assert!(config.is_ok(), "{:?}", config.err());
         let unknown = root_table(
-            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\n[[dependency_rule]]\nsweep = \"cor\"\nfrom = \"a\"\nforbid = \"b\"\n",
+            "project = \"ratatoskr\"\n[[check]]\nname = \"core\"\nresolve = \"workspace\"\n[[dependency_rule]]\nsweep = \"cor\"\nfrom = \"a\"\nforbid = \"b\"\n",
         );
         let err = parse_dev_config(&unknown).err().unwrap().to_string();
         assert!(err.contains("configured: core"), "{err}");

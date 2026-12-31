@@ -15,7 +15,7 @@ use super::{
     CargoSelectionPurpose, LaneIdx, Phase, PhaseFailure, cargo_selection_args, describe_sweep,
     phase_elapsed, phase_inert, runtime_budget, sweep_target_facts,
 };
-use crate::build_purpose::environment::{claim_sweep_target, merged_env, sweep_cargo_env};
+use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
 use crate::cargo::packages::PackageSelection;
 use crate::config::{LintsConfig, RustdocConfig, SitedAllow};
 use crate::diagnostic::{Diagnostic, Owner, OwnerIndex};
@@ -172,6 +172,10 @@ fn report_failed_command(console: &ConsoleSession, line_shape: &str, command: &s
 }
 
 /// Render and launch from the same final arguments and environment.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The build's inputs and how its command is reported."
+)]
 fn launch_diagnostic(
     console: &ConsoleSession,
     phase: Phase,
@@ -180,6 +184,7 @@ fn launch_diagnostic(
     (env, unset): (&[(String, String)], &[&str]),
     line_shape: &str,
     reporter: Reporter,
+    owner: crate::front::Owner,
 ) -> Result<(output::CapturedOutput, String), DevError> {
     let command = output::CommandLine::cargo(project_root, args)
         .with_environment(env.iter().map(|(key, _)| key.as_str()), unset);
@@ -187,14 +192,15 @@ fn launch_diagnostic(
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env_refs: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let captured = output::run_cargo_unsetting(
+    let captured = crate::front::run(
         console,
-        &arg_refs,
-        project_root,
-        &env_refs,
-        unset,
-        Some(phase),
+        &crate::front::Call {
+            unset,
+            phase: Some(phase),
+            ..crate::front::Call::new(&arg_refs, project_root, &env_refs, owner)
+        },
     )
+    .map(|built| built.captured)
     .inspect_err(|error| {
         // Stopping `check` fails no command. The investigative runner names
         // the one it was running either way.
@@ -227,10 +233,6 @@ fn run_one_diagnostic_cargo(
     // Apply the sweep's env to the diagnostic build too, so a build-affecting
     // var, a cfg in `rustflags` and the target dir are set consistently
     // across every phase, not just the tests.
-    if sweep.target_location().is_isolated() {
-        let target_dir = build::project_info(console, project_root)?.target_dir;
-        claim_sweep_target(console, sweep, &target_dir)?;
-    }
     let brokkr_env = sweep_cargo_env(console, project_root, sweep)?;
     let (mut env_owned, unset) = diagnostic_environment(sweep, &brokkr_env);
     let mut args = args.to_vec();
@@ -275,16 +277,18 @@ fn run_one_diagnostic_cargo(
         (&env_owned, unset),
         &line_shape,
         reporter,
+        sweep.owner(phase.as_str(), run.resolution.as_deref()),
     )?;
     runtime_budget::cargo(&captured, Some(phase), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
     if doc_check && captured.success() {
-        // `output_dir` is the directory the scheduler resolved under this
-        // sweep's own env, any isolation leaf included. A failed Cargo
+        // `output_dir` is the target directory the scheduler resolved under this
+        // sweep's own env. A failed Cargo
         // invocation can leave partial documentation. Artifact messages alone
         // give no assurance about the mode or output path of each unit.
         if let Some(dir) = output_dir {
-            crate::rustdoc_check::stamp_outputs(console, &stdout, dir, sweep.target(), started);
+            let dir = crate::front::cargo_target(dir);
+            crate::rustdoc_check::stamp_outputs(console, &stdout, &dir, sweep.target(), started);
         } else {
             console.warn(&format!(
                 "sweep '{}': unknown Cargo target directory, skipping rustdoc freshness stamps",
@@ -1742,6 +1746,7 @@ mod tests {
             (&env, unset),
             "clippy probe",
             Reporter::Clippy,
+            crate::front::Owner::command("test", "probe"),
         )
         .unwrap();
         assert!(command.contains("unset CARGO_ENCODED_RUSTFLAGS"));
@@ -1764,8 +1769,8 @@ mod tests {
             "[workspace]\n[package]\nname = 'probe'\nversion = '0.1.0'\nedition = '2021'\n",
         )
         .unwrap();
-        std::fs::write(root.join("src/lib.rs"), "").unwrap();
-        let args = vec!["doc".to_owned(), "--package=absent".to_owned()];
+        std::fs::write(root.join("src/lib.rs"), "compile_error!(\"no\");").unwrap();
+        let args = vec!["doc".to_owned(), "--offline".to_owned()];
         let env = vec![
             ("CARGO_TARGET_DIR".to_owned(), "target".to_owned()),
             ("CARGO_BUILD_BUILD_DIR".to_owned(), "build".to_owned()),
@@ -1784,10 +1789,11 @@ mod tests {
                 (&env, &[]),
                 shape,
                 Reporter::Check { commands: false },
+                crate::front::Owner::command("test", "probe"),
             )
         };
-        // An unknown package gives a regular nonzero exit. A missing cwd
-        // instead fails the spawn, after the command has been assembled.
+        // Code that doesn't compile gives a regular nonzero exit. A missing cwd
+        // instead fails the launch, after the command has been assembled.
         let (captured, command) = launch(&root).unwrap();
         assert!(!captured.success());
         let missing = root.join("absent");

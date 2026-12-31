@@ -5,7 +5,6 @@
 //! fresh exclusive hold proves that their writers have stopped. A reservation
 //! claim also excludes bench children that can outlive that hold. Dispatch
 //! consumes its [`MaintenancePhase`] here before it creates new entries.
-//! Removing a session's path closes nothing a surviving test holds open.
 //!
 //! `docs/commands/clean.md` lists the swept stores and their boundaries.
 
@@ -211,7 +210,6 @@ fn scan_stores(
     candidate: VisitCandidate<'_>,
 ) -> ScanErrors {
     scan_in(
-        crate::user_dirs::harness_dir().as_deref(),
         crate::user_dirs::launch_dir().as_deref(),
         state_root,
         clean,
@@ -220,7 +218,6 @@ fn scan_stores(
 }
 
 fn scan_in(
-    harness: Option<&Path>,
     launch: Option<&Path>,
     state_root: Option<&Path>,
     clean: bool,
@@ -230,9 +227,6 @@ fn scan_in(
         candidate,
         errors: ScanErrors::default(),
     };
-    if let Some(harness) = harness {
-        crate::test_runner::scan_shim_leftovers(&mut scan, &Location::new(harness));
-    }
     if let Some(launch) = launch {
         scan.open_dir(&Location::new(launch), |scan, launch| {
             launch::scan_leftovers(scan, launch);
@@ -534,7 +528,7 @@ mod tests {
             console,
             true,
             false,
-            |visit| scan_in(None, None, Some(&root), true, visit),
+            |visit| scan_in(None, Some(&root), true, visit),
             || stopped.get(),
             |path, _| {
                 fs::remove_file(&path.lookup)?;
@@ -550,7 +544,7 @@ mod tests {
                 console,
                 clean,
                 false,
-                |visit| scan_in(None, None, Some(&root), clean, visit),
+                |visit| scan_in(None, Some(&root), clean, visit),
                 || false,
                 |_, _| Err(io::ErrorKind::PermissionDenied.into()),
             )
@@ -560,13 +554,9 @@ mod tests {
         }
     }
 
-    fn candidates_in(
-        harness: Option<&Path>,
-        launch: Option<&Path>,
-        state_root: Option<&Path>,
-    ) -> Vec<PathBuf> {
+    fn candidates_in(launch: Option<&Path>, state_root: Option<&Path>) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        scan_in(harness, launch, state_root, false, &mut |path, _, _| {
+        scan_in(launch, state_root, false, &mut |path, _, _| {
             paths.push(path.report.clone());
         });
         paths
@@ -577,13 +567,9 @@ mod tests {
     fn each_store_recognises_only_its_own_leftover_names() {
         use crate::check_cmd::is_generated_config_name as config;
         use crate::runnables::is_staging_copy_name as staging;
-        use crate::test_runner::is_session_dir_name as session;
         let synth = ProjectState::new(Path::new("/s")).nextest_synth_file();
         let synth = synth.as_path();
 
-        assert!(session("4242-1730000000000000000-0"));
-        assert!(!session("4242-17300"));
-        assert!(!session("lock"));
         assert!(config(synth, "nextest-synth.4242-3.toml"));
         assert!(!config(synth, "nextest-synth.toml"));
         assert!(!config(synth, "nextest-sweep-env.4242-3.toml"));
@@ -616,7 +602,7 @@ mod tests {
         ] {
             fs::write(file, b"x").unwrap();
         }
-        let mut found = candidates_in(None, None, Some(&root));
+        let mut found = candidates_in(None, Some(&root));
         found.sort();
         let mut expected = vec![
             old,
@@ -649,7 +635,7 @@ mod tests {
         std::os::unix::fs::symlink(&config, artifacts.join(".staging-9-2")).unwrap();
         for clean in [false, true] {
             let mut found = Vec::new();
-            let errors = scan_in(None, None, Some(&root), clean, &mut |path, kind, _| {
+            let errors = scan_in(None, Some(&root), clean, &mut |path, kind, _| {
                 assert!(kind.is_file());
                 found.push(path.report.clone());
             });
@@ -660,21 +646,14 @@ mod tests {
     }
 
     #[test]
-    fn the_candidate_scan_leaves_session_and_launch_entries_in_place() {
+    fn the_candidate_scan_leaves_launch_entries_in_place() {
         let root = crate::test_scratch::SCRATCH.dir("maintenance", "candidate_scan");
-        let harness = root.join("harness");
-        let session = harness.join("4242-1730000000000000000-0");
         let launch = root.join("launch");
         let plan = launch.join("plans/plan");
-        std::fs::create_dir_all(&session).unwrap();
         std::fs::create_dir_all(launch.join("plans")).unwrap();
         std::fs::write(&plan, b"plan").unwrap();
 
-        assert_eq!(
-            candidates_in(Some(&harness), Some(&launch), None),
-            vec![session.clone(), plan.clone()]
-        );
-        assert!(session.is_dir());
+        assert_eq!(candidates_in(Some(&launch), None), vec![plan.clone()]);
         assert_eq!(std::fs::read(plan).unwrap(), b"plan");
         assert!(!launch.join("probes").exists());
     }
@@ -682,15 +661,15 @@ mod tests {
     #[test]
     fn an_unopenable_store_keeps_its_path_and_cause() {
         let root = crate::test_scratch::SCRATCH.dir("maintenance", "unopenable_store");
-        let harness = root.join("harness");
-        std::fs::write(&harness, b"not a directory").unwrap();
+        let launch = root.join("launch");
+        std::fs::write(&launch, b"not a directory").unwrap();
 
-        let scan = scan_in(Some(&harness), None, None, false, &mut |_, _, _| {});
+        let scan = scan_in(Some(&launch), None, false, &mut |_, _, _| {});
         assert!(matches!(
             scan.first,
             Some(DevError::IoContext { action, path: Some(path), source })
                 if action == "cannot open"
-                    && path == harness
+                    && path == launch
                     && source.raw_os_error() == Some(libc::ENOTDIR)
         ));
     }

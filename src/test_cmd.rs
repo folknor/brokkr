@@ -8,8 +8,8 @@
 //! envelope (`check_cmd::DirectRuntime`). A failing or crashing harness never
 //! hides the ones after it, and one with no match costs a listing, not a cargo
 //! invocation. `harness = false` targets are excluded and named. A doc-only
-//! sweep is still one `cargo test --doc`, since ordinary discovery cannot see
-//! doctests. Defaults to release;
+//! sweep runs rustdoc on the package's library, since ordinary discovery cannot
+//! see doctests. Defaults to release;
 //! `--debug` switches to the dev profile, `--release` forces it back, and
 //! when neither is passed the `[test] debug` toml field decides. Streams
 //! the test's own
@@ -337,59 +337,26 @@ mod tests {
         assert!(RunReport::merge(Vec::new()).outcome == Outcome::NoMatch);
     }
 
-    /// The exit detail is the harness's, from cargo's own line - cargo's 101
-    /// says nothing about how the harness died - and the in-flight test is
-    /// offered as a suspect, never filed as the failure itself.
+    /// The in-flight test is offered as a suspect, never filed as the failure
+    /// itself.
     #[test]
     fn a_harness_failure_names_the_signal_and_only_suspects_a_test() {
         use std::os::unix::process::ExitStatusExt;
-        let status =
-            crate::output::Ending::from_exit_status(&std::process::ExitStatus::from_raw(101 << 8));
-        let stderr = [
-            "error: test failed, to rerun pass `-p pkg --test cli`",
-            "",
-            "Caused by:",
-            "  process didn't exit successfully: `/t/deps/cli-1 x` (signal: 6, SIGABRT: process abort signal)",
-        ];
-        let f = harness_failure(
-            "test:cli",
-            &status,
-            false,
-            &stderr,
-            &["cli::overflows".to_owned()],
-        );
-        assert_eq!(
-            f.what,
-            "test harness failed (signal: 6, SIGABRT: process abort signal)"
-        );
+        let aborted = crate::output::Ending::from_exit_status(&std::process::ExitStatus::from_raw(
+            libc::SIGABRT,
+        ));
+        let f = harness_failure("test:cli", &aborted, &["cli::overflows".to_owned()]);
+        assert_eq!(f.what, "test harness failed (signal: 6, SIGABRT)");
         let msg = f.msg.expect("a suspect");
         assert!(
             msg.contains("cli::overflows") && msg.contains("suspect"),
             "{msg}"
         );
-
-        let bare = harness_failure("test:cli", &status, false, &[], &[]);
-        assert_eq!(
-            bare.what,
-            "test harness failed (cargo exited with code 101)"
-        );
-        assert!(bare.msg.is_none(), "no start seen, no suspect");
-    }
-
-    /// A directly run harness's status is its own, so the detail is read
-    /// from it - never from cargo lines that a direct run does not have.
-    #[test]
-    fn a_direct_harness_failure_reads_its_own_status() {
-        use std::os::unix::process::ExitStatusExt;
-        let aborted = crate::output::Ending::from_exit_status(&std::process::ExitStatus::from_raw(
-            libc::SIGABRT,
-        ));
-        let f = harness_failure("test:cli", &aborted, true, &[], &[]);
-        assert_eq!(f.what, "test harness failed (signal: 6, SIGABRT)");
         let exited =
             crate::output::Ending::from_exit_status(&std::process::ExitStatus::from_raw(101 << 8));
-        let f = harness_failure("test:cli", &exited, true, &[], &[]);
+        let f = harness_failure("test:cli", &exited, &[]);
         assert_eq!(f.what, "test harness failed (exit status: 101)");
+        assert!(f.msg.is_none(), "no start seen, no suspect");
     }
 
     /// Only a single package is ever selected.
@@ -425,7 +392,8 @@ mod tests {
             [
                 "test",
                 "--no-run",
-                "--message-format=json-render-diagnostics",
+                "--message-format=json",
+                "--resolve=workspace",
                 "-p",
                 "pkg",
                 "--tests"
@@ -778,9 +746,9 @@ mod tests {
         assert_eq!(exact.last().map(String::as_str), Some("--exact"));
     }
 
-    /// The doc-only run is `cargo test --doc NAME` with the same libtest half.
+    /// A doc-only sweep's build names no doctest: the filter goes to rustdoc.
     #[test]
-    fn the_doc_only_run_shares_the_libtest_half() {
+    fn a_doc_only_sweep_builds_its_library_for_doctests() {
         let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             lane_exec: crate::profile::LaneExec::doc_only(),
@@ -794,10 +762,17 @@ mod tests {
             jobs: None,
             profile: crate::config::SweepProfile::Dev,
         };
-        let run = test_argv(&shape, "x");
-        let sep = run.iter().position(|a| a == "--").expect("separator");
-        assert_eq!(&run[..sep], ["test", "-p", "pkg", "--doc", "x"]);
-        assert_eq!(&run[sep + 1..], &direct_libtest_args("x", false)[1..]);
+        assert_eq!(
+            doctest_argv(&shape),
+            [
+                "test",
+                "--message-format=json",
+                "--resolve=workspace",
+                "-p",
+                "pkg",
+                "--doc"
+            ]
+        );
     }
 
     #[test]
@@ -891,104 +866,6 @@ mod tests {
         // a user's println! starting with "test" wouldn't match the exact
         // " ... ok" / "... FAILED" / "... ignored" suffixes.
         assert!(keep_stdout_line("test the things now"));
-    }
-
-    #[test]
-    fn stderr_filter_strips_compile_progress() {
-        let mut in_block = false;
-        assert!(!keep_stderr_compile_line(
-            "   Compiling brokkr v0.1.0",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line(
-            " Downloading crates ...",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line(
-            "    Checking serde v1.0.0",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line(
-            "    Finished `release` profile [optimized] target(s) in 45.13s",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line(
-            "    Blocking waiting for file lock on build directory",
-            &mut in_block
-        ));
-        assert!(!in_block);
-    }
-
-    #[test]
-    fn stderr_filter_strips_warning_block() {
-        let mut in_block = false;
-        assert!(!keep_stderr_compile_line(
-            "warning: unused variable: `x`",
-            &mut in_block
-        ));
-        assert!(in_block);
-        assert!(!keep_stderr_compile_line(
-            "  --> src/lib.rs:10:5",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line("   |", &mut in_block));
-        assert!(!keep_stderr_compile_line("10 | let x = 1;", &mut in_block));
-        assert!(!keep_stderr_compile_line(
-            "   |     ^ help: rename to _x",
-            &mut in_block
-        ));
-        // Blank line terminates the block.
-        assert!(!keep_stderr_compile_line("", &mut in_block));
-        assert!(!in_block);
-        // Normal content after the block passes through again.
-        assert!(keep_stderr_compile_line("real test output", &mut in_block));
-    }
-
-    #[test]
-    fn stderr_filter_strips_error_block() {
-        let mut in_block = false;
-        assert!(!keep_stderr_compile_line(
-            "error[E0425]: cannot find value `foo`",
-            &mut in_block
-        ));
-        assert!(in_block);
-        assert!(!keep_stderr_compile_line(
-            "  --> src/lib.rs:1:1",
-            &mut in_block
-        ));
-        assert!(!keep_stderr_compile_line("", &mut in_block));
-        assert!(!in_block);
-        // `error:` (no brackets) also triggers the block.
-        assert!(!keep_stderr_compile_line(
-            "error: aborting due to previous error",
-            &mut in_block
-        ));
-    }
-
-    #[test]
-    fn stderr_filter_strips_warning_summary_line() {
-        let mut in_block = false;
-        assert!(!keep_stderr_compile_line(
-            "warning: `pbfhogg` (lib) generated 3 warnings",
-            &mut in_block
-        ));
-        // The summary line triggers a block because it starts with `warning:`,
-        // but the very next blank line closes it so subsequent content flows.
-        assert!(in_block);
-        assert!(!keep_stderr_compile_line("", &mut in_block));
-        assert!(!in_block);
-    }
-
-    #[test]
-    fn stderr_filter_keeps_non_compile_content() {
-        let mut in_block = false;
-        assert!(keep_stderr_compile_line(
-            "some random line that isn't cargo",
-            &mut in_block
-        ));
-        // Blank lines when not inside a block pass through - a blank line
-        // between real output shouldn't be silently swallowed.
-        assert!(keep_stderr_compile_line("", &mut in_block));
     }
 
     #[test]
@@ -1376,16 +1253,15 @@ include_ignored = false
         );
     }
 
-    /// The pre-build compiles the lane like the test run does: the pinned
-    /// unification and the `[lints] allow` `--config` share both ride it, or a
-    /// package-mode lane pre-builds under ambient resolution and a denied lint
-    /// fails the pre-build before `cargo test` is reached.
+    /// The pre-build compiles the lane like the test run does: how the sweep
+    /// resolves and the `[lints] allow` `--config` share both ride it, or a
+    /// denied lint fails the pre-build before the tests are built.
     #[test]
-    fn pre_build_carries_the_unification_pin_and_the_allow_config() {
+    fn pre_build_resolves_as_the_sweep_and_carries_the_allow_config() {
         let console = &crate::output::ConsoleSession::new();
         let sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
             packages: vec!["daemon".to_owned()],
-            feature_unification: crate::config::FeatureUnification::Package,
+            resolve: crate::config::Resolve::Alone,
             ..crate::profile::SweepDecl::default()
         });
         let allow = vec![
@@ -1399,11 +1275,8 @@ include_ignored = false
             crate::config::SweepProfile::Release,
             Some(1),
         );
-        assert!(
-            args.iter()
-                .any(|a| a == "resolver.feature-unification=\"package\""),
-            "{args:?}"
-        );
+        // Alone is what `-p` means by itself.
+        assert!(!args.iter().any(|a| a.starts_with("--resolve")), "{args:?}");
         assert!(
             args.iter().any(|a| a == "build.rustflags=[\"-A\",\"x\"]"),
             "{args:?}"
@@ -1411,7 +1284,6 @@ include_ignored = false
         assert!(args.windows(2).any(|pair| pair == ["-j", "1"]));
         assert!(args.iter().any(|a| a == "--release"), "{args:?}");
 
-        // An unpinned sweep with no allows stays byte-identical to before.
         let plain_sweep = crate::profile::PlannedSweep::from(crate::profile::SweepDecl::default());
         let plain = pre_build_argv(
             &plain_sweep,
@@ -1424,7 +1296,8 @@ include_ignored = false
             plain,
             [
                 "build",
-                "--message-format=json-render-diagnostics",
+                "--message-format=json",
+                "--resolve=workspace",
                 "-p",
                 "bin"
             ]
@@ -1464,6 +1337,7 @@ include_ignored = false
                 "piners-strategy".into(),
                 "piners-harness".into(),
             ],
+            resolve: crate::config::Resolve::Alone,
             build_packages: vec!["piners-runner".into()],
             features: crate::profile::FeatureConfig {
                 tokens: vec![
@@ -1551,6 +1425,7 @@ include_ignored = false
                 )],
             }),
             support_fingerprint: check_cmd::support_fingerprint(support).unwrap(),
+            doctests: Vec::new(),
             runtime_fingerprint: check_cmd::BuildRuntimeIndex::default()
                 .fingerprint()
                 .unwrap(),
@@ -1696,13 +1571,18 @@ include_ignored = false
     /// re-verifies the build through `recheck_sweep`. The sweep here is
     /// doc-only (so the recheck builds nothing) with a recorded support
     /// fingerprint the rebuild no longer produces - drift - so the sweep is
-    /// prepared again and comes back rebuilt, without cargo. (`run_sweeps`
-    /// refuses `--timeout` for a doc-only sweep before any preparation, so
-    /// the refusal is no longer a cargo-free end of a re-preparation.)
+    /// prepared again and comes back rebuilt.
     #[test]
     fn a_drifted_sweep_is_rebuilt_before_it_runs() {
         let console = &crate::output::ConsoleSession::new();
-        let dir = crate::test_scratch::SCRATCH.dir("test_cmd", "run_ready_recheck");
+        let dir = crate::test_scratch::cargo_fixture("run_ready_recheck");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\n[package]\nname = 'core'\nversion = '0.1.0'\nedition = '2024'\n\
+             [lib]\nname = 'fixture'\npath = 'lib.rs'\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("lib.rs"), "").unwrap();
         let server = dir.join("server");
         std::fs::write(&server, b"the planned server").unwrap();
         let support = vec![check_cmd::SupportArtifact {
@@ -1914,7 +1794,7 @@ include_ignored = false
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use test_runner::{Ceilings, Launch, LibtestArgs, LibtestEnv, LibtestInvocation};
+        use test_runner::{Ceilings, Launch, LibtestArgs, LibtestInvocation};
         use test_runner::{ObsEvent, Observe, RunContext, StopSignal};
 
         let root = crate::test_scratch::SCRATCH.dir("test_cmd", "interrupted_timings");
@@ -1945,7 +1825,6 @@ END
                 }
                 true
             })),
-            ..Observe::default()
         };
         let console = crate::output::ConsoleSession::new();
         let mut rows = Vec::new();
@@ -1958,12 +1837,11 @@ END
                 args: LibtestArgs::default(),
                 cwd: &root,
                 state_root: &root,
-                env: LibtestEnv::Direct(&[]),
-                context: RunContext::new(stop, |_| {}),
+                env: &[],
+                context: RunContext::new(stop),
                 abort: None,
             },
             Ceilings::shared_harness(),
-            |_, _| {},
             |_| {},
             |_| {},
             |completed| record_completed("lib run 1/3", completed, &mut rows),
@@ -1985,7 +1863,6 @@ END
             test_tag: Some(&render),
             target: "lib",
             ceilings: Ceilings::one_test(Duration::from_secs(20), "tests::hang"),
-            announce: false,
             listed: None,
             observe: test_runner::Observe::default(),
             timings: None,
@@ -1996,7 +1873,6 @@ END
         let mut hung = HungTest {
             reason: TimeoutReason::Watched,
             attribution: exact(),
-            leader: test_runner::Leader::Cargo,
             elapsed: Duration::from_secs(20),
             ceiling: Duration::from_secs(20),
             snapshot_dir: PathBuf::new(),

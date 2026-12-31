@@ -3,13 +3,12 @@
 use crate::output::ConsoleSession;
 use crate::output::Stream;
 use crate::test_runner;
-use crate::test_runner::CargoLine;
 
 use super::run::SweepPlan;
 use super::verdict::FailureSet;
 
 /// What one sweep has already shown in full, shared across its `-N`
-/// iterations: failure sets, reproduction lines and doc-only build failures.
+/// iterations: failure sets and reproduction lines.
 /// A later iteration repeating one has its block suppressed - the FAIL footer
 /// alone carries the per-run message. One state per sweep, never per command:
 /// another sweep (other features, env or profile) failing the same way is
@@ -21,9 +20,6 @@ pub(super) struct RepeatState {
     /// Reproduction lines already printed, so a harness failing on every
     /// iteration names its command once.
     pub(super) seen_hints: std::sync::Mutex<std::collections::HashSet<String>>,
-    /// Doc-only build failures already shown in full, by their formatted
-    /// diagnostics.
-    pub(super) seen_build_failures: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl RepeatState {
@@ -40,15 +36,6 @@ impl RepeatState {
         self.seen_failures
             .lock()
             .map(|mut s| s.insert(sig.clone()))
-            .unwrap_or(true)
-    }
-
-    /// Record a doc-only build failure; true the first time this sweep
-    /// reports these diagnostics.
-    pub(super) fn first_build_failure(&self, diagnostics: &str) -> bool {
-        self.seen_build_failures
-            .lock()
-            .map(|mut s| s.insert(diagnostics.to_owned()))
             .unwrap_or(true)
     }
 }
@@ -209,78 +196,38 @@ impl StdoutCondenser {
     }
 }
 
-/// `direct` starts the forwarder in the test phase: a directly executed
-/// harness has no cargo in front of it, so no compile chatter and no
-/// `Running ...` line will ever arrive to switch it over - without this its
-/// whole stderr was filtered as compile output.
+/// Everything on a harness's stderr is the test talking, but for the hint every
+/// panic ends with.
 pub(super) fn make_stderr_forwarder(
     console: &ConsoleSession,
     sink: Option<LineSink>,
-    direct: bool,
 ) -> impl FnMut(&[u8]) + Send + 'static {
-    // Cargo and its children share stderr. Cargo's launch marker ends
-    // compile filtering before the child writes its own diagnostics. The
-    // `Doc-tests` banner stays visible and starts the test phase even when
-    // a doc-only invocation has no `Running` line.
-    let mut in_test_phase = direct;
-    let mut in_compile_block = false;
     let mut prev_blank = true;
     let console = console.clone();
     move |raw| {
-        let text = crate::test_runner::line_text(raw);
-        let line = text.as_ref();
-        let kind = CargoLine::parse(line);
-        let want = match kind {
-            CargoLine::Running if !direct => {
-                in_test_phase = true;
-                false
-            }
-            CargoLine::DocTests if !direct => {
-                in_test_phase = true;
-                true
-            }
-            CargoLine::BacktraceHint => false,
-            wrapper if !direct && rerun_wrapper(&wrapper) => false,
-            _ if in_test_phase => true,
-            _ => keep_stderr_compile_line(line, &mut in_compile_block),
-        };
-        if want {
-            let is_blank = line.trim().is_empty();
-            if !(is_blank && prev_blank) {
-                prev_blank = is_blank;
-                if let Some(s) = &sink {
-                    if let Ok(mut v) = s.lock() {
-                        v.push((Stream::Err, raw.to_vec()));
-                    }
-                    return;
+        let text = test_runner::line_text(raw);
+        let line = test_runner::strip_ansi(&text);
+        if line.trim_start().starts_with(BACKTRACE_HINT) {
+            return;
+        }
+        let is_blank = line.trim().is_empty();
+        if is_blank && prev_blank {
+            return;
+        }
+        prev_blank = is_blank;
+        match &sink {
+            Some(sink) => {
+                if let Ok(mut lines) = sink.lock() {
+                    lines.push((Stream::Err, raw.to_vec()));
                 }
-                console.child_line(Stream::Err, raw);
             }
+            None => console.child_line(Stream::Err, raw),
         }
     }
 }
 
-/// Recover diagnostic blocks filtered before a missing launch banner.
-/// Cargo and rustdoc share stderr, and build status arrives on a different
-/// pipe. Replay after a failed run so a scheduling race between the drains
-/// cannot expose compiler warnings on a successful one.
-pub(super) fn suppressed_stderr_diagnostics<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-) -> String {
-    let mut in_block = false;
-    let mut diagnostics = Vec::new();
-    for line in lines {
-        let in_diagnostic = in_block || starts_compile_diagnostic(line);
-        if !keep_stderr_compile_line(line, &mut in_block)
-            && in_diagnostic
-            && !rerun_wrapper(&CargoLine::parse(line))
-            && CargoLine::parse(line) != CargoLine::BacktraceHint
-        {
-            diagnostics.push(line);
-        }
-    }
-    diagnostics.join("\n")
-}
+const BACKTRACE_HINT: &str =
+    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace";
 
 /// Strip test-harness framing on stdout. The test's own `println!` output,
 /// panic messages, and `failures:` sections pass through.
@@ -308,50 +255,6 @@ pub(super) fn keep_stdout_line(line: &str) -> bool {
     true
 }
 
-/// Strip cargo's compile-phase chatter on stderr: `Compiling`/`Finished`/
-/// `Blocking` progress, `warning:`/`error:` blocks (multi-line, terminated
-/// by a blank line), the `N warnings emitted` summary, and rustc's trailing
-/// `--explain` hints. Compile errors are still shown via
-/// `filter_test_build_failure` in the BUILD FAILED path.
-pub(super) fn keep_stderr_compile_line(line: &str, in_block: &mut bool) -> bool {
-    let trimmed = line.trim_start();
-    if *in_block {
-        if trimmed.is_empty() {
-            *in_block = false;
-        }
-        return false;
-    }
-    if starts_compile_diagnostic(trimmed) {
-        *in_block = true;
-        return false;
-    }
-    if CargoLine::parse(line).is_status() {
-        return false;
-    }
-    if trimmed.contains("generated") && trimmed.contains("warning") {
-        return false;
-    }
-    // Rustc's trailing hints after the error blocks: the `[error]` summary
-    // already carries the error codes, so these would leak unprefixed.
-    if trimmed.starts_with("Some errors have detailed explanations")
-        || trimmed.starts_with("For more information about")
-    {
-        return false;
-    }
-    true
-}
-
-fn rerun_wrapper(kind: &CargoLine) -> bool {
-    matches!(kind, CargoLine::TestFailed | CargoLine::DoctestFailed)
-}
-
-fn starts_compile_diagnostic(line: &str) -> bool {
-    let line = line.trim_start();
-    line.starts_with("warning:")
-        || CargoLine::parse(line) == CargoLine::Error
-        || rerun_wrapper(&CargoLine::parse(line))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -369,7 +272,7 @@ mod tests {
             console.open_run_log(std::fs::File::create(&path).expect("create log"));
             let sink = buffered.then(LineSink::default);
             let mut out = make_stdout_forwarder(&console, sink.clone());
-            let mut err = make_stderr_forwarder(&console, sink.clone(), true);
+            let mut err = make_stderr_forwarder(&console, sink.clone());
             out(b"running 1 test\r");
             out(b"failures:\r");
             out(raw);
@@ -381,56 +284,5 @@ mod tests {
                 b"failures:\r\na\xff\r\nb\xfe\r\n"
             );
         }
-    }
-
-    #[test]
-    #[allow(clippy::expect_used)]
-    fn cargo_doctest_banner_ends_compile_stderr_filtering() {
-        let console = &crate::output::ConsoleSession::new();
-        let sink = LineSink::default();
-        let mut forward = make_stderr_forwarder(console, Some(std::sync::Arc::clone(&sink)), false);
-        for line in [
-            "   Compiling example v0.1.0",
-            "warning: compile diagnostic",
-            "   Doc-tests example",
-            "warning: doctest diagnostic",
-            "error[E0425]: cannot find value",
-            "error: doctest failed, to rerun pass `--doc`",
-            "error: test failed, to rerun pass `--doc`",
-        ] {
-            forward(line.as_bytes());
-        }
-        let expected = [
-            "   Doc-tests example",
-            "warning: doctest diagnostic",
-            "error[E0425]: cannot find value",
-        ]
-        .map(|line| (Stream::Err, line.as_bytes().to_vec()));
-        assert_eq!(
-            sink.lock().expect("stderr buffer").as_slice(),
-            expected.as_slice()
-        );
-    }
-
-    #[test]
-    #[allow(clippy::expect_used)]
-    fn rerun_wrappers_are_hidden_on_replay_and_visible_on_direct_runs() {
-        let lines = [
-            "error: diagnostic",
-            "  detail",
-            "error: doctest failed, to rerun pass `--doc`",
-            "error: test failed, to rerun pass `--lib`",
-        ];
-        assert_eq!(
-            suppressed_stderr_diagnostics(lines),
-            "error: diagnostic\n  detail"
-        );
-        let console = crate::output::ConsoleSession::new();
-        let sink = LineSink::default();
-        let mut forward = make_stderr_forwarder(&console, Some(std::sync::Arc::clone(&sink)), true);
-        for line in lines {
-            forward(line.as_bytes());
-        }
-        assert_eq!(sink.lock().expect("stderr buffer").len(), lines.len());
     }
 }

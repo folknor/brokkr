@@ -3,7 +3,7 @@
 //! A pidfd turns readable when its process exits, so a waiter wakes at the
 //! exit rather than at the next poll. `owned_child` uses it for both
 //! supervisors, so a measured wall is taken at the exit, not on the tick
-//! grid, and the harness shim uses it to stop billing a dead harness.
+//! grid.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};

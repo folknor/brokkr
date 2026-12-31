@@ -164,7 +164,7 @@ fn loading_refuses_an_included_gate_script_without_a_complete_profile() {
     std::fs::write(
         dir.join("brokkr.toml"),
         format!(
-            "{root}\n[[check]]\nname = \"all\"\n\n\
+            "{root}\n[[check]]\nname = \"all\"\nresolve = \"workspace\"\n\n\
              [test.profiles.gate]\ncertifies = \"complete\"\nsweeps = [\"all\"]\n"
         ),
     )
@@ -487,6 +487,7 @@ fn install_paths_and_except_imply_the_resolved_selection() {
         "[bin]\ninstall_paths = [\"bins/*\"]\n",
         "[bin]\ninstall = [\"a\", \"b\"]\ninstall_except = [\"a\"]\n",
     ] {
+        let body = &format!("{body}install_feature_check = \"always\"\n");
         let cfg = parse_dev_config(&root_table(body))
             .unwrap()
             .member_check
@@ -517,15 +518,26 @@ fn install_paths_and_except_imply_the_resolved_selection() {
     }
 }
 
-// `[bin] install` keeps its contract: without a `[member_check]` table it
-// implies the install gate it always did - its packages' bins, at the
-// install profile, at `install_feature_check`'s cadence.
+// `[bin] install_feature_check` asks for the install packages alone: their
+// bins, at the install profile, at its cadence. Without it, and without a
+// `[member_check]` table, a project with sweeps checks every member.
 #[test]
-fn bin_install_without_member_check_implies_the_install_gate() {
-    let cfg = parse_dev_config(&root_table("[bin]\ninstall = [\"cli\"]\n"))
-        .unwrap()
-        .member_check
-        .unwrap();
+fn install_feature_check_narrows_the_member_check_to_the_install_packages() {
+    let every = parse_dev_config(&root_table(
+        "[bin]\ninstall = [\"cli\"]\n[[check]]\nname = \"a\"\nresolve = \"workspace\"\n",
+    ))
+    .unwrap()
+    .member_check
+    .unwrap();
+    assert!(every.only.is_none());
+    assert_eq!(every.when, Cadence::Always);
+
+    let cfg = parse_dev_config(&root_table(
+        "[bin]\ninstall = [\"cli\"]\ninstall_feature_check = \"gate\"\n",
+    ))
+    .unwrap()
+    .member_check
+    .unwrap();
     assert!(matches!(&cfg.only, Some(InstallMembers::Names(names)) if names == &["cli"]));
     assert_eq!(cfg.targets, vec![MemberTarget::Bins]);
     assert_eq!(cfg.profile, MemberProfile::Release);
@@ -721,12 +733,12 @@ fn install_steps_refuse_ambiguous_actions_and_loose_destinations() {
 }
 
 #[test]
-fn member_check_defaults_to_production_targets_at_the_gate() {
+fn member_check_defaults_to_production_targets_on_every_check() {
     let cfg = parse_dev_config(&root_table("[member_check]\n"))
         .unwrap()
         .member_check
         .unwrap();
-    assert_eq!(cfg.when, Cadence::Gate);
+    assert_eq!(cfg.when, Cadence::Always);
     assert_eq!(cfg.targets, vec![MemberTarget::Lib, MemberTarget::Bins]);
     assert_eq!(cfg.profile, MemberProfile::Dev);
     // Dev targets are unspellable, and a reasonless skip is refused.
@@ -787,7 +799,7 @@ fn fixture_lint_parses_and_refuses_deny_levels_and_bad_variants() {
 fn fail_fast_needs_the_nextest_harness() {
     let load = |entry: &str| {
         parse_dev_config(&root_table(&format!(
-            "project = \"brokkr\"\n[[check]]\nname = \"x\"\n{entry}"
+            "project = \"brokkr\"\n[[check]]\nname = \"x\"\nresolve = \"workspace\"\n{entry}"
         )))
     };
     assert!(load("harness = \"nextest\"\nfail_fast = false").is_ok());
@@ -984,7 +996,7 @@ fn user_config_carries_textlint_and_script_check() {
 fn user_config_rejects_project_shaped_keys() {
     for body in [
         "project = \"brokkr\"\n",
-        "[[check]]\nname = \"x\"\n",
+        "[[check]]\nname = \"x\"\nresolve = \"workspace\"\n",
         // Benches, their param sets and their data are one project's.
         "[bench.cat]\nscript = \"x = 1\"\n",
         "[bench_params.d]\ndataset = {}\n",

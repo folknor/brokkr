@@ -845,7 +845,7 @@ fn prepare_bench(
         profile: crate::build_purpose::Profile::Bench,
         packages: vec!["-p".into(), target.package.clone()],
         features: crate::build_purpose::Features::default(),
-        unification: Vec::new(),
+        resolve: Vec::new(),
         targets: vec!["--bench".into(), target.name.clone()],
         env,
     });

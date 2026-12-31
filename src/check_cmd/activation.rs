@@ -3,9 +3,9 @@
 //!
 //! `check` takes the first rung of this ladder that applies:
 //!
-//! 1. `--features` or `--no-default-features`: one ad-hoc sweep. It keeps a
-//!    resolved profile's run shaping and the union of every `[[check]]`
-//!    entry's `env`.
+//! 1. `--features`, `--no-default-features`, `--group` or `--alone`: one ad-hoc
+//!    sweep. It keeps a resolved profile's run shaping and the union of every
+//!    `[[check]]` entry's `env`.
 //! 2. `--profile NAME` or `[test] default_profile`: the profile's sweeps.
 //! 3. `[[check]]` entries and no profile: every entry, in declaration order.
 //! 4. Nothing configured: one `--all-features` sweep.
@@ -14,7 +14,7 @@
 //! `[[check]]` or `[[lint_sweep]]` entry. The ad-hoc env union reads
 //! `[[check]]` entries only.
 
-use crate::config::{CheckEntry, LintSweep, TestConfig};
+use crate::config::{CheckEntry, LintSweep, Resolve, TestConfig};
 use crate::error::DevError;
 use crate::profile::{self, SweepDecl};
 
@@ -76,9 +76,42 @@ pub(crate) fn decide_active_sweeps(
             all_features: false,
             sweep_name: None,
             packages: &[],
+            resolve: None,
             env_overrides: &[],
         },
     )
+}
+
+/// The one sweep of `check --group` and `check --alone`: `packages`, resolved
+/// as `resolve` says, with the features given on the command line.
+pub(crate) fn sweep_of_packages(
+    check_entries: &[CheckEntry],
+    test_cfg: Option<&TestConfig>,
+    resolve: Resolve,
+    packages: &[String],
+    features: &[String],
+    no_default_features: bool,
+) -> Result<Vec<SweepDecl>, DevError> {
+    let mut sweeps = resolve_sweeps(
+        ActivationPurpose::Check,
+        SweepInputs {
+            check_entries,
+            lint_sweeps: &[],
+            test_cfg,
+            profile_name: None,
+            features,
+            no_default_features,
+            all_features: false,
+            sweep_name: None,
+            packages,
+            resolve: Some(resolve),
+            env_overrides: &[],
+        },
+    )?;
+    for sweep in &mut sweeps {
+        resolve.as_str().clone_into(&mut sweep.label);
+    }
+    Ok(sweeps)
 }
 
 #[derive(Clone, Copy)]
@@ -95,6 +128,8 @@ struct SweepInputs<'a> {
     all_features: bool,
     sweep_name: Option<&'a str>,
     packages: &'a [String],
+    /// How an ad-hoc sweep of `packages` resolves; the workspace if unsaid.
+    resolve: Option<Resolve>,
     env_overrides: &'a [(String, String)],
 }
 
@@ -129,7 +164,11 @@ fn resolve_sweeps(
                 ))
             })?;
         vec![profile::sweep_from_check_entry(&entry)?]
-    } else if policy.always_adhoc || !inputs.features.is_empty() || inputs.no_default_features {
+    } else if policy.always_adhoc
+        || !inputs.features.is_empty()
+        || inputs.no_default_features
+        || inputs.resolve.is_some()
+    {
         let mut sweep = SweepDecl {
             label: policy.label.into(),
             features: profile::FeatureConfig::explicit(
@@ -142,6 +181,7 @@ fn resolve_sweeps(
                 inputs.all_features,
             ),
             packages: inputs.packages.to_vec(),
+            resolve: inputs.resolve.unwrap_or_default(),
             ..Default::default()
         };
         // Feature overrides replace build selection, not a named profile's
@@ -226,7 +266,7 @@ pub(crate) fn effective_profile_name(
 }
 
 /// Construct the single `SweepDecl` a `brokkr clippy` invocation runs; the
-/// caller plans it through the same unification resolution `check` uses.
+/// caller plans it as `check` plans its own.
 ///
 /// `--sweep NAME` borrows the named `[[check]]` or `[[lint_sweep]]` entry
 /// wholesale (packages, features, env, target). Otherwise it is ad-hoc:
@@ -257,6 +297,7 @@ pub(crate) fn build_clippy_sweep(
             all_features,
             sweep_name,
             packages,
+            resolve: None,
             env_overrides,
         },
     )?;
@@ -390,6 +431,22 @@ mod clippy_sweep_tests {
         // The overridden key is skipped entirely here; build_clippy_sweep layers
         // the override on afterwards.
         assert!(!merged.contains_key("HP"));
+    }
+
+    #[test]
+    fn a_group_from_the_command_line_is_one_sweep_of_exactly_its_packages() {
+        let entries = [entry("all", &[("CODEGEN", "1")])];
+        let packages = ["a".to_owned(), "b".to_owned()];
+        for resolve in [Resolve::Group, Resolve::Alone] {
+            let sweeps = sweep_of_packages(&entries, None, resolve, &packages, &[], false).unwrap();
+            assert_eq!(sweeps.len(), 1);
+            assert_eq!(sweeps[0].resolve, resolve);
+            assert_eq!(sweeps[0].packages, packages);
+            assert_eq!(sweeps[0].label, resolve.as_str());
+            assert!(sweeps[0].env.contains_key("CODEGEN"));
+            // So its builds are kept until the next of its kind, and no longer.
+            assert!(sweeps[0].features.invocation_explicit);
+        }
     }
 
     // ----- build_clippy_sweep: ad-hoc -----

@@ -264,6 +264,7 @@ pub(super) fn build_universe(
         &bare,
         &env.refs(),
         inputs.commands,
+        &sweep.owner("check", run.resolution.as_deref()),
         // The shape's lanes build the same code and say its warnings.
         None,
     )?;
@@ -359,7 +360,7 @@ mod universe_tests {
     use super::{
         ResolutionRun, shape_enumeration_args, universe_from_binaries, universe_selectors,
     };
-    use crate::config::FeatureUnification;
+    use crate::config::Resolve;
     use crate::profile::{PlannedSweep, SweepDecl};
 
     #[test]
@@ -380,12 +381,12 @@ mod universe_tests {
         let args = shape_enumeration_args(&sweep, &run, allows.clone());
         // Prepended, and the shape survives intact behind it.
         assert_eq!(args[..2], allows[..]);
-        assert_eq!(&args[2..], &["-p".to_owned(), "pkg".to_owned()][..]);
+        assert_eq!(args[2..], ["--resolve=workspace", "-p", "pkg"]);
         // An env-sink project passes none, and the selection is then the shape
         // alone - no empty-arg residue for cargo to choke on.
         assert_eq!(
             shape_enumeration_args(&sweep, &run, Vec::new()),
-            vec!["-p".to_owned(), "pkg".to_owned()]
+            ["--resolve=workspace", "-p", "pkg"]
         );
     }
 
@@ -426,7 +427,7 @@ mod universe_tests {
                 ],
                 ..Default::default()
             },
-            feature_unification: FeatureUnification::Package,
+            resolve: Resolve::Alone,
             ..SweepDecl::default()
         });
         let vm = shape_enumeration_args(

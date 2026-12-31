@@ -35,6 +35,8 @@ pub mod compose;
 pub mod dependency_rules;
 #[path = "config_parts/deps.rs"]
 pub mod deps;
+#[path = "config_parts/feature_claims.rs"]
+pub mod feature_claims;
 #[path = "config_parts/fixture_lint.rs"]
 pub mod fixture_lint;
 #[path = "config_parts/gremlins.rs"]
@@ -76,13 +78,14 @@ pub mod textlint;
 
 pub(crate) use check::{CONFIG_PARSER_POLICIES, Claim, referenced_check_entries};
 pub use check::{
-    Cadence, Certifies, CheckEntry, CheckRuntimeConfig, FeatureUnification, Harness, Isolation,
+    Cadence, Certifies, CheckEntry, CheckRuntimeConfig, Harness, Isolation, Resolve,
     LintSweep, ParallelBinaries, ProfileDef, ProfilePin, QuarantineEntry, SkipSpec, SweepProfile,
     TestConfig,
 };
 pub use compose::{ConfigSources, ResultsServer, compose, compose_user_only};
 pub use dependency_rules::DependencyRule;
 pub use deps::DepsConfig;
+pub use feature_claims::FeatureClaim;
 pub use fixture_lint::{FixtureLint, FixtureVariant};
 pub use gremlins::{CodepointSet, GremlinsConfig};
 pub use header::HeaderConfig;
@@ -182,8 +185,8 @@ pub struct DevConfig {
     /// `cargo install` succeeded, in composed order. Empty when none are
     /// declared. See [`InstallStep`] and [`crate::install_step`].
     pub install_steps: Vec<InstallStep>,
-    /// `[member_check]`: per-member isolated production compile. `None`
-    /// when the table is absent (the phase is then inert).
+    /// `[member_check]`: per-member isolated production compile. `None` only
+    /// in a project without `[[check]]` entries (the phase is then inert).
     pub member_check: Option<MemberCheckConfig>,
     /// `[[fixture_lint]]` entries. Empty when none are declared.
     pub fixture_lints: Vec<FixtureLint>,
@@ -344,12 +347,15 @@ fn parse_project(table: &toml::Table) -> Result<Project, DevError> {
 fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
     let table = sources.composed();
     let dependency_rules = dependency_rules::parse(table)?;
+    let sweeps = check::parse(table)?;
+    check::require_resolve(&sweeps)?;
+    check::refuse_interchangeable(&sweeps, &dependency_rules)?;
     let check::Sweeps {
         check,
         lint_sweeps,
         test,
         quarantine,
-    } = check::parse(table)?;
+    } = sweeps;
     dependency_rules::validate_sweep_names(&dependency_rules, &check, &lint_sweeps)?;
     let capture_env = invocation::parse_capture_env(table)?;
     let gremlins = gremlins::parse(table)?;
@@ -364,7 +370,7 @@ fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
     let programs = programs::parse_programs(table)?;
     let stacks = stacks::parse(table, &programs)?;
     let install_steps = programs::parse_install_steps(table)?;
-    let member_check = member_check::parse(table, bin.as_ref())?;
+    let member_check = member_check::parse(table, bin.as_ref(), !check.is_empty())?;
     let fixture_lints = fixture_lint::parse(table)?;
     let disable_toolchain = invocation::parse_disable_toolchain(table)?;
     let strip_rustflags = invocation::parse_strip_rustflags(table)?;

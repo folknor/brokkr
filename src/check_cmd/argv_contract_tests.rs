@@ -1,7 +1,7 @@
 //! The argv contract across every path that compiles a sweep: clippy,
 //! rustdoc, the `build_packages` pre-build, the test lane and the coverage
 //! enumeration. Each builder lives with its own producer; these tests hold
-//! them together, since a profile or unification pin that reached only some
+//! them together, since a profile or resolution that reached only some
 //! of them would lint one build, run another and audit a third.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -97,80 +97,44 @@ fn a_pinned_profile_reaches_every_compiling_path() {
     assert!(!ForwardedArgs::parse(&test_args).has_target_selector());
 }
 
+/// What resolves together reaches every compiling path. A lane labelled so and
+/// compiled otherwise passes its tests against the very defect it is there to
+/// catch.
 #[test]
-fn a_pinned_unification_reaches_every_compiling_path() {
+fn a_sweeps_resolution_reaches_every_compiling_path() {
     let console = &crate::output::ConsoleSession::new();
-    // The twin of the profile invariant above, and the one that shipped
-    // broken: the ordinary test path never emitted the pin, so a lane was
-    // labelled `unification package`, isolated into its own target dir,
-    // and then compiled under workspace resolution. It ran 839 green tests
-    // against a defect it was created to catch. Assert the flags on every
-    // compiling path, not the label.
-    let pkg = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
-        packages: vec!["daemon".to_owned()],
-        feature_unification: crate::config::FeatureUnification::Package,
+    let group = crate::profile::PlannedSweep::from(crate::profile::SweepDecl {
+        packages: vec!["daemon".to_owned(), "client".to_owned()],
+        resolve: crate::config::Resolve::Group,
         ..crate::profile::SweepDecl::default()
     });
-    let pin = "resolver.feature-unification=\"package\"";
-
-    let daemon = only_run(console, &pkg, SelectionPhase::Test);
-    assert_eq!(
-        daemon.selection,
-        Selection::Explicit(vec!["daemon".to_owned()])
-    );
-    let test_args = cargo_selection_args(
-        &pkg,
-        &daemon,
-        pkg.cargo_profile(),
-        CargoSelectionPurpose::TestLane,
-    );
-    assert!(
-        test_args.iter().any(|a| a == "-Zfeature-unification"),
-        "test: {test_args:?}"
-    );
-    assert!(test_args.iter().any(|a| a == pin), "test: {test_args:?}");
-
-    let clippy = clippy_args(&pkg, &daemon, &crate::config::LintsConfig::default());
-    assert!(clippy.iter().any(|a| a == pin), "clippy: {clippy:?}");
-
-    let enumeration = cargo_selection_args(
-        &pkg,
-        &daemon,
-        pkg.cargo_profile(),
-        CargoSelectionPurpose::Shape,
-    );
-    assert!(
-        enumeration.iter().any(|a| a == pin),
-        "audit: {enumeration:?}"
-    );
-
-    // The `build_packages` pre-build and the rustdoc phase compile the
-    // sweep too; both once went out without the pin.
-    let pre_build = pre_build_args(&pkg, &support_req(console, &pkg, "daemon"), &[]);
-    assert!(
-        pre_build.iter().any(|a| a == pin),
-        "pre-build: {pre_build:?}"
-    );
-    // And it reports what it built, so a complete plan can hash it.
-    assert!(
-        pre_build.iter().any(|a| a == "--message-format=json"),
-        "{pre_build:?}"
-    );
-
-    let doc = doc_args(&pkg, &daemon, &crate::config::RustdocConfig::default());
+    let run = only_run(console, &group, SelectionPhase::Test);
+    let selection = |purpose| cargo_selection_args(&group, &run, group.cargo_profile(), purpose);
+    let clippy = clippy_args(&group, &run, &crate::config::LintsConfig::default());
+    let doc = doc_args(&group, &run, &crate::config::RustdocConfig::default());
+    let pre_build = pre_build_args(&group, &support_req(console, &group, "daemon"), &[]);
+    // It reports what it built, so a complete plan can hash it.
+    assert!(pre_build.iter().any(|a| a == "--message-format=json"));
     crate::disk_gate::assert_diagnostic_admission(&clippy);
     crate::disk_gate::assert_diagnostic_admission(&doc);
-    assert!(doc.iter().any(|a| a == pin), "rustdoc: {doc:?}");
-
-    // The pin is a cargo option, so it must land before the `--` split or
-    // libtest receives it.
-    if let Some(split) = test_args.iter().position(|a| a == "--") {
-        let z = test_args.iter().position(|a| a == "-Zfeature-unification");
-        assert!(
-            z.is_some_and(|i| i < split),
-            "pin after `--`: {test_args:?}"
-        );
+    for args in [
+        selection(CargoSelectionPurpose::TestLane),
+        selection(CargoSelectionPurpose::Shape),
+        clippy,
+        doc,
+        pre_build,
+    ] {
+        let cargo: Vec<&String> = args.iter().take_while(|a| *a != "--").collect();
+        for flag in ["--resolve=group", "--group=daemon", "--group=client"] {
+            assert!(cargo.iter().any(|a| *a == flag), "{flag}: {args:?}");
+        }
     }
+    // A support package outside the group resolves by itself.
+    let outside = pre_build_args(&group, &support_req(console, &group, "tool"), &[]);
+    assert!(
+        !outside.iter().any(|a| a.starts_with("--resolve")),
+        "{outside:?}"
+    );
 }
 
 #[test]

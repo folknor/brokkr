@@ -25,7 +25,7 @@ pub(crate) use brokkr_paths as paths;
 
 pub(crate) use child::{
     CapturedOutput, Ending, SpawnProfile, run_captured, run_captured_with_env_and_deadline,
-    run_captured_with_idle_deadline, run_cargo, run_cargo_unsetting, run_passthrough_in,
+    run_cargo, run_cargo_unsetting, run_passthrough_in,
 };
 pub(crate) use command::CommandLine;
 pub(crate) use console::*;
