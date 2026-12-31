@@ -1,5 +1,5 @@
-//! Which commands wait ahead of the others for the global lock. Drives the
-//! real executable, since the choice is made from its startup environment.
+//! Queue priority and self-install under contention. Drive the real executable
+//! with a private home and lock.
 
 #![allow(
     clippy::unwrap_used,
@@ -8,7 +8,7 @@
 )]
 
 use std::fs::{self, File};
-use std::os::unix::fs::DirBuilderExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -28,8 +28,8 @@ struct Host {
 }
 
 impl Host {
-    fn new() -> Self {
-        let root = SCRATCH.dir("queue_first", "host");
+    fn new(name: &str) -> Self {
+        let root = SCRATCH.dir("queue_first", name).canonicalize().unwrap();
         let (project, home) = (root.join("project"), root.join("home"));
         let state = home.join(".brokkr");
         fs::DirBuilder::new()
@@ -87,13 +87,17 @@ impl Host {
 
     /// Start a command and see it queued before anything else joins.
     fn join(&self, args: &[&str], first: &str) -> Waiter {
-        let already = self.queue().len();
         let mut command = self.brokkr(args);
         command.env(brokkr_child_env::QUEUE_FIRST_ENV, first);
+        self.enqueue(command)
+    }
+
+    fn enqueue(&self, mut command: Command) -> Waiter {
+        let already = self.queue().len();
         let waiter = Waiter(command.spawn().unwrap());
         let started = Instant::now();
         while self.queue().len() == already {
-            assert!(started.elapsed() < PATIENCE, "{args:?} never queued");
+            assert!(started.elapsed() < PATIENCE, "{command:?} never queued");
             std::thread::sleep(Duration::from_millis(20));
         }
         waiter
@@ -126,7 +130,7 @@ impl Drop for Waiter {
 
 #[test]
 fn any_command_can_go_first() {
-    let host = Host::new();
+    let host = Host::new("host");
     let note = |name: &str| {
         let key = brokkr_child_env::QUEUE_FIRST_ENV;
         format!("echo {name} ${{{key}-unset}} >> ran")
@@ -152,4 +156,143 @@ fn any_command_can_go_first() {
     ordinary.finishes();
     let ran = fs::read_to_string(host.project.join("ran")).unwrap();
     assert_eq!(ran, "first unset\nordinary unset\n");
+}
+
+fn bootstrap_host(name: &str) -> Host {
+    let host = Host::new(name);
+    let dir = &host.project;
+    fs::write(
+        dir.join("brokkr.toml"),
+        "project = 'brokkr'\n[bin]\nfuture_key = true\n",
+    )
+    .unwrap();
+    fs::write(dir.join("Cargo.toml"), "[package]\nname = 'brokkr'\n").unwrap();
+    fs::write(dir.join("Cargo.lock"), "").unwrap();
+    fs::create_dir(dir.join("cargo-front")).unwrap();
+    fs::write(
+        dir.join("cargo-front/Cargo.toml"),
+        "[package]\nname = 'brokkr-cargo'\n",
+    )
+    .unwrap();
+    let cargo = dir.join("cargo");
+    fs::write(
+        &cargo,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = install ] || exit 1
+echo "$@" >> attempts
+test -n "$BROKKR_HOLD_NONCE"
+test -z "${BROKKR_CARGO-}"
+if flock -n "$HOME/.brokkr/brokkr.lock" true; then exit 2; fi
+if [ -z "${REPLACEMENT-}" ]; then
+    echo "fixture build failed" >&2
+    exit 1
+fi
+mkdir -p "$CARGO_INSTALL_ROOT/bin"
+ln -s "$REPLACEMENT" "$CARGO_INSTALL_ROOT/bin/brokkr"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    host
+}
+
+fn install(host: &Host, args: &[&str]) -> Command {
+    let mut command = host.brokkr(args);
+    command
+        .env("CARGO_INSTALL_ROOT", host.home.join("install"))
+        .env_remove("REPLACEMENT")
+        .env(
+            "PATH",
+            std::env::join_paths([host.project.as_path(), std::path::Path::new("/usr/bin")])
+                .unwrap(),
+        )
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    command
+}
+
+#[test]
+fn self_install_queues_then_restarts_outside_the_hold() {
+    let host = bootstrap_host("upgrade");
+    let replacement = host.project.join("replacement");
+    fs::write(
+        &replacement,
+        r#"#!/bin/sh
+set -eu
+flock -n "$HOME/.brokkr/brokkr.lock" true
+echo "$@" > restarted
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut command = install(&host, &["install", "--debug", "--unlocked"]);
+    command.env("REPLACEMENT", replacement);
+    let mut waiter = host.enqueue(command);
+    let attempts = host.project.join("attempts");
+    assert!(!attempts.exists());
+    host.held.unlock().unwrap();
+    waiter.finishes();
+    let args = fs::read_to_string(attempts).unwrap();
+    assert!(
+        args.split_whitespace().any(|arg| arg == "--locked"),
+        "{args}"
+    );
+    assert!(!args.contains("--debug"));
+    assert_eq!(
+        fs::read_to_string(host.project.join("restarted")).unwrap(),
+        "install --debug --unlocked\n"
+    );
+}
+
+#[test]
+fn self_install_retries_only_once_and_only_for_its_own_checkout() {
+    let host = bootstrap_host("retry");
+    host.held.unlock().unwrap();
+    let fails = |args: &[&str]| {
+        let output = install(&host, args)
+            .env("REPLACEMENT", env!("CARGO_BIN_EXE_brokkr"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let message = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(message.contains("future_key"), "{message}");
+        assert!(!message.contains("self-install failed"), "{message}");
+    };
+    let attempts = host.project.join("attempts");
+    fails(&["install", "--names"]);
+    assert!(!attempts.exists());
+    fails(&["install"]);
+    assert!(host.home.join("install/bin/brokkr").exists());
+    fs::write(
+        host.project.join("Cargo.toml"),
+        "[package]\nname = 'another'\n",
+    )
+    .unwrap();
+    fails(&["install"]);
+    assert_eq!(fs::read_to_string(attempts).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn self_install_reports_cargo_failure_and_stops() {
+    let host = bootstrap_host("failure");
+    host.held.unlock().unwrap();
+    let output = install(&host, &["install"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(message.contains("brokkr self-install failed"), "{message}");
+    assert!(message.contains("fixture build failed"), "{message}");
+    assert_eq!(
+        fs::read_to_string(host.project.join("attempts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }

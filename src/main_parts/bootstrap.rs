@@ -300,6 +300,14 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // history and choose the process exit, including propagated child codes.
     // A `[cargo_env]` failure some path tolerated still fails the command.
     let result = crate::cargo_env::seal(match (detection_error, audit) {
+        (Some(error @ DevError::Config(_)), _)
+            if matches!(
+                cli.command,
+                Command::Install(cli::InstallCmd { names: false, .. })
+            ) =>
+        {
+            super::self_install::recover(console, error, raw_args)
+        }
         (Some(error), _) if !detection_error_is_ignored(command_id, &cli.command) => Err(error),
         // Dispatch's write setup precedes the check handler. Route the
         // audit before that setup so it never creates state or applies policy.

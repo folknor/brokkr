@@ -838,9 +838,19 @@ selection is by package, not by target.
 In brokkr's checkout, `[bin] bootstrap_cargo_front = true` installs and
 stamps `brokkr-cargo` first. Plain cargo runs in `cargo-front/` with
 `--locked` and the release profile, even with `--unlocked` or a profile
-override. This works with a missing or incompatible front end. If your
-installed brokkr can't read the config, run `cargo install --locked --path .`
-in the checkout root, then `brokkr install`.
+override. This works with a missing or incompatible front end.
+
+If the installed brokkr rejects a new config key, run `brokkr install` in
+brokkr's checkout root as usual. Brokkr checks the project name and both
+package manifests, then queues for the global lock. It runs a release
+`cargo install --locked --path .` under the usual stray and compiler
+guards. If Cargo config sets `install.root`, set `CARGO_INSTALL_ROOT` so
+brokkr can locate the replacement.
+
+Brokkr releases the lock before the replacement runs `install` with your
+original options, including the usual build stamps. If the build fails
+or the replacement still rejects the config, the command reports the
+error and stops. Other projects and `install --names` keep the config error.
 
 Before the first package installs, brokkr checks capacity for Cargo's
 ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.

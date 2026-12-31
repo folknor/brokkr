@@ -1396,33 +1396,14 @@ pub fn cmd_install(
         } else {
             (build_root.to_owned(), &profile, !unlocked && has_lock)
         };
-        let (mut cargo_args, env) = install_args(&package.package_dir, install_profile, locked)?;
-        let env_refs: Vec<(&str, &str)> =
-            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        // [cargo_env] cannot supply CARGO_INSTALL_ROOT or change Cargo's home.
-        let root = crate::build_info::install_root(
-            &cwd,
-            &package.package_dir,
-            crate::rustflags::EffectiveEnv::new(&env_refs),
-        )?;
-        if let crate::build_info::InstallRoot::Default(root) = &root {
-            cargo_args.push("--root".into());
-            cargo_args.push(crate::utf8_path::path_string(root)?);
-        }
-        // Captured like `run`'s build: progress held back, diagnostics on
-        // failure. Nothing replays compiler warnings after an install, so
-        // they print here on success.
-        cargo_args.splice(
-            1..1,
-            ["--color=never".into(), "--message-format=json".into()],
-        );
+        let (cargo_args, env, publication) =
+            install_args(&cwd, &package.package_dir, install_profile, locked)?;
         // A prediction of no bins, or none brokkr can make, does not
         // require objcopy up front: Cargo may publish nothing, and that
         // install succeeds without binutils today.
         needs_objcopy |= stamp.is_some()
-            && matches!(root, crate::build_info::InstallRoot::Default(_))
+            && matches!(publication, Publication::Known { stamp: true, .. })
             && package.bins.as_ref().is_ok_and(|bins| !bins.is_empty());
-        let publication = Publication::new(root);
         planned.push((package, stamp, publication, cargo_args, env, cwd, bootstrap));
     }
     check_install_publication(
@@ -1478,16 +1459,51 @@ pub fn cmd_install(
     plan.execute(console, lock)
 }
 
-/// A cargo command's arguments and what it adds to the environment.
-type CargoArgs = (Vec<String>, Vec<(String, String)>);
+/// Install the root package without a front end. Pin the destination so the
+/// caller can exec the replacement even when PATH points at another brokkr.
+pub(crate) fn install_self(
+    console: &ConsoleSession,
+    lock: &LockGuard,
+    dir: &Path,
+) -> Result<PathBuf, DevError> {
+    let (args, env, publication) =
+        install_args(dir, dir, &crate::build_purpose::Profile::Release, true)?;
+    let bin = match &publication {
+        Publication::Known { bin, .. } => bin,
+        Publication::Unknown(why) => {
+            return Err(DevError::Refused(format!(
+                "cannot locate the replacement brokkr ({why}) - set CARGO_INSTALL_ROOT"
+            )));
+        }
+    };
+    check_install_publication(console, std::iter::once(&publication))?;
+    crate::build::cargo_captured(
+        console,
+        lock,
+        &args,
+        crate::build::CargoCaptureEnv::Evaluate(&env),
+        dir,
+        "brokkr self-install failed",
+        crate::build::CompilerWarnings::LeaveToRun,
+    )?;
+    Ok(bin.join("brokkr"))
+}
+
+/// Cargo arguments, environment changes and publication directories.
+type InstallArgs = (Vec<String>, Vec<(String, String)>, Publication);
 
 /// `cargo install` of the package in `dir`.
 fn install_args(
+    cwd: &Path,
     dir: &Path,
     profile: &crate::build_purpose::Profile,
     locked: bool,
-) -> Result<CargoArgs, DevError> {
-    let mut args: Vec<String> = vec!["install".into()];
+) -> Result<InstallArgs, DevError> {
+    let mut args = vec![
+        "install".into(),
+        "--color=never".into(),
+        "--message-format=json".into(),
+    ];
     // Cargo always reinstalls a successful --path install, even when its build
     // artifacts are fresh, so stamping sees the new file.
     let shape = crate::build_purpose::resolve(crate::build_purpose::Request {
@@ -1505,7 +1521,19 @@ fn install_args(
     if locked {
         args.push("--locked".into());
     }
-    Ok((args, shape.env))
+    // [cargo_env] cannot supply CARGO_INSTALL_ROOT or change Cargo's home.
+    let env_refs: Vec<_> = shape
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let root =
+        crate::build_info::install_root(cwd, dir, crate::rustflags::EffectiveEnv::new(&env_refs))?;
+    if let InstallRoot::Default(path) = &root {
+        args.push("--root".into());
+        args.push(crate::utf8_path::path_string(path)?);
+    }
+    Ok((args, shape.env, Publication::new(root)))
 }
 
 /// Build a package's programs through the front end, where cargo's own install

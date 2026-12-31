@@ -628,7 +628,7 @@ fn workspace_dependencies(doc: &DocumentMut) -> Option<&dyn TableLike> {
     ManifestDeps::<'_>::workspace_table(doc.as_table())
 }
 
-fn package_name(doc: &DocumentMut) -> Option<&str> {
+pub(crate) fn package_name(doc: &DocumentMut) -> Option<&str> {
     doc.get("package")
         .and_then(Item::as_table_like)
         .and_then(|package| package.get("name"))

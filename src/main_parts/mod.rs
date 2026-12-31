@@ -4,5 +4,6 @@ mod bootstrap;
 mod check;
 mod dispatch;
 mod run_programs;
+mod self_install;
 
 pub(crate) use bootstrap::main;
