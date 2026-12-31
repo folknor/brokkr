@@ -392,6 +392,7 @@ pub fn cmd_run(
             None
         }
     };
+    let pins = prebuild_pins(cargo_dir, &mut cargo_args)?;
     cargo_args.extend(selection);
     if !args.is_empty() {
         cargo_args.push("--".into());
@@ -399,8 +400,7 @@ pub fn cmd_run(
     }
     let mut env = inputs.env().clone();
     env.extend(
-        prebuild_pins(cargo_dir)?
-            .into_iter()
+        pins.into_iter()
             .map(|(key, value)| (key.into(), value.into())),
     );
     // The program's own exit code is the command's: cargo has nothing of its
@@ -1409,7 +1409,7 @@ pub fn cmd_install(
         None
     };
 
-    for (package, stamp, publication, cargo_args, mut env, cwd, bootstrap) in planned {
+    for (package, stamp, publication, mut cargo_args, mut env, cwd, bootstrap) in planned {
         if !bootstrap && !unlocked && !has_lock {
             console.run_msg(&format!(
                 "no Cargo.lock for {} - installing with cargo's own \
@@ -1428,7 +1428,7 @@ pub fn cmd_install(
                 &env,
                 build_root,
             )?;
-            env.extend(pins);
+            env.extend(prebuild_pins(pins, &mut cargo_args)?);
         }
         let (stdout, _) = crate::build::cargo_captured(
             console,
@@ -1538,7 +1538,7 @@ fn build_for_install(
     locked: bool,
     env: &[(String, String)],
     build_root: &Path,
-) -> Result<Vec<(String, String)>, DevError> {
+) -> Result<Option<crate::build::Prebuild>, DevError> {
     let mut args: Vec<String> = vec![
         "build".into(),
         "--color=never".into(),
@@ -1561,12 +1561,16 @@ fn build_for_install(
         &format!("cargo build failed for {package}"),
         crate::build::CompilerWarnings::Print,
     )?;
-    prebuild_pins(cargo_dir)
+    Ok(cargo_dir)
 }
 
-fn prebuild_pins(dir: Option<PathBuf>) -> Result<Vec<(String, String)>, DevError> {
+fn prebuild_pins(
+    dir: Option<crate::build::Prebuild>,
+    args: &mut Vec<String>,
+) -> Result<Vec<(String, String)>, DevError> {
     let dir = dir.ok_or_else(|| DevError::Internal("missing prebuild directory".into()))?;
-    crate::front::pins(&dir)
+    crate::front::pin_freshness(args, dir.checksums);
+    crate::front::pins(&dir.dir)
 }
 
 enum Publication {

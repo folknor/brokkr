@@ -678,8 +678,9 @@ report shows.
   flags give the domain, and `-p` picks within it. An argument it doesn't know
   is refused, never dropped.
 - **`src/front/mod.rs`** opens each store once per command and reconciles
-  each workspace there with the governing config. It begins an attempt,
-  starts the front end and finishes the attempt however that ended. The attempt
+  only the invocation workspace there, when it has a governing config. It begins
+  an attempt, starts the front end and finishes the attempt however that
+  ended. The attempt
   is held until `release`, which dispatch calls when nothing the command built
   runs any more.
 - **`src/front/configured.rs`** lists every build the config asks for, for the
@@ -693,6 +694,9 @@ report shows.
   when their cargo profiles agree. If the default for named tests differs,
   the census and the build give it a separate configured part. A profile
   outside both defaults makes the named test build ad hoc.
+  Forwarded build options, including `-Z`, also make a sweep ad hoc.
+  A package or test filter alone keeps the owner. The budget and the
+  phase ask the same planned sweep for its owner.
 - **Link-time optimization** makes the front end build the whole domain
   (`reference/cargo-front.md`). `keep_selected` leaves what wasn't selected
   out of the answer, or a narrowed run would run every member's tests.
@@ -700,8 +704,9 @@ report shows.
 The test phase takes from the outcome how to start each test program and each
 library's doctests. `cargo run` and `cargo install` still launch and publish.
 brokkr passes the front end's actual Cargo directory to both in their
-environment. Test lanes reserve the same directory before they set
-`BROKKR_TEST_BIN_DIR`. A launch probe recovers it from the executable path.
+environment. Both also get the same freshness arguments
+as the build, as does the launch probe. Test lanes reserve the same directory
+before they set `BROKKR_TEST_BIN_DIR`. A launch probe recovers it from the executable path.
 See `reference/build-store.md` for the checkout rules.
 
 `src/check_cmd/sweep_plans.rs` plans a configured sweep without building it,
@@ -3127,8 +3132,10 @@ it.
 A global cfg such as `--cfg madsim` makes another unit of every crate in the
 graph. Each has a directory of its own in the build store, so the sweep and
 the plain ones don't rebuild each other's work, and sweeps with *identical*
-flags share theirs. `RUSTFLAGS` is in the definition the store keeps for a
-build, since the request doesn't have it. `BROKKR_TEST_BIN_DIR` is the
+flags share theirs. The lane part distinguishes build variables in
+the lane environment. An undeclared build variable in the startup
+environment makes the build ad hoc. The user can declare inherited
+variable names in `build_env`. `BROKKR_TEST_BIN_DIR` is the
 profile's directory in the store. Two sweeps still write a program of the same
 name to the same file there, which the lane snapshot is what catches. Setting
 `RUSTFLAGS` or `CARGO_TARGET_DIR` in an entry's `env` is a parse error.

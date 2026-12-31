@@ -2308,6 +2308,30 @@ mod replan_tests {
     }
 
     #[test]
+    fn a_forwarded_profile_spares_the_one_off_in_every_phase() {
+        let console = &ConsoleSession::new();
+        let ws = Workspace::new("active-forwarded", &[("a", true)]);
+        let entries = [entry("first", &["a"])];
+        let cfg = TestConfig::default();
+        let extra_args = ["--profile=dev".to_owned()];
+        let i = PlanInputs {
+            gate: false,
+            rustdoc_configured: true,
+            extra_args: &extra_args,
+            ..inputs(&ws, &entries, &cfg)
+        };
+        let tree = LazyTree::new(&ws.0);
+        let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
+        let active = crate::check_cmd::phase::active_builds(&plan);
+        for command in ["clippy", "rustdoc", "check"] {
+            assert!(
+                active.contains(&crate::front::Owner::command(command, "first").sweep),
+                "{active:?}"
+            );
+        }
+    }
+
+    #[test]
     fn an_ad_hoc_check_spares_each_phases_actual_build() {
         let console = &ConsoleSession::new();
         let ws = Workspace::new("active-adhoc", &[("a", true)]);

@@ -1136,11 +1136,19 @@ fn build_limits_are_the_machines_and_no_projects() {
     let project = [("brokkr.toml", "project = \"p\"\n")];
     let (merged, sources) = compose_with_user(
         "limits",
-        "build_budget = \"300G\"\nbuild_free_percent = 0\n",
+        "build_budget = \"300G\"\nbuild_free_percent = 0\nbuild_env = ['RUSTFLAGS']\n",
         &project,
     )
     .unwrap();
     assert!(!merged.contains_key("build_budget"), "{merged:?}");
+    assert!(!merged.contains_key("build_env"));
+    assert!(
+        sources
+            .user_layer()
+            .unwrap()
+            .build_env
+            .contains("RUSTFLAGS")
+    );
     let limits = sources.user_layer().unwrap().build_limits;
     assert_eq!(limits.max_bytes, Some(300 << 30));
     assert_eq!(limits.free_percent, Some(0));

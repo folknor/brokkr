@@ -112,6 +112,24 @@ Never guard against one running, or caveat a gap only one could open. What one l
 - Never read or write from `/tmp`. All data lives in the project.
 - Never run raw `cargo`, `curl`, `pkill`. Use `brokkr`.
 
+### Changes that affect builds
+
+Cargo arguments, child environments, profiles, sweeps and phases can all
+change what gets built. A green check can still repeat or delete builds.
+
+- Start builds only through `src/front/`.
+- Add a new sweep build to `src/front/configured.rs`, `check --graph` and
+  the builds the budget spares.
+- Keep changing values out of build inputs. A fingerprint change in the
+  same directory makes builds overwrite each other.
+- After changing `cargo-front/` or `crates/build-plan/`, run
+  `brokkr -C cargo-front check`. Root tests use the installed front end.
+  Keep the plan format compatible during installation and with queued
+  commands. A change of meaning needs a new format and a rollout plan.
+- Run your command, another one, then yours again with nothing changed.
+  Check for zero rebuilt units in `brokkr check-history --details` on
+  the last run. It doesn't count documentation.
+
 ## Document folders
 
 | Folder | Contents | Rule |

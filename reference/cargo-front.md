@@ -119,6 +119,39 @@ Two kinds of unit don't have a directory to themselves. Cargo names the
 directory of documentation and doctest units by package only, and the plan
 marks them as shared. The HTML goes to `doc/` for all of them.
 
+## Freshness
+
+For a nightly compiler, brokkr adds `-Zchecksum-freshness` and
+`--config build.fingerprint="content"` to the request. The launch probe,
+run and install pass the same arguments to the toolchain's cargo.
+They stay out of the child environment. Changing methods invalidates
+Cargo's fingerprints, including those of registry dependencies. Shared
+units pay that cost once for each switch.
+
+Cargo checks the contents of local inputs in rustc's dependency information.
+That includes files a macro reports there. Cargo treats registry sources
+as immutable. Other compiler channels keep Cargo's timestamp checks, so
+restoring an older timestamp can hide an edit there.
+
+For documentation and build script runs of local packages, the front end
+also keeps a BLAKE3 digest beside Cargo's fingerprint. Documentation and
+scripts without explicit inputs use Cargo's package file list. For explicit
+inputs the front end reads the previous fingerprint's `RerunIfChanged`
+paths and descends into directories. Cargo checks environment variables.
+
+The front end compares inputs under the planning lock before compilation.
+A change invalidates the fingerprint. For a script it also removes the
+saved standard output so Cargo marks dependents stale. After success it
+records the inputs of new or rebuilt units. Each digest includes the
+fingerprint file's status change time so a failed build cannot silently
+replace the output under an old digest. When adopting a fingerprint
+without a digest it uses file status change times to detect later edits.
+
+Files that neither Cargo nor the compiler tracks can still change unnoticed.
+Examples include a macro's private file reads and a script's undeclared
+inputs. The checks assume inputs stay fixed during the build. A concurrent
+edit or a clock error during initial adoption can defeat that assumption.
+
 ## Where it differs from cargo
 
 These differences are deliberate:

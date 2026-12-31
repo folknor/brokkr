@@ -33,6 +33,15 @@ impl Members {
         }
     }
 
+    pub(crate) fn names(&self) -> Vec<&str> {
+        let members: HashSet<_> = self.aliases.iter().collect();
+        self.packages
+            .iter()
+            .filter(|(_, _, dir)| members.contains(dir))
+            .map(|(name, _, _)| name.as_str())
+            .collect()
+    }
+
     // Outside the workspace Cargo hashes the absolute source. Two
     // workspaces using that very same source can share it.
     fn keys<'a>(&'a self, root: &Path) -> impl Iterator<Item = (&'a str, &'a str, &'a str)> {

@@ -108,6 +108,7 @@ pub struct UserLayerSources {
     pub results_server: Option<ResultsServer>,
     /// Its limits on builds, taken out in the same way.
     pub build_limits: BuildLimits,
+    pub build_env: BTreeSet<String>,
 }
 
 /// One project config file as composition read it. Keep the spelling too: an
@@ -339,12 +340,13 @@ fn compose_layers_with(
     root: Option<&Path>,
     warn: &mut dyn FnMut(&str),
 ) -> Result<ConfigSources, DevError> {
-    let (results_server, build_limits) = match &mut user_layer {
+    let (results_server, build_limits, build_env) = match &mut user_layer {
         Some((path, table)) => (
             take_results_server(table, path)?,
             take_build_limits(table, path)?,
+            user::take_build_env(table, path)?,
         ),
-        None => (None, BuildLimits::default()),
+        None => (None, BuildLimits::default(), BTreeSet::new()),
     };
     let mut seen = HashSet::new();
     let mut user_base = None;
@@ -399,6 +401,7 @@ fn compose_layers_with(
         script_check_names: BTreeSet::new(),
         results_server,
         build_limits,
+        build_env,
     });
     if let Some(user_layer) = user_layer {
         files.insert(0, user_layer);
@@ -446,8 +449,8 @@ pub(in crate::config) mod fixture {
     use super::{ConfigSources, user};
     use crate::error::DevError;
 
-    pub(in crate::config) const USER_ONLY_KEYS: [&str; 3] = user::USER_ONLY_KEYS;
-    pub(in crate::config) const USER_CONFIG_KEYS: [&str; 6] = user::USER_CONFIG_KEYS;
+    pub(in crate::config) const USER_ONLY_KEYS: [&str; 4] = user::USER_ONLY_KEYS;
+    pub(in crate::config) const USER_CONFIG_KEYS: [&str; 7] = user::USER_CONFIG_KEYS;
 
     pub(in crate::config) fn compose_layers_with(
         user_layer: Option<(PathBuf, toml::Table)>,

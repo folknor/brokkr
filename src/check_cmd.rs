@@ -144,7 +144,7 @@ mod coverage;
 use coverage::{advisory_dead_filters, judge_policy_universes, report_dead_filters, report_policy};
 mod dependency_graphs;
 mod member_check;
-pub(crate) use member_check::BUILDS as MEMBER_BUILDS;
+pub(crate) use member_check::{BUILDS as MEMBER_BUILDS, configured_members};
 use member_check::{TargetClass, run_member_check_phase};
 mod direct_runtime;
 mod doctests;

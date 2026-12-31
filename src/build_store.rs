@@ -163,8 +163,8 @@ pub(crate) fn fit(
     budget: Budget,
     when: &When<'_>,
 ) -> Result<(), DevError> {
-    let mut others = Vec::new();
     let lock = hold.lock_metadata()?;
+    let mut others = Vec::new();
     if let Some(list) = crate::user_dirs::build_stores() {
         let known = listed(&list)
             .map_err(|error| DevError::io_at("cannot read the list of stores", &list, error))?;
@@ -183,7 +183,20 @@ pub(crate) fn fit(
             }
         }
     }
-    let stores: Vec<&Store> = std::iter::once(store).chain(&others).collect();
+    fit_open(console, store, &others, budget, when)
+}
+
+fn fit_open(
+    console: &ConsoleSession,
+    store: &Store,
+    others: &[Store],
+    budget: Budget,
+    when: &When<'_>,
+) -> Result<(), DevError> {
+    for other in others {
+        wait(Waiting::Store(target_of(other).to_owned()));
+    }
+    let stores: Vec<&Store> = std::iter::once(store).chain(others).collect();
     let mut budget = budget;
     let (sparing, wait_for_it) = match when {
         When::Before(work) => {
@@ -195,9 +208,6 @@ pub(crate) fn fit(
     };
     let evicted = enforce(&stores, budget, sparing, wait_for_it, &space)?;
     if evicted.bytes > 0 {
-        for other in &others {
-            wait(Waiting::Store(target_of(other).to_owned()));
-        }
         console.run_msg(&format!(
             "evicted {} of builds unused for longest, to stay within the build budget",
             output::format_bytes(evicted.bytes)
@@ -441,6 +451,30 @@ mod tests {
             let spending = spending(executables, bytes, all);
             assert_eq!(crowded(&spending).count(), usize::from(said));
         }
+    }
+
+    #[test]
+    fn other_stores_queue_trash_even_without_eviction() {
+        let root = crate::test_scratch::SCRATCH.dir("build_store", "queue");
+        let lock = root.metadata().unwrap();
+        let own = Store::open(&root.join("own"), &lock).unwrap();
+        let other = Store::open(&root.join("other"), &lock).unwrap();
+        let target = target_of(&other).to_owned();
+        fit_open(
+            &ConsoleSession::new(),
+            &own,
+            &[other],
+            Budget::default(),
+            &When::After,
+        )
+        .unwrap();
+        assert!(
+            WAITING
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|w| matches!(w, Waiting::Store(path) if path == &target))
+        );
     }
 
     #[test]

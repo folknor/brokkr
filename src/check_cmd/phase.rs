@@ -834,7 +834,7 @@ pub(super) fn active_builds(plan: &CheckPlan<'_>) -> Vec<brokkr_build_store::Swe
         plan.selections.members,
         super::selection::MemberSelection::Eligible { .. }
     ) {
-        sweeps.push(crate::front::Owner::entry(super::MEMBER_BUILDS).sweep);
+        sweeps.push(crate::front::member_owner().sweep);
     }
     sweeps
 }

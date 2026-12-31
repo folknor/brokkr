@@ -137,3 +137,78 @@ fn excluded_path_dependency_alone_can_require_isolation() -> Result<(), DevError
     assert_ne!(dirs[0], dirs[1]);
     Ok(())
 }
+
+#[test]
+fn only_the_governed_workspace_gets_a_census() -> Result<(), DevError> {
+    let console = ConsoleSession::new();
+    let root = crate::test_scratch::cargo_fixture("census");
+    let fixture = root.join("fixture");
+    let target = root.join("shared");
+    let alias = root.join("alias");
+    let metadata = |dir: &std::path::Path| {
+        fs::create_dir_all(dir)?;
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='p'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n",
+        )?;
+        fs::write(dir.join("lib.rs"), "")?;
+        super::metadata::load(&console, dir, super::path_query(), &[], None)
+    };
+    let other = metadata(&fixture)?;
+    let own = metadata(&root)?;
+    let config = |text: &str| -> Result<_, DevError> {
+        fs::write(root.join("brokkr.toml"), format!("project='probe'\n{text}"))?;
+        let detection = super::Detection::load(&console, root.clone(), root.clone())?;
+        super::Configuration::new(
+            Some(&detection),
+            ["RUSTFLAGS", "CARGO_TARGET_DIR"].into_iter(),
+        )
+    };
+    let absent = super::Configuration::new(None, std::iter::empty())?;
+    assert!(absent.census(&own).is_none());
+    let default = config("")?;
+    assert!(default.census(&other).is_none());
+    let builds = default.census(&own).expect("governed").builds;
+    assert!(builds.iter().any(|b| b.sweep == super::NO_SWEEPS));
+    let members = |cfg: &super::Configuration| {
+        cfg.census(&own)
+            .expect("governed")
+            .builds
+            .into_iter()
+            .filter(|b| b.sweep == crate::check_cmd::MEMBER_BUILDS)
+            .count()
+    };
+    assert_eq!(members(&default), 0);
+    assert_eq!(members(&config("[member_check]")?), 1);
+    assert_eq!(members(&config("[member_check]\nwhen='off'")?), 0);
+    assert_eq!(
+        members(&config(
+            "[member_check]\nskip=[{package='p', reason='test'}]"
+        )?),
+        0
+    );
+    assert_eq!(members(&config("[member_check]\ntargets=['bins']")?), 0);
+    assert_eq!(
+        default.inherited_override(&Default::default()).as_deref(),
+        Some("inherited RUSTFLAGS")
+    );
+    assert_eq!(
+        default.inherited_override(&[("RUSTFLAGS".into(), "-g".into())].into()),
+        None
+    );
+
+    let open = |path, metadata| {
+        super::store(
+            &console,
+            None,
+            path,
+            &super::path_packages(metadata),
+            metadata,
+            None,
+        )
+    };
+    let first = open(&target, &other)?;
+    std::os::unix::fs::symlink(&target, &alias)?;
+    assert!(std::ptr::eq(first, open(&alias, &own)?));
+    Ok(())
+}

@@ -26,6 +26,7 @@
 mod build;
 mod domain;
 mod environment;
+mod freshness;
 mod launch;
 mod lto;
 mod plan;

@@ -14,9 +14,12 @@ pub const INCREMENTAL: &str = "incremental";
 
 /// The plan for what `bcx` still holds after the selection.
 ///
-/// The runner made here compiles nothing. It is dropped on return, since it
+/// The runner made here compiles nothing. Drop it after checking inputs, since it
 /// and the one that builds both take cargo's lock on the build directory.
-pub fn make(bcx: &BuildContext<'_, '_>, selection: &Selection) -> CargoResult<Plan> {
+pub fn make<'a, 'g>(
+    bcx: &'a BuildContext<'a, 'g>,
+    selection: &Selection,
+) -> CargoResult<(Plan, BuildRunner<'a, 'g>)> {
     let mut runner = BuildRunner::new(bcx)?;
     runner.lto = lto::generate(bcx)?;
     runner.prepare_units()?;
@@ -33,16 +36,19 @@ pub fn make(bcx: &BuildContext<'_, '_>, selection: &Selection) -> CargoResult<Pl
         .collect();
     roots.sort_unstable();
     roots.dedup();
-    Ok(Plan {
-        cargo: cargo::version().to_string(),
-        rustc: bcx.rustc().verbose_version.clone(),
-        domain_roots: selection.domain_roots,
-        domain_units: selection.domain_units,
-        widened: selection.widened,
-        unmatched: selection.unmatched.clone(),
-        roots,
-        units,
-    })
+    Ok((
+        Plan {
+            cargo: cargo::version().to_string(),
+            rustc: bcx.rustc().verbose_version.clone(),
+            domain_roots: selection.domain_roots,
+            domain_units: selection.domain_units,
+            widened: selection.widened,
+            unmatched: selection.unmatched.clone(),
+            roots,
+            units,
+        },
+        runner,
+    ))
 }
 
 fn planned(

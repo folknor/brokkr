@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use brokkr_build_plan::{Names, Operation, Targets};
 use brokkr_build_store::ConfiguredBuild;
 
-use crate::cargo::packages::{PackageSelection, WorkspaceMembers};
+use crate::cargo::packages::WorkspaceMembers;
 use crate::config::{Certifies, CheckEntry, DevConfig, Resolve};
 use crate::error::DevError;
 use crate::profile::{SweepDecl, TargetSelector};
@@ -33,18 +33,18 @@ struct Configured {
     variant: Option<String>,
 }
 
-pub(super) struct ConfiguredBuilds(Vec<Configured>);
+pub(super) struct ConfiguredBuilds(Vec<Configured>, Option<crate::config::MemberCheckConfig>);
 
 impl ConfiguredBuilds {
-    pub(super) fn of(config: Option<&DevConfig>) -> Result<Self, DevError> {
+    pub(super) fn of(config: &DevConfig) -> Result<Self, DevError> {
         let none = [CheckEntry::default()];
-        let checks = match config.map(|c| c.check.as_slice()) {
-            None | Some([]) => none.as_slice(),
-            Some(entries) => entries,
+        let checks = match config.check.as_slice() {
+            [] => none.as_slice(),
+            entries => entries,
         };
-        let documents = config.is_some_and(|c| c.rustdoc.is_some());
+        let documents = config.rustdoc.is_some();
         let mut sweeps = Vec::new();
-        let test = config.and_then(|cfg| cfg.test.as_ref());
+        let test = config.test.as_ref();
         let profiles = test
             .map(|test| crate::profile::resolve_profiles_for_validation(test, checks))
             .transpose()?
@@ -77,7 +77,7 @@ impl ConfiguredBuilds {
                 });
             }
         }
-        let lints = config.iter().flat_map(|c| &c.lint_sweeps);
+        let lints = config.lint_sweeps.iter();
         sweeps.extend(lints.map(|lint| {
             let entry = lint.as_check_entry();
             Configured {
@@ -86,22 +86,34 @@ impl ConfiguredBuilds {
                 asked: shape(documents),
             }
         }));
-        Ok(Self(sweeps))
+        Ok(Self(sweeps, config.member_check.clone()))
     }
 
-    pub(super) fn list(&self, members: &WorkspaceMembers) -> Vec<ConfiguredBuild> {
-        let sweeps = self.0.iter().flat_map(|sweep| sweep.builds(members));
-        let every = PackageSelection::WorkspaceExcluding(Vec::new());
-        // Which targets a member is checked in depends on what it has.
-        let alone = names(&members.selected(&every).names())
-            .into_iter()
-            .map(|member| ConfiguredBuild {
-                sweep: crate::check_cmd::MEMBER_BUILDS.to_owned(),
-                part: Some(member),
-                operation: Operation::Check,
-                targets: None,
-            });
-        sweeps.chain(alone).collect()
+    pub(super) fn census(
+        &self,
+        metadata: &crate::cargo::metadata::CargoMetadata,
+    ) -> Result<Vec<ConfiguredBuild>, DevError> {
+        let mut builds = self.list(&WorkspaceMembers::of(metadata));
+        if let Some(cfg) = &self.1 {
+            builds.extend(
+                crate::check_cmd::configured_members(metadata, cfg)?
+                    .into_iter()
+                    .map(|member| ConfiguredBuild {
+                        sweep: crate::check_cmd::MEMBER_BUILDS.to_owned(),
+                        part: Some(member),
+                        operation: Operation::Check,
+                        targets: None,
+                    }),
+            );
+        }
+        Ok(builds)
+    }
+
+    fn list(&self, members: &WorkspaceMembers) -> Vec<ConfiguredBuild> {
+        self.0
+            .iter()
+            .flat_map(|sweep| sweep.builds(members))
+            .collect()
     }
 }
 
@@ -145,10 +157,6 @@ impl Configured {
         });
         own.chain(support).collect()
     }
-}
-
-fn names(found: &[&str]) -> Vec<String> {
-    found.iter().map(|&name| name.to_owned()).collect()
 }
 
 /// What every sweep has, one that only lints too.
@@ -283,7 +291,7 @@ mod tests {
         )
         .unwrap();
         let config = crate::config::parse_table_for_tests(&table).unwrap();
-        let builds = ConfiguredBuilds::of(Some(&config))
+        let builds = ConfiguredBuilds::of(&config)
             .unwrap()
             .list(&WorkspaceMembers::named(&["a", "tool"]));
         let operations = |part: &str| {
@@ -322,7 +330,7 @@ mod tests {
         )
         .unwrap();
         let config = crate::config::parse_table_for_tests(&table).unwrap();
-        let builds = ConfiguredBuilds::of(Some(&config))
+        let builds = ConfiguredBuilds::of(&config)
             .unwrap()
             .list(&WorkspaceMembers::named(&["a"]));
         let parts: BTreeSet<_> = builds

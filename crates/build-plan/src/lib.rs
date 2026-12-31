@@ -66,6 +66,18 @@ pub struct Request {
     pub outcome: PathBuf,
 }
 
+/// Cargo requires both settings, on the front end and any follow-up
+/// invocation of the toolchain's cargo.
+pub const CHECKSUM_FRESHNESS: &str = "checksum-freshness";
+pub const CONTENT_FINGERPRINT: &str = r#"build.fingerprint="content""#;
+
+impl Request {
+    pub fn use_checksums(&mut self) {
+        self.unstable.push(CHECKSUM_FRESHNESS.into());
+        self.config.push(CONTENT_FINGERPRINT.into());
+    }
+}
+
 /// What cargo resolves. Two requests with the same domain, operation, targets
 /// and environment have the same units, whatever they select.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -312,7 +312,7 @@ pub(crate) fn cargo_build(
         let selector = recipe.executable_selector(console, config.package.as_ref(), target)?;
         let args = recipe.args("build");
         let ledger = ledger.map(|dir| recipe.open_ledger(dir, &args));
-        let (captured, elapsed) = recipe.capture(console, &args, None, hold)?;
+        let (captured, elapsed, _) = recipe.capture(console, &args, None, hold)?;
         finish_build(console, &captured, elapsed, &selector, None, ledger)
     })
 }
@@ -446,12 +446,14 @@ pub(crate) fn cargo_build_probed(
             build.overrides.insert(key.into(), value.into());
         }
         let selector = build.executable_selector(console, config.package.as_ref(), target)?;
-        let recipe = build.prepare_probe(console, hold)?;
+        let mut recipe = build.prepare_probe(console, hold)?;
         let args = recipe.build.args("build");
         let ledger = ledger.map(|dir| recipe.build.open_ledger(dir, &args));
-        let (captured, elapsed) = recipe
-            .build
-            .capture(console, &args, Some(&recipe.env), hold)?;
+        let (captured, elapsed, checksums) =
+            recipe
+                .build
+                .capture(console, &args, Some(&recipe.env), hold)?;
+        recipe.checksums = checksums;
         finish_build(console, &captured, elapsed, &selector, Some(recipe), ledger)
     })
 }
@@ -496,6 +498,7 @@ impl BuiltArtifact {
         // probe, including the other build when launching a pair.
         with_cargo_hold(console, hold, |hold| {
             let mut args = recipe.build.args("run");
+            crate::front::pin_freshness(&mut args, recipe.checksums);
             crate::front::pin_program_resolver(&mut args, &recipe.build.root, &recipe.env)?;
             args.extend(recipe.probe.config_args());
             // Cargo runs the program through the probe, from the build it finds.
@@ -505,7 +508,7 @@ impl BuiltArtifact {
                     .into_iter()
                     .map(|(key, value)| (key.into(), value.into())),
             );
-            let (captured, _) = recipe.build.capture(console, &args, Some(&env), hold)?;
+            let (captured, _, _) = recipe.build.capture(console, &args, Some(&env), hold)?;
             if !captured.success() {
                 return Err(build_failure(
                     console,
@@ -542,6 +545,7 @@ struct BuildRecipe {
 
 #[derive(Debug)]
 struct ProbedRecipe {
+    checksums: bool,
     build: BuildRecipe,
     env: crate::process::spawn::FullEnv,
     probe: crate::launch::probed::Probe,
@@ -707,6 +711,7 @@ impl BuildRecipe {
             self.inline_rustflags,
         )?;
         Ok(ProbedRecipe {
+            checksums: false,
             build: self,
             env,
             probe,
@@ -719,22 +724,24 @@ impl BuildRecipe {
         args: &[String],
         full_env: Option<&crate::process::spawn::FullEnv>,
         hold: &LockGuard,
-    ) -> Result<(output::CapturedOutput, std::time::Duration), DevError> {
+    ) -> Result<(output::CapturedOutput, std::time::Duration, bool), DevError> {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         console.build_msg(&format!("cargo {}", refs.join(" ")));
         let start = Instant::now();
         let env = self.env_pairs()?;
+        let mut checksums = false;
         let captured = if crate::front::is_build(&refs) {
             let owner = crate::front::Owner::program(&refs);
-            crate::front::run(
+            let built = crate::front::run(
                 console,
                 &crate::front::Call {
                     prepared: full_env,
                     hold: Some(hold),
                     ..crate::front::Call::new(&refs, &self.root, &env, owner)
                 },
-            )?
-            .captured
+            )?;
+            checksums = built.checksums;
+            built.captured
         } else if let Some(env) = full_env {
             crate::disk_gate::check_cargo(console, &self.root, &refs, env)?;
             let isolation = crate::shutdown::ChildIsolation::Inherit;
@@ -755,7 +762,7 @@ impl BuildRecipe {
         } else {
             output::child::run_cargo_locked(console, &refs, &self.root, &env, hold)?
         };
-        Ok((captured, start.elapsed()))
+        Ok((captured, start.elapsed(), checksums))
     }
 }
 
@@ -831,7 +838,7 @@ pub(crate) fn cargo_captured(
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
-) -> Result<(Vec<u8>, Option<PathBuf>), DevError> {
+) -> Result<(Vec<u8>, Option<Prebuild>), DevError> {
     use crate::process::spawn::ChildPolicy;
     use crate::shutdown::ChildIsolation;
 
@@ -860,7 +867,10 @@ pub(crate) fn cargo_captured(
                         ..crate::front::Call::new(&arg_refs, project_root, &env_refs, owner)
                     },
                 )?;
-                cargo_dir = Some(built.cargo_dir);
+                cargo_dir = Some(Prebuild {
+                    checksums: built.checksums,
+                    dir: built.cargo_dir,
+                });
                 built.captured
             }
             CargoCaptureEnv::Evaluate(env) => {
@@ -1433,4 +1443,9 @@ mod failure_report_tests {
             ]
         );
     }
+}
+
+pub(crate) struct Prebuild {
+    pub(crate) dir: PathBuf,
+    pub(crate) checksums: bool,
 }

@@ -354,30 +354,37 @@ impl ForwardedArgs {
     /// sweep) counts: what cargo makes of an override is not modelled here.
     /// An argument this does not know is not one of them.
     pub(crate) fn build_override(&self) -> Option<&str> {
+        self.override_arg(false)
+    }
+
+    fn override_arg(&self, ownership: bool) -> Option<&str> {
         self.classified.iter().find_map(|arg| {
             let token = match arg {
-                ForwardedCargoArg::Package(tokens) => return Some(tokens[0].as_str()),
+                ForwardedCargoArg::Package(tokens) => {
+                    return (!ownership).then(|| tokens[0].as_str());
+                }
                 ForwardedCargoArg::Unsupported(tokens) | ForwardedCargoArg::Other(tokens) => {
                     tokens[0].as_str()
                 }
                 ForwardedCargoArg::Target { .. } | ForwardedCargoArg::Workspace(_) => return None,
             };
             let head = token.split_once('=').map_or(token, |(head, _)| head);
-            let long = [
-                "--no-run",
-                "--manifest-path",
-                "--config",
-                "--target",
-                "--features",
-                "--all-features",
-                "--no-default-features",
-                "--release",
-                "--profile",
-            ]
-            .contains(&head);
+            let long = (!ownership && head == "--no-run")
+                || [
+                    "--manifest-path",
+                    "--config",
+                    "--target",
+                    "--features",
+                    "--all-features",
+                    "--no-default-features",
+                    "--release",
+                    "--profile",
+                ]
+                .contains(&head);
             // `-r` can sit in a cluster ahead of the option that takes the
             // rest of it.
-            let short = matches!(short_operand(token), Some(('F', _)))
+            let short = (ownership && matches!(short_operand(token), Some(('Z', _))))
+                || matches!(short_operand(token), Some(('F', _)))
                 || (!token.starts_with("--")
                     && token.strip_prefix('-').is_some_and(|flags| {
                         flags
@@ -624,7 +631,8 @@ pub(crate) fn resolve_invocation_sweeps(
     sweeps
         .into_iter()
         .map(|sweep| {
-            let planned = plan_sweep(console, sweep, project_root)?;
+            let mut planned = plan_sweep(console, sweep, project_root)?;
+            planned.forwarded_build = forwarded.override_arg(true).is_some();
             reject_forwarded_package_selectors(&planned, forwarded)?;
             reject_no_run(&planned, forwarded)?;
             Ok(planned)
@@ -4489,6 +4497,43 @@ mod forwarded_args_tests {
                 reject_direct_execution_args(&sweep, &ForwardedArgs::parse(&extra)).is_ok(),
                 "{extra:?}"
             );
+        }
+    }
+
+    #[test]
+    fn forwarded_build_settings_change_the_owner_for_every_phase() {
+        let console = ConsoleSession::new();
+        for args in [
+            &["--config", "build.incremental=false"][..],
+            &["-Zfoo"],
+            &["-Z", "foo"],
+            &["--release"],
+            &["--features=x"],
+            &["--profile", "dev"],
+            &["--target=host-tuple"],
+            &["--manifest-path=x"],
+        ] {
+            let forwarded = ForwardedArgs::parse(&v(args));
+            let sweeps =
+                resolve_invocation_sweeps(&console, vec![bare_decl()], Path::new("/w"), &forwarded)
+                    .unwrap();
+            for command in ["clippy", "check", "rustdoc"] {
+                assert!(
+                    matches!(
+                        sweeps[0].owner(command, None).sweep,
+                        brokkr_build_store::Sweep::AdHoc { .. }
+                    ),
+                    "{args:?}"
+                );
+            }
+        }
+        for args in [
+            &["-p", "a"][..],
+            &["--no-run"],
+            &["--test", "it"],
+            &["--", "--release"],
+        ] {
+            assert!(ForwardedArgs::parse(&v(args)).override_arg(true).is_none());
         }
     }
 

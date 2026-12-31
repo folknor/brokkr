@@ -85,11 +85,6 @@ These terms are used in the code:
   that resolves each package alone has a *part* for each package. Profiles
   that set different build variables also get separate parts. Runtime settings
   such as `RUST_LOG` share a part.
-- **Definition**: a digest of everything that decides the obligation's units.
-  It includes the domain, cargo config, build variables from the prepared
-  child environment and the versions of cargo and rustc. The request's
-  targets aren't in it. Job counts, output directories and target runners
-  don't count. Cargo's `[env]` does, since build scripts can read it.
 - **Closure**: the unit directories a root needs, itself and all it depends on.
 - **Attempt**: one run of the front end, from before it starts until nothing
   uses what it built.
@@ -105,9 +100,9 @@ most checks fail, so waiting for one that passes would keep dead builds for
 hours. The rules are these:
 
 - The roots in the plan get new closures.
-- A new configured definition retires every obligation of the old one in that
-  sweep, part and operation. This includes what the old compiler built for
-  roots that this command didn't select.
+- Changing compiler, flags or features for a selected package leaves
+  unselected packages alone. A plan widened for link-time optimization
+  covers the whole domain.
 - A root is gone when no selection of targets has it any more. The store
   records which selections have had a root in their plan. One takes its root
   back when it is planned again for the whole domain, or for the whole package,
@@ -118,8 +113,8 @@ hours. The rules are these:
   narrowings or former selections asked for.
 - For each package among the plan's roots, an ad hoc build replaces earlier
   invocations' builds of that package in the same checkout, command, sweep
-  and part. Even a new definition leaves other packages alone. Attempts of
-  the same invocation can contribute several operations.
+  and part. Attempts of the same invocation can contribute several
+  operations.
 - Collection drops ad hoc roots seven days after their last plan, whether
   or not the budget calls for eviction. Live attempts still hold their units.
 
@@ -139,7 +134,12 @@ or of an operation a sweep no longer does.
 It also drops the roots of targets that are gone, and checkouts that no longer
 exist.
 
-The census has no definitions. A sweep whose features changed in the config
+Only the workspace that contains the invocation root gets a census, once
+per resolved store path. Without a project config brokkr skips the census.
+A config without sweeps still has the default sweep. The member check
+contributes only the members and production targets the phase admits.
+
+A sweep whose features changed in the config
 keeps its old closures until it is planned again, since only a plan can say what the
 new ones are. That is one closure for each root, and not one for each edit.
 
@@ -204,6 +204,15 @@ share 3s to take exclusive locks. A busy directory stops recovery before
 collection. An open store repeats the check on unfinished attempts before
 starting a build or collecting.
 
+Before settlement, brokkr checks the index of every unit, root, dependency
+and outcome entry. It checks reachability, the domain counts, the selection,
+root operations and packages, and the paths under the reserved Cargo
+directory. The attempt keeps the workspace member names it was given
+so recovery can check them after a manifest edit. Doctest sources and process working directories can be outside it.
+A bad plan fails the command before any closure changes. Recovery treats it
+as missing. The check cannot infer an omitted edge if the graph still
+accounts for every unit.
+
 Under the exclusive lock, brokkr removes the request if there's no plan.
 This prevents a late start if the owner died before the front end took
 its lock. A plan proves that the attempt's only front end already read
@@ -235,9 +244,11 @@ may be writing them.
 `Store::collect` lists the unit directories on disk and takes every one that
 nothing holds. It doesn't go by the records alone. If the front end stops on a
 hash it didn't plan, cargo has already made empty directories that no plan has.
-Lost records are harmless for the same reason: what they described is
-collected, and the next build makes it again. That is why unreadable records are
-started over, and why commits don't wait for the disk.
+When the records start over, the schema transaction marks a reset pending.
+Recovery waits for the attempt directories to drain before moving the
+whole owned `target/` into the trash. This includes links, documentation
+and shared files that the lost records can no longer identify. A live owner
+stops the reset. Recovery retries it at the next open.
 
 A directory on disk counts as a unit's only if it is where cargo puts units and its
 name can be one of cargo's hashes. A crate may be named `build`, and its
@@ -275,6 +286,12 @@ limits are the user's alone: one project's config must not evict another's build
 
 When a limit is crossed, every store is first recovered and collected. What is dead
 already must not cost a build that lives.
+
+Every store opened for the budget joins the disposal queue, even if
+collection alone suffices or enforcement fails. Before moving incremental
+state, the write transaction reads the live plans again. An unresolved
+attempt or a changed database cancels that store's eviction. The budget
+reports any remaining shortfall.
 
 Roots go by when they were last planned, oldest first, their incremental state
 before their builds. Only directories that no younger root needs are taken, so
@@ -331,7 +348,3 @@ A command that builds does this:
 5. Start the front end, and finish the attempt however that ended.
 6. Release the attempt when nothing runs from its directories any more.
 7. Call `fit` with `When::After`.
-
-The variables in `Work::environment` must include all that change the units and
-aren't in the request, such as `RUSTFLAGS`. A missing one makes the store keep
-closures under a definition they no longer have.

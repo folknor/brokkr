@@ -22,6 +22,7 @@ use crate::{ATTEMPTS, Collected, Error, Store, files, mint};
 const REQUEST: &str = "request.json";
 const PLAN: &str = "plan.json";
 const OUTCOME: &str = "outcome.json";
+const MEMBERS: &str = "members";
 const OWNER: &str = "owner";
 
 const BUILD_WAIT: Duration = Duration::from_secs(3);
@@ -78,10 +79,7 @@ fn wait_for_build(dir: &Path, deadline: Instant) -> Result<(), Error> {
     }
 }
 
-/// Whose builds an attempt makes. Together with the request's operation this
-/// names the obligations, and what the request says beyond that is their
-/// definition: a new one retires the closures of the one before it. The
-/// request's targets are no part of it, so a sweep may be built with several.
+/// Whose builds an attempt makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Work {
     pub checkout: PathBuf,
@@ -89,10 +87,8 @@ pub struct Work {
     pub config: String,
     pub sweep: Sweep,
     /// The member of a family of domains, such as the package of a sweep that
-    /// resolves each package alone. Each part has a definition of its own.
+    /// resolves each package alone.
     pub part: Option<String>,
-    /// The variables the build's definition depends on, in any order.
-    pub environment: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -192,6 +188,14 @@ impl Store {
             files::create_dir_all(&dir)?;
             let owner = own(&dir)?
                 .ok_or_else(|| Error::Refused(format!("{} is in use", brokkr_paths::path(&dir))))?;
+            // Recovery must judge Workspace against the packages at
+            // admission, even after the manifests have changed.
+            let names = members.names();
+            if !names.is_empty() {
+                let path = dir.join(MEMBERS);
+                std::fs::write(&path, names.join("\n"))
+                    .map_err(|e| Error::io("write", &path, e))?;
+            }
             brokkr_build_plan::write(&dir.join(REQUEST), request)?;
             conn.execute(
                 "INSERT INTO attempts (token, checkout, adhoc, sweep, part, environment, session, config)
@@ -202,7 +206,7 @@ impl Store {
                     adhoc,
                     sweep,
                     work.part.as_deref().unwrap_or_default(),
-                    closures::environment(&work.environment)?,
+                    "", // Unused NOT NULL column in schema 5.
                     self.session,
                     work.scope(),
                 ],
@@ -274,6 +278,24 @@ impl Store {
                     forget(conn, &token)?;
                 }
             }
+            if conn.table_exists(None, "reset_pending")? {
+                // Lost rows cannot tell us whether an owner is still live.
+                // Recovery above drains writers and removes idle directories.
+                if !files::directories(&attempts)?.is_empty() {
+                    return Err(Error::Refused(
+                        "cannot reset build records while a build is live".into(),
+                    ));
+                }
+                let target = self.target();
+                if !files::list(&target)?.is_empty() {
+                    let mut batch = crate::collect::Batch::new(self)?;
+                    batch.bytes = files::measure(&target).map_or(0, |size| size.total);
+                    batch.take(&target)?;
+                    files::create_dir_all(&target)?;
+                    batch.close()?;
+                }
+                conn.execute_batch("DROP TABLE reset_pending")?;
+            }
             crate::checkouts::recover_claims(conn)
         })
     }
@@ -283,6 +305,21 @@ impl Store {
             return Ok(());
         };
         let request: Request = brokkr_build_plan::read(&dir.join(REQUEST))?;
+        let path = dir.join(MEMBERS);
+        let workspace = if files::exists(&path)? {
+            Some(std::fs::read_to_string(&path).map_err(|e| Error::io("read", &path, e))?)
+        } else {
+            None
+        };
+        crate::validate::plan(
+            conn,
+            &self.target(),
+            row,
+            workspace.as_deref(),
+            &request,
+            plan,
+            built.outcome.as_ref(),
+        )?;
         if request.action == Action::Plan {
             return Ok(());
         }
@@ -402,7 +439,6 @@ pub struct Row {
     pub adhoc: String,
     pub sweep: String,
     pub part: String,
-    pub environment: String,
     pub session: String,
     settled: bool,
 }
@@ -411,7 +447,7 @@ impl Row {
     fn read(conn: &Connection, token: &str) -> Result<Option<Self>, Error> {
         Ok(conn
             .prepare_cached(
-                "SELECT checkout, adhoc, sweep, part, environment, session, settled, config
+                "SELECT checkout, adhoc, sweep, part, session, settled, config
                  FROM attempts WHERE token = ?1",
             )?
             .query_row([token], |row| {
@@ -420,10 +456,9 @@ impl Row {
                     adhoc: row.get(1)?,
                     sweep: row.get(2)?,
                     part: row.get(3)?,
-                    environment: row.get(4)?,
-                    session: row.get(5)?,
-                    settled: row.get(6)?,
-                    config: row.get(7)?,
+                    session: row.get(4)?,
+                    settled: row.get(5)?,
+                    config: row.get(6)?,
                 })
             })
             .optional()?)
@@ -437,9 +472,7 @@ impl Attempt<'_> {
     }
 
     /// Record what the build made, once the front end has ended in whatever
-    /// way. The roots in the plan get new closures and no others do, except
-    /// that a new definition retires every closure of the old one. The
-    /// attempt goes on holding what it built.
+    /// way. The attempt goes on holding what it built.
     pub fn finish(&mut self) -> Result<Built, Error> {
         let built = Built {
             plan: read_if_there(&self.dir.join(PLAN))?,

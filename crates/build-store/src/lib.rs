@@ -6,7 +6,7 @@
 //! What a build proves is an *obligation*: one root (a cargo target in one mode)
 //! of one sweep and operation in one workspace, scoped to its config for
 //! configured builds. It holds a *closure*, the unit
-//! directories that root needs, for its current definition. A unit directory
+//! directories that root needs, as of its latest plan. A unit directory
 //! lives while a closure or a live [`Attempt`] holds it, and [`Store::collect`]
 //! moves every other one aside.
 //!
@@ -38,6 +38,7 @@ mod files;
 mod libraries;
 mod records;
 mod usage;
+mod validate;
 
 use std::fmt;
 use std::fs::{File, Metadata};

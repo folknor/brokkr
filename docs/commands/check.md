@@ -28,6 +28,12 @@ The rest lives in sibling topics:
 - `brokkr man hygiene`: time ceilings and the per-test cap, strays, the rustc
   guard
 
+On nightly, brokkr checks local compiler inputs by content. The first build
+after switching from timestamps recompiles dependencies too. Other compilers
+still use timestamps, so an edit with an old modification time can leave a
+test program stale. brokkr also checks documentation and build script inputs
+that Cargo knows. A macro or build script can read files it never reports.
+
 ## Usage
 
 You pass test arguments to `brokkr check` after a leading `--`. brokkr splits

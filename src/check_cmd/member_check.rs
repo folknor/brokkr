@@ -72,9 +72,26 @@ use crate::{cargo_json, rustflags};
 /// Whose builds these are, in the records of the build store.
 fn owner(member: &MemberPlan) -> crate::front::Owner {
     crate::front::Owner {
-        sweep: brokkr_build_store::Sweep::Configured(BUILDS.to_owned()),
         part: Some(member.name.clone()),
+        ..crate::front::member_owner()
     }
+}
+
+/// Follow the phase's whole selection, before any command-line narrowing.
+pub(crate) fn configured_members(
+    metadata: &crate::cargo::metadata::CargoMetadata,
+    cfg: &MemberCheckConfig,
+) -> Result<Vec<String>, DevError> {
+    if cfg.when == crate::config::Cadence::Off {
+        return Ok(Vec::new());
+    }
+    let members = member_set(metadata, cfg.only.as_ref())?;
+    let (admitted, _) = admit_members(&members, &cfg.skip, &[])?;
+    Ok(plan_members(metadata, &admitted, &cfg.targets)
+        .into_iter()
+        .filter(|member| !member.expected.is_empty())
+        .map(|member| member.name)
+        .collect())
 }
 
 /// The name the member check's builds are kept under.

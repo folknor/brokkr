@@ -140,6 +140,7 @@ impl SweepOrigin {
 /// through that.
 #[derive(Debug, Clone)]
 pub struct PlannedSweep {
+    pub(crate) forwarded_build: bool,
     declaration: SweepDecl,
     /// The declaration's `target_spec` resolved on this host: the concrete
     /// triple, never a template.
@@ -173,6 +174,7 @@ impl PlannedSweep {
     pub(crate) fn new(declaration: SweepDecl, target: Option<String>) -> Self {
         Self {
             declaration,
+            forwarded_build: false,
             target,
         }
     }
@@ -183,11 +185,13 @@ impl PlannedSweep {
     /// the config asks for.
     pub(crate) fn owner(&self, command: &str, part: Option<&str>) -> crate::front::Owner {
         let made_up = self.features.invocation_explicit || self.lib_only || self.env_overridden;
-        let owner = if made_up {
+        let reason = crate::front::one_off(self.forwarded_build, &self.env);
+        let mut owner = if made_up || reason.is_some() {
             crate::front::Owner::command(command, &self.label)
         } else {
             crate::front::Owner::entry(&self.entry_name)
         };
+        owner.reason = reason;
         crate::front::Owner {
             part: crate::front::lane_part(part, &self.env),
             ..owner
@@ -220,6 +224,7 @@ impl PlannedSweep {
         declaration.filters.targets = targets;
         Self {
             declaration,
+            forwarded_build: self.forwarded_build,
             target: self.target.clone(),
         }
     }
@@ -245,6 +250,7 @@ impl PlannedSweep {
         declaration.required_tests = Vec::new();
         Self {
             declaration,
+            forwarded_build: self.forwarded_build,
             target: self.target.clone(),
         }
     }

@@ -14,8 +14,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use brokkr_build_plan::{
-    Action, DepKind, Domain, Launch, Members, Messages, Mode, Names, Operation, Outcome, Plan, Request,
-    Select, SelectTarget, TargetKind, Targets, Unit,
+    Action, DepKind, Domain, Launch, Members, Messages, Mode, Names, Operation, Outcome, Plan,
+    Request, Select, SelectTarget, TargetKind, Targets, Unit,
 };
 
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
@@ -217,7 +217,7 @@ impl Project {
     }
 
     fn request(&self, operation: Operation) -> Request {
-        Request {
+        let mut request = Request {
             manifest_path: self.root.join("Cargo.toml"),
             target_dir: self.target.clone(),
             domain: Domain {
@@ -241,7 +241,9 @@ impl Project {
             unstable: Vec::new(),
             plan: self.root.join("plan.json"),
             outcome: self.root.join("outcome.json"),
-        }
+        };
+        request.use_checksums();
+        request
     }
 
     /// A child without what the outer `cargo test` put in our environment.
@@ -290,6 +292,11 @@ impl Project {
         let output = self
             .command(cargo)
             .args(args)
+            .args([
+                "-Zchecksum-freshness",
+                "--config",
+                r#"build.fingerprint="content""#,
+            ])
             .args(["--workspace", "--offline", "--message-format=json"])
             .arg("--target-dir")
             .arg(&self.target)
@@ -964,4 +971,91 @@ fn both_cargos_agree_about_link_time_optimization() {
     let (plan, _) = run.passed();
     let planned: BTreeSet<PathBuf> = plan.units.into_iter().map(|unit| unit.dir).collect();
     assert_eq!(planned, cargos);
+}
+
+#[test]
+fn a_test_edit_with_the_original_time_runs_the_new_body() {
+    let project = Project::new("old_time");
+    let mut request = project.request(Operation::Test);
+    request.select = package("mid");
+    let run = || {
+        let (plan, outcome) = project.run(&request).passed();
+        let it = plan.units.iter().find(|u| u.target == "it").unwrap();
+        start(
+            outcome
+                .programs
+                .iter()
+                .find(|p| p.unit == it.index)
+                .unwrap(),
+        )
+    };
+    assert!(run().status.success());
+    let path = project.root.join("mid/tests/it.rs");
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    let body = fs::read_to_string(&path).unwrap();
+    fs::write(&path, body.replace(", 7", ", 8")).unwrap();
+    fs::File::open(path).unwrap().set_modified(old).unwrap();
+    let result = run();
+    assert!(!result.status.success(), "the old test still passed");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("right: 8"));
+    assert!(project.run(&request).passed().1.compiled.is_empty());
+}
+
+fn backdated(path: &Path, body: &str) {
+    let old = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, body).unwrap();
+    fs::File::open(path).unwrap().set_modified(old).unwrap();
+}
+
+#[test]
+fn backdated_script_inputs_rebuild_the_program() {
+    let project = Project::new("script_inputs");
+    let input = project.root.join("low/data/value");
+    fs::create_dir_all(input.parent().unwrap()).unwrap();
+    fs::write(&input, "7").unwrap();
+    fs::write(project.root.join("low/build.rs"), r#"
+        fn main() {
+            println!("cargo::rerun-if-changed=data");
+            let n = std::fs::read_to_string("data/value").unwrap();
+            let out = std::env::var("OUT_DIR").unwrap();
+            std::fs::write(format!("{out}/made.rs"), format!("pub const MADE: u32 = {n};")).unwrap();
+        }
+    "#).unwrap();
+    let request = project.request(Operation::Build);
+    let run = || {
+        let (_, outcome) = project.run(&request).passed();
+        start(&outcome.programs[0]).stdout
+    };
+    assert_eq!(run(), b"2 7 true\n");
+    backdated(&input, "8");
+    assert_eq!(run(), b"2 8 true\n");
+    let app = project.root.join("app/src/main.rs");
+    let original = fs::read_to_string(&app).unwrap();
+    backdated(&input, "9");
+    backdated(&app, "compile_error!(\"stop after the script\");");
+    assert!(!project.run(&request).output.status.success());
+    backdated(&app, &original);
+    backdated(&input, "8");
+    assert_eq!(run(), b"2 8 true\n");
+    assert!(project.run(&request).passed().1.compiled.is_empty());
+}
+
+#[test]
+fn backdated_doc_changes_regenerate_the_page() {
+    let project = Project::new("doc_inputs");
+    let request = project.request(Operation::Doc {
+        private_items: false,
+    });
+    let source = project.root.join("mid/src/lib.rs");
+    let page = project.target.join("doc/mid/index.html");
+    project.run(&request).passed();
+    let body = fs::read_to_string(&source)
+        .unwrap()
+        .replace("Mid.", "Revised.");
+    backdated(&source, &body);
+    project.run(&request).passed();
+    assert!(fs::read_to_string(&page).unwrap().contains("Revised."));
+    let time = fs::metadata(&page).unwrap().modified().unwrap();
+    project.run(&request).passed();
+    assert_eq!(fs::metadata(page).unwrap().modified().unwrap(), time);
 }

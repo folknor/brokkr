@@ -180,6 +180,7 @@ The user config accepts these top-level keys and nothing else:
 | `[textlint_preset.NAME]` | presets for those rules |
 | `[[script_check]]` | gates, exactly as in a project config |
 | `results_server` | where your script-bench runs go; user-only (`brokkr man config results_server`) |
+| `build_env` | names of inherited build variables to treat as configured (`brokkr man config build_budget`) |
 | `build_budget`, `build_free_percent` | how much the builds of all projects may take; user-only (`brokkr man config build_budget`) |
 
 Any other key (`project`, `[[check]]`, a host section, `[bench.*]`) is an
@@ -636,6 +637,22 @@ any local package has the same name, version and path from the workspace
 root. This includes path dependencies outside the member list. Both
 directories count toward the same budget. After you remove a checkout,
 brokkr removes its private directory when it next collects the idle store.
+
+Changing flags or compiler for one package leaves unselected packages'
+builds in the store until you plan them again. Without a project config,
+brokkr skips the comparison with configured builds.
+
+A forwarded feature, profile, platform, manifest, `--config` or `-Z` option
+makes a sweep a one-off. A package or test filter alone keeps the configured
+build. An inherited build variable such as `RUSTFLAGS` also makes a build
+a one-off unless the config declares it. brokkr reports the reason once.
+
+If your shell always sets such variables, list their names in your user
+config to count them as configured. This sets no values.
+
+```toml
+build_env = ["RUSTFLAGS", "CARGO_PROFILE_DEV_OPT_LEVEL"]
+```
 
 For ad hoc builds such as `check --alone`, brokkr keeps the latest build per
 command, sweep, part and package in each checkout. A part distinguishes

@@ -9,10 +9,11 @@
 //! (its datasets, its sweeps, its bin targets) and has no meaning outside one.
 //! Rejecting the rest at parse time keeps that boundary from eroding.
 //!
-//! Three keys are the opposite case, and never belong to a project:
+//! Four keys are the opposite case, and never belong to a project:
 //! `results_server`, where this user's script-bench runs are stored, and
 //! `build_budget` and `build_free_percent`, which limit what the builds of all
-//! projects take on this machine. Composition takes them out of the user table
+//! projects take on this machine, and `build_env` for inherited build settings.
+//! Composition takes them out of the user table
 //! before anything merges, so they never reach the composed config (nor a run's
 //! stored copy of it), and refuses them in every project layer.
 //!
@@ -79,18 +80,42 @@ pub(super) fn user_config_path_from_override(
 /// None of them reaches `brokkr install`, which therefore doesn't recheck this
 /// file after its lock wait (`ConfigSources::project_unchanged`). A new key
 /// that does reach it has to join that recheck.
-pub(super) const USER_CONFIG_KEYS: [&str; 6] = [
+pub(super) const USER_CONFIG_KEYS: [&str; 7] = [
     "textlint",
     "textlint_preset",
     "script_check",
     RESULTS_SERVER_KEY,
     BUILD_BUDGET_KEY,
     BUILD_FREE_PERCENT_KEY,
+    BUILD_ENV_KEY,
 ];
 
 /// The keys no project layer may set.
-pub(super) const USER_ONLY_KEYS: [&str; 3] =
-    [RESULTS_SERVER_KEY, BUILD_BUDGET_KEY, BUILD_FREE_PERCENT_KEY];
+pub(super) const USER_ONLY_KEYS: [&str; 4] = [
+    RESULTS_SERVER_KEY,
+    BUILD_BUDGET_KEY,
+    BUILD_FREE_PERCENT_KEY,
+    BUILD_ENV_KEY,
+];
+
+const BUILD_ENV_KEY: &str = "build_env";
+
+pub(super) fn take_build_env(
+    table: &mut toml::Table,
+    path: &Path,
+) -> Result<std::collections::BTreeSet<String>, DevError> {
+    table.remove(BUILD_ENV_KEY).map_or_else(
+        || Ok(Default::default()),
+        |value| {
+            value.try_into().map_err(|e| {
+                DevError::Config(format!(
+                    "{}: build_env must be an array of variable names: {e}",
+                    crate::output::path(path)
+                ))
+            })
+        },
+    )
+}
 
 const BUILD_BUDGET_KEY: &str = "build_budget";
 const BUILD_FREE_PERCENT_KEY: &str = "build_free_percent";
@@ -341,7 +366,7 @@ pub(super) fn parse_user_table(text: &str, path: &Path) -> Result<toml::Table, D
             return Err(at(format!(
                 "'{key}' is not allowed in the user-wide config, which carries \
                  [[textlint]], [textlint_preset.*], [[script_check]], \
-                 results_server, build_budget and build_free_percent only. \
+                 results_server, build_budget, build_free_percent and build_env only. \
                  Everything else describes one project and belongs in that \
                  project's brokkr.toml."
             )));

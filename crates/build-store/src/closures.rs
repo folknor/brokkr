@@ -199,10 +199,9 @@ impl Settle<'_> {
         let ids = self.record(conn, &paths)?;
         let abandoned = self.outcome.is_none() && self.mark_unfinished(conn, &ids)?;
         let before = self.held(conn)?;
-        let definition = self.definition()?;
         let roots = self.roots(&ids);
         if self.row.adhoc.is_empty() {
-            self.retire_configured(conn, &definition)?;
+            self.retire_configured(conn)?;
         } else {
             self.retire_adhoc(conn, &roots)?;
         }
@@ -210,7 +209,7 @@ impl Settle<'_> {
         let now = now();
         for (key, root) in roots {
             let closure = records::closure(conn, &root)?;
-            let obligation = self.oblige(conn, &key, &definition, closure, now)?;
+            let obligation = self.oblige(conn, &key, closure, now)?;
             conn.prepare_cached(
                 "INSERT OR IGNORE INTO selections (obligation, targets) VALUES (?1, ?2)",
             )?
@@ -313,25 +312,10 @@ impl Settle<'_> {
         Ok(())
     }
 
-    /// Drop the obligations of an old definition, and take back what this
-    /// selection of targets asked for before in the packages it was built for.
-    /// The plan asks again for the roots that still exist.
-    fn retire_configured(&self, conn: &Connection, definition: &str) -> Result<(), Error> {
+    /// Take back this selection only for the packages it was planned for.
+    fn retire_configured(&self, conn: &Connection) -> Result<(), Error> {
         let row = self.row;
         let operation = operation(&self.request.operation);
-        conn.execute(
-            "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-             AND part = ?4 AND operation = ?5 AND definition <> ?6 AND config = ?7",
-            params![
-                row.checkout,
-                row.adhoc,
-                row.sweep,
-                row.part,
-                operation,
-                definition,
-                row.config
-            ],
-        )?;
         let targets = digest(&self.request.targets)?;
         // The config's own selection also ends what only narrower ones have.
         let configured: bool = conn
@@ -398,7 +382,7 @@ impl Settle<'_> {
             .collect();
         let mut out: BTreeMap<RootKey, Ids> = BTreeMap::new();
         for root in &self.plan.roots {
-            let Some(&root) = at.get(root) else { continue };
+            let root = at[root];
             let mut seen = vec![false; units.len()];
             seen[root] = true;
             let mut todo = vec![root];
@@ -406,9 +390,8 @@ impl Settle<'_> {
             while let Some(position) = todo.pop() {
                 closure.insert(ids[position]);
                 for dep in &units[position].deps {
-                    if let Some(&dep) = at.get(&dep.unit)
-                        && !std::mem::replace(&mut seen[dep], true)
-                    {
+                    let dep = at[&dep.unit];
+                    if !std::mem::replace(&mut seen[dep], true) {
                         todo.push(dep);
                     }
                 }
@@ -423,7 +406,6 @@ impl Settle<'_> {
         &self,
         conn: &Connection,
         [package, kind, target, mode, platform]: &RootKey,
-        definition: &str,
         closure: i64,
         now: i64,
     ) -> Result<i64, Error> {
@@ -450,7 +432,7 @@ impl Settle<'_> {
                     target,
                     mode,
                     platform,
-                    definition,
+                    "", // Unused NOT NULL column in schema 5.
                     row.session,
                     closure,
                     now,
@@ -458,31 +440,6 @@ impl Settle<'_> {
                 ],
                 |row| row.get(0),
             )?)
-    }
-
-    /// Everything that decides what the build's units are, the compiler too.
-    /// The targets aren't in it. They pick roots, and otherwise only decide
-    /// what [`dev_dependencies`] says, which obligations are told apart by.
-    fn definition(&self) -> Result<String, Error> {
-        let request = self.request;
-        let mut features = request.domain.features.clone();
-        features.sort_unstable();
-        features.dedup();
-        let mut domain = request.domain.clone();
-        domain.features = features;
-        if let brokkr_build_plan::Members::Only(names) = &mut domain.members {
-            names.sort_unstable();
-            names.dedup();
-        }
-        digest(&(
-            domain,
-            &request.operation,
-            &request.config,
-            &request.unstable,
-            &self.row.environment,
-            &self.plan.cargo,
-            &self.plan.rustc,
-        ))
     }
 
     /// Note which directories have units a killed build didn't finish. The
@@ -585,14 +542,9 @@ pub fn relative(target: &Path, path: &Path) -> Result<String, Error> {
         })
 }
 
-pub fn environment(variables: &[(String, String)]) -> Result<String, Error> {
-    let sorted: BTreeSet<_> = variables.iter().collect();
-    digest(&sorted)
-}
-
 fn digest(value: &impl serde::Serialize) -> Result<String, Error> {
     let bytes = serde_json::to_vec(value)
-        .map_err(|e| Error::Refused(format!("cannot encode a build's definition: {e}")))?;
+        .map_err(|e| Error::Refused(format!("cannot encode a target selection: {e}")))?;
     Ok(format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes)))
 }
 

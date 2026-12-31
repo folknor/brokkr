@@ -37,6 +37,7 @@ pub(crate) use request::{GROUP, RESOLVE_GROUP, RESOLVE_WORKSPACE};
 #[derive(Debug, Clone)]
 pub(crate) struct Owner {
     pub(crate) sweep: Sweep,
+    pub(crate) reason: Option<String>,
     /// The member under alone resolution and any lane-specific build settings.
     pub(crate) part: Option<String>,
 }
@@ -57,6 +58,7 @@ impl Owner {
                 command: command.to_owned(),
                 name: name.to_owned(),
             },
+            reason: None,
             part: None,
         }
     }
@@ -66,6 +68,7 @@ impl Owner {
     pub(crate) fn entry(name: &str) -> Self {
         Self {
             sweep: Sweep::Configured(entry_name(name).to_owned()),
+            reason: None,
             part: None,
         }
     }
@@ -139,6 +142,7 @@ impl<'a> Call<'a> {
 
 /// What a build printed, planned and made.
 pub(crate) struct Built {
+    pub(crate) checksums: bool,
     pub(crate) cargo_dir: PathBuf,
     pub(crate) captured: CapturedOutput,
     /// `None` if cargo refused the request.
@@ -149,7 +153,9 @@ pub(crate) struct Built {
 /// What the project's config asks for.
 struct Configuration {
     directory: String,
-    builds: ConfiguredBuilds,
+    builds: Option<ConfiguredBuilds>,
+    root: Option<PathBuf>,
+    inherited: Vec<String>,
 }
 
 fn config_directory() -> &'static str {
@@ -175,7 +181,6 @@ pub(crate) fn active(checkout: &Path, sweeps: impl IntoIterator<Item = Sweep>) {
         config: config_directory().to_owned(),
         sweep,
         part: None,
-        environment: Vec::new(),
     }));
 }
 
@@ -184,17 +189,82 @@ static ATTEMPTS: Mutex<Vec<Attempt<'static>>> = Mutex::new(Vec::new());
 
 /// Take what `config` says about builds, before the command makes any.
 pub(crate) fn configure(detection: Option<&Detection>) -> Result<(), DevError> {
-    let directory = detection
-        .map(|d| crate::utf8_path::path_str(d.project_root.as_path()))
-        .transpose()?
-        .unwrap_or_default();
+    let inherited = crate::startup::environment()
+        .keys()
+        .filter_map(|key| key.to_str());
     CONFIGURED
-        .set(Configuration {
-            directory: directory.to_owned(),
-            builds: ConfiguredBuilds::of(detection.map(|d| &d.config))?,
-        })
+        .set(Configuration::new(detection, inherited)?)
         .ok();
     Ok(())
+}
+
+impl Configuration {
+    fn new<'a>(
+        detection: Option<&Detection>,
+        keys: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, DevError> {
+        let directory = detection
+            .map(|d| crate::utf8_path::path_str(d.project_root.as_path()))
+            .transpose()?
+            .unwrap_or_default();
+        let inherited = keys
+            .filter(|key| {
+                build_variable(key)
+                    && !detection.is_some_and(|d| {
+                        d.config.cargo_env.contains_key(*key)
+                            || d.config_sources
+                                .user_layer()
+                                .is_some_and(|u| u.build_env.contains(*key))
+                    })
+            })
+            .map(str::to_owned)
+            .collect();
+        Ok(Self {
+            directory: directory.to_owned(),
+            builds: detection
+                .map(|d| ConfiguredBuilds::of(&d.config))
+                .transpose()?,
+            root: detection.map(|d| d.build_root.as_path().to_owned()),
+            inherited,
+        })
+    }
+
+    fn census(&self, metadata: &CargoMetadata) -> Option<Census> {
+        if !governs(self.root.as_deref()?, metadata) {
+            return None;
+        }
+        // A stale install selector belongs to its own phase. With no reliable
+        // census, leave this checkout alone.
+        Some(Census {
+            config: self.directory.clone(),
+            builds: self.builds.as_ref()?.census(metadata).ok()?,
+            targets: Some(census(metadata)),
+        })
+    }
+
+    fn inherited_override(&self, lane: &BTreeMap<String, String>) -> Option<String> {
+        let key = self.inherited.iter().find(|key| !lane.contains_key(*key))?;
+        Some(format!("inherited {key}"))
+    }
+}
+
+pub(crate) fn one_off(forwarded: bool, lane: &BTreeMap<String, String>) -> Option<String> {
+    if forwarded {
+        return Some("forwarded cargo build options".into());
+    }
+    CONFIGURED.get()?.inherited_override(lane)
+}
+
+pub(crate) fn member_owner() -> Owner {
+    let name = crate::check_cmd::MEMBER_BUILDS;
+    if let Some(reason) = one_off(false, &BTreeMap::new()) {
+        Owner {
+            reason: Some(reason),
+            ..Owner::command("check", name)
+        }
+    } else {
+        Owner::entry(name)
+    }
 }
 
 /// Whether `args` are a build, which has to go through [`run`].
@@ -248,27 +318,26 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     )?;
     let checkout = Path::new(&workspace.workspace_root);
     let packages = path_packages(&workspace);
+    if action == Action::Compile
+        && let Some(reason) = &call.owner.reason
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            console.run_msg(&format!(
+                "one-off build due to {reason}, keeping configured builds"
+            ));
+        });
+    }
     let prepared = output::child::prepare_front_end(console, call)?;
+    let checksums = action == Action::Compile && nightly(console, call, prepared.as_deref())?;
+    if checksums {
+        request.use_checksums();
+    }
     let work = Work {
         checkout: checkout.to_owned(),
         config: config_directory().to_owned(),
         sweep: call.owner.sweep.clone(),
         part: call.owner.part.clone(),
-        environment: if action == Action::Compile {
-            let snapshot;
-            let env = if let Some(env) = call.prepared {
-                env
-            } else {
-                let command = prepared
-                    .as_deref()
-                    .ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
-                snapshot = FullEnv::from_snapshot_command(command);
-                &snapshot
-            };
-            definition(call.cwd, env)?
-        } else {
-            Vec::new()
-        },
     };
     let store = store(
         console,
@@ -307,6 +376,7 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         attempt.release_deferred()?;
     }
     let mut built = Built {
+        checksums,
         cargo_dir: request.target_dir.clone(),
         captured,
         plan: built.plan,
@@ -485,43 +555,6 @@ pub(crate) fn lane_part(part: Option<&str>, env: &BTreeMap<String, String>) -> O
     }
 }
 
-fn definition(cwd: &Path, env: &FullEnv) -> Result<Vec<(String, String)>, DevError> {
-    let mut inputs: Vec<_> = env
-        .iter()
-        .filter_map(|(key, value)| {
-            let key = key.to_str()?;
-            build_variable(key).then(|| (key.to_owned(), format!("{value:?}")))
-        })
-        .collect();
-    let files =
-        crate::rustflags::read_config_files_under(cwd, crate::rustflags::EffectiveEnv::full(env))?;
-    for (path, mut table) in files {
-        if let Some(build) = table.get_mut("build").and_then(toml::Value::as_table_mut) {
-            for key in ["jobs", "target-dir", "build-dir"] {
-                build.remove(key);
-            }
-        }
-        if let Some(targets) = table.get_mut("target").and_then(toml::Value::as_table_mut) {
-            targets.retain(|_, target| {
-                if let Some(settings) = target.as_table_mut() {
-                    settings.remove("runner");
-                    !settings.is_empty()
-                } else {
-                    true
-                }
-            });
-        }
-        for key in ["build", "target", "profile", "unstable", "resolver", "env"] {
-            if let Some(value) = table.get(key)
-                && !value.as_table().is_some_and(toml::Table::is_empty)
-            {
-                inputs.push((format!("{path:?}:{key}"), value.to_string()));
-            }
-        }
-    }
-    Ok(inputs)
-}
-
 /// Include optional and transitive path dependencies, even those excluded
 /// from workspace membership. Keep target discovery on the workspace probe,
 /// which also applies the worktree pins.
@@ -560,6 +593,38 @@ pub(crate) fn cargo_target(
     let root = Path::new(&metadata.workspace_root);
     let store = store(console, None, target, &packages, &metadata, None)?;
     Ok(store.cargo_target(root, &packages)?)
+}
+
+/// Ask the compiler chain in the same environment as the front end.
+fn nightly(
+    console: &ConsoleSession,
+    call: &Call<'_>,
+    prepared: Option<&std::process::Command>,
+) -> Result<bool, DevError> {
+    let snapshot;
+    let env = if let Some(env) = call.prepared {
+        env
+    } else {
+        let command =
+            prepared.ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
+        snapshot = FullEnv::from_snapshot_command(command);
+        &snapshot
+    };
+    let env = crate::rustflags::EffectiveEnv::full(env);
+    let files = crate::rustflags::read_config_files_under(call.cwd, env)?;
+    let probe = crate::target_platform::CargoProbe::for_files(console, call.cwd, env, &files)?;
+    Ok(probe.version(console)?.release.ends_with("-nightly"))
+}
+
+/// Plain cargo must use the same fingerprint method as the front end.
+pub(crate) fn pin_freshness(args: &mut Vec<String>, checksums: bool) {
+    if checksums {
+        args.extend([
+            format!("-Z{}", brokkr_build_plan::CHECKSUM_FRESHNESS),
+            "--config".into(),
+            brokkr_build_plan::CONTENT_FINGERPRINT.into(),
+        ]);
+    }
 }
 
 /// The variables that make the toolchain's cargo build where `artifact`, which
@@ -634,7 +699,8 @@ fn store(
             own.as_ref()
         }
     };
-    let opened = match stores.entry(target.to_owned()) {
+    std::fs::create_dir_all(target)?;
+    let opened = match stores.entry(target.canonicalize()?) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
         std::collections::btree_map::Entry::Vacant(entry) => {
             let store = match hold {
@@ -659,15 +725,11 @@ fn store(
     };
     if let Some(cfg) = CONFIGURED.get()
         && !opened.reconciled.contains(checkout)
+        && let Some(census) = cfg.census(metadata)
     {
         // Fold any old member owners before applying this config's census
         // or protecting its builds from eviction.
         opened.store.cargo_target(checkout, packages)?;
-        let census = Census {
-            config: cfg.directory.clone(),
-            builds: cfg.builds.list(&WorkspaceMembers::of(metadata)),
-            targets: Some(census(metadata)),
-        };
         opened.store.reconcile(checkout, &census)?;
         opened.reconciled.insert(checkout.to_owned());
     }
@@ -706,6 +768,14 @@ fn store(
         opened.fitted = true;
     }
     Ok(opened.store)
+}
+
+/// Only the invocation workspace may use the invocation config.
+fn governs(root: &Path, metadata: &CargoMetadata) -> bool {
+    root == Path::new(&metadata.workspace_root)
+        || metadata.packages.iter().any(|p| {
+            metadata.is_member(&p.id) && Path::new(&p.manifest_path).parent() == Some(root)
+        })
 }
 
 /// Every cargo target of the workspace's members.
@@ -791,34 +861,6 @@ pub(crate) fn program() -> Result<PathBuf, DevError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_definition_includes_inherited_flags_and_config() -> Result<(), DevError> {
-        let root = crate::test_scratch::SCRATCH.dir("front", "definition");
-        let mut env = FullEnv::new();
-        env.insert("CARGO_HOME".into(), root.join("home").into_os_string());
-        let initial = definition(&root, &env)?;
-        env.insert("RUSTFLAGS".into(), "--cfg changed".into());
-        assert_ne!(definition(&root, &env)?, initial);
-        env.remove(std::ffi::OsStr::new("RUSTFLAGS"));
-        let dir = root.join(".cargo");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("config.toml"),
-            "[build]\njobs = 2\ntarget-dir = 'out'\nbuild-dir = 'build'\n[target.x86_64-unknown-linux-gnu]\nrunner = 'env'\n",
-        )?;
-        env.insert(
-            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER".into(),
-            "env".into(),
-        );
-        assert_eq!(definition(&root, &env)?, initial);
-        std::fs::write(
-            dir.join("config.toml"),
-            "[build]\nrustflags = ['--cfg', 'changed']\n",
-        )?;
-        assert_ne!(definition(&root, &env)?, initial);
-        Ok(())
-    }
 
     #[test]
     fn programs_pin_the_toolchain_resolver() -> Result<(), DevError> {

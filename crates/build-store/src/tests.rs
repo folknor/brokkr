@@ -55,7 +55,7 @@ fn graph<'a>(roots: usize, units: &'a [(&'a str, &'a [u64])]) -> Graph<'a> {
     Graph {
         units,
         roots,
-        mode: Mode::Build,
+        mode: Mode::Test,
         rustc: "rustc 1",
     }
 }
@@ -193,7 +193,6 @@ impl Fixture {
             config: String::new(),
             sweep: Sweep::Configured(sweep.to_owned()),
             part: None,
-            environment: Vec::new(),
         }
     }
 
@@ -210,7 +209,16 @@ impl Fixture {
             .unwrap();
         let written: Request = brokkr_build_plan::read(&attempt.request()).unwrap();
         assert_eq!(written, request);
-        let plan = graph.plan(&request.target_dir);
+        let mut plan = graph.plan(&request.target_dir);
+        if matches!(request.operation, Operation::Check | Operation::Build) {
+            for unit in plan.units.iter_mut().take(graph.roots) {
+                unit.mode = if request.operation == Operation::Check {
+                    Mode::Check
+                } else {
+                    Mode::Build
+                };
+            }
+        }
         brokkr_build_plan::write(&request.plan, &plan).unwrap();
         for unit in &plan.units {
             make(unit, true);
@@ -317,21 +325,17 @@ fn a_selection_replaces_only_its_own_roots() {
     part.select = select(&["one"]);
     fixture.build_as(&store, &work, part.clone(), &graph(1, &[("one#2", &[])]));
     assert_eq!(fixture.units(), ["one-2", "two"]);
-    // A new compiler retires what the old one built, selected or not.
+    // A compiler change still leaves unselected packages alone.
     let new = Graph {
         rustc: "rustc 2",
         ..graph(1, &[("one#3", &[])])
     };
     fixture.build_as(&store, &work, part.clone(), &new);
-    assert_eq!(fixture.units(), ["one-3"]);
-    // And so does a variable the definition depends on.
-    let flags = Work {
-        environment: vec![("RUSTFLAGS".to_owned(), "-g".to_owned())],
-        ..work
-    };
+    assert_eq!(fixture.units(), ["one-3", "two"]);
     part.select = select(&["two"]);
-    fixture.build_as(&store, &flags, part, &graph(1, &[("two#2", &[])]));
-    assert_eq!(fixture.units(), ["two-2"]);
+    part.config.push("build.rustflags=['-g']".into());
+    fixture.build_as(&store, &work, part, &graph(1, &[("two#2", &[])]));
+    assert_eq!(fixture.units(), ["one-3", "two-2"]);
 }
 
 fn tests(names: Names) -> Targets {
@@ -388,7 +392,7 @@ fn a_narrower_choice_of_targets_leaves_other_roots_alone() {
     fixture.build_as(&store, &work, narrow.clone(), &graph(1, &[("one", &[])]));
     assert_eq!(fixture.units(), ["one"]);
 
-    // A new compiler retires everything, whatever asked for it.
+    // Planning the whole selection still retires missing roots.
     let new = Graph {
         rustc: "rustc 2",
         ..graph(1, &[("two#2", &[])])
@@ -452,7 +456,7 @@ fn builds_with_and_without_dev_dependencies_live_side_by_side() {
 }
 
 #[test]
-fn each_part_of_a_family_has_its_own_definition() {
+fn each_part_of_a_family_has_its_own_roots() {
     let fixture = Fixture::new("family");
     let store = fixture.open();
     for package in ["one", "two"] {
@@ -1141,9 +1145,15 @@ fn unreadable_records_are_started_over() {
     let store = fixture.open();
     fixture.build(&store, "a", &graph(1, &[("one", &[])]));
     let records = store.root().join(RECORDS);
+    let link = store.target().join("debug/libone.so");
+    let doc = store.target().join("doc/one/index.html");
+    fs::create_dir_all(doc.parent().unwrap()).unwrap();
+    fs::write(&doc, "page").unwrap();
+    assert!(link.exists());
     drop(store);
     fs::write(&records, vec![b'x'; 8192]).unwrap();
     drop(fixture.open());
+    assert!(!link.exists() && !doc.exists());
     assert_eq!(fixture.units(), [""; 0]);
 }
 
@@ -1641,4 +1651,117 @@ fn migration_reserves_path_dependencies_from_an_interrupted_build() {
         store.target()
     );
     assert_eq!(fixture.units(), ["dep", "one"]);
+}
+
+#[test]
+fn invalid_answers_leave_the_previous_closure_alone_even_after_recovery() {
+    let fixture = Fixture::new("bad-plan");
+    let store = fixture.open();
+    let work = fixture.work("all");
+    fixture.build(&store, "all", &graph(1, &[("one", &[1]), ("good", &[])]));
+    for case in 0..13 {
+        let mut request = request();
+        let mut members = crate::Members::new();
+        if case == 12 {
+            members = packages(&fixture.checkout, "different");
+        } else {
+            request.domain.members = Members::Only(vec!["one".into()]);
+        }
+        let mut attempt = store.begin(&work, &members, &mut request).unwrap();
+        let mut plan = graph(1, &[("one", &[1]), ("other", &[])]).plan(&request.target_dir);
+        let mut outcome = Outcome {
+            compiled: Vec::new(),
+            programs: Vec::new(),
+            doctests: Vec::new(),
+            error: None,
+        };
+        match case {
+            0 => plan.units[1].index = 0,
+            1 => plan.units[0].deps[0].unit = 9,
+            2 => plan.roots[0] = 9,
+            3 => plan.units[0].mode = Mode::Doc,
+            4 => plan.units[0].package = "wrong".into(),
+            5 => plan.units[1].dir = request.target_dir.join("../escape"),
+            6 => plan.units[0].outputs[0].path = fixture.checkout.clone(),
+            7 => plan.units[0].outputs[0].uplifted = Some(fixture.checkout.clone()),
+            8 => plan.units[0].incremental = Some(fixture.checkout.clone()),
+            9 => plan.units[0].dir = request.target_dir.join(".checkouts/other/build"),
+            10 => plan.roots.clear(),
+            12 => {}
+            _ => outcome.programs.push(brokkr_build_plan::Launch {
+                unit: 9,
+                subject: request.target_dir.join("debug/app"),
+                cwd: fixture.checkout.clone(),
+                argv: Vec::new(),
+                env: Default::default(),
+            }),
+        }
+        brokkr_build_plan::write(&request.plan, &plan).unwrap();
+        brokkr_build_plan::write(&request.outcome, &outcome).unwrap();
+        assert!(
+            matches!(attempt.finish(), Err(Error::Refused(_))),
+            "case {case}"
+        );
+        drop(attempt);
+        store.recover().unwrap();
+        store.collect().unwrap();
+        assert_eq!(fixture.units(), ["good", "one"], "case {case}");
+    }
+}
+
+#[test]
+fn a_new_attempt_stops_pending_eviction() {
+    let fixture = Fixture::new("eviction-race");
+    let store = fixture.open();
+    let graph = graph(1, &[("one", &[])]);
+    fixture.build(&store, "all", &graph);
+    for planned in [false, true] {
+        let mut live = None;
+        let applied = crate::budget::apply_after(&store, || {
+            let mut request = request();
+            live = Some(
+                store
+                    .begin(&fixture.work("other"), &crate::Members::new(), &mut request)
+                    .unwrap(),
+            );
+            if planned {
+                brokkr_build_plan::write(&request.plan, &graph.plan(&store.target())).unwrap();
+            }
+        })
+        .unwrap();
+        assert!(!applied);
+        assert!(
+            graph.plan(&store.target()).units[0]
+                .dir
+                .join("incremental/state")
+                .is_file()
+        );
+        assert_eq!(store.usage().unwrap().roots.len(), 1);
+        drop(live);
+        store.recover().unwrap();
+    }
+}
+
+#[test]
+fn lost_records_wait_for_an_unrecorded_owner() {
+    let fixture = Fixture::new("reset-live");
+    let store = fixture.open();
+    let live = store
+        .begin(
+            &fixture.work("main"),
+            &crate::Members::new(),
+            &mut request(),
+        )
+        .unwrap();
+    let program = store.target().join("program");
+    fs::write(&program, "linked").unwrap();
+    store
+        .db()
+        .execute_batch("CREATE TABLE reset_pending (id INTEGER); DELETE FROM attempts;")
+        .unwrap();
+    assert!(matches!(store.recover(), Err(Error::Refused(_))));
+    assert!(program.exists());
+    drop(live);
+    store.recover().unwrap();
+    assert!(!program.exists());
 }

@@ -139,6 +139,8 @@ ALTER TABLE configured ADD COLUMN config TEXT NOT NULL DEFAULT '';
 /// requires a new table to change the unique key.
 fn migrate(conn: &Connection, version: i64) -> Result<(), Error> {
     if version < 3 {
+        // A crash before recovery must leave the reset pending.
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS reset_pending (id INTEGER)")?;
         conn.execute_batch(DROP)?;
         conn.execute_batch(TABLES)?;
         conn.execute_batch(CONFIGURED)?;

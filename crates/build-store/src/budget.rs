@@ -96,6 +96,7 @@ fn delete_waiting(stores: &[&Store]) -> Result<(), Error> {
 }
 
 /// How much has to go, in all and from each filesystem.
+#[derive(Clone)]
 struct Need {
     total: u64,
     floors: HashMap<u64, u64>,
@@ -176,9 +177,20 @@ struct Contents<'s> {
     needed: HashMap<i64, usize>,
     /// Held by a live attempt.
     held: HashSet<i64>,
+    revision: (i64, u64),
+    expected: u64,
     dropped: Vec<i64>,
     /// With the size of the incremental state.
     stripped: Vec<(i64, u64)>,
+}
+
+// External commits and writes on this very connection respectively.
+// Row IDs may have been reused since the cross-store ordering was computed.
+fn revision(conn: &Connection) -> Result<(i64, u64), Error> {
+    Ok((
+        conn.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+        conn.total_changes(),
+    ))
 }
 
 fn evict(stores: &[&Store], sparing: Option<&[Work]>, need: &mut Need) -> Result<Evicted, Error> {
@@ -190,6 +202,7 @@ fn evict(stores: &[&Store], sparing: Option<&[Work]>, need: &mut Need) -> Result
         roots.extend(evictable);
     }
     roots.sort_by_key(|root| (root.used, root.store, root.id));
+    let mut actual = need.clone();
     let mut out = Evicted::default();
     for root in roots {
         let filesystem = need.filesystems[root.store];
@@ -199,19 +212,22 @@ fn evict(stores: &[&Store], sparing: Option<&[Work]>, need: &mut Need) -> Result
         }
         let state = store.strip(root.closure);
         need.freed(filesystem, state);
-        out.bytes += state;
+        store.expected += state;
         if !need.on(filesystem) {
             continue;
         }
         let builds = store.drop_root(&root);
         need.freed(filesystem, builds);
-        out.bytes += builds;
-        out.roots += 1;
+        store.expected += builds;
     }
-    for store in &contents {
-        store.apply()?;
+    for (i, store) in contents.iter().enumerate() {
+        if store.apply()? {
+            actual.freed(actual.filesystems[i], store.expected);
+            out.bytes += store.expected;
+            out.roots += store.dropped.len();
+        }
     }
-    out.short = need.short();
+    out.short = actual.short();
     Ok(out)
 }
 
@@ -223,11 +239,14 @@ impl<'s> Contents<'s> {
         sparing: Option<&[Work]>,
     ) -> Result<(Self, Vec<Root>), Error> {
         let db = store.db();
+        let revision = revision(&db)?;
         let directories: HashMap<i64, Directory> = records::directories(&db)?
             .into_iter()
             .map(|dir| (dir.id, dir))
             .collect();
-        let held = match store.attempted(&db)? {
+        let attempted = store.attempted(&db)?;
+        let unresolved = attempted.is_none();
+        let held = match attempted {
             Some(paths) => directories
                 .values()
                 .filter(|dir| paths.directories.contains(&dir.path))
@@ -241,6 +260,8 @@ impl<'s> Contents<'s> {
             closures: records::closures(&db)?,
             needed: HashMap::new(),
             held,
+            revision,
+            expected: 0,
             dropped: Vec::new(),
             stripped: Vec::new(),
         };
@@ -249,7 +270,7 @@ impl<'s> Contents<'s> {
             for &id in out.closures.get(&root.closure).into_iter().flatten() {
                 *out.needed.entry(id).or_default() += 1;
             }
-            if !spared {
+            if !spared && !unresolved {
                 evictable.push(root);
             }
         }
@@ -299,12 +320,23 @@ impl<'s> Contents<'s> {
         bytes
     }
 
-    fn apply(&self) -> Result<(), Error> {
+    fn apply(&self) -> Result<bool, Error> {
         if self.dropped.is_empty() && self.stripped.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let db = self.store.db();
-        write(&db, |conn| {
+        let applied = write(&db, |conn| {
+            let Some(live) = self.store.attempted(conn)? else {
+                return Ok(false);
+            };
+            if revision(conn)? != self.revision
+                || self
+                    .stripped
+                    .iter()
+                    .any(|(id, _)| live.directories.contains(&self.directories[id].path))
+            {
+                return Ok(false);
+            }
             let target = self.store.target();
             let mut batch = Batch::new(self.store)?;
             for (id, bytes) in &self.stripped {
@@ -321,14 +353,14 @@ impl<'s> Contents<'s> {
                 conn.prepare_cached("DELETE FROM obligations WHERE rowid = ?1")?
                     .execute([id])?;
             }
-            Ok(())
+            Ok(true)
         })?;
         drop(db);
-        if !self.dropped.is_empty() {
+        if applied && !self.dropped.is_empty() {
             self.store.mark_stale();
             self.store.collect()?;
         }
-        Ok(())
+        Ok(applied)
     }
 }
 
@@ -359,4 +391,13 @@ fn standing(
         Ok((root, spared))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_after(store: &Store, start: impl FnOnce()) -> Result<bool, Error> {
+    let (mut contents, roots) = Contents::of(store, 0, None)?;
+    assert!(contents.strip(roots[0].closure) > 0);
+    contents.drop_root(&roots[0]);
+    start();
+    contents.apply()
 }
