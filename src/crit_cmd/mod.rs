@@ -28,14 +28,15 @@
 //!
 //! ## The invocation brokkr constructs
 //!
-//! `-p` comes from the bench target's owning package (see [`discover`]),
-//! `--no-fail-fast` and the bench profile are constants, and `CRITERION_HOME`
-//! is set. Everything after `--` is forwarded untouched, which is where
+//! `-p` comes from the bench target's owning package (see [`discover`]), the
+//! bench profile is a constant, and `CRITERION_HOME` is set. brokkr's cargo
+//! front end builds the benchmark, and brokkr starts it as `cargo bench`
+//! would. Everything after `--` is forwarded untouched, which is where
 //! `--sample-size` / `--measurement-time` / `--noise-threshold` go: those are
 //! precisely the knobs a near-noise-floor effect needs, and fixing them in
 //! brokkr would defeat the reason for having them. The launch is prepared
 //! once, `[cargo_env]` included, and the stamp is read from that same frozen
-//! environment before cargo starts.
+//! environment before anything is built.
 
 use crate::output::ConsoleSession;
 mod discover;
@@ -93,6 +94,19 @@ pub struct CritArgs {
     pub replace: bool,
     /// Verbatim passthrough to the criterion harness.
     pub args: Vec<String>,
+}
+
+impl CritArgs {
+    fn pinned_commit(
+        &self,
+        console: &ConsoleSession,
+        build_root: &Path,
+    ) -> Result<Option<crate::git::Commit>, DevError> {
+        self.commit
+            .as_deref()
+            .map(|rev| crate::git::resolve_commit(console, build_root, rev))
+            .transpose()
+    }
 }
 
 /// Entry point. Startup detection is optional because `crit` also works in a
@@ -170,11 +184,7 @@ pub(crate) fn run(
     // pins that Git cannot verify against HEAD once brokkr moves them.
     // A `--commit` ref resolves once for the checkout and any automatic
     // measurement label, even if the ref moves while waiting.
-    let pinned_commit = args
-        .commit
-        .as_deref()
-        .map(|rev| crate::git::resolve_commit(console, build_root.as_path(), rev))
-        .transpose()?;
+    let pinned_commit = args.pinned_commit(console, build_root.as_path())?;
     let baseline = match (&compare, args.target.as_deref()) {
         // Comparison samples nothing, and the bare index measures nothing;
         // neither needs a name, and neither should be blocked by a dirty tree.
@@ -228,7 +238,7 @@ pub(crate) fn run(
             };
             let target = discover::resolve(&targets, wanted)?;
 
-            match (&compare, &baseline) {
+            let result = match (&compare, &baseline) {
                 (Some((a, b)), _) => {
                     let sides = Sides {
                         a,
@@ -250,7 +260,11 @@ pub(crate) fn run(
                 // Unreachable: a named target with no `--compare` always
                 // resolved a baseline above.
                 (None, None) => Ok(()),
-            }
+            };
+            // Under this lock. Dispatch does it for every command, but by then
+            // crit's hold is gone.
+            crate::front::release(console);
+            result
         },
     )
 }
@@ -434,7 +448,7 @@ fn measure_staged(
     run_bench(console, &launch, build_root, lock)?;
     run.check_live_label(console, "during the measurement")?;
 
-    // Read after cargo returns, since Cargo may amend the lockfile while it
+    // Read after the build, since Cargo may amend the lockfile while it
     // resolves; at the workspace root Cargo reported, whatever seeded it.
     let lockfile = crate::worktree_lock::lockfile_digest(
         console,
@@ -471,7 +485,7 @@ fn measure_staged(
     let saved = store::saved_results(stage, baseline)?;
     if saved == 0 {
         return Err(DevError::Refused(format!(
-            "cargo bench saved nothing into baseline '{baseline}' from {}; nothing \
+            "the benchmark saved nothing into baseline '{baseline}' from {}; nothing \
              published. Check that the arguments after `--` match a benchmark",
             target.name
         )));
@@ -816,11 +830,15 @@ fn list_baselines(console: &ConsoleSession, store: &Store) {
     console.run_msg(msg.trim_end());
 }
 
-/// One `cargo bench`, prepared once: its arguments and the frozen
-/// environment both the stamp and the spawn read, `[cargo_env]` evaluated
-/// with them.
+/// One benchmark run, prepared once: how it is built, what criterion is told,
+/// and the frozen environment that the stamp, the build and the benchmark all
+/// read, `[cargo_env]` evaluated with it.
 struct BenchLaunch {
-    args: Vec<String>,
+    build: Vec<String>,
+    /// What brokkr itself changed in the environment.
+    changes: Vec<(String, String)>,
+    owner: crate::front::Owner,
+    criterion_args: Vec<String>,
     inputs: CargoInputs,
     // Covers the `[cargo_env]` evaluation as well as the run.
     _interrupts: crate::shutdown::SigtermGuard,
@@ -849,18 +867,16 @@ fn prepare_bench(
         targets: vec!["--bench".into(), target.name.clone()],
         env,
     });
-    let mut cargo_args = vec!["bench".into()];
-    cargo_args.extend(shape.args);
-    cargo_args.push("--no-fail-fast".into());
-    if !criterion_args.is_empty() {
-        cargo_args.push("--".into());
-        cargo_args.extend(criterion_args.iter().cloned());
-    }
+    // What `cargo bench --no-run` builds.
+    let mut build: Vec<String> = ["test", "--no-run", "--profile", "bench"]
+        .map(str::to_owned)
+        .to_vec();
+    build.extend(shape.args);
     if let Some((_, dir)) = shape.env.iter().find(|(key, _)| key == "CARGO_TARGET_DIR") {
         console.detail(&format!("isolating worktree build target dir -> {dir}"));
     }
     let interrupts = crate::shutdown::SigtermGuard::install(console);
-    let inputs = CargoInputs::prepare(console, &cargo_args, build_root, &shape.env)?;
+    let inputs = CargoInputs::prepare(console, &build, build_root, &shape.env)?;
     // `[cargo_env]` may name the variable too; criterion must get the home
     // brokkr staged and checked, or it writes or reads somewhere else.
     let frozen = crate::rustflags::EffectiveEnv::full(inputs.env()).get_os(stamp::CRITERION_HOME);
@@ -872,17 +888,21 @@ fn prepare_bench(
         )));
     }
     Ok(BenchLaunch {
-        args: cargo_args,
+        build,
+        changes: shape.env,
+        // Each target keeps its latest build.
+        owner: crate::front::Owner::command(&format!("crit {}", target.selector()), ""),
+        criterion_args: criterion_args.to_vec(),
         inputs,
         _interrupts: interrupts,
     })
 }
 
-/// Spawn the prepared `cargo bench` with stdio inherited.
+/// Build the benchmark and run it with stdio inherited.
 ///
-/// Goes through the protected passthrough runner, not a bare `Command`: a bench
-/// is the longest-running child brokkr spawns, so it is the worst one to leave
-/// unkillable. Without this the cargo PID never reaches the lockfile, so
+/// The run goes through the protected passthrough runner, not a bare `Command`:
+/// a bench is the longest-running child brokkr spawns, so it is the worst one to
+/// leave unkillable. Without this its PID never reaches the lockfile, so
 /// `brokkr lock` can't show it and `kill --hard` can't target it, and a SIGTERM
 /// to brokkr orphans a benchmark that then runs on unattended.
 fn run_bench(
@@ -891,25 +911,83 @@ fn run_bench(
     build_root: &Path,
     lock: &crate::lockfile::LockGuard,
 ) -> Result<(), DevError> {
-    console.build_msg(&format!("cargo {}", launch.args.join(" ")));
-    let arg_refs: Vec<&str> = launch.args.iter().map(String::as_str).collect();
+    let program = build_bench(console, launch, build_root, lock)?;
+    let mut env = launch.inputs.env().clone();
+    for (name, value) in &program.env {
+        match value {
+            Some(value) => env.insert(name.into(), value.into()),
+            None => env.remove(std::ffi::OsStr::new(name)),
+        };
+    }
+    let Some((executable, args)) = program.argv.split_first() else {
+        return Err(DevError::Internal("a benchmark has no command".into()));
+    };
+    // `cargo bench` puts this flag first.
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .chain(["--bench"])
+        .chain(launch.criterion_args.iter().map(String::as_str))
+        .collect();
     let out = output::child::run_passthrough_full_env(
         console,
-        Path::new("cargo"),
-        &arg_refs,
-        build_root,
-        launch.inputs.env(),
+        Path::new(executable),
+        &args,
+        &program.cwd,
+        &env,
         lock,
     )?;
     if out
         .failed_code(crate::output::child::Exits::SUCCESS)
         .is_some()
     {
-        // Cargo and Criterion own these inherited streams. Their exit status
-        // is sufficient for the verdict even when they printed nothing.
+        // Criterion owns these inherited streams. Its exit status is
+        // sufficient for the verdict even when it printed nothing.
         return Err(DevError::ExitCode(crate::error::EXIT_FAILURE));
     }
     Ok(())
+}
+
+/// Build the benchmark, and say how to start it.
+fn build_bench(
+    console: &ConsoleSession,
+    launch: &BenchLaunch,
+    build_root: &Path,
+    lock: &crate::lockfile::LockGuard,
+) -> Result<brokkr_build_plan::Launch, DevError> {
+    let command = format!("cargo {}", launch.build.join(" "));
+    console.build_msg(&command);
+    let args: Vec<&str> = launch.build.iter().map(String::as_str).collect();
+    let changes: Vec<(&str, &str)> = launch
+        .changes
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let built = crate::front::run(
+        console,
+        &crate::front::Call {
+            prepared: Some(launch.inputs.env()),
+            hold: Some(lock),
+            ..crate::front::Call::new(&args, build_root, &changes, launch.owner.clone())
+        },
+    )?;
+    if crate::shutdown::should_unwind() {
+        return Err(DevError::Interrupted);
+    }
+    if !built.captured.success() {
+        let stderr = String::from_utf8_lossy(&built.captured.stderr);
+        return Err(DevError::ReportedDiagnostic(console.report_errors([
+            format!("`{command}` failed"),
+            stderr.trim_end().to_owned(),
+        ])));
+    }
+    let mut programs = built.outcome.map_or_else(Vec::new, |o| o.programs);
+    match (programs.pop(), programs.is_empty()) {
+        (Some(program), true) => Ok(program),
+        _ => Err(DevError::Internal(format!(
+            "`{command}` did not build exactly one benchmark"
+        ))),
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@
 //! outside the binary consumes it.
 
 mod activation;
+mod advice;
 mod selection;
 use crate::output::format_duration as fmt_wall;
 mod conventions;
@@ -154,6 +155,7 @@ mod fixture_lint;
 mod required_tests;
 mod sweep_plans;
 pub(crate) use direct_runtime::{DirectRuntime, launch_env, refuse_configured_runner_with_config};
+pub(crate) use sweep_plans::plan_args;
 mod nextest_lane;
 pub(crate) use nextest_lane::{NEXTEST_LANE_POLICIES, is_generated_config_name};
 use nextest_lane::{

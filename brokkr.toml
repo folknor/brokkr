@@ -37,6 +37,7 @@ default_package = "brokkr"
 # sweep, and that would cost a bare check its markdown-only shortcut.
 [[check]]
 name = "default"
+resolve = "workspace"
 harness = "nextest"
 fail_fast = false
 
@@ -367,7 +368,6 @@ paths = [
     "src/check_cmd/prepare/listing.rs",
     "src/check_cmd/prepare/universe.rs",
     "src/check_cmd/prepare/verify.rs",
-    "src/check_cmd/serial_lane.rs",
     "src/check_cmd/support.rs",
     "src/crit_cmd/stamp.rs",
     "src/crit_cmd/store.rs",
@@ -403,7 +403,6 @@ paths = [
     "src/bench/runner/host.rs",
     "src/cargo_env.rs",
     "src/check_cmd/conventions.rs",
-    "src/check_cmd/serial_lane.rs",
     "src/check_cmd/watchdog.rs",
     "src/deps/ccu.rs",
     "src/disk_gate.rs",
@@ -428,7 +427,6 @@ paths = [
     "src/test_runner/budget.rs",
     "src/test_runner/ceilings.rs",
     "src/test_runner/evidence.rs",
-    "src/test_runner/harness_shim.rs",
     "src/test_runner/leader.rs",
     "src/test_runner/plan.rs",
     "src/test_runner/procgroup.rs",

@@ -50,9 +50,12 @@ brokkr always names the target rather than leaving it to `-p`. Cargo bails
 on a package with several bins instead of guessing, so naming the target
 makes every resolution brokkr makes an explicit one.
 
-brokkr captures the build's output. Before the run, it runs a `cargo build
---color=never --message-format=json` of the same selection with its output
-held back, announced by one `[build]` line and closed by a `done in` line.
+brokkr captures the build's output. Before the run, it builds the same selection
+with the output held back, announced by one `[build]` line and closed by a
+`done in` line. The program has the features its own package asks for, as under
+`cargo build -p PKG`, not those of a `brokkr check` sweep. brokkr keeps the
+build in its build store, `TARGET/.brokkr-build/target/`, and `cargo run` starts
+it from there (`brokkr man config build_budget`).
 A failing build prints `cargo build failed` with Cargo's diagnostics and
 exits 1, as under `--commit`. A successful build prints only the warnings
 the quiet run wouldn't: build-script
@@ -61,7 +64,7 @@ leaves compiler warnings to the run, which replays a local crate's warnings
 from cargo's cache, so each prints once.
 
 Before the captured build, brokkr evaluates `[cargo_env]` once for the
-target and checks the runner using that environment. Both cargo invocations
+target and checks the runner using that environment. The build and the run both
 reuse the evaluated values and removals.
 
 The run then finds every unit fresh and compiles nothing, as a rule. Cargo
@@ -721,10 +724,10 @@ needs its path rather than a `brokkr run`. A script that runs `cargo build`
 on its own is foreign to the host. The rustc guard refuses its compiles
 while a hold exists. Before building, brokkr reaps a cargo holding a lock
 in the selected checkout's build directories (`brokkr man hygiene strays`).
-A script that runs
-`target/PROFILE/NAME` without building gets whatever the last build of
-anything sharing that path left there, possibly another commit's or another
-feature set's.
+A script that runs a program from the target directory without building gets
+whatever the last build of anything sharing that path left there, possibly
+another commit's or another feature set's. brokkr doesn't write to
+`target/PROFILE/`, so a program there isn't from brokkr at all.
 
 `build` resolves `NAME` to a Cargo target (see Target discovery). It
 builds the target under the lock, from the live tree or a `--commit`
@@ -777,21 +780,21 @@ back the old executable. The `done in` line says `compiled` or `cargo
 reused it`, from cargo's own record for the unit.
 
 `build`, `run --with`, `serve`, a stack's once steps and a script bench's
-build check that reuse against a ledger in `.brokkr/build-ledger/`, since
-each launches or hands out a snapshot of the executable. After a compile, brokkr records the inputs cargo's
-dep-info (`target/PROFILE/NAME.d`) lists for the executable, with a digest of
-each regular file that holds the same bytes before cargo starts and after it
-finishes. A directory, an unreadable path, a file that changed during the
-compile and an input the earlier dep-info did not list are recorded without
-one. The first compile of a recipe therefore records no digests, and the
-second can. Only a unit cargo's record says it compiled is recorded. A reuse
-whose executable bytes, executable file and input list all match the record
-rehashes every recorded file, and any one that differs from what was
-recorded fails the command, naming the files, before the path is handed out.
-An executable file that a later compile replaced, even with the same bytes,
-leaves the reuse unverified rather than refused. The
-line after `done in` reports how many inputs matched and how many weren't
-checked, or why no record applied.
+build check that reuse against a ledger in `.brokkr/build-ledger/`, since each
+launches or hands out a snapshot of the executable. After a compile, brokkr
+records the inputs cargo's dep-info (`PROFILE/NAME.d` in the build store)
+lists for the executable, with a digest of each regular file that holds the
+same bytes before cargo starts and after it finishes. A directory, an
+unreadable path, a file that changed during the compile and an input the
+earlier dep-info did not list are recorded without one. The first compile of a
+recipe therefore records no digests, and the second can. Only a unit cargo's
+record says it compiled is recorded. A reuse whose executable bytes,
+executable file and input list all match the record rehashes every recorded
+file, and any one that differs from what was recorded fails the command,
+naming the files, before the path is handed out. An executable file that a
+later compile replaced, even with the same bytes, leaves the reuse unverified
+rather than refused. The line after `done in` reports how many inputs matched
+and how many weren't checked, or why no record applied.
 
 The check sees only what the dep-info lists, and only through the files it
 could hash. It doesn't cover the environment, reads a build script or
@@ -819,10 +822,11 @@ cargo install [--debug|--profile NAME] --locked --path PKG_DIR
   --root CARGO_HOME
 ```
 
-It then stamps the bins each one installed (see Build stamp) and runs the
-project's `[[install]]` steps (see Post-install steps). `cargo install
---path` installs every bin the package has, so the selection is by package,
-not by target.
+brokkr builds the package's bins first, in its build store, and `cargo
+install` finds them there. It then stamps the bins each one installed (see
+Build stamp) and runs the project's `[[install]]` steps (see Post-install
+steps). `cargo install --path` installs every bin the package has, so the
+selection is by package, not by target.
 
 Before the first package installs, brokkr checks capacity for Cargo's
 ledger and bin directory under the default root or `CARGO_INSTALL_ROOT`.

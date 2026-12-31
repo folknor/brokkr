@@ -118,9 +118,9 @@ criterion would report a confident percentage between, say, a
 `-Ctarget-cpu=native` build and one from another toolchain, and a toolchain
 bump easily outweighs a one or two percent effect.
 
-brokkr reads the stamp, the lockfile digest aside, just before `cargo bench` starts, from the
-environment that cargo is launched with, `[cargo_env]` values included. The
-stamp records:
+brokkr reads the stamp, the lockfile digest aside, just before it builds the
+benchmark, from the environment of the build and the run, `[cargo_env]` values
+included. The stamp records:
 
 - the compiler's version, commit and host triple, as the compiler chain
   cargo runs reports them: the compiler `RUSTC` or `build.rustc` selects,
@@ -130,7 +130,7 @@ stamp records:
 - a digest of the `$CARGO_HOME` cargo config
 - a digest of every `.cargo/` config from the build root upwards
 - a digest of the `Cargo.lock` at the Cargo workspace root, read once
-  `cargo bench` returns, since cargo may update it while it resolves
+  the benchmark returns, since cargo may update it while it resolves
 
 In each directory brokkr digests the file cargo reads: the extensionless
 legacy `config` when both it and `config.toml` exist (cargo warns and
@@ -235,7 +235,7 @@ Every benchmark criterion measures writes `BENCHMARK_ID/new/` and copies
 it to `BENCHMARK_ID/NAME/` for baseline `NAME`. brokkr counts a benchmark
 as saved when the copy's `estimates.json`, `sample.json` and
 `benchmark.json` match the fresh ones and read as whole JSON files. A run
-that saved none is refused with `cargo bench saved nothing into baseline
+that saved none is refused with `the benchmark saved nothing into baseline
 ...`. Any one of the three files directly under `new/` marks the benchmark as
 measured, and one whose set is incomplete or doesn't match is refused naming
 it. brokkr also checks the staged baseline for incomplete results before
@@ -247,11 +247,10 @@ that register the same ID share it, as they do under plain criterion.
 
 ## Cargo invocation
 
-brokkr builds and runs one bench target with this command:
+brokkr builds one bench target and starts it as this command would:
 
 ```text
-cargo bench -p OWNING_PACKAGE --bench TARGET --no-fail-fast
-  -- CRITERION_ARGS
+cargo bench -p OWNING_PACKAGE --bench TARGET -- CRITERION_ARGS
 ```
 
 brokkr uses Cargo's bench profile and default features. This command has no

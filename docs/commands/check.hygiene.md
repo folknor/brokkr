@@ -40,7 +40,7 @@ The other phases are `gremlins`, `header`, `textlint`, `manifest`, `bench`,
 `prepare` runs on every run that runs tests (see the `coverage` phase and
 "Diagnostic continuation" in `brokkr man check`). It gets the test phase's
 fifteen minutes because it does the test phase's builds and every listing.
-Those builds are every lane's `cargo test --no-run`, cold on a fresh store. A
+Those builds are every lane's tests, cold on a fresh store. A
 ceiling that fires in `prepare` leaves an explicitly incomplete plan
 (`plan_complete = false`), never a partial one passed off as whole.
 
@@ -187,12 +187,8 @@ ways:
 Before execution announces itself, the idle ceiling covers the quiet window.
 Once execution starts, the no-completion clock stays armed for as long as the
 runner tracks the live process. A test can print a suite summary itself, so
-the summary alone cannot end that clock. It can fire during teardown or
-between suites on Cargo's shared stream. When the shim observes a harness
-exit, the idle ceiling covers a gap with no other active stream. A short
-harness that completes between watchdog samples still refreshes the idle
-clock through its accepted records. A record that arrives after a ceiling
-expires can't clear the timeout.
+the summary alone cannot end that clock. It can fire during teardown. A record
+that arrives after a ceiling expires can't clear the timeout.
 
 ### Timeout reports
 
@@ -211,7 +207,7 @@ names only what varies per occurrence:
   CPU time and time spent waiting for a CPU between a reading taken a
   few seconds before the deadline and the live one, and over the
   thread's life. It also lists the CPUs the thread may run on. The lines
-  are observations, not a verdict. Cargo's shared stream names no thread.
+  are observations, not a verdict.
 - brokkr's own concurrency at the deadline: test group leaders not yet
   reaped, and live harnesses in the session. Then the load average from
   the reading, and pressure growth where the kernel reports PSI.

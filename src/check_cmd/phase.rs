@@ -24,6 +24,7 @@ use super::accounting::{
     ExecutionAccounting, JournalRecord, Outcome, Reconciliation, TerminationSummary,
     build_continuation, reconcile_run,
 };
+use super::advice;
 use super::check_plan::{
     CheckPlan, Invocation, Narrator, PhaseSchedule, PhaseSkip, PlanInputs, plan_check,
 };
@@ -234,6 +235,23 @@ pub(crate) fn cmd_check(
     // Funnel every phase failure through the same join and verdict.
     let run_phases = || -> Result<(), CheckFailure> {
         conventions?;
+        if unscoped(&inputs)
+            && let Some(entries) = sweep_plans.get()
+        {
+            let sweeps: Vec<_> = entries
+                .iter()
+                .map(|entry| advice::Planned {
+                    entry: &entry.entry,
+                    plans: &entry.plans,
+                    ruled: dependency_rules
+                        .iter()
+                        .any(|rule| rule.sweep.as_deref() == Some(entry.entry.name.as_str())),
+                })
+                .collect();
+            for line in advice::unexplained(&sweeps) {
+                console.warn(&line);
+            }
+        }
 
         // The pre-clippy scripts are the only writers brokkr has started
         // since it planned. Nothing has been built, so the run takes the
@@ -292,11 +310,7 @@ pub(crate) fn cmd_check(
         runtime_budget::Scope::Prose
     } else if certifies == Some(Certifies::Partial) || !skip_phases.is_empty() {
         runtime_budget::Scope::Partial
-    } else if !features.is_empty()
-        || no_default_features
-        || !packages.is_empty()
-        || !extra_args.is_empty()
-    {
+    } else if !unscoped(&inputs) {
         runtime_budget::Scope::Scoped
     } else {
         runtime_budget::Scope::Full
@@ -784,6 +798,13 @@ fn run_build_phases<'a>(
     run_test_phases(console, a, plan, run, ledger, collected_timings, run_report)
 }
 
+fn unscoped(inputs: &PlanInputs<'_>) -> bool {
+    inputs.features.is_empty()
+        && !inputs.no_default_features
+        && inputs.packages.is_empty()
+        && inputs.extra_args.is_empty()
+}
+
 /// The build phases from preparation on, over a plan that no longer changes.
 fn run_test_phases(
     console: &ConsoleSession,
@@ -865,6 +886,18 @@ fn run_test_phases(
             });
             run_report.note_termination(termination);
             test_failure = outcome.err();
+            if unscoped(a.inputs)
+                && (certifying || a.inputs.test_cfg.is_none_or(|cfg| cfg.profiles.is_empty()))
+                && let Err(error) = advice::warn_of_sizes(
+                    console,
+                    a.project_root,
+                    a.state_root,
+                    &p.prep.plan,
+                    &tests.sweeps,
+                )
+            {
+                console.warn(&format!("cannot report test build sizes: {error}"));
+            }
         } else if test_failure.is_none() {
             test_failure = Some(CheckFailure::at(
                 Phase::Prepare,

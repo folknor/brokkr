@@ -109,9 +109,11 @@ project = "brokkr"
 
 [[check]]
 name = "default"
+resolve = "workspace"
 
 [[check]]
 name = "scoped"
+resolve = "${2:-workspace}"
 $1
 
 [test]
@@ -155,18 +157,17 @@ features = [\"ffi\"]"
     '.failed_phase == null and (.sweeps | index("scoped")) != null' -p foo
 done
 
-# A package-mode lane runs one resolution per member a `-p` glob selects, and a
-# glob the rules split reaches cargo as the package IDs of what is left.
-config 'packages = ["fo*", "tool@0.1"]
-feature_unification = "package"'
+# An alone sweep resolves each selected member separately. After a partial
+# match the remaining members reach cargo by name.
+config 'packages = ["fo*", "tool@0.1"]' alone
 reached='.failed_phase == null and (.sweeps | index("scoped")) != null'
-scenario "a -p glob over a package-mode sweep" 0 "$reached" -p foo -p '*'
+scenario "a -p glob over an alone sweep" 0 "$reached" -p foo -p '*'
 config 'packages = ["foo@1.2.3"]'
 scenario "a -p glob the sweep admits in part" 0 "$reached" -p '*'
-if grep -q "eligible with -p path+file://$PWD/foo#1.2.3" check.stdout; then
-  echo "ok   the admitted member is named by its package ID"
+if grep -q "eligible with -p foo" check.stdout; then
+  echo "ok   the admitted member is named by its package name"
 else
-  echo "FAIL the admitted member is named by its package ID"
+  echo "FAIL the admitted member is named by its package name"
   fail=1
 fi
 
@@ -175,6 +176,67 @@ for operand in foo foo@1.2.3 'fo*'; do
   scenario "test_exclude_packages = $operand leaves no library to test" 0 \
     ".failed_phase == null and ($carried | not)" --gate
 done
+
+# A bad feature in the second sweep must stop a named test before the
+# first sweep builds. The build script records whether compilation began.
+cat > foo/build.rs <<'EOF'
+fn main() {
+    std::fs::write("built", "yes").expect("write build marker");
+}
+EOF
+config 'packages = ["foo"]
+features = ["foo/missing"]'
+if "$brokkr_bin" test --debug -p foo doubles > named.log 2>&1 ||
+   ! grep -q 'missing' named.log || [ -e foo/built ]; then
+  cat named.log
+  echo "FAIL expected the missing feature to stop both builds"
+  fail=1
+fi
+rm foo/build.rs
+
+# Only the lender asks for ffi. Production code never calls halve, so the
+# member check cannot catch the test's undeclared dependency on that feature.
+mkdir -p lender/src
+sed -i 's/"foo", "tool"/"foo", "tool", "lender"/' Cargo.toml
+cat > lender/Cargo.toml <<'EOF'
+[package]
+name = "lender"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+foo = { path = "../foo", features = ["ffi"] }
+EOF
+touch lender/src/lib.rs
+cat >> tool/Cargo.toml <<'EOF'
+
+[dev-dependencies]
+foo = { path = "../foo" }
+EOF
+cat >> tool/src/main.rs <<'EOF'
+
+#[test]
+fn needs_ffi() {
+    assert_eq!(foo::halve(4), 2);
+}
+EOF
+git add Cargo.toml lender tool
+config 'packages = ["tool"]'
+scenario "workspace lends ffi to tool's test" 0 '.failed_phase == null' -p tool
+config 'packages = ["tool"]' alone
+scenario "alone catches the missing feature in tool's test" 1 \
+  '.failed_phase == "clippy"' -p tool
+if ! grep -q 'cannot find function .*halve' check.stdout check.stderr; then
+  echo "FAIL expected a diagnostic for the missing halve function"
+  fail=1
+fi
+
+if "$brokkr_bin" test -p tool > alone.log 2>&1 ||
+   ! grep -q 'cannot find function .*halve' alone.log; then
+  cat alone.log
+  echo "FAIL expected the test build itself to require ffi"
+  fail=1
+fi
 
 if [ "$fail" -eq 0 ]; then
   echo "smoke: all scenarios passed"

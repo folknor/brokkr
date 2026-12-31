@@ -638,7 +638,9 @@ the limits. A project's `brokkr.toml`, or a file it includes, that sets either k
 to a value is an error naming that file.
 
 `brokkr env` shows what a target's store holds, with the roots that take the
-most. `brokkr env --builds` lists every root.
+most. `brokkr env --builds` lists every root. Below them it names each package
+whose test executables take a large part of the store (`brokkr man check
+output-warnings`).
 
 ## disable_toolchain
 
@@ -1028,8 +1030,8 @@ The keys:
   `build` never read it, so `debug = true` with `install_profile =
   "release"` develops on dev and deploys release with no flag to remember.
 - **`install_feature_check`**: when `brokkr check` compiles the selected
-  packages' bins under package-mode feature unification. See
-  "install_feature_check" below.
+  packages' bins, each package resolved alone, in place of the check of every
+  member. See "install_feature_check" below.
 - **`install_enabled`**: `false` in the composed config turns `brokkr
   install` off for the project: it refuses before building, and `install
   --names` lists nothing. Unset or `true` changes nothing, and a
@@ -1047,10 +1049,11 @@ at load names cargo or brokkr owns under the target directory: `debug`,
 `rustflags-`, `unify-` and `fixture-` prefixes earlier versions refused are
 ordinary profile names. cargo checks that the profile exists when it builds.
 
-**install_feature_check.** The values are `"off"`, `"gate"` (the default)
-and `"always"`; `"gate"` means only under a `certifies = "complete"`
-profile. Package-mode unification is how `cargo install` resolves the bins,
-without the features sibling workspace members contribute. The check runs at
+**install_feature_check.** The values are `"off"`, `"gate"` and `"always"`;
+`"gate"` means only under a `certifies = "complete"` profile. Without the key,
+`brokkr check` checks every member instead (`brokkr man config member_check`).
+Each package is resolved alone, as `cargo install` does it, without the
+features sibling workspace members contribute. The check runs at
 the install profile, or release for a custom one: the check runs under dev
 or release only, and the feature resolve it verifies doesn't depend on the
 profile. If you set `install_feature_check`, supply a nonempty `install` or
@@ -1289,30 +1292,28 @@ check, atomic replacement and crash recovery) is in `brokkr man run install`.
 
 ## member_check
 
-The optional `[member_check]` table compiles every workspace member's
-production targets under that member's own package-mode resolve, the
-`cargo install` boundary, with one cargo invocation per member:
+The optional `[member_check]` table configures the phase that compiles every
+workspace member's production targets, each member resolved alone. It finds a
+member that compiles only because a sibling enables a feature for it:
 
 ```toml
 [member_check]
-when = "gate"
+when = "always"
 targets = ["lib", "bins"]
 profile = "dev"
 skip = [{ package = "xtask", reason = "tooling, never installed" }]
 ```
 
-`when` is `"off"`, `"gate"` (the default) or `"always"`. `targets` defaults
+`when` is `"off"`, `"gate"` or `"always"` (the default). `targets` defaults
 to `["lib", "bins"]` and takes any non-empty subset of `lib` and `bins`.
 `profile` is `"dev"` (the default) or `"release"`.
 
-The member builds and eligibility probes share the package-mode target
-directory with package-mode sweeps that add no rustflags. Cargo's
-intermediate files also go there by default.
-
-Without the table, a non-empty `[bin] install` implies the narrower install
-gate (`brokkr man config bin`). With it, every member is checked and
-`[bin] install_feature_check` is a conflict. The semantics, refusals and
-what a green run claims are in `brokkr man test-lanes member_check`.
+A project with `[[check]]` entries doesn't need the table: every check then
+runs the phase with these defaults. To turn it off, set `when = "off"`.
+`[bin] install_feature_check` narrows it to the install packages
+(`brokkr man config bin`), and is a load error beside the table. The semantics,
+refusals and what a green run claims are in
+`brokkr man test-lanes member_check`.
 
 ## lints
 
@@ -1327,11 +1328,10 @@ allow_exact = ["clippy::unused_async_trait_impl@crates/system/src/kernel.rs"]
 ```
 
 "Every phase that compiles" is the literal rule. It includes the parts of a
-phase that aren't the obvious cargo run: the sweep pre-builds, every lane's
-prebuild, and the `prepare` phase's `cargo test --no-run` builds (each
-lane's and each shape's universe). Anything that invokes the compiler fails
-on a lint the project's `-Dwarnings` promotes to an error, whether or not
-brokkr would have read its diagnostics.
+phase that aren't obvious: the sweep pre-builds and the `prepare` phase's test
+builds (each lane's and each shape's universe). Anything that invokes the
+compiler fails on a lint the project's `-Dwarnings` promotes to an error,
+whether or not brokkr would have read its diagnostics.
 
 The table may also be spelled `[clippy]`. The two are a true alias: if both
 are present brokkr unions their lists, so neither silently shadows the
@@ -1402,5 +1402,5 @@ A run using the fallback key might log:
 test: allowing deprecated via --config target."cfg(all())".rustflags ([lints])
 ```
 
-Don't use `[[check]] rustflags` to carry a lint allow; it isolates the sweep
-into its own target dir.
+Don't use `[[check]] rustflags` to carry a lint allow; it gives the sweep
+builds of its own.

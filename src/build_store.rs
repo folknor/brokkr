@@ -15,7 +15,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use brokkr_build_store::{Budget, CONTAINER, Error, Space, Store, Work, enforce};
+use brokkr_build_store::{
+    Budget, CONTAINER, Error, Space, Store, TestSpace, TestSpending, Work, enforce,
+};
 
 use crate::error::DevError;
 use crate::lockfile::LockGuard;
@@ -219,6 +221,33 @@ fn space(path: &Path) -> io::Result<Space> {
     })
 }
 
+/// The packages whose many test executables take at least half of what the
+/// checkout has built, where that is a lot.
+pub(crate) fn crowded(spending: &TestSpending) -> impl Iterator<Item = (&str, TestSpace)> {
+    const EXECUTABLES: usize = 10;
+    const BYTES: u64 = 5_000_000_000;
+    spending
+        .packages
+        .iter()
+        .filter(|(_, tests)| {
+            tests.executables >= EXECUTABLES
+                && tests.bytes >= BYTES
+                && tests.bytes >= spending.bytes.div_ceil(2)
+        })
+        .map(|(package, tests)| (package.as_str(), *tests))
+}
+
+/// [`crowded`] in words.
+pub(crate) fn crowded_line(package: &str, tests: TestSpace, spending: &TestSpending) -> String {
+    format!(
+        "package `{package}` has {} that take {} of {} of builds; modules of one test target \
+         would be linked once",
+        output::count(tests.executables, "test executable"),
+        output::format_bytes(tests.bytes),
+        output::format_bytes(spending.bytes),
+    )
+}
+
 /// `brokkr env`'s rows for the store in `target`: the totals and its roots by
 /// what each has to itself. Nothing if there is no store.
 pub(crate) fn write_env(
@@ -285,6 +314,19 @@ pub(crate) fn write_env(
             output::count(usage.roots.len() - shown, "root"),
         )?;
     }
+    let checkouts: BTreeSet<&str> = usage.roots.iter().map(|r| r.checkout.as_str()).collect();
+    for checkout in checkouts.into_iter().map(Path::new) {
+        let spending = store.test_spending(checkout)?;
+        for (package, tests) in crowded(&spending) {
+            writeln!(
+                out,
+                "{:<12} in {}, {}",
+                "",
+                output::path(checkout),
+                crowded_line(package, tests, &spending)
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -292,6 +334,25 @@ pub(crate) fn write_env(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn many_large_test_executables_are_pointed_out() {
+        const GB: u64 = 1_000_000_000;
+        let spending = |executables, bytes, all| TestSpending {
+            bytes: all,
+            packages: [("p".to_owned(), TestSpace { executables, bytes })].into(),
+            sweeps: std::collections::BTreeMap::new(),
+        };
+        for (executables, bytes, all, said) in [
+            (10, 5 * GB, 10 * GB, true),
+            (9, 5 * GB, 10 * GB, false),
+            (10, 4 * GB, 5 * GB, false),
+            (10, 5 * GB, 10 * GB + 1, false),
+        ] {
+            let spending = spending(executables, bytes, all);
+            assert_eq!(crowded(&spending).count(), usize::from(said));
+        }
+    }
 
     #[test]
     fn a_listed_store_stays_until_its_directory_is_gone() {

@@ -6,8 +6,8 @@ and why it is built this way. Read it before changing the crate,
 `src/build_store.rs` or `src/snapshots.rs`.
 
 The store takes requests for the cargo front end (`reference/cargo-front.md`)
-and reads the plans it writes. `clean`, `env` and `serve` use the store. No
-command builds in it yet.
+and reads the plans it writes. Every build goes into a store through
+`src/front/`, and `clean`, `env` and `serve` use it too.
 
 ## Why cargo's target directory isn't enough
 

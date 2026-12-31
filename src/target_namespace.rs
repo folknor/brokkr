@@ -7,8 +7,8 @@
 //! [`crate::build::ProfileName`] refuses to select a profile that
 //! [`reserved_reason`] names.
 //!
-//! Isolated caches (sweep rustflags, feature unification, fixture lint,
-//! bench recipes) live one level down, in `crate::isolated_target`'s
+//! Isolated caches (bench recipes, and what older brokkrs kept for sweeps and
+//! fixtures) live one level down, in `crate::isolated_target`'s
 //! container, under the dot-led leaf names below. No profile name can
 //! contain a dot, so no brokkr profile selection reaches them, and ownership
 //! there is a marker rather than a name. Older brokkrs wrote them directly
@@ -43,28 +43,12 @@ pub(crate) fn rustflags_key(tokens: &[String]) -> String {
 /// Isolated feature-unification caches: `.unify-<mode>[-<hash>]`.
 pub(crate) const UNIFY_LEAF: &str = ".unify-";
 
-/// A `[[fixture_lint]]` entry with an all-lowercase name: `.fixture-<name>`.
+/// An older brokkr's `[[fixture_lint]]` caches: `.fixture-<name>` and
+/// `.fixture.<digest>`.
 const FIXTURE_LEAF: &str = ".fixture-";
-
-/// Any other entry: `.fixture.<XXH3-128 of the exact name>`. Entries whose
-/// names differ only in case would share `.fixture-<name>` on a
-/// case-folding store; a digest keeps them apart at a bounded length, and
-/// the dot, outside the name charset, keeps the two forms from colliding.
 const FIXTURE_HASHED_LEAF: &str = ".fixture.";
 
-/// The leaf of a `[[fixture_lint]]` entry's cache.
-pub(crate) fn fixture_leaf(name: &str) -> String {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        format!(
-            "{FIXTURE_HASHED_LEAF}{:032x}",
-            xxhash_rust::xxh3::xxh3_128(name.as_bytes())
-        )
-    } else {
-        format!("{FIXTURE_LEAF}{name}")
-    }
-}
-
-/// Whether `name` is one brokkr gives an isolated cache.
+/// Whether `name` is one brokkr gives, or gave, an isolated cache.
 pub(crate) fn is_isolated_leaf(name: &OsStr) -> bool {
     let bytes = name.as_bytes();
     [
@@ -121,7 +105,7 @@ pub(crate) fn reserved_reason(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fixture_leaf, is_isolated_leaf, reserved_reason};
+    use super::{is_isolated_leaf, reserved_reason};
     use std::ffi::OsStr;
 
     #[test]
@@ -141,14 +125,10 @@ mod tests {
     }
 
     #[test]
-    fn fixture_leaves_differ_by_case_and_are_isolated_names() {
-        let (lower, upper) = (fixture_leaf("lint"), fixture_leaf("Lint"));
-        assert_eq!(lower, ".fixture-lint");
-        assert_ne!(lower.to_lowercase(), upper.to_lowercase());
-        assert_ne!(fixture_leaf("LINT"), upper);
+    fn isolated_names_are_known_and_others_are_not() {
         for leaf in [
-            lower.as_str(),
-            upper.as_str(),
+            ".fixture-lint",
+            ".fixture.0123",
             ".unify-package",
             ".rustflags-v1-sweep-0",
         ] {

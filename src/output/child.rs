@@ -1421,34 +1421,6 @@ fn ending_after(status: Result<ExitStatus, WaitFailure>, chosen: Ending) -> Endi
     status.map_or_else(Ending::WaitFailed, |_| chosen)
 }
 
-/// [`run_cargo`], with `unset` removed from the inherited environment - for a
-/// caller whose question is what cargo does when a variable is ABSENT, which
-/// an empty value does not answer. `[cargo_env]` still applies.
-pub(crate) fn run_cargo_unsetting(
-    console: &ConsoleSession,
-    args: &[&str],
-    cwd: &Path,
-    env: &[(&str, &str)],
-    unset: &[&str],
-    phase: Option<crate::cargo_env::Phase>,
-) -> Result<CapturedOutput, DevError> {
-    let dc = run_captured_limited_unsetting(
-        console,
-        "cargo",
-        args,
-        cwd,
-        env,
-        unset,
-        ChildLimit::Wall(NO_WALL_DEADLINE),
-        None,
-        ChildIsolation::Inherit,
-        SpawnProfile::Cargo { phase },
-        ChildOptions::CARGO,
-        false,
-    )?;
-    captured_without_incomplete_output(OsStr::new("cargo"), dc, ChildOptions::CARGO)
-}
-
 /// Start brokkr's cargo front end on `request`, which is `call` in its own
 /// terms. `[cargo_env]` and the disk gate judge the call's cargo arguments.
 pub(crate) fn run_front_end(

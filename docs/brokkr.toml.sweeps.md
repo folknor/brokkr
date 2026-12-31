@@ -21,23 +21,30 @@ virtual workspace:
 ```toml
 [[check]]
 name = "all"
+resolve = "workspace"
 features = ["test-hooks", "linux-direct-io", "linux-io-uring", "commands"]
 build_packages = ["pbfhogg-cli"]
 
 [[check]]
 name = "consumer"
+resolve = "workspace"
 no_default_features = true
 features = ["commands"]
 build_packages = ["pbfhogg-cli"]
 
-# Virtual workspace: `packages` makes `--features` legal,
-# and `env` pins a build-affecting var for the whole sweep.
+# These two must work together without another member's features.
+# `env` pins a build-affecting var for the whole sweep.
 [[check]]
 name = "core"
+resolve = "group"
 packages = ["nautilus-core", "nautilus-common"]
 features = ["high-precision"]
 env = { HIGH_PRECISION = "1" }
 ```
+
+Two entries that differ in nothing but the name are a load error, since the
+second would prove nothing new. They may be equal if different profiles run
+them, or if a `[[dependency_rule]]` names one of them.
 
 The legacy `[check]` table form, with `consumer_features`, is rejected at
 parse time with a migration message. Move the flags into a `[[check]]` entry.
@@ -47,6 +54,10 @@ own sections below:
 
 - **`name`** (required): the label shown in output and the key profiles use
   to reference the entry. It must be unique.
+- **`resolve`** (required): which packages' features are resolved together.
+  See resolve below.
+- **`requires`, `without`** (default `[]`): features that must be on, or off,
+  in what the sweep builds. See requires below.
 - **`features`** (default `[]`): an explicit list of cargo features. The
   `features = "all"` sentinel is rejected. Enumerate features so that adding
   one to `Cargo.toml` doesn't silently broaden the sweep. See features below
@@ -58,15 +69,17 @@ own sections below:
   You need it when `tests/cli_*.rs` integration tests invoke a separate CLI
   workspace member. Without it, `cargo test -p LIB` leaves that binary as it
   was last built, and the consumer-sweep contract goes unverified.
-- **`packages`** (default `[]`): the packages the sweep is scoped to,
-  emitted as `-p PKG` on both `cargo clippy` and `cargo test`. A virtual
+- **`packages`** (default `[]`): the packages the sweep compiles, in clippy
+  and the tests. Whether other members lend them features is up to `resolve`.
+  Without it the sweep compiles cargo's default members. A virtual
   workspace (one with no root package) needs it to use `features`, since
   cargo rejects `--features` at the workspace root. `build_packages` only
   pre-builds CLI binaries; `packages` scopes the check itself.
 - **`test_exclude_packages`** (default `[]`): packages omitted from the test
-  phase only, emitted as `cargo test --workspace --exclude PKG`. Clippy keeps Cargo's
-  default package selection (see `brokkr man clippy`). Use it for a member whose test binary can't link here,
-  for example one needing a system library the host lacks. It is mutually
+  phase only, which then tests every other member. Their features still count
+  under `resolve = "workspace"`. Clippy keeps Cargo's default package selection
+  (see `brokkr man clippy`). Use it for a member whose test binary can't link
+  here, for example one needing a system library the host lacks. It is mutually
   exclusive with `packages`, since you can't both `-p`-select and
   `--workspace`-exclude; setting both is a parse error.
 - **`env`** (default `{}`): environment variables exported to every cargo
@@ -99,45 +112,36 @@ own sections below:
 
 ### Package operands
 
-`packages`, `build_packages` and `test_exclude_packages` reach cargo as you
-write them. So an entry is whatever cargo takes after `-p` or `--exclude`:
+An entry of `packages`, `build_packages` or `test_exclude_packages` is whatever
+cargo takes after `-p` or `--exclude`:
 
 - a package name: `foo`
 - a package ID spec: `foo@1.2.3`, `foo@1.2`, or a URL such as
   `path+file:///ws/foo#1.2.3`
 - a glob over the names of the workspace's members: `foo-*`
 
-brokkr asks cargo's metadata which members such an entry selects wherever that
-decides something:
+When brokkr plans a sweep, it replaces each entry with the members it selects.
+So it doesn't matter how two sweeps spell a package, and a new member that a
+glob matches joins the sweep by itself.
 
-- the doctests a complete claim owes (see doctests below)
-- the sweeps a `-p` on the command line reaches
-- the features and target selectors a narrowed run carries
-- the packages a `[[dependency_rule]]` with this `sweep` may start from
-
-A new member that a glob matches joins the sweep by itself. Two entries that
-spell one package differently count as two builds, so a `doc_only` entry stands
-in for a lane only when both spell their packages alike.
-
-An entry in `packages` that selects nothing is cargo's error. For
-`test_exclude_packages`, cargo only warns and the tests can run. A passing
-check can hide that warning. Run `brokkr check --audit` to find each
-exclusion that matches no workspace member.
+An entry in `packages` that selects nothing fails the build. In
+`test_exclude_packages` it excludes nothing, and the check can pass. Run
+`brokkr check --audit` to find each exclusion that matches no workspace member.
 
 ### features
 
-A `features` entry may be package-qualified (`piners-vm/opcode-counts`), and
-every entry is written against the entry's own selection. Some runs select
-fewer packages than the entry:
+A `features` entry may be package-qualified (`piners-vm/opcode-counts`). The
+features belong to what resolves together. Under `resolve = "workspace"` and
+`"group"` every build of the sweep has all of them, also when `-p` or
+`brokkr test` compiles only a part.
 
-- `brokkr check -p`
-- `brokkr test`'s one package
-- each resolution of `feature_unification = "package"`
-- each `build_packages` pre-build
+A package that resolves by itself gets only its own share of the list:
 
-Such a run drops, and announces, exactly the tokens that only packages
-outside its concrete selection route. Every other token is kept and reaches
-cargo as written:
+- each package of a `resolve = "alone"` sweep
+- a `build_packages` package that isn't in a group's `packages`
+
+Such a build drops, and announces, exactly the tokens that only other packages
+route. Every other token is kept and reaches cargo as written:
 
 - unrecognized tokens, which nothing in the entry's selection routes
 - malformed tokens (`dep:x`, `a/b/c`)
@@ -155,22 +159,13 @@ sweep's cargo processes only, appended to any inherited `RUSTFLAGS`. When the
 environment already has the encoded form, brokkr composes with
 `CARGO_ENCODED_RUSTFLAGS` instead.
 
-A non-empty value auto-isolates the sweep into its own target dir,
-`target/.brokkr-targets/.rustflags-v1-sweep-HASH`, keyed by the ordered flag tokens. A global
-cfg like `--cfg madsim` reshapes every fingerprint in the build graph, so
-sharing the default `target/` would force a full recompile in both directions
-each time the sweep alternates with a plain one. Sweeps with identical flags
-share one dir, so several madsim legs compile the simulator once. Isolation
-is automatic and derived from the flags.
+A global cfg like `--cfg madsim` changes every crate in the build. brokkr
+keeps those builds beside the plain ones, so sweeps with different flags don't
+rebuild each other's work. Sweeps with identical flags share their builds, so
+several madsim legs compile the simulator once.
 
-For an isolated sweep, brokkr puts Cargo's intermediate build files in the
-same directory. A `CARGO_BUILD_BUILD_DIR` value in the sweep's or profile's
-`env` still wins. When you explicitly override the target directory, Cargo
-chooses the intermediate directory. See `brokkr man config worktree_keep`
-for Cargo's path limits.
-
-Setting `RUSTFLAGS` or `CARGO_TARGET_DIR` in `env` alongside `rustflags` is a
-parse error, so each has one unambiguous source. An argument holding a space,
+Setting `RUSTFLAGS` or `CARGO_TARGET_DIR` in `env` is a parse error, so each
+has one unambiguous source. An argument holding a space,
 such as `--check-cfg=cfg(mode, values("a"))`, is kept whole: brokkr moves the
 value to `CARGO_ENCODED_RUSTFLAGS` and decodes the inherited `RUSTFLAGS` into
 it.
@@ -179,10 +174,9 @@ Cargo never hands `RUSTFLAGS` to rustdoc, so brokkr also places the `--cfg`
 and `--check-cfg` entries, and only those, in rustdocflags wherever the
 sweep's rustdoc runs:
 
-- the rustdoc phase's `cargo doc`
-- every `cargo test` of the sweep's test lanes, so its doctests (inline,
-  `doc_only`, or a derived carrier) are collected and compiled under the cfg
-  their library was built with
+- the rustdoc phase
+- the sweep's doctests (inline, `doc_only`, or a derived carrier), so they are
+  collected and compiled under the cfg their library was built with
 
 brokkr puts them where cargo reads them without displacing the project's own
 rustdocflags. It appends them to `CARGO_ENCODED_RUSTDOCFLAGS` or
@@ -212,8 +206,8 @@ warns once per sweep that the forwarded set may differ from what rustc reads.
 
 ### resolve
 
-The `resolve` key says which packages' features are resolved together, and so
-what the sweep proves:
+The required `resolve` key says which packages' features are resolved
+together, and so what the sweep proves:
 
 | `resolve` | Features come from | Proves |
 | --- | --- | --- |
@@ -221,38 +215,63 @@ what the sweep proves:
 | `"group"` | exactly the entry's `packages`, together | they work together without another member's help |
 | `"alone"` | each of the entry's `packages` by itself | each works without its siblings |
 
-`"group"` and `"alone"` need `packages`. The key does the same as
-`feature_unification` with `"workspace"`, `"selected"` and `"package"`. Setting
-both is a load error. Without either, `feature_unification`'s default applies.
-A `[[lint_sweep]]` takes the key too.
+Cargo turns on a feature of a shared dependency when any package it resolves
+asks for it. A crate can therefore compile only because a sibling enabled
+something. `"workspace"` hides that, `"group"` shows it for the group as a
+whole, and `"alone"` shows it for each package.
 
-### feature_unification
+There is no default. A `[[check]]` or `[[lint_sweep]]` without the key doesn't
+load, and the error names every such entry. `"group"` and `"alone"` need
+`packages`.
 
-The `feature_unification` key (default `"auto"`) picks the feature graph the
-sweep's cargo invocations resolve against: `"auto"`, `"selected"`,
-`"workspace"` or `"package"`. The three explicit values mirror cargo's own
-`resolver.feature-unification` vocabulary. brokkr pins them on the argv with
-`-Zfeature-unification` plus a `--config`, which outranks a repo's committed
-`.cargo/config.toml`, so a lane's resolution never depends on an ambient
-config line.
+`-p` never changes what resolves together. It picks which part of the sweep
+is compiled, so `brokkr check -p PKG` and `brokkr test -p PKG` build `PKG` with
+the features it has in the whole sweep. To ask what a few packages prove by
+themselves, use `brokkr check --group` or `--alone`
+(`brokkr man check package-scope`).
 
-`"auto"` is brokkr policy, not a cargo mode, and it means the same as leaving
-the key out. It pins nothing, except that the parallel lane still promotes an
-eligible whole-workspace fan-out to `workspace`.
+brokkr ignores a `resolver.feature-unification` setting in your Cargo config.
 
-`"package"` is the `cargo install` boundary and the only mode that catches a
-crate depending on features a sibling member donates. It requires a
-non-empty `packages` and resolves one cargo invocation per entry in it. List
-each package by name: a glob is one entry, so its members share an invocation
-(see `brokkr man test-lanes feature-unification-package-mode`). The mode
-auto-isolates the sweep into `target/.brokkr-targets/.unify-package` (with a
-`-v1-sweep-HASH` suffix for a sweep with `rustflags`), for the same
-fingerprint reason as `rustflags`.
+How an `"alone"` sweep runs its packages is in
+`brokkr man test-lanes resolving-alone`.
 
-brokkr honours an explicit `"selected"` everywhere, parallel whole-workspace
-sweeps included. The fan-out executes the prebuilt binaries directly, so the
-prebuild's resolution is the run's resolution. More is in
-`brokkr man test-lanes feature-unification`.
+### requires
+
+The `requires` and `without` keys (default `[]`) name features that must be
+on, or off, in what the sweep builds, whoever turned them on. `features` is
+what the sweep asks for, and these are what must come of it:
+
+```toml
+[[check]]
+name = "minimal"
+resolve = "alone"
+packages = ["report"]
+no_default_features = true
+requires = ["serde/derive"]
+without = ["serde/rc", { feature = "syn/full", kinds = ["build"] }]
+```
+
+An entry is `"PACKAGE/FEATURE"`, for a workspace member or any other crate. It
+is about the production build: what the libraries and programs link. The table
+form names other parts with `kinds`:
+
+- **`normal`**: the production build, as without the table
+- **`build`**: build dependencies, and what they depend on
+- **`dev`**: dev-dependencies, and what they depend on
+
+`requires` holds if every build of the package in that part has the feature. A
+package that isn't there fails it. `without` holds if no build of the package
+has the feature, so a package that isn't there satisfies it. An `"alone"` sweep
+is judged over all its packages.
+
+The `dependency_rules` phase judges both before anything is built, in every
+`[[check]]` and `[[lint_sweep]]` that has them, whichever sweeps or `-p` the run
+selects. A lint sweep with `when = "off"` is left out. A claim that doesn't hold
+fails the check and names the package versions at fault.
+
+The same phase resolves every one of those sweeps, with or without a claim. So
+a feature that cargo refuses, such as a misspelled one, fails the check before
+anything is built, also in a sweep this run doesn't reach.
 
 ### harness
 
@@ -270,14 +289,14 @@ default-filter, no test groups, and brokkr's own 20s per-test watchdog as
 `.config/nextest.toml` and never reads `NEXTEST_PROFILE`, so everything the
 sweep runs and claims comes from `brokkr.toml`.
 
-brokkr owns the compile shape: selection, features, unification pin, profile
-and `[lints]` allows. It translates the sweep's `skip` and `only` into the
+brokkr owns the compile shape: selection, features, `resolve`, profile and
+`[lints]` allows. It translates the sweep's `skip` and `only` into the
 engine's own filters, and maps the profile's `test_threads` onto the
 engine's in-flight count. Unset or zero uses the operating system's available
 logical parallelism, or one if that count is unavailable. The explicit
 cgroup quota cap applies when brokkr calculates host-relative libtest
 budgets. The `harness` value controls execution, so nextest and libtest
-sweeps with equal compile inputs share the target dir and dedupe in clippy.
+sweeps with equal compile inputs share their builds and dedupe in clippy.
 Use nextest for a sweep that needs concurrent process isolation.
 
 A nextest sweep is legal under a `certifies = "complete"` profile. The
@@ -289,7 +308,8 @@ package.
 These combinations are load errors:
 
 - `harness = "nextest"` with `parallel`
-- `harness = "nextest"` with `feature_unification = "package"`
+- `harness = "nextest"` with `resolve = "alone"`, since the lane runs one build
+  per sweep
 - `harness = "nextest"` on a profile setting `isolation = "process"`, which
   is redundant since the engine already isolates
 - `fail_fast` without `harness = "nextest"`
@@ -309,6 +329,7 @@ failure. A failed sweep still ends the test phase, so later sweeps don't run:
 ```toml
 [[check]]
 name = "default"
+resolve = "workspace"
 harness = "nextest"
 fail_fast = false
 ```
@@ -320,11 +341,11 @@ An interrupt or a phase ceiling kills the tests in flight in both modes.
 
 ### doc_only
 
-The `doc_only` key (default `false`) makes the entry run `cargo test --doc`,
-doctests and nothing else. It runs serially, with the entry's selection,
-features, unification pin and cargo profile. Doctests live in cargo's `--doc`
-pseudo-target, which no binary fan-out can run. So outside a complete claim,
-a doc-only entry is how you run the doctests of a `parallel` or nextest
+The `doc_only` key (default `false`) makes the entry run doctests and nothing
+else, as `cargo test --doc` selects them. It runs serially, with the entry's
+selection, features, `resolve` and cargo profile. Doctests live in cargo's
+`--doc` pseudo-target, which no binary fan-out can run. So outside a complete
+claim, a doc-only entry is how you run the doctests of a `parallel` or nextest
 build.
 
 A doc-only entry runs doctests regardless of `[test] doctests`, since the key
@@ -357,7 +378,7 @@ flags would change what cargo builds and refuses: a bin whose required
 features are off, or a `--lib` no package can scope.
 
 The targets are built with the rest and dropped from what the lane executes.
-So only a lane that runs its test binaries itself can honour the key:
+These lanes honour the key:
 
 - `parallel`
 - `harness = "nextest"`, as a filterset term
@@ -381,6 +402,7 @@ any other test whose path holds the text keeps it alive:
 ```toml
 [[check]]
 name = "faults"
+resolve = "workspace"
 features = ["fault-injection"]
 lib_tests = true
 tests = ["integration"]
@@ -440,6 +462,7 @@ keeps the fast dev build:
 ```toml
 [[check]]
 name = "timing"
+resolve = "workspace"
 profile = "release"
 only = ["tape_lateness_under_acceleration", "read_market_latency"]
 curated = true
@@ -490,6 +513,7 @@ profile. This entry pins a dev-only fault-injection sweep:
 ```toml
 [[check]]
 name = "fault-injection"
+resolve = "workspace"
 features = ["fault-injection"]
 profile = "dev"
 profile_required = true
@@ -505,6 +529,7 @@ gated on `cfg(target_env)` and friends, which no host sweep compiles:
 ```toml
 [[check]]
 name = "musl"
+resolve = "workspace"
 target = "x86_64-unknown-linux-musl"
 build_packages = ["pbfhogg-cli"]
 parallel = {}
@@ -522,6 +547,7 @@ the host's own member of a target family:
 ```toml
 [[check]]
 name = "musl"
+resolve = "workspace"
 target = "{host_arch}-unknown-linux-musl"
 ```
 
@@ -650,18 +676,20 @@ sharing a build shape with a curated one keeps that shape fully audited.
 curated and a plain sweep of the same shape still dedupe to one clippy run.
 
 This config declares a deterministic-simulation (madsim) gate as sibling
-sweeps. They share one isolated madsim target dir, each runs its own subset,
-and a `sim` profile selects them together:
+sweeps. They share the builds their flags have in common, each runs its own
+subset, and a `sim` profile selects them together:
 
 ```toml
 [[check]]
 name = "sim-common"
+resolve = "workspace"
 packages = ["nautilus-common"]
 features = ["simulation"]
 rustflags = ["--cfg", "madsim"]
 
 [[check]]
 name = "sim-core"
+resolve = "workspace"
 packages = ["nautilus-core"]
 features = ["simulation"]
 rustflags = ["--cfg", "madsim"]
@@ -692,14 +720,15 @@ from an x86_64 host:
 ```toml
 [[lint_sweep]]
 name = "aarch64"
+resolve = "workspace"
 target = "aarch64-unknown-linux-gnu"
 features = ["simd"]
 ```
 
 A lint sweep takes the build-shape keys of `[[check]]`, with the same meaning
-and the same load checks: `name` (required), `features`,
-`no_default_features`, `packages`, `env`, `rustflags`, `profile`, `target`
-and `feature_unification`. It also takes `when` (see when below). These keys
+and the same load checks: `name` and `resolve` (both required), `requires`,
+`without`, `features`, `no_default_features`, `packages`, `env`, `rustflags`,
+`profile` and `target`. It also takes `when` (see when below). These keys
 are unknown and a load error:
 
 - every test-shaping key: `tests`, `lib_tests`, `exclude_tests`, `skip`,
@@ -728,9 +757,9 @@ the run's claim. It uses the vocabulary of `[[script_check]]`,
 | `off` | Never in `brokkr check`; `brokkr clippy --sweep NAME` lints it on demand |
 
 `always` is the default for the reason `[[script_check]]` has it. A lint
-sweep is a clippy and rustdoc pass of the kind every check already runs,
-while `[member_check]` and `[[fixture_lint]]` compile graphs the edit loop
-doesn't, and so start gate-only. A `gate` entry is a load error when no
+sweep is a clippy and rustdoc pass of the kind every check already runs.
+`[[fixture_lint]]` compiles a graph the edit loop doesn't, and so starts
+gate-only. A `gate` entry is a load error when no
 `[test.profiles.*]` declares `certifies = "complete"`, since it could never
 run.
 
@@ -797,16 +826,15 @@ doesn't accept the key.
 ## parallel
 
 The `parallel = { budget = N }` key on a `[[check]]` entry runs that sweep's
-test binaries concurrently, instead of letting cargo run them one after
-another.
+test binaries concurrently, instead of one after another.
 
-Cargo runs each test binary sequentially, and `--test-threads` parallelizes
-only within a binary. So a sweep's wall time can't fall below the sum, over
-binaries, of each binary's slowest test, and no `test_threads` value moves
-it. That is why a project that has already tuned threads measures 8 and 16
-identically. A single-test binary contributes its whole duration, because
-nothing overlaps it. Running the binaries concurrently collapses that sum to
-a maximum.
+A serial lane, like cargo, runs one test binary at a time, and
+`--test-threads` parallelizes only within a binary. So a sweep's wall time
+can't fall below the sum, over binaries, of each binary's slowest test, and no
+`test_threads` value moves it. That is why a project that has already tuned
+threads measures 8 and 16 identically. A single-test binary contributes its
+whole duration, because nothing overlaps it. Running the binaries concurrently
+collapses that sum to a maximum.
 
 ### execution
 
@@ -825,16 +853,14 @@ The prebuild's generated `OUT_DIR` is a compile-time input. At runtime,
 `OUT_DIR` can come from the environment, cargo config or a build-script
 `rustc-env` assignment. See `brokkr man check` for direct execution.
 
-With no cargo re-entry, the lane is sound on every selection shape,
-`test_exclude_packages` included, and takes cargo's build lock only once.
-Two consequences follow:
+What runs is what was built, on every selection shape, `test_exclude_packages`
+included. Two consequences follow:
 
 - A configured target runner (`[target.TRIPLE].runner`) or an ambient build
   target refuses the lane instead of being silently bypassed. The sweep's
   own `target` key is honoured.
-- brokkr rejects, on a parallel sweep, forwarded cargo args that only
-  cargo-mediated execution can honour: `--no-run`, `--target`, `--config`,
-  `--manifest-path` and `--target-dir`.
+- Every test lane rejects a forwarded `--no-run`. A parallel sweep also
+  rejects `--target`, `--config`, `--manifest-path` and `--target-dir`.
 
 ### budget
 
@@ -1109,11 +1135,13 @@ unfiltered, never the reverse:
 ```toml
 [[check]]
 name = "fanout"
+resolve = "workspace"
 parallel = { budget = 8 }
 tests = ["parser_*", "codec_*"]   # opt in, explicitly
 
 [[check]]
 name = "rest"                      # unfiltered: sequential
+resolve = "workspace"
 ```
 
 Both halves then fail safe. A binary added later goes to the unfiltered
@@ -1147,35 +1175,30 @@ verify. A future pool would have to admit together only lanes that can't run
 a test beside itself (disjoint test packages, or disjoint targets of one
 package), with separate launch closures.
 
-One entry serves the case instead. Sweeps that each select one different
-package with that package's own features fold into a single
-`feature_unification = "package"` entry, whose `features` are the union as
-bare tokens. Package mode runs one resolution per package, and a bare token
-reaches only a resolution whose package defines it (see
-`brokkr man check feature-projection`). So each resolution keeps its old
-feature set, and the parallel lane queues every resolution's binaries under
-one budget:
+One entry serves the case instead. Sweeps that each resolve one different
+package alone, with that package's own features, fold into a single
+`resolve = "alone"` entry, whose `features` are the union as bare tokens. Each
+package is still a build of its own, and a bare token reaches only a build
+whose package defines it (see `brokkr man check feature-projection`). So each
+package keeps its old feature set, and the parallel lane queues every build's
+binaries under one budget:
 
 ```toml
 [[check]]
 name = "feature-sweeps"
+resolve = "alone"
 packages = ["app-vm", "app-bench"]
-feature_unification = "package"
 parallel = { budget = 16 }
 features = ["opcode-counts", "region-sampling", "hotpath"]
 ```
 
 The fold changes these things, so treat it as a decision and not a rename:
 
-- The entry lives in `target/.brokkr-targets/.unify-package`, a first compile there. The
-  plain sweeps stop having their uplifted binaries overwritten by the
-  feature builds.
 - brokkr computes the claims and queue order over the merged inventory. The
   timing store and coverage labels (`ENTRY/PACKAGE`) start under the new
   name. A formerly serial entry folded in becomes a parallel one.
-- The equivalence holds for cargo's default resolution of a one-package
-  selection. An ambient `resolver.feature-unification = "workspace"` would
-  have changed the old sweeps and doesn't change this one.
+- A sweep that resolved the package with `"workspace"` or `"group"` proved
+  something else, and folding it changes its features.
 - A bare union couples the packages: if one package later adds a feature
   under a name in the list, it is enabled there too.
 - Two selected packages emitting a bin of the same name share one path in
@@ -1200,24 +1223,24 @@ package-scoped feature lane.
 
 The claim owes a doctest pass for every lane it runs that is not doc-only or
 curated, and whose selection reaches a member with a doctested library. The
-pass is `cargo test --doc` of exactly that lane's build, unfiltered and
-serial. The build is the lane's requests, features, unification answer,
-profile, target, rustflags, env and `build_packages`.
+pass runs the doctests of exactly that lane's build, unfiltered and serial.
+The build is the lane's requests, features, `resolve`, profile, target,
+rustflags, env and `build_packages`.
 
-A configured `doc_only` entry of an equal build discharges the pass.
-Otherwise the run derives the carrier itself and adds it as a lane,
-`ENTRY (doctests)`, announced at the top of the run. brokkr lints nothing
-extra for it, since its source lane's own clippy run covers the build.
-Equal builds share one carrier, so a parallel lane and its nextest twin owe
-one pass. A package-mode lane's carrier runs only the packages that reach a
-doctested library. A script check that turns doctests on or off changes what
-the run owes (see `brokkr man check invocation-selection`).
+A configured `doc_only` entry of an equal build discharges the pass. Otherwise
+the run derives the carrier itself and adds it as a lane, `ENTRY (doctests)`,
+announced at the top of the run. brokkr lints nothing extra for it, since its
+source lane's own clippy run covers the build. Equal builds share one carrier,
+so a parallel lane and its nextest twin owe one pass. The carrier of a
+`resolve = "alone"` lane runs only the packages that reach a doctested
+library. A script check that turns doctests on or off changes what the run
+owes (see `brokkr man check invocation-selection`).
 
 Serial lanes run no doctests inline under a complete claim. So every doctest
 runs once per tested build, and never under a lane's `skip` or `only`. A
 derived carrier honours a library manifest's `doctest = false`. Cargo's
-`--doc` would test that library anyway, so brokkr declines its rustdoc and
-records that in the doctest block. Converting a lane to `parallel` or
+`--doc` would test that library anyway, so brokkr leaves it out and records
+that in the doctest block. Converting a lane to `parallel` or
 `harness = "nextest"` therefore never drops its doctests from the gate.
 
 A `[[quarantine]] category = "doctests"` entry suppresses every derived
@@ -1302,11 +1325,12 @@ this key and runs every tested build's doctests in doctest carriers, unless a
 `[[quarantine]] category = "doctests"` entry suppresses them (see doctests
 above).
 
-With the key `false`, each sweep's `cargo test` is scoped to `--tests`, with
-no doctests, unless it already has a target selector (`--test NAME`), which
-then decides the targets. Set `true` to restore the full `cargo test`
-default. A target selector suppresses the default doctest pass; a
-positional Cargo test name only filters it.
+With the key `false`, each sweep builds and runs what `cargo test --tests`
+selects, with no doctests, unless it already has a target selector (`--test
+NAME`), which then decides the targets. With `true` a serial sweep runs its
+doctests after its tests, also when a test failed. A target selector
+suppresses the default doctest pass; a positional Cargo test name only filters
+it.
 
 With the key `false`, a run outside a complete profile skips doctests unless
 a `doc_only` entry or a forwarded `--doc` selects them, and brokkr doesn't
@@ -1320,14 +1344,15 @@ is in `brokkr man test-lanes`.
 The `[test] serial_builds` key (default `false`) runs every cargo invocation
 of `brokkr check`'s clippy, rustdoc and prepare-build steps one after
 another. By default they run as one chain per target directory, the chains
-concurrent: the shared dir, and each isolated `.unify-*` or `.rustflags-*` dir under `.brokkr-targets`.
+concurrent. The sweeps of a workspace share a directory, so there is more than
+one chain only where a sweep's `env` makes Cargo resolve another.
 
 A build script can write outside its `OUT_DIR`, into the source tree or a
 shared directory. Set this key if your build scripts do that.
 
 A configured cargo build dir (`CARGO_BUILD_BUILD_DIR`, `build.build-dir`)
 can hold intermediates for several target dirs. Check schedules one chain
-when it sees that setting, including when an isolated lane replaces it:
+when it sees that setting:
 
 - for clippy and rustdoc, when any lane they run sees one
 - for the prepare builds, when a tested lane does
@@ -1427,19 +1452,6 @@ family of a dozen tests, not thousands. Process isolation requires
 `brokkr check -- ...` apply, as `brokkr man test-lanes` describes.
 
 ### test_threads
-
-Two rules restrict `test_threads`.
-
-Under a `complete` claim, `test_threads` other than 1 is a load error for any
-plain libtest `[[check]]` entry the profile runs, directly or through a lane.
-Cargo-mediated parallelism shares one output stream, so its executions can't
-be attributed. The error names the profile and the entries. Drop
-`test_threads` from that profile, or move the entries to a profile without
-it, where `parallel = { budget = N }` gives them concurrency the claim can
-attribute. Parallel, nextest and doc-only entries are exempt from this rule;
-a count over a parallel entry falls under the next one. Either fix keeps the
-entries' doctests in the claim, which runs them in a doctest carrier of each
-tested build (see doctests above).
 
 `test_threads` over a `parallel` entry, any value, is a load error for every
 profile, claimed or not. That holds whether the profile sets the key or

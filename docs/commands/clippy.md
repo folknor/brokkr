@@ -9,8 +9,9 @@ project's `[[check]]` env. This page covers the two modes, `--lib`, the
 environment, the output, and the lock and toolchain limits.
 
 Because it is not a gate, `brokkr clippy` allows what a `[[check]]` entry
-deliberately can't: a real `--all-features`, and free feature sweeps no
-entry models. The `[[check]]` ban on the `features = "all"` sentinel still
+deliberately can't: a real `--all-features`, and free feature sweeps no entry
+models. brokkr keeps such a build until the next one of its kind, apart from
+the sweeps' own. The `[[check]]` ban on the `features = "all"` sentinel still
 stands: gates enumerate, probes may sweep.
 
 It works in any Rust and git repo. With a `brokkr.toml`, its `[[check]]` env
@@ -36,15 +37,16 @@ If you omit that key, Cargo selects every member of a virtual workspace
 or the root package of a package-rooted workspace. brokkr doesn't inject
 `--workspace`. In a virtual workspace `--features` requires
 `-p`, exactly as bare cargo does, since brokkr passes the flag straight
-through.
+through. Features resolve over the whole workspace, whatever `-p` names.
+
+With link-time optimization, brokkr builds the whole domain even for a
+single `-p`. Clippy can report findings in the other members too.
 
 **Sweep replay** (`--sweep NAME`) borrows one `[[check]]` entry's packages,
 features and env verbatim and runs only its clippy invocation. Use it to
 reproduce the configuration a check sweep lints under, without the test
-phase. brokkr resolves the entry's `feature_unification` at the same point
-and by the same rule `check` uses. A `package` entry lints once per package
-under the package pin, and a parallel `auto` entry that `check` would
-promote to a workspace pin is promoted here too. A profile's `env` isn't
+phase. The entry resolves as its `resolve` says, so an `"alone"` entry lints
+once per package. A profile's `env` isn't
 applied, because `--sweep` names a `[[check]]` entry, not a profile lane.
 
 `NAME` may also be a `[[lint_sweep]]` entry, replayed the same way, its
@@ -116,21 +118,23 @@ The base env depends on the mode:
 
 `--env` overrides both. A key set through `--env` is exempt from the
 cross-sweep conflict check, so `--env` can resolve a conflict rather than be
-masked by it. `--env` also wins over the `CARGO_TARGET_DIR` and `RUSTFLAGS`
-pair brokkr composes for a `rustflags` or package-mode sweep: the same
-sweep-env-wins rule every `check` phase applies.
+masked by it. `--env` also wins over the `RUSTFLAGS` brokkr composes for a sweep
+with `rustflags`.
 
 ## Output
 
 The output is identical to `brokkr check`'s clippy phase, which shares its
-pipeline. Cargo always runs with `--message-format=json`, so every
-diagnostic, including repeats of the same rule, has its lint code in the
-header:
+pipeline. brokkr reads the diagnostics as JSON, so every one, including repeats
+of the same rule, has its lint code in the header. The build is printed as a
+cargo command:
 
 ```text
 cargo clippy --keep-going --all-targets --message-format=json SEL FEAT
   -- --cap-lints=warn
 ```
+
+`SEL` can hold `--resolve=` and `--group=`, which are brokkr's own flags
+(`brokkr man check sweep-log-lines`).
 
 `--lib` replaces `--all-targets` in that line when you pass it.
 

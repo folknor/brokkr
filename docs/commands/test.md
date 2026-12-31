@@ -103,8 +103,8 @@ that subset is what the configuration permits.
 substring, within the selected package, across every test harness the sweep
 runs. A sweep with no target selection searches every harness of the
 package: `lib`, bins, integration tests, and examples or benches with `test
-= true`. It builds once with `cargo test --no-run -p PKG --tests`, the same
-selection a named `cargo test -p PKG NAME` compiles, so examples aren't
+= true`. It builds once, with the targets of `cargo test -p PKG --tests`, the
+same selection a named `cargo test -p PKG NAME` compiles, so examples aren't
 built only to check that they compile.
 
 A sweep that selects targets builds and searches exactly those, with its
@@ -159,24 +159,22 @@ dead test's hang. One process per harness gives every harness its own
 stream. A crash ends only its own run, and every failure belongs to the
 harness that printed it, so one test name in two harnesses is two failures.
 
-A `doc_only` sweep keeps a single cargo invocation, `cargo test -p PKG --doc
-NAME`. For a `NAME` starting with `-`, brokkr puts the name after all libtest
-flags and a final `--` in both launch modes. Cargo also gets its own `--`
-before those flags. Ordinary discovery can't see doctests, and a named
-`cargo test` runs none otherwise.
+A `doc_only` sweep builds the package's library, then starts rustdoc on it with
+the command cargo would use and `NAME` as the filter. Ordinary discovery can't
+see doctests. For a `NAME` starting with `-`, brokkr puts the name after all
+libtest flags and a final `--`.
 
 To run tests, brokkr passes libtest `--include-ignored --nocapture
---test-threads=1`, both to a harness it launches and through cargo for a
-`doc_only` sweep. So matching tests never run concurrently, and a profile's
-`test_threads` doesn't apply. brokkr adds `-Z unstable-options --format json`
-to drive libtest's event stream (`brokkr man hygiene
-time-ceilings-per-test-cap`). `brokkr test` therefore needs nightly, as
-parallel sweeps do. Discovery is a separate listing invocation.
+--test-threads=1`, to a harness and to rustdoc. So matching tests never run
+concurrently, and a profile's `test_threads` doesn't apply. brokkr adds `-Z
+unstable-options --format json` to drive libtest's event stream (`brokkr man
+hygiene time-ceilings-per-test-cap`). `brokkr test` therefore needs nightly,
+as parallel sweeps do. Discovery is a separate listing invocation.
 
 `--nocapture` is a libtest flag, and for a `doc_only` sweep it doesn't give
 live output. Rustdoc captures each doctest subprocess itself, through its
-own `--no-capture` option. Passing `--nocapture` through cargo's `--` split
-disables only the outer libtest capture, so a doc-only sweep's doctest
+own `--no-capture` option. `--nocapture` disables only the outer libtest
+capture, so a doc-only sweep's doctest
 output stays buffered until the doctest completes. Fixing that means
 passing rustdoc its own flag through its rustdocflags. brokkr places
 rustdocflags only for a sweep's `--cfg` rustflags (see `rustflags` in
@@ -196,9 +194,13 @@ brokkr resolves the package in this order, first match wins:
 
 A workspace such as ratatoskr must pass `-p` or set `default_package`.
 Whatever the source, it must name one package. A package ID spec such as
-`foo@1.2.3` does. brokkr refuses a glob (`foo-*`), since cargo could expand
-it to several packages: several packages' harnesses in one invocation, and a
-different feature graph.
+`foo@1.2.3` does. brokkr refuses a glob (`foo-*`), since it could name several
+packages.
+
+The package is a part of each sweep, not a build of its own. It keeps the
+features it has when the sweep's `resolve` takes in more members
+(`brokkr man sweeps resolve`), so `brokkr test` builds what `check` builds, and
+reuses it.
 
 brokkr selects sweeps in this order:
 
@@ -229,8 +231,12 @@ scope (`no library to doctest here:` on the plan line). A library counts when
 its crate type is `lib`, `rlib` or `proc-macro`, whatever its manifest's
 `doctest` says, since an explicit `--doc` tests it anyway.
 
-Before the test phase, brokkr rebuilds each sweep's `build_packages` with
-the matching feature flags, so `tests/cli_*.rs` invocations get a CLI
+When a named test needs several builds, brokkr plans them all before the
+first build. A feature cargo refuses in a later sweep stops the run before
+an earlier sweep compiles.
+
+Before the test phase, brokkr rebuilds each sweep's `build_packages`, resolved
+as the sweep is, so `tests/cli_*.rs` invocations get a CLI
 binary with the same feature set the test crate sees.
 
 The resolved package always replaces each sweep's own selection. brokkr
@@ -255,20 +261,13 @@ streams. brokkr strips test-harness framing lines:
 - standalone `ok` and `FAILED` verdict lines
 - the duplicate empty `failures:` header
 - the `RUST_BACKTRACE` hint
-- for the doc-only cargo run, cargo's `Running` launch lines and its `to
-  rerun pass ...` suggestion
 
 Then it prints a `[test]` footer per harness that ran the name, `PASS` or
 `FAIL`, tagged with the harness (`[test:cli_sort]`, `[lib:pkg]`), and
 `BUILD FAILED` for a sweep whose build failed.
 
-For doc-only sweeps, brokkr uses cargo's build status to identify
-`BUILD FAILED` even when the launch banner is absent. If cargo exits
-unsuccessfully without a build status, launch banner or test activity,
-brokkr can still infer a build failure from stderr error diagnostics.
-If the build succeeded or tests reported activity and the launch banner
-is missing, brokkr recovers filtered diagnostics from stderr. Those
-diagnostics go to the run log and also print on failure.
+For a doc-only sweep, `BUILD FAILED` means that the library didn't build. A
+doctest that doesn't compile is a failed test.
 
 There are no `sweep:` header lines. Every line that belongs to one sweep
 names it (`SWEEP: 44 harnesses built in 3.9s`, `SWEEP: 1 of 85 harnesses
@@ -300,20 +299,18 @@ closes the log after the watchdog joins and the final diagnostic prints on
 a normal unwind. See "Run log"
 in `brokkr man check` for the byte limit and what survives a watchdog exit.
 
-The cargo commands (the support builds, the test prebuild) and each
-harness's invocation line go to the run log. A harness line gives its
-working directory, sweep and shell-quoted argv, including the libtest JSON
-options. Recognized credentials in argv are redacted. The harness line
-names its explicit environment overrides. Supply their values in your
-shell to reproduce the run. The console shows a build's command when the
-build fails or errors out,
-beside its diagnostics, the rule `brokkr check` follows. It shows a
-harness's invocation only when that harness fails, after its `FAIL` footer,
-as the reproduction line: once per distinct invocation per sweep under
-`-N`, so another sweep's failure names it again. Spawn
-and runner errors also print the invocation, and a doc-only build failure
-prints its cargo command. A passing single test reads as its build line,
-its match line and the `PASS` footer.
+The cargo commands (the support builds, the test prebuild) and each harness's
+invocation line go to the run log. A harness line gives its working directory,
+sweep and shell-quoted argv, including the libtest JSON options. Recognized
+credentials in argv are redacted. The harness line names its explicit
+environment overrides. Supply their values in your shell to reproduce the run.
+The console shows a build's command when the build fails or errors out, beside
+its diagnostics, the rule `brokkr check` follows. It shows a harness's
+invocation only when that harness fails, after its `FAIL` footer, as the
+reproduction line: once per distinct invocation per sweep under `-N`, so
+another sweep's failure names it again. Spawn and runner errors also print the
+invocation. A passing single test reads as its build line, its match line and
+the `PASS` footer.
 
 brokkr builds and discovers every sweep before the first test runs. Just
 before each sweep runs, brokkr builds it again and holds it to that record,
@@ -341,9 +338,7 @@ captured failure blocks.
 A harness that dies, by a signal or a non-zero exit that nothing on the
 roster explains, is a failure of its own: `test harness failed (HOW)`.
 `HOW` is the harness's own exit status (`signal: 6, SIGABRT`, `exit status:
-101`). For the doc-only cargo run it is cargo's `process didn't exit
-successfully` detail, since cargo's exit code says nothing about how the
-harness died. The harness failure sits beside whatever tests the harness had
+101`). The harness failure sits beside whatever tests the harness had
 already failed, and those survive the crash: the failed verdicts of a suite
 that never summarised stand in for the name list it never printed. brokkr
 lists tests it saw start without a terminal result as suspects. It reads

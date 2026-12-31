@@ -478,12 +478,9 @@ Each lane entry records three facts:
   resolved package (from `-p`, `[test] default_package` or the project
   default), holding the packages the sweep's rules admitted. One function of
   the selection spells the package flags.
-- **Resolutions**: one combined resolution, or one per package operand under
-  `feature_unification = "package"`. Package mode always yields exactly the
-  selection's operands, in order, each once. A configured glob is therefore one
-  resolution over several members. That is accepted: splitting it would change
-  what a config that passes today runs, and naming the packages gives the split.
-  The test lanes page says what the shared resolution costs. Package mode over a
+- **Resolutions**: one combined resolution, or one per package under
+  `resolve = "alone"`. An `alone` lane always yields exactly the selection's
+  packages, in order, each once. `alone` over a
   selection that names no packages is a configuration error raised before
   anything runs (no `--json` trailer). brokkr never repairs it into one unscoped
   resolution.
@@ -499,8 +496,7 @@ list. For `brokkr test`, a target selector that leaves nothing comes next.
 Only then does a configured `doc_only` test lane under an override check for
 a library. Each plan reads workspace metadata under the sweep's declared
 environment. A resolution drops out only if every operand matches and no
-selected member has a `CargoPackage::doctestable_library`. A combined
-resolution stays whole because removing a member can change its features.
+selected member has a `CargoPackage::doctestable_library`.
 
 The remaining operands determine the selection before `Attempt::build`.
 An empty lane gets no support requests and can't refuse a forwarded target
@@ -509,44 +505,49 @@ this admission rule.
 
 ### Package operands
 
-A configured `packages` entry, a `test_exclude_packages` or `build_packages`
-entry and a `-p` are cargo operands: a name, a package ID spec or a glob over
-member names. A selection keeps them as written, and that is what cargo gets.
-
+A configured `packages`, `test_exclude_packages` or `build_packages` entry and a
+`-p` are cargo operands: a name, a package ID spec or a glob over member names.
 Which members an operand selects is asked of `WorkspaceMembers`
-(`src/cargo/packages.rs`), the one reading of a metadata snapshot. No other
-code compares an operand with a package name. The doctest obligation,
-admission, feature and target projection, the diagnostics' coverage tags,
-member-check's `-p` and the dependency rules' sweep scopes all ask it. An
-operand compared by its spelling fails silently: a lane over `foo@1.2.3` would
-owe no doctests, and nothing later could notice.
+(`src/cargo/packages.rs`), the one reading of a metadata snapshot. No other code
+compares an operand with a package name. An operand compared by its spelling
+fails silently: a lane over `foo@1.2.3` would owe no doctests, and nothing later
+could notice.
 
-The answer names the operands that select no member apart from the members.
-What cargo makes of such an operand is unknown, so a projection leaves the
-request alone and cargo judges it.
+`plan_sweep` replaces a sweep's operands with member names
+(`WorkspaceMembers::expand`), and a selection does the same with the command
+line's. What comes after compares names. So two spellings of one group are one
+group, two sweeps narrowed to one package fold, and `-p` in any spelling stays
+within what the sweep resolves. The store's census expands them in the same way,
+because its parts have to be named as the builds name them.
 
-Selections never hold resolved members. A plan is an identity that stands
-while the workspace facts behind it change, and preparation reads those facts
-itself. Equality is by spelling for the same reason. `foo` and `foo@1.2.3` are
-two builds, which can cost a redundant doctest pass and never loses one.
+An operand that selects no member stays as it was written, for whoever has to
+refuse or report it. A projection leaves a request with such an operand alone.
 
-The package lists need metadata only when a rule exists and some operand
-is more than a plain name. Names compare exactly as strings. An operand
-admitted whole stays as you wrote it and isn't
-replaced by the sweep's spelling, so sweeps narrowed to one package still
-dedupe. Where the rules split a glob, or package mode needs one resolution per
-member, brokkr passes each member's package ID. A bare name could be ambiguous
-beside a dependency of the same name, which the glob never was. In a combined
-resolution an overlapping operand stays, since cargo judges each one. Package
-mode drops it, since its resolution would run twice.
+Bare names need no metadata. A plan stands while the workspace changes behind
+it, and a run that plans again expands again.
 
 ### Cargo requests
 
 Each eligible lane also has its cargo **requests**, built with the selection
-and stored on it. There is one per resolution: its package selection plus the
-sweep's features projected onto it (see
-[Feature projection](../docs/commands/check.md#feature-projection)). There is
-one more per `build_packages` support build.
+and stored on it. There is one per resolution, and one more per
+`build_packages` support build. A request has its package selection and the
+sweep's features. The features are projected only for a package that resolves by
+itself, which `PlannedSweep::part_of` decides (see
+[Feature projection](../docs/commands/check.md#feature-projection)). Otherwise
+they belong to everything that resolves together, and `-p` must not change them.
+
+How a sweep resolves is on every argv, as brokkr's own flags
+(`PlannedSweep::resolve_args`):
+
+| `resolve` | Flags |
+|---|---|
+| `workspace` | `--resolve=workspace` |
+| `group` | `--resolve=group`, and `--group=PACKAGE` for each package |
+| `alone` | none: `-p` then names the domain, as in cargo |
+
+A support package outside its sweep's group gets no such flags either, since
+it isn't a part of what the group resolves. "Builds through the front end"
+says what becomes of the argv.
 
 Every cargo argv takes its package and feature flags from a request, never
 from the sweep. That covers clippy, rustdoc, the pre-builds, the test runs,
@@ -561,7 +562,7 @@ included when nothing else names a target, and saves that argv with each
 resolution, so a rebuild before the lane runs exactly what the plan built.
 
 `src/check_cmd/targets.rs` owns the rules for projecting target selectors
-onto packages, for `check`'s package-mode libtest lanes and for `brokkr test`.
+onto packages, for `check`'s `alone` libtest lanes and for `brokkr test`.
 A configured selector is held to the sweep's own packages, so a `-p` that
 leaves its package out doesn't make it stale. A forwarded one is held to the
 packages the run selected. Selectors match by cargo's own glob grammar, because
@@ -571,16 +572,11 @@ of brokkr's other globs.
 `prepare::lane_selections` then gives each resolution its share, configured and
 forwarded together. In a direct lane a package with none of the configured
 targets keeps its default prebuild: `packages` lists it, so configs may rely
-on that compile, and the binary filters keep its harnesses from running. A
-serial lane executes whatever it hands cargo, so there the resolution has no
-request. Serial runs replay the saved selection, or use the same projection
-when they have no inventory.
+on that compile, and the binary filters keep its harnesses from running. In a
+serial lane the resolution has no request.
 
-A resolution whose operand is a glob can select several packages. It gets every
-selector that one of them has. In a direct lane with only configured selectors
-it keeps the default prebuild instead: narrowing it would drop the compile of a
-package that has none of the targets. When an operand of the lane selects no
-member, nothing is projected and cargo judges the lane.
+When an operand of the lane selects no member, nothing is projected and the
+front end refuses the build.
 
 The parallel lane's repro line for a failing binary is the whole request that
 built it, its full package selection and projected features, plus the
@@ -594,10 +590,11 @@ Dedupe differs by phase:
 
 - **Clippy and rustdoc** fold a sweep onto an earlier one that compiles the
   same thing. That means the same compile inputs (profile, target, rustflags,
-  env and unification) and the same diagnostic requests. Each request compares
-  package selection, resolution boundary and projected features without
-  selection provenance. Support builds belong to the test phase. Two sweeps
-  that a `-p` narrows to the same package and projected features are linted once.
+  env, `resolve` and the members of a group) and the same diagnostic requests.
+  Each request compares package selection, resolution boundary and projected
+  features without selection provenance. Support builds belong to the test
+  phase. Two sweeps that a `-p` narrows to the same package and projected
+  features are linted once.
 - **`check`'s test lanes** never dedupe: their filters and execution policies
   differ even where their builds don't.
 - **`brokkr test`** dedupes on what a lane would execute: the same requests
@@ -642,7 +639,7 @@ typed by `SweepOrigin::DoctestCarrier`:
 - doc-only execution under the watchdog
 - every libtest filter dropped
 - `curated` off
-- the invocation's unification answer kept rather than re-resolved
+- the sweep's `resolve` kept
 
 A complete claim refuses `-p` and forwarded args before selection, so the
 clone's attempt builds exactly its source's requests. Dedupe is per lane, not
@@ -651,9 +648,58 @@ of a lane leaves the whole lane's carrier in place: a redundant pass rather
 than a narrowed request built outside the selection.
 
 Carriers are `NotApplicable` in clippy and rustdoc, since the source lane
-lints the build. A package-mode carrier executes only its resolutions that owe
-doctests, because `cargo test --doc` over a bin-only package fails before any
-rustdoc runs.
+lints the build. The carrier of an `alone` lane executes only its resolutions
+that owe doctests, because cargo refuses to look for them in a package without a
+library.
+
+### Builds through the front end
+
+Every build of `check`, `test`, `clippy`, `run`, `build` and `install` goes
+through `src/front/`, which turns the cargo argv into a request for
+`brokkr-cargo` (`reference/cargo-front.md`) and keeps the result in the build
+store (`reference/build-store.md`). Callers go on describing a build in
+cargo's flags, since that is what they forward for the user and what a failure
+report shows.
+
+- **`src/front/request.rs`** parses the argv. The `--resolve` and `--group`
+  flags give the domain, and `-p` picks within it. An argument it doesn't know
+  is refused, never dropped.
+- **`src/front/mod.rs`** opens the store once per command, begins an attempt,
+  starts the front end and finishes the attempt however that ended. The attempt
+  is held until `release`, which dispatch calls when nothing the command built
+  runs any more.
+- **`src/front/configured.rs`** lists every build the config asks for, for the
+  store's census. A phase that builds something new for a sweep has to be added
+  there. Otherwise the next command drops that build.
+- **`Owner`** says whose build it is. A configured sweep is named by its
+  entry, never by the lane, so lanes of one entry share a build. A build the
+  config doesn't ask for is ad hoc, so that it can't retire one it does ask
+  for. Those are a sweep made up or changed on the command line, `brokkr test`
+  under another profile than the sweep's, and a program built by `run`,
+  `build` or `install`.
+- **Link-time optimization** makes the front end build the whole domain
+  (`reference/cargo-front.md`). `keep_selected` leaves what wasn't selected
+  out of the answer, or a narrowed run would run every member's tests.
+
+The test phase takes from the outcome how to start each test program and each
+library's doctests. `cargo run` and `cargo install` still launch and publish.
+They get the store's target directory in their environment (`pins_for`) and
+find the front end's work fresh.
+
+`src/check_cmd/sweep_plans.rs` plans a configured sweep without building it,
+with no invocation overrides. The resolved dependency rules and `requires` and
+`without` (`src/check_cmd/feature_claims.rs`) read those plans. They judge the
+config, so they mean the same whichever sweeps or `-p` a run selects.
+
+`check --graph` (`src/check_cmd/graph_cmd.rs`) plans the check of every profile
+through `plan_check` instead, and asks the front end about each build with the
+arguments the phases would use. A phase that builds something new, or with other
+arguments, has to be added there too, or a change of it doesn't show.
+
+A feature claim takes production and build dependencies from a plan of the
+libraries and programs alone, and dev-dependencies from one of all targets. In a
+build that has tests, cargo lets dev-dependencies lend their features to
+production code, which would hide what the claim is about.
 
 ### Lanes that are not eligible
 
@@ -699,10 +745,14 @@ planning the test lanes again doesn't disturb what the diagnostics reached.
 
 ### Member-check and fixture-lint selection
 
-Member-check has its own selection. It's not applicable when there is no
-`[member_check]` and no `[bin] install` implying one, when the cadence rules
-the claim out, or when the phase is skipped. Otherwise it's eligible with the
-`-p` set.
+Member-check has its own selection. It's not applicable when the config gives
+none, when the cadence rules the claim out, or when the phase is skipped.
+Otherwise it's eligible with the `-p` set. A project with `[[check]]` entries
+and no `[member_check]` gets the default one, unless `[bin]
+install_feature_check` asks for the install packages alone
+(`src/config_parts/member_check.rs`). The phase runs before the tests: most
+checks fail there, and a feature a package forgot to ask for would stay unseen
+until they passed.
 
 Which members exist is a `cargo metadata` fact, so brokkr resolves the member
 set when the phase runs: workspace members less `skip`, intersected with `-p`,
@@ -717,7 +767,7 @@ what they can prove, and where each bound is defined. Usage is in
 `docs/commands/check.hygiene.md`.
 
 The test and listing runners register the child's group before pinning
-its procfs directory or starting the shim acceptor. The runner owns the
+its procfs directory. The runner owns the
 reap even when the watchdog sends SIGKILL. If a required worker fails to
 start, the runner cancels the workers it started and kills and reaps the
 group before it releases registration. It uses the first kill attempt
@@ -727,18 +777,15 @@ A test that leaves background processes after a normal leader exit
 gets the pipe drain grace, then the readers close. The run token lets
 the next hold find survivors.
 
-Libtest readers reconstruct records and submit typed evidence while
-draining. Evidence stays synchronous because a journal acknowledgement
-can control whether a harness is admitted. The stdout build gate
-boundary and line presentation use a queue in stream order. Stderr
-presentation uses its own queue, including the build-finished callback.
-Each queue holds 4096 events. Pipe capture continues if a presentation
-worker stalls, and the runner reports overflow or incomplete delivery.
-If a callback is already blocked when cancellation arrives, it can
-finish that call later. The worker drops any queued callbacks before
-starting another. Arbitrary callback I/O has no safe thread interruption
-mechanism in Rust. The runner also bounds its join of shim admission
-and watchdog workers, which can wait on journal or filesystem I/O.
+Libtest readers reconstruct records and submit typed evidence while draining.
+Evidence is synchronous. Line presentation uses a queue per stream, in stream
+order. Each queue holds 4096 events. Pipe capture continues if a presentation
+worker stalls, and the runner reports overflow or incomplete delivery. If a
+callback is already blocked when cancellation arrives, it can finish that call
+later. The worker drops any queued callbacks before starting another.
+Arbitrary callback I/O has no safe thread interruption mechanism in Rust. The
+runner also bounds its join of the watchdog worker, which can wait on journal
+or filesystem I/O.
 
 ### Deadline precision
 
@@ -804,14 +851,10 @@ These details determine how closely the runner keeps to a deadline:
   be read is skipped whole. A read that fails for any reason other than
   the target being gone is counted, and a pass with any counted gap reads
   as partial, never complete.
-- **The report names threads only of processes brokkr verified.** A
-  direct test binary is the harness itself. A shim peer is the harness
-  behind the charged verdict, by the pid and start time bound to its
-  admission pidfd. Cargo's shared stream maps to no one process, so it
-  names no thread. A thread is named when its `comm` bytes equal the
-  first 15 bytes of a test name that process's own stream had in flight.
-  A shim peer's process must also show its admitted start time in the
-  live pass. The leader's rows come through its own handle. If brokkr
+- **The report names threads only of processes brokkr verified.** The
+  launched process is the harness itself. A thread is named when its `comm`
+  bytes equal the first 15 bytes of a test name that process's own stream had
+  in flight. The leader's rows come through its own handle. If brokkr
   cannot verify that procfs uses local PIDs, it skips opening the leader
   and reports process evidence as unavailable.
   That makes it a candidate, not an identification. The lines are
@@ -836,27 +879,18 @@ the group if a handler was refused meanwhile. A handler refused before a
 successful reap stays unsent even if descendants survive, exactly like a
 signal arriving after the reap: the number may already name another group.
 
-The shared-stream, shim and parallel libtest watchdogs use one deadline
-verdict and one collect, stop, collect, kill sequence. The verdict prefers
-per-test expiry, then idle expiry, then wall expiry. The shim measures idle
-time across the whole session, including gaps between harnesses. Each
-stream publishes accepted progress before the watchdog can retire its
-tracker. The last progress still counts if a harness starts and exits
-between samples.
+Every libtest watchdog uses one deadline verdict and one collect, stop,
+collect, kill sequence. The verdict prefers per-test expiry, then idle expiry,
+then wall expiry.
 
 Readers retain an expired clock before they apply the next record. The
 watchdog makes a final decision at the time the waiter observes exit.
-A harness that exits under the shim can leave its last records in the pipe,
-so its clocks freeze when brokkr observes that exit and those records are
-still held to the cap. After cargo exits, the shim watchdog keeps deciding,
-with every clock frozen, until the harness drains settle.
 When the waiter reports exit before the verdict, the watchdog records the
 timeout and skips both group signals.
 
-Parallel wall expiry has the same snapshot and in-flight context as serial
-wall expiry. The shim also honors the caller's `WallShape`: a resolved one-test
-invocation uses the caller's name, and a shared wall expiry lists in-flight
-names as context only.
+Every lane's wall expiry has the same snapshot and in-flight context. The
+caller's `WallShape` decides the name: a resolved one-test invocation uses the
+caller's, and a shared wall expiry lists in-flight names as context only.
 
 ### What the cap can prove
 
@@ -894,7 +928,7 @@ rather than anything parsed, and the attribution is exact as well.
 ### Missing evidence fails closed
 
 Every verdict path fails closed on missing evidence, because a zero and a
-silence look identical in a counter. A `cargo test` that exits 0 having
+silence look identical in a counter. A test binary that exits 0 having
 reported nothing isn't a green run; it's a run brokkr can't vouch for. The
 shapes that reach it are ordinary:
 
@@ -905,10 +939,11 @@ shapes that reach it are ordinary:
 So `ParsedTestResults` has a `Completeness`, set by comparing suites that
 announced themselves against suites that summarised. They must agree exactly,
 and zero of each is `Incomplete` rather than `Complete`: silence isn't
-agreement. Every consumer checks it before reading a count as a fact:
-`brokkr test`, the `check` sweep report, the isolated lane and the parallel
-lane. The parallel lane also can't infer a pass from a clean exit, because it
-derives its count from observed completion events.
+agreement. Every consumer checks it before reading a count as a fact: `brokkr
+test` and every libtest lane. A lane also can't infer a pass from a clean
+exit, because it derives its count from observed completion events. The one
+exception is a binary preparation couldn't list, such as a `harness = false`
+target. It reports in its own way, so its exit status decides.
 
 The same rule governs enumeration. A listing must include an
 `N tests, M benchmarks` tally. A cargo artifact stream must contain valid
@@ -934,32 +969,29 @@ bounds live in `src/test_runner/ceilings.rs`. Every lane enforces the same
 | isolated lane | 20s | caller's selected test name |
 | nextest lane | 20s (engine `slow-timeout`, `terminate-after = 1`) | engine, process-per-test |
 
-Direct listings use `LISTING_WALL_TIMEOUT` (20s from launch). Captured Cargo
-preparation uses `CARGO_OUTPUT_IDLE_TIMEOUT` (5 min since launch or the last
+Direct listings use `LISTING_WALL_TIMEOUT` (20s from launch). `brokkr test`'s
+builds use `CARGO_OUTPUT_IDLE_TIMEOUT` (5 min since launch or the last
 read from either stream). Nextest enumeration relies on the active phase
 watchdog.
 
 Two further clocks bound what the per-test cap can't charge to any test:
 
 - **Idle ceiling** (5 min, `IDLE_TIMEOUT`): no test is in flight at all, so
-  there is no budget to spend. The motivating case is cargo parked on
-  `Blocking waiting for file lock on build directory` because another cargo
-  held the target lock, with no test ever announced. A suite summary leaves
-  the no-completion clock armed because a running test can emit the same
-  record. The shim retires a harness tracker when it observes process exit
-  and owns the idle gap between harnesses.
+  there is no budget to spend. It covers a binary that never announces a
+  suite, and rustdoc compiling doctests before the first one runs. A suite
+  summary leaves the no-completion clock armed because a running test can emit
+  the same record.
 - **Wall backstop** (30 min, `SWEEP_WALL_TIMEOUT`): a wedge neither clock
   above can attribute. The 15 min `test` phase ceiling always fires first, in
   `check` and in `brokkr test` per sweep and per iteration, so this bound
   applies only to a caller that arms no phase watchdog.
 
 One more bound applies after the clocks stop: **output drain grace** (2s,
-`DRAIN_GRACE`). The cargo streams and each isolated harness stream use the
-same join policy. After cargo, or a directly run test binary, exits, the
-drains get that long to reach EOF. A process the tests left running that
+`DRAIN_GRACE`). After a test binary exits, its drains get that long to reach
+EOF. A process the tests left running that
 inherited a pipe can keep it open indefinitely. Past the grace, brokkr
-cancels and joins the drains. The run log names the executable or shim
-stream and the pipe for each drain still open at the cutoff. A direct
+cancels and joins the drains. The run log names the executable and the pipe for
+each drain still open at the cutoff. A direct
 listing needs both pipes to reach EOF before brokkr uses it. On a listing
 wait error, brokkr cancels and joins both drains before returning the error.
 
@@ -1307,10 +1339,9 @@ The stray reap handles Cargo-family work, and a test binary is named after its
 crate. So a second reap (`src/test_orphans.rs`) runs beside it at every fresh
 hold, for the one shape Cargo-family selection can't find: test processes left by a brokkr that died
 without running a handler, SIGKILLed by the OOM killer for instance. The
-runners' parent-death signal takes their direct child with brokkr. On the
-serial lanes that child is cargo, though, and the test binary beneath it (or a
-doctest under rustdoc, or anything a test spawned) is reparented and keeps
-running.
+runners' parent-death signal takes their direct child with brokkr. Anything
+beneath that child, such as a doctest under rustdoc or a process a test spawned,
+is reparented and keeps running.
 
 Every process a test runner starts has `BROKKR_TEST_RUN=TOKEN`, one random
 token per brokkr process, and inheritance passes it to everything below. That
@@ -2561,8 +2592,8 @@ doesn't already have, plus a trailer counting the warnings withheld
   the lint's own lines only. A cut block prints unless every line is blank or
   a cargo status line (a known verb right-aligned in the 12-column field), and
   one that prints also makes the failure unexplained, so the streams replay.
-  The serial and support pre-build reports take the lint out the same way and
-  keep everything after it verbatim.
+  The support pre-build report takes the lint out the same way and keeps
+  everything after it verbatim.
 - **The trailer** counts neither listed lints nor cargo's bookkeeping: the
   `generated N warnings` tallies, whatever their suffix, and
   `build failed, waiting for other jobs`.
@@ -2613,8 +2644,8 @@ warns once per sweep.
 
 ### Doc unit freshness
 
-Cargo judges a doc unit up to date by its output,
-`target/doc/CRATE/index.html`, which `--check` never writes. On its own,
+Cargo judges a doc unit up to date by its output, `doc/CRATE/index.html` in its
+target directory, which `--check` never writes. On its own,
 every run would therefore re-document every member, changed or not.
 
 After a successful Cargo invocation that requested lint-only mode, brokkr
@@ -2686,9 +2717,9 @@ ceiling as clippy.
 ## The test phase
 
 This section covers how the test phase compiles and runs: lint injection, the
-failure list and how a failed run is reported, rustflags and direct
-execution, the parallel lane, the plan `prepare` writes, and the execution
-accounting that audits it.
+failure list and how a failed run is reported, rustflags and direct execution,
+the serial and parallel lanes, doctests, the plan `prepare` writes, and the
+execution accounting that audits it.
 
 ### Lint suppression
 
@@ -2710,9 +2741,9 @@ phase compiles rather than reads diagnostics:
   lints still arrive on stderr and the shared owner path reports them as
   warnings. A `clippy::` or `rustdoc::` entry isn't passed either. See
   "Rustflags layer" for why an inert flag costs rebuilds.
-- **The flags go through cargo's rustflags,** since `cargo test` has no
+- **The flags go through cargo's rustflags,** since a test build has no
   `-- RUSTC_FLAGS` passthrough. "Rustflags layer" states the full rule;
-  [`[lints]`](../docs/brokkr.toml.md#lints-section) states why an injection
+  [`[lints]`](../docs/brokkr.toml.md#lints) states why an injection
   can be deliberately inert.
 
 The rustflags lookup covers matching target entries (including
@@ -2726,18 +2757,16 @@ If cargo config can't be fully read, the sink stays at the potentially inert
 build layer, and cargo reports its own config error before compiling.
 
 The flags reach **every call site in the run that compiles**, not only the
-`cargo test` invocation:
+lanes' test builds:
 
 - the sweep pre-build, which would otherwise fail on the unsuppressed lint
-  before `cargo test` is ever reached
-- every lane's prebuild
-- the `prepare` phase's `cargo test --no-run` builds, each lane's and each
-  shape's universe
+  before the tests are ever built
+- the `prepare` phase's builds, each lane's and each shape's universe
 - `brokkr test`'s own `build_packages` pre-build
 
-Both pre-builds also take the sweep's pinned `feature_unification`, like
-every other compiling path, so the binaries a lane's tests spawn come from the
-same feature graph as the tests.
+Both pre-builds also resolve as the sweep does, like every other compiling path,
+so the binaries a lane's tests spawn come from the same feature graph as the
+tests.
 
 A call site missing the injection turns a run whose every lane went green
 into a failure with no verdict. From the caller's side that is
@@ -2751,14 +2780,12 @@ from the same selection the allows are prepended to.
 Only lints rustc itself raises reach the test phase. A `clippy::` or
 `rustdoc::` name is never raised by a rustc build, and a `cargo::` name isn't
 a rustc lint at all, so their allows stay out of the build. That's
-deliberate, not tidiness. rustflags are part of every unit's fingerprint, so
-any flag here makes the test phase's artifacts differ from what a plain
-`cargo build` or rust-analyzer builds in the same target dir. Each then
-rebuilds the whole graph over the other's. An allow for a rustc lint
-(`deprecated`, `dead_code`) still pays that cost; where the project can say it
-in the manifest's `[lints]` instead, every build shares one fingerprint.
+deliberate, not tidiness. rustflags are part of every unit, so any flag here
+gives the test phase builds that no other command shares. An allow for a rustc
+lint (`deprecated`, `dead_code`) still pays that cost; where the project can say
+it in the manifest's `[lints]` instead, every build shares one set of units.
 
-`cargo test` has no rustc-flags passthrough, so the test phase puts the `-A`
+A test build has no rustc-flags passthrough, so the test phase puts the `-A`
 flags into cargo's rustflags. brokkr decides the layer per sweep, because
 cargo does **not** merge rustflags across kinds of source. It picks exactly
 one, and the first match wins:
@@ -2772,8 +2799,7 @@ one, and the first match wins:
 That's why brokkr doesn't export `RUSTFLAGS`. Doing so promotes its own flags
 to source 2 and discards the project's `-Dwarnings`, its `-fuse-ld=lld` and
 its `relocation-model=pic`, all at once. It's also why `[[check]] rustflags`
-isolates a sweep into `target/.brokkr-targets/.rustflags-v1-sweep-HASH` and shouldn't be used for a
-lint allow.
+shouldn't be used for a lint allow.
 
 Instead, brokkr adds flags at the live layer. A `--config` array appends
 within one key, and Cargo joins matching cfg keys in table-name order.
@@ -2856,220 +2882,62 @@ test: allowing deprecated via --config target."cfg(all())".rustflags ([lints])
 
 ### The failure list
 
-A sweep's `cargo test` invocation runs several test binaries: the lib unit
-tests, then one per `tests/*.rs` integration file, then doctests. Cargo
-concatenates their output into one stream. Each binary prints its own pair of
-`failures:` sections, the captured detail blocks and then the bare name list.
-The parser resets its section state at every `running N tests` line, so the
-rendered `cargo test: N failures` list names failures from **every** binary,
-not just the first one that failed.
+A lane starts each test binary as a process of its own, with its own stdout and
+stderr, and reports each failed one by itself (`report_runs` in
+`src/check_cmd/parallel.rs`). A binary that fails, or dies with its suite open,
+doesn't stop the ones after it. Only a timeout does. So a red lane names the
+failures of every binary, and a crash is never charged to another binary's test.
 
-That reset is load-bearing, and a regression test guards it
-(`failures_in_every_suite_are_reported_not_just_the_first`). Without it, the
-state latches on the first suite and a failing lib test masks every
-integration failure behind it. The exit code stays correct, so the run is
-honestly red; only the which-tests list is short. That's the worse of the two
-shapes, because a fixer who clears every listed failure concludes the run is
-understood.
-
-The reset alone isn't enough. Three more rules close the remaining holes, each
-in its own section below: "No fail fast", "Failure roster" and "Failure
-count". A short list once led two agents in consecutive rounds to
-mis-attribute which test covered a mutation.
+A short failure list is worse than none, because a fixer who clears every listed
+failure concludes the run is understood. A short list once led two agents in
+consecutive rounds to mis-attribute which test covered a mutation. "Failure
+roster" and "Failure count" close the holes that remain within one binary.
 
 A failing sweep ends the run before the later `[[check]]` sweeps test at all,
 so their results are absent from a red run. That follows from phase ordering,
 not from any reporting limit.
 
-### No fail fast
+### The serial lane
 
-**The sweep passes `--no-fail-fast`.** Without it, cargo stops after the first
-test *binary* that fails, so the later binaries never run and no renderer can
-report their failures. `brokkr check` is a whole-tree gate, so it enumerates
-every failure it can reach in one run. A caller that passes its own
-`--no-fail-fast` isn't double-flagged.
+The serial lane is the parallel lane with one binary at a time
+(`Fan::OneByOne`). Both build, list, verify, launch and report in the same way.
+These differ:
 
-`--no-fail-fast` needs **harness isolation** to be safe, and the serial lane
-provides it. In one shared libtest stream, a harness that dies mid-test (an
-abort or a stack overflow, which is what a mutation produces) leaves its suite
-open. The next harness's `suite/started` then arrives inside it and must be
-ignored, since a live test can print that record. Meanwhile the per-test
-clock keeps billing the dead test until it kills the next, healthy harness as
-its hang. Nothing in the shared stream can tell a dead suite from a forged
-boundary, so brokkr stops sharing it.
+- **Threads**: the profile's `test_threads`, one when unset. Zero leaves the
+  count to libtest.
+- **Runner**: a target runner cargo would use is honoured. The outcome's launch
+  command has the runner's words ahead of the program, for the test run and for
+  its listing. The parallel and process-isolated lanes refuse a configured
+  runner in `direct_preflight`, before they build.
+- **Forwarded args**: the serial lane doesn't refuse the cargo arguments the
+  parallel and process-isolated lanes do.
+- **Untargeted packages**: under `resolve = "alone"`, a package that has none of
+  the targets the sweep selects isn't built.
+- **An empty lane**: binaries that hold no tests at all pass, as long as no
+  filter took any away. A selection that matches no binary fails.
+- **`exclude_tests`** is refused when the sweep resolves.
 
-### Harness shim
+### Running doctests
 
-brokkr installs itself as cargo's host target runner and as rustdoc
-(`src/test_runner/harness_shim.rs`). Each harness cargo launches is brokkr
-first. The shim connects to brokkr's listener over a Unix socket. The
-listener creates a pipe, keeps the read end and sends the write end to the
-shim. The shim puts the write end on stdout and execs the real harness,
-keeping its PID and parent. The shim inherits cargo's stderr.
+Doctests are run by `src/check_cmd/doctests.rs`, for a `doc_only` lane, a
+derived carrier, and a serial lane under `[test] doctests = true` once its
+tests are done. It builds the libraries, then starts rustdoc once for each
+with the command from the build's outcome. Every library is a stream of its
+own, attributed to its resolution. A red library doesn't stop the next one,
+and a timeout ends the run.
 
-Each session has a private `~/.brokkr/harness/PID-NANOS-N/` directory.
-If the pathname exceeds the Unix socket address limit or contains non-UTF-8
-bytes, brokkr passes paths through an open directory descriptor under
-`/proc/PID/fd/`. Cargo and shim clients still receive ordinary filesystem
-paths. Setup errors remove the new directory. After a kill, maintenance
-asks the shim which directory names to recover under the next fresh hold.
+A derived carrier has a table of every member library rustdoc can test, by
+canonical manifest directory, built from `cargo metadata`:
 
-brokkr authenticates each connection from the kernel, once per process
-identity. It checks the UID and parent from `SO_PEERCRED` and procfs before
-reading the hello. A direct cargo child's executable must be brokkr, and its
-process generation is bound to a pidfd. The watchdog bills a harness until
-the listener or watchdog observes exit, even if stdout closes early or a descendant
-keeps the pipe open after exit. If polling fails, it logs the first error
-and checks the process generation in procfs. Exit releases the pidfd.
-Once the drain also finishes, the listener folds its timings and outstanding
-names into the session totals and joins the drain. A run-level idle clock covers
-the gaps between harnesses, including rustdoc compiling doctests after the
-last one.
+- A library whose manifest leaves `doctest` on is run.
+- A library whose manifest sets `doctest = false` is left out, and that is
+  journaled as **declined**. The build has its doctests, since cargo's `--doc`
+  would test the library.
+- A library the table doesn't have is an error. Only a positively identified
+  library may be either run or left out.
 
-The listener accepts connections independently of their admission work,
-with up to eight workers. An admission registers its drain before delivering
-the descriptor. Shutdown takes the same registration list. Socket writes
-occur outside its mutex, and the drain starts reporting after delivery
-succeeds. The session joins its listener and all admission workers before
-joining the drains. A listener error or panic and an admission worker panic
-go to the run log and, in a strict session, to the attribution journal.
-
-A harness that died with its suite open has that suite closed for it: its
-real failures rendered, and the in-flight test printed as a **suspect** only.
-Cargo's own signal line becomes a `CRASHED HARNESS (signal: ...)` entry in the
-failure list. That closure is display only. It never reaches the execution
-accounting, which reads the records the harness actually wrote.
-
-A connection that isn't cargo's direct child (the doctest runtool under
-rustdoc, anything nested) runs unisolated. On a strict or gated session that
-takes proof: the peer's parent chain must reach the root cargo, by pid and
-start time, through at least one other process. Linux reparents a dying
-cargo's children before cargo reads as exited, so a parent mismatch alone can
-be an orphaned direct child, and a peer without that proof is refused. Any
-present `BROKKR_HARNESS_STRICT` value selects strict mode, including empty and
-`0`; `BROKKR_HARNESS_GATED`, set when the lane verifies its own build, follows
-the same presence rule. When the shim execs the program, it removes the
-socket, strictness and gated keys, `RUSTDOC`, and any Cargo target runner
-variable whose value contains the shim marker, so the doctest runtool rustdoc
-launches after its own admission runs as on an ungated session.
-
-### Shim handshake
-
-Before the shim gets its pipe, it says what it is in a one-message handshake.
-The handshake names its role, `harness` or `rustdoc`, and for a harness the
-executable cargo asked the runner to run. Cargo runs
-`RUNNER EXECUTABLE ARGS`, so the runner argv is the one place cargo states
-which test binary a harness process is, and the stream is attributed to that
-executable. The header and path share a five-second deadline from accept.
-Verdict delivery uses a nonblocking write, and the shim retries an
-interrupted receive. The lane watchdog stays active
-during the build gate wait and the admission reads of project paths.
-
-An admission worker delegates the strict executable hash or rustdoc package
-directory lookup to a read-only thread. When shutdown closes the session,
-admission workers stop waiting for these reads within one watchdog poll.
-A waiting worker drops its connection and discards any pending result. A
-filesystem call can stay blocked in the read-only thread. The admission
-worker owns verdict delivery, stream registration, observations and hash
-cost reporting, so a late result cannot change them.
-
-The wire format sends Unix path bytes. Rustdoc admission uses those bytes
-directly. The executable paths in Cargo's artifact stream and brokkr's
-accounting plan are UTF-8. A harness path that can't be represented there
-receives an attribution refusal or the permissive shared-stream verdict.
-
-Under a `certifies = "complete"` profile the session is **strict**:
-
-- The executable must resolve against this lane and resolution's planned
-  artifacts; a path planned for another lane doesn't satisfy it.
-- A cargo child that fails the handshake or names an unplanned executable is
-  refused, and the refusal recorded as an attribution error.
-- The shim **fails closed**: it exits instead of exec'ing a harness on the
-  shared stream.
-- After a run cargo reports green, a planned harness with expected executions
-  that never presented its stream is an attribution error too.
-
-Outside a complete profile the session stays permissive. brokkr warns when
-it sends a harness to the shared stream or when verdict delivery fails. On a
-lane that verifies its own build (see "Serial lane entry"), direct cargo
-children in either mode wait for that verdict. Strict sessions require a
-clean build. A closing or stopped session refuses a direct cargo child in
-either mode instead of sending it to the shared stream.
-
-A gated session holds the shared-stream fallback to the gate as well. A
-direct child whose isolation fails after its parentage is established waits
-the gate out before it is sent to the shared stream. A peer whose ancestry
-could not be read is refused, since it may be a direct child the gate holds.
-The gated shim, like a strict one, fails closed when no verdict arrives: a
-listener that died mid-run, an admission worker that panicked or a dropped
-connection would otherwise run a harness ahead of the gate. An ungated
-permissive shim keeps the fallback and runs unisolated. The ordering holds
-against the published gate verdict, so it is only as strong as the expiry
-record the gate publishes behind.
-
-### Rustdoc handshake
-
-A rustdoc handshakes only when it runs doctests: `--test` in its argv, or
-inside an `@path` argument file (cargo moves a long rustdoc command line into
-one). An argument file the shim can't read counts as running doctests, so it
-can never slip past a strict session. The handshake names the package
-directory cargo runs rustdoc for (`CARGO_MANIFEST_DIR` in cargo's environment
-for the doctest invocation).
-
-A **derived doctest carrier**'s strict session holds a table of every member
-library rustdoc can test, by canonical manifest directory, built from
-`cargo metadata`. After the usual authentication, it admits rustdoc per
-library:
-
-- A library whose manifest leaves `doctest` on gets its pipe.
-- A library whose manifest sets `doctest = false` is **declined**. The shim
-  exits 0 without running rustdoc after the accounting writer acknowledges
-  the decline append. An unavailable or failed append refuses the connection.
-  An explicit `cargo test --doc` would otherwise test the library.
-- A directory the table doesn't hold, or none at all, is refused as an
-  attribution error. Only a positively identified library may be either run
-  or declined.
-
-A configured `doc_only` lane holds no table: its author asked for `--doc`, and
+A configured `doc_only` lane has no table: its author asked for `--doc`, and
 gets cargo's meaning of it.
-
-### When the shim can't be installed
-
-Runner installation needs access to host facilities and to Cargo's runner
-and rustdoc settings. These conditions prevent installation.
-
-- a runner already configured for the host
-- a configured rustdoc
-- any ambient target, including the host triple (`CARGO_BUILD_TARGET`,
-  `build.target`) on a sweep without its own `target`
-- a forwarded `--config` or `--target`
-- a procfs whose PID namespace brokkr cannot verify as its own
-- unreadable `/proc/self/exe`, an undetermined host triple, or a kernel
-  confirmed to lack `pidfd_open`
-
-A sweep with cargo-mediated threads (`test_threads` 0 or above 1) runs
-without the shim by design and follows the same rule.
-
-Such a sweep drops `--no-fail-fast` instead, warns why, and stops at the
-first failing harness: an honest short list rather than a wrong name. A
-complete profile refuses such a lane during `prepare`, with the reason. Every
-harness would share one stream, and an unattributable stream can't be
-accounted. The pidfd probe treats an unfiltered `ENOSYS` as kernel absence.
-Ambiguous errors are handled during admission, where brokkr can report the
-error for the actual peer.
-
-The runner names brokkr as `/proc/PID/exe`, not its install path. Cargo
-splits a runner string on whitespace. A binary replaced mid-run (a
-`brokkr install` elsewhere) reads back as `PATH (deleted)`, which has a space
-and no longer exists. The magic link has no whitespace and still execs the
-replaced inode, and the shim authenticates its peer by inode rather than by
-link text. The threat model is accidents and misbehaving tests; project code
-that deliberately attacks this IPC is out of scope.
-
-When the cargo argv names a `--target` other than the host (a
-`[[check]] target` sweep), brokkr installs the shim under that triple's runner
-variable as well as the host's. Cargo runs the target's test binaries through
-one and host units (a proc-macro's test harness) through the other.
 
 ### Failure roster
 
@@ -3113,7 +2981,7 @@ because it runs on the thread that reads the test's pipe: console or log I/O
 there would age the tests still running and could outlast the drain grace.
 
 The check's own thread reports what was collected
-(`LaneTap::report_failures`): after each serial resolution and each isolated
+(`LaneTap::report_failures`): after each library's doctests and each isolated
 test, and after every lane however it ended. So a failure ahead of a timeout
 or an interrupt is reported, and sequential runs don't accumulate. A record
 that a reader brokkr had to abandon files after that point is not reported.
@@ -3136,122 +3004,38 @@ process's stderr. The run then reports that whole stream, headed as shared
 rather than charged to a test. That decision comes before the verdict, so a
 timeout doesn't skip it.
 
-### Serial failure report
+### Failed builds
 
-A failed serial `cargo test` run cuts stdout just after its first recognised
-`build-finished` record. The part up to and including it is cargo's record
-stream and feeds the build diagnostics. The part after is what the test
-binaries printed. With no terminator, all of stdout is build-side.
-
-The test renderer, raw `FAILED` fallback included, sees only the test part.
-As long as the first terminator is cargo's own, it never replays a recognised
-cargo record, a build tool's text never drives its summary or fallback, and a
-test's own cargo-shaped line is not mistaken for one.
-
-A build tool that prints a well-formed terminator first moves the cut, since
-the record can't tell a copy from cargo's ([Serial lane
-entry](#serial-lane-entry)). Taking the last terminator fails too, because a
-test can print one after cargo's, and no content rule picks cargo's either.
-The cut shapes only the report. The sweep is decided by cargo's exit, the
-typed record and the build gate's acceptance.
-
-A terminator whose `success` does not decode is named on its own line first.
-brokkr selects the test report when the gate accepted the build and either
-the terminator reads `success: true` or a test-part line starts with
-`test result:`, and a build error prints above it. Otherwise the build
-diagnostics and stderr, its manifest lints removed, replace the test report.
-Any test part (a tail after a failed or undecodable terminator) follows them
-as raw text.
-
-The build part's non-record lines, such as what a proc macro or wrapper
-printed during the build, print once whenever the build is unconfirmed or a
-build error was found. Unconfirmed means no terminator, one not reading
-`success: true`, or a build the gate did not accept. They print after the
-build diagnostics and stderr when those replace the test report, otherwise
-after the diagnostics and ahead of the test report.
-
-In that excerpt, a line recognised as a record or reported as malformed stays
-out whoever wrote it. A broken line the decoder does not take for a record is
-ordinary output.
-
-When the build gate fails the sweep (an unverifiable build, a strict refusal,
-a failed build cargo exited zero on), the build counts as unconfirmed
-whatever its terminator says. The report is then the replacement form above,
-with no test summary rendered. No typed signal proves a summary in the tail
-came from an admitted harness.
-
-The gate's error then ends the run, after the failing command and that
-report. A deadline error takes precedence over a gate error.
+A lane's test build reports as one block (`run_test_build` in
+`src/check_cmd/cargo_call.rs`): the sweep, the failing command, the compiler's
+rendered errors from the JSON on stdout, then stderr. A failure in the warm-up
+is held and replayed when the lane's turn comes.
 
 A failed support pre-build, in check and in `brokkr test`, and a failed
-`brokkr test` harness build replay their non-record stdout the same way,
-after their stderr.
+`brokkr test` harness build also replay the non-record lines of their stdout,
+such as what a proc macro or wrapper printed, after their stderr.
 
-### Test renderer routing
+### The test renderer
 
-The test renderer never reads stderr as a build failure; whether the build
-phase ended is the caller's routing decision. The serial lane routes there
-under the selection rule in [Serial failure report](#serial-failure-report),
-where a lookalike terminator can fake the confirmed build. The parallel and
-isolated lanes launch built test binaries directly, so their stdout holds no
-cargo records, and a run whose verdict is a test failure goes straight to
-the renderer. Timeouts, stops and incomplete records take their own paths.
+The renderer (`filter_test` in `src/test_runner/output.rs`) reads the output
+of a failed launch. Everything on that launch's stderr is the binary's own, so
+nothing is stripped as cargo chatter, and a line such as `Running cleanup
+failed` may be the reason. It never reads stderr as a build failure: what runs
+was built before.
 
-The renderer never classifies a doctest's or a test tool's error on stderr
-as a build failure. When no suite printed a summary and no failure is
-attributable, a `FAILED` line in stdout replays both streams raw.
-Without one, the renderer headlines a run that failed with no test summary
-(never zero failures, a count it did not observe) and replays all of stderr
-and the test part.
+Only failed launches reach it, so a passing summary never stands alone. It
+reads as the run failed and replays all of stderr, as does an unattributed
+shortfall. The lane verdict and not the exit status decides failure, so it
+claims no nonzero exit. When no suite printed a summary and no failure is
+attributable, the renderer headlines a run that failed with no test summary,
+never zero failures, a count it did not observe, and keeps both streams.
 
-The renderer has two entry points, by whose stderr it reads. `filter_test`
-is the direct launch's: its stderr is the binary's own, so nothing on it is
-stripped as cargo chatter or parsed as cargo's crash line (a binary that
-prints `process didn't exit successfully` names no `CRASHED` harness), and a
-line such as `Running cleanup failed` may be the reason. Only failed launches
-reach it, so a passing summary never stands alone: it reads as the run
-failed (the lane verdict, not the exit status, decides failure, so it claims
-no nonzero exit) and replays all of stderr, as does an unattributed
-shortfall. `filter_cargo_test` is the serial lane's, below.
-
-On cargo's stderr, the wrappers `error: test failed` and
-`error: doctest failed` both count as a harness failure beside a passing
-summary, again headlined as the run failed, since a failed verdict can come
-with cargo exiting zero. With no structured cargo evidence (no wrapper and
-no unowned `error:` tail), the harness failure or shortfall shows an
-excerpt of stderr less cargo's status lines: only the width-12 shape, judged
-with colour codes dropped, for `Running`, `Doc-tests` and the build progress
-labels, since the stream also carries the targets' own lines; a line with a
-carriage return is always kept. On a test
-failure the parallel lane adds a signalled binary's nonempty stderr tail,
-unless the report already replayed all of stderr; an excerpt does not count.
-
-**On the serial lane, every wrapper cargo printed is shown with its target's
-stderr.** Under `--no-fail-fast` a target can fail without putting a failure
-on the roster: a rustdoc that dies before its summary after another target's
-named failure, or a harness that exits nonzero after a passing summary. Its
-only record is the wrapper and the diagnostic before it. So the serial lane
-uses a cargo-aware entry point (`filter_cargo_test`, in
-`src/test_runner/cargo_stderr.rs`) that cuts stderr at cargo's status banners
-(`Running`, `Doc-tests`, right-aligned to width 12) and keeps each region
-that ends in a wrapper: banner, the target's stderr, the wrapper and its
-`Caused by:` sections. A verbose `Running` line right after `Doc-tests`
-stays in the same banner. With no banner (`--quiet`), a wrapper's stderr is
-what followed the previous wrapper, and the first wrapper keeps a 4 KiB tail
-of everything before it, labelled as unconfirmed because the build is in it.
-An `error:` line after the last wrapper that no wrapper owns, such as cargo
-failing to start rustdoc, is kept too. Cargo's closing `N targets failed:`
-list is dropped. This evidence follows the roster or the passing summary and
-replaces the attribution-shortfall excerpt. Bodies share a 32 KiB budget,
-each at most 8 KiB, with head and tail kept, and any line over 2 KiB keeps
-both ends. Counting summaries against wrappers was rejected: one rustdoc can
-print several summaries (merged doctest groups) and the harness shim writes
-its own. The parallel and isolated lanes keep `filter_test`, so a direct
-binary's cargo-shaped text is never read as cargo evidence.
+A lane adds the tail of a signalled binary's stderr, unless the report already
+replayed all of it.
 
 ### Foreign manifest warnings
 
-A passing test sweep and its support pre-builds parse compiler messages from
+A test sweep's build and its support pre-builds parse compiler messages from
 cargo JSON, and manifest lints from stderr, into `Diagnostic` values.
 `OwnerIndex` classifies both package ids and manifest paths, so a warning from
 a path dependency outside the workspace is dropped by the same rule clippy
@@ -3265,8 +3049,8 @@ the phase ends.
 ### Per-sweep rustflags
 
 A `[[check]]` entry may set `rustflags`, a token list such as
-`["--cfg", "madsim"]`. brokkr exports it as `RUSTFLAGS` on that sweep's cargo
-processes only: clippy, rustdoc, the test-phase pre-build and the test run. It
+`["--cfg", "madsim"]`. brokkr exports it as `RUSTFLAGS` on that sweep's builds
+only: clippy, rustdoc, the test-phase pre-build and the tests. It
 is **composed** with any inherited `RUSTFLAGS` by appending. brokkr uses
 `CARGO_ENCODED_RUSTFLAGS` instead when the environment already has the encoded
 form, which cargo would otherwise let shadow `RUSTFLAGS`, or when an argument
@@ -3306,8 +3090,7 @@ where Cargo's join decides the option boundaries.
 They go:
 
 - in the rustdoc phase, beside `--check`
-- in `lane_env`, and `brokkr test`'s `sweep_env`, for every cargo invocation
-  of a lane
+- in `lane_env`, and `brokkr test`'s `sweep_env`, for every build of a lane
 
 Uniform placement is safe there because cargo hashes rustdocflags into doc
 units only, so a pre-build or a lane running no doctests compiles exactly as
@@ -3315,39 +3098,34 @@ before. An env placement only ever appends to a source that was already set.
 A test that launches cargo itself therefore inherits the cfg on a
 `RUSTDOCFLAGS` it already inherited; a `--config` placement doesn't reach test
 processes. The composed pair replaces its key in `LaneEnv::env`, which every
-cargo run of the lane takes as is, so a sweep's own `RUSTDOCFLAGS` can't undo
+build of the lane takes as is, so a sweep's own `RUSTDOCFLAGS` can't undo
 it.
 
-A global cfg such as `--cfg madsim` reshapes every fingerprint in the build
-graph. A sweep with non-empty `rustflags` therefore **auto-isolates** into its
-own target dir, `target/.brokkr-targets/.rustflags-v1-sweep-HASH`, keyed by
-the ordered flag tokens and claimed through `src/isolated_target.rs` before
-Cargo builds there (`reference/clean.md` "Ownership by construction").
-Sharing the default `target/` would force a full recompile in both directions
-every time the sweep alternated with the plain sweeps. Isolation keeps the two
-caches apart, and brokkr recomputes `BROKKR_TEST_BIN_DIR` and
-`CARGO_TARGET_DIR` against the isolated dir. brokkr also pins
-`CARGO_BUILD_BUILD_DIR` to the isolated dir when Cargo can represent the
-path. Explicit sweep and forwarded directory overrides keep their precedence.
-Sweeps with *identical* flags
-share one dir, so several madsim legs compile the simulator once. Isolation
-is automatic, and there is no `target_dir` key. Setting `RUSTFLAGS` or
-`CARGO_TARGET_DIR` in the entry's `env` alongside `rustflags` is a parse
-error.
+A global cfg such as `--cfg madsim` makes another unit of every crate in the
+graph. Each has a directory of its own in the build store, so the sweep and
+the plain ones don't rebuild each other's work, and sweeps with *identical*
+flags share theirs. `RUSTFLAGS` is in the definition the store keeps for a
+build, since the request doesn't have it. `BROKKR_TEST_BIN_DIR` is the
+profile's directory in the store. Two sweeps still write a program of the same
+name to the same file there, which the lane snapshot is what catches. Setting
+`RUSTFLAGS` or `CARGO_TARGET_DIR` in an entry's `env` is a parse error.
 
 An entry may also set its own `tests`, `skip` and `only` libtest filters.
 They are **ANDed** with a referencing profile's filters of the same name: they
 append, never replace. This expresses a curated per-package subset as several
 sibling `[[check]]` entries under one profile. A madsim gate needs that shape:
 one crate runs a single named test, another runs a `virtual_time`-filtered
-set, all under the same shared isolated target dir. The `sim` worked example
+set. The `sim` worked example
 in `docs/brokkr.toml.sweeps.md` shows it.
 
 ### Direct execution
 
-Cargo does more than exec a test binary, so brokkr reproduces its launch
-contract per binary (`src/check_cmd/direct_runtime.rs`, read against cargo's
-`Compilation::fill_env`). The envelope is:
+Cargo does more than exec a test binary. The front end's outcome has the working
+directory, environment and runner cargo would give each program, and a lane
+launches with those over its own variables (`launch_env`). For a program the
+outcome doesn't have, brokkr reproduces the launch contract itself
+(`src/check_cmd/direct_runtime.rs`, read against cargo's
+`Compilation::fill_env`). That envelope is:
 
 - **cwd**: the owning package's root.
 - **Dynamic-loader path**, in cargo's order: the build-script link-search dirs
@@ -3402,13 +3180,11 @@ A package whose build script ran more than once in the build with different
 two feature sets. The stream doesn't say which run the executable linked
 against.
 
-Two refusals keep the direct launch honest. Each refuses every
-direct-execution path (this lane, the process-isolated one, and `brokkr test`)
-at resolution time:
+Two refusals apply to the parallel lane, the process-isolated one and
+`brokkr test`, before anything builds:
 
 - a configured target runner, `[target.TRIPLE].runner` or
-  `CARGO_TARGET_TRIPLE_RUNNER`: a qemu, wine or valgrind wrapper that direct
-  execution would silently bypass
+  `CARGO_TARGET_TRIPLE_RUNNER`: a qemu, wine or valgrind wrapper
 - any ambient build target, `build.target` or `CARGO_BUILD_TARGET`, the
   host's included, since setting one moves the artifacts
 
@@ -3420,7 +3196,7 @@ An unreadable or malformed selected cargo config, or a missing required
 include, also refuses launch reconstruction. `check` reads the chain once
 per lane, when its environment is decided. That one snapshot feeds the
 sweep target, the lint-allow and rustdoc flag placements, the runner
-refusal, the serial shim decision and the direct runtime, so the lane's plan
+refusal and the direct runtime, so the lane's plan
 comes from one observation of the files, and such a config
 fails every lane kind, serial included, before it builds. Missing config
 search locations and missing optional includes are accepted as absent.
@@ -3431,7 +3207,7 @@ config behind the runner refusal and the direct runtime. The second read is
 deliberately fresh, so a runner or `[env]` entry edited while the sweep
 built is refused or seen as drift rather than missed.
 
-Forwarded cargo args that direct execution can't honour are rejected:
+Those three also reject these forwarded cargo args:
 `--no-run`, `--target`, `--config`, `--manifest-path` and `--target-dir`.
 Other forwarded args are handled as follows:
 
@@ -3538,9 +3314,8 @@ The facts feed three consumers:
 
 - **Runner discovery** (`CargoLaunchConfig::discover_for`) adds the triple's
   runner: its table, its env spelling, or a `cfg(...)` table not proven false
-  for it. The lane refuses it in every lane kind. brokkr executes the sweep's
-  binaries itself (the serial lane lists them too), so a runner would be
-  bypassed, and emulation through a runner is unsupported. Kernel
+  for it. The lane refuses it in every lane kind: emulation through a runner is
+  unsupported. Kernel
   `binfmt_misc` emulation is invisible here and runs like native execution.
   The same discovery drops an ambient `build.target`, which the explicit
   `--target` overrides.
@@ -3583,32 +3358,6 @@ line naming the sweep, the triple and that chain's host triple.
 test phase, an excluded lane or a lint lane says nothing. `brokkr test` says
 it once its selection is settled. A failed query leaves the line out; it
 never fails planning.
-
-### Prebuild feature unification
-
-Direct execution leaves feature unification unchanged on the prebuild side.
-The prebuild and enumeration add
-`-Zfeature-unification --config resolver.feature-unification="workspace"` on
-a sweep whose selection is exactly the whole workspace. That means all of:
-
-- no `packages` and no `test_exclude_packages`
-- no CLI `-p`
-- no package selector among the args forwarded after `--`, in every spelling
-  cargo accepts, the attached `-pfoo` short form included
-- `default-members` isn't a subset
-
-That promotion is what the default `feature_unification = "auto"` means, and
-it keeps deciding which graph the binaries are *built* from, so existing
-configs compile what they compiled before. Direct execution removes any
-runner-side need for the pin, so brokkr honours an explicit `selected` on a
-promotion-eligible sweep (see
-[Feature unification](../docs/commands/check.test-lanes.md#feature-unification)).
-
-A cargo too old for the flag fails the prebuild with a named remedy; there is
-deliberately no silent fallback. Consumer workspaces can get the one-graph
-property for every cargo invocation, rust-analyzer and ad hoc `-p` builds
-included, by committing the equivalent `[unstable]` and `[resolver]` pin in
-`.cargo/config.toml`.
 
 ### The parallel lane
 
@@ -3780,16 +3529,15 @@ nothing (see "Lanes that are not eligible"). For each prepared lane:
 1. Its declared support builds (`build_packages`) run first, so a listing
    whose static constructor or custom harness reads a support binary sees the
    one the lane runs with.
-2. Its shape is built with the same `cargo test --no-run` the lane itself
-   uses.
+2. Its tests are built.
 3. Every binary is listed under the launch envelope execution will use
    (`DirectRuntime::envelope`: cwd, loader path, `[env]`, `CARGO_PKG_*`,
    build-script env), since a listing is the binary's own code and a custom
    harness may read its environment.
 
 Under a complete claim, each shape resolution's universe is enumerated too:
-`cargo test --no-run --tests` plus every explicit target selector (`--lib`,
-`--test NAME`) any lane of the shape declares, projected onto a package-mode
+what `cargo test --tests` selects plus every explicit target selector (`--lib`,
+`--test NAME`) any lane of the shape declares, projected onto an `alone`
 resolution's one package. `--tests` alone leaves out a target whose manifest
 sets `test = false`, which an explicit selector still builds. Without the
 union, a lane running such a target would hold a binary its shape's universe
@@ -3914,12 +3662,13 @@ purpose:
 - **Met** (`unmet`) comes from the plan and the reconciled journal. It lists
   nothing itself.
 
-An obligation is one requirement of one build: entry, declared shape and, in
-package mode, resolution. Lanes of one build share the obligation, and builds
-never answer for each other. Exemption by forwarded target selectors and
-libtest arguments is therefore decided over the whole group: some lane
-admitted the name before the arguments, and none does after them. A lane that
-never admitted the test must not decide it alone in either direction.
+An obligation is one requirement of one build: entry, declared shape and,
+under `resolve = "alone"`, resolution. Lanes of one build share the
+obligation, and builds never answer for each other. Exemption by forwarded
+target selectors and libtest arguments is therefore decided over the whole
+group: some lane admitted the name before the arguments, and none does after
+them. A lane that never admitted the test must not decide it alone in either
+direction.
 
 An execution is a witness only with a `Passed` outcome in a closed journal
 with no errors, since a hole could hide the record that superseded a lane's
@@ -4030,22 +3779,20 @@ against an incomplete plan could certify nothing. `failed_phase` is then
 executions were held back. It doesn't reconcile an empty journal into
 thousands of `unobserved` executions and unfinished doctest carriers.
 
-Under a profile that doesn't certify, preparation records an unpreparable
-lane as unavailable and holds its diagnostics. A serial lane can still run
-through Cargo without an inventory (see "Inventory and certification").
-Parallel, isolated and nextest lanes replay the held diagnostics. The
+Under a profile that doesn't certify, preparation records an unpreparable lane
+as unavailable and holds its diagnostics. When its turn comes the lane replays
+them and fails (see "Preparation failures outside a complete claim"). The
 report receipt tells the verdict whether that replay reached the renderer.
-Preparation keeps a short inventory marker for reports that already
-include a build or listing transcript. For a phase whose individual
-findings already printed, the phase identity supplies the failure summary.
+Preparation keeps a short inventory marker for reports that already include a
+build or listing transcript. For a phase whose individual findings already
+printed, the phase identity supplies the failure summary.
 
-### Direct lane entry
+### Lane entry
 
-Before a lane that executes its binaries directly runs (parallel, isolated,
-the nextest engine), brokkr hashes its snapshot again, with no cargo
-invocation. If every file in it still holds the planned content, the lane runs
-its prepared snapshot: the planned binaries under the envelope they were
-listed with.
+Before a lane that executes test binaries runs, brokkr hashes its snapshot
+again, without building. If every file in it still holds the planned content,
+the lane runs its prepared snapshot: the planned binaries under the envelope
+they were listed with.
 
 Rebuilding here would only ask whether building again changes anything. A
 project whose build scripts rerun on every build answers yes even when nothing
@@ -4055,99 +3802,14 @@ immediately before it ran. Outside it are a test that replaces a support
 binary while the lane runs, a detached process a build script left behind,
 and a dylib in a link-search directory.
 
-### Serial lane entry
-
-A serial or doc-only lane runs `cargo test`, which builds before it runs
-anything, so what it verifies is the build that executes. No build of its own
-happens before it, and the lane enters cargo once. Its `cargo test` already
-streams `--message-format=json`, and cargo writes its whole build stream,
-`build-finished` last, before it spawns its first test runner.
-
-The lane decodes artifact records as they arrive, but no `build-finished`
-line ends the build stream. rustc's stdout (a proc macro, a wrapper) shares
-it, and the record carries nothing that tells a copy from cargo's, so a
-lookalike ahead of cargo's would cut the stream short. The stream ends at a
-boundary instead:
-
-- An authenticated shim connects as a test runner or a doctest rustdoc. It
-  must be cargo's direct child and brokkr's own executable, and its hello
-  must name either role. Cargo spawns either only after its build, so every
-  build record is already in the stdout pipe. The drain marks the arrival
-  first and only then polls the pipe afresh with no timeout. If that poll
-  finds the pipe empty, every byte written before the arrival has been read.
-  Nothing else writes until the verdict, since a gated shim holds its
-  program.
-- Nothing ever connects (a `--no-run` sweep, a doc-only lane with no
-  doctests). Then a successful cargo's stdout reaching EOF on a line
-  boundary ends the stream. The lane makes the comparison after the run,
-  under its stop. A failed cargo, a read error or a cancelled drain leaves
-  the gate pending, which the exit decides.
-
-Cargo's terminator is its last build-phase write, so the last terminator read
-decides. A stream with none, or with bytes after its last line feed, is
-unverifiable. Lines after the boundary never amend the verdict.
-
-The boundary proves cargo's test phase began only if no direct child execs
-the shim during the build. A build script or wrapper that execs `$RUSTDOC
---test`, or a host runner set to the shim, connects early. Such a connection
-broke a gated lane before as well: it waits on the build it is part of. Now
-the drain ends the stream there. With no lookalike that is unverifiable, so
-a non-certifying lane fails instead of being superseded. Only with a
-lookalike already printed before it can a partial stream pass. The shim's
-rehash of each admitted harness still catches a changed harness then, but
-not later support or runtime facts.
-
-The captured build-only readers (`cargo build` for support, `cargo test
---no-run` for inventories and nextest) have no writer after cargo's
-terminator, so they take the last one and decode every line. A successful
-record and valid artifacts permit the same comparison a rebuild would make
-for that resolution:
-
-- test executables by path and content hash, under the lane's target
-  selectors
-- the resolution's own runtime-index fingerprint. Each resolution is its own
-  `cargo test`, so brokkr compares each build stream separately.
-- the support executables, hashed again from their recorded descriptors
-
-The harness shim waits for that verdict before answering direct cargo
-children, including harnesses and rustdoc. The comparison reads live files,
-which a test could change if it started early. A strict session then admits
-only a clean build. A drifted, unverifiable or failed comparison refuses
-every direct child of that resolution before any of its tests runs, and the
-lane fails with the reason. A non-certifying session admits whatever the
-verdict. A drift there supersedes
-the lane, journaled the moment it is found, whether or not anything ever
-connects.
-
-A connection that waits 30s with the build stream not yet ended settles the gate as
-unverified, and no later verdict overwrites it. A non-certifying lane is
-superseded right then, before any connection is answered: the gate publishes
-the expiry only once that record is written, so every other waiter is held
-until then, and a build stream or verdict arriving meanwhile loses to it. A
-stop or a closing session ends every wait, a settled gate included, and the
-connection is refused in either mode, since a permissive shim would otherwise
-run its program unverified. A reported hash error fails
-the lane in either mode.
-
-The barrier is per resolution: a package-mode lane's earlier resolutions have
-run, each against its own verified build, when a later one is refused. A
-worker compares the artifacts. The stdout drain waits for the result while
-Cargo runs, under the phase watchdog, and drain cancellation abandons the
-wait. At EOF the lane waits instead, and a stop abandons it. Whichever waits
-records any drift before it settles the gate. The prepare build of
-such a lane is the run's cargo-side argv exactly, `--tests` or not
-(`serial_target_args`), so the two streams describe the same units.
-
-The `build_packages` support builds run again first only when the lane's
-snapshot shows a planned file changed, since `cargo test` never rebuilds a
-support package outside its selection. A lane whose harnesses can't go
-through the shim (see "When the shim can't be installed") has nothing to hold
-its harnesses at, and takes the rebuild path.
+A doc-only lane has no binaries. Its support builds run again, since another
+lane may have put its own in their place. It then builds its libraries and
+runs their doctests.
 
 ### Rebuild path
 
-The rebuild path applies when a file no longer matches, for a serial lane with
-no shim, and for a lane prepared without a snapshot. The lane's support builds
+The rebuild path applies when a file no longer matches, and for a lane prepared
+without a snapshot. The lane's support builds
 and its shape are built again, re-uplifting the support binaries a later
 lane's build may have replaced. Once **every** resolution of the lane is
 rebuilt, brokkr checks three things against the plan:
@@ -4163,36 +3825,19 @@ place, so only the content can show that the binary there is another shape's.
 
 Under a complete claim any difference is a hard error for the lane,
 "artifacts changed since the plan", never a silent re-plan. Nothing builds
-between that check and a direct lane's launches. A run that certifies nothing
+between that check and the lane's launches. A run that certifies nothing
 isn't refused for a plan that went stale. The lane runs what it builds now,
 the journal records the lane as superseded, and its inventory reads
 unavailable with the reason.
 
-On a strict session, each serial harness is also hashed again at its shim
-handshake, after the gate and immediately before it runs, and refused if it
-isn't the planned content. The contents of link-search directories (a dylib a
+The contents of link-search directories (a dylib a
 build script dropped there) aren't verified, since no artifact stream names
 them.
 
-The lanes then **consume** the prepared selection. The parallel lane claims
-slots from the plan's counts, the isolated lane runs the plan's cases, and the
-engine lane executes the very `TestList` it was prepared with.
-
-### Unattributable lane shapes
-
-Two lane shapes can't be attributed, so a complete profile refuses them during
-`prepare`, with the reason:
-
-- a serial lane whose harness shim can't be installed (see "When the shim
-  can't be installed")
-- cargo-mediated parallelism (`test_threads` 0 or above 1), which shares one
-  stream across tests and harnesses. Use `parallel = { budget = N }`, which
-  runs the binaries concurrently and attributably.
-
-The second is config-determined, so config load refuses it first, naming the
-profile and entries (`docs/brokkr.toml.sweeps.md`). The `prepare` refusal
-stays as the backstop. A profile that certifies nothing keeps both lane
-shapes, and their inventory is unavailable.
+The lanes then **consume** the prepared selection. The serial lane runs the
+plan's binaries in order, the parallel lane claims slots from the plan's
+counts, the isolated lane runs the plan's cases, and the engine lane executes
+the very `TestList` it was prepared with.
 
 ### Execution accounting
 
@@ -4207,10 +3852,9 @@ The runners report what they see, typed, as they see it:
 - every attribution failure
 
 The runner knows no plan. The lane resolves each stream against its own plan,
-by the executable a harness's handshake named or the binary a direct lane
-launched, and journals the result. Text the runner synthesizes for display,
-such as a dead suite's closure, is never evidence. Each expected execution
-ends with one outcome:
+by the binary it launched, and journals the result. Text the runner
+synthesizes for display, such as a dead suite's closure, is never evidence.
+Each expected execution ends with one outcome:
 
 | Outcome | Evidence |
 |---|---|
@@ -4266,9 +3910,7 @@ Replay considers lane and run stops for a running test only up to the first
 stream end or process exit. The same cutoff applies to open suites and
 unclean exits. A recorded stream kill still explains its own stream even
 when brokkr records the kill after the pipe closes, and a lane deadline
-charged to one execution still explains that execution. brokkr always
-records a kill of the serial lane's Cargo group after the harness pipe
-closes, so it counts as a kill of the last harness that Cargo started.
+charged to one execution still explains that execution.
 
 An engine that fails can lose a running test without finishing it. That test
 is `interrupted` with `engine_error`, whatever stop came first. An
@@ -4326,7 +3968,7 @@ invariant, and none is ever deduplicated away:
 - suite totals that disagree with the announced count or individual results
 - libtest's slow-test warning (past 60s, under a 20s cap)
 - test records on a stream the plan can't attribute
-- an attribution error from the shim
+- an attribution error, which only an older brokkr's journal has
 
 Across streams there's one more: an execution reported by a second stream
 (`duplicate_execution`, see "Identities"). A newly rejected libtest result
@@ -4337,37 +3979,32 @@ the anomaly.
 A test's identity on a stream is its **slot and name**. The slot is the suite
 it was reported in, opened only by a valid suite start, so an overlapping
 start keeps the open suite's slot; or outside any suite. The transitions above
-are judged within one slot. Cargo's own stdout (`StreamSource::Cargo`) has one
-binary's suite after another's, and two binaries may each hold a test of the
-same name, so there a name may recur in a later slot. On a stream that has one
-binary (a directly executed harness, an isolated one, an engine binary), the
-same recurrence is that harness running the test twice (`name_across_slots`),
-live and on replay. A lookup by name answers only when exactly one slot holds
-it, finished or not. Replay treats an unattributed stream as cargo's; any test
+are judged within one slot. Every stream has one binary, so a name that recurs
+in a later slot is that harness running the test twice (`name_across_slots`),
+live and on replay. An older journal can have cargo's shared stdout
+(`StreamSource::Cargo`), with one binary's suite after another's. There a name
+may recur. A lookup by name answers only when exactly one slot holds it,
+finished or not. Replay treats an unattributed stream as cargo's; any test
 record on one is already an anomaly.
 
 ### Test record lines
 
-A protocol issue, attribution refusal or engine failure can fail a verdict.
-A signal fails it independently of any red test unless the runner recorded
-a kill. A harness's red test can explain its nonzero exit code, and any red
-test can explain cargo's exit code. The cargo, parallel and isolated lanes
-print each remaining cause as a `test record:` line alongside any red tests.
+A protocol issue, attribution refusal or engine failure can fail a verdict. A
+signal fails it independently of any red test unless the runner recorded a
+kill. A harness's red test can explain its nonzero exit code. The libtest
+lanes print each remaining cause as a `test record:` line alongside any red
+tests.
 
-An exit line names tests left unfinished. Cargo's nonzero exit code is
-reported only when no harness stream explains the failure. A run with no
-test activity has its own report. `brokkr test` uses the same record lines
-and reports a signal or an unexplained nonzero exit in cargo's words when
-it has the process status or cargo's exit diagnostic.
+An exit line names tests left unfinished. A run with no test activity has its
+own report. `brokkr test` uses the same record lines and reports a signal or
+an unexplained nonzero exit from the process status.
 
-A serial sweep requires a typed `Pass` and a successful cargo exit. The
-sweep checks validated suite summaries and terminal records for a zero-test
-run. For a pass, a stream with test activity or a recorded process exit must reach EOF. A drain cancellation or
-read error on any observation stream blocks a pass, even before the first
-test record. A doctest decline opens no pipe and owes no EOF.
+For a pass, a stream with test activity or a recorded process exit must reach
+EOF. A drain cancellation or read error on any observation stream blocks a
+pass, even before the first test record. A doctest decline opens no pipe and
+owes no EOF.
 
-Serial success totals for passed and ignored tests come from terminal
-observations. The filtered-out count comes from the validated JSON summary.
+Success totals for passed and ignored tests come from terminal observations.
 
 ### The green invariant
 
@@ -4443,17 +4080,15 @@ A planned carrier selects doctests through `doc_only`, through a forwarded
 complete claim, `[test] doctests = true` enables that default for serial
 lanes. A Cargo target selector suppresses the default doctest pass. A
 positional Cargo test name only filters it, so rustdoc still runs and the
-lane stays a carrier. Preparation skips the binary prebuild for a
-doctest-only invocation because Cargo rejects `--doc --no-run`.
+lane stays a carrier. A doctest-only invocation has no binaries to prepare.
 
-On a strict session, only a carrier's rustdoc may connect. brokkr journals
-each rustdoc stream with its Cargo resolution. For configured `doc_only`
-and forwarded `--doc` invocations, every resolution in the attempt owes a
-stream, even for a library with `doctest = false`. For a derived carrier or
-an inline doctest pass, `DocFacts` requires a stream only if a selected
-member's `doctestable_library` has `doctest` on. An example with crate type
-`rlib` never counts. The plan records only the resolutions that owe a stream
-in `doc_required`.
+brokkr journals each rustdoc stream with its resolution. For configured
+`doc_only` and forwarded `--doc` invocations, every resolution in the attempt
+owes a stream, even for a library with `doctest = false`. For a derived
+carrier or an inline doctest pass, `DocFacts` requires a stream only if a
+selected member's `doctestable_library` has `doctest` on. An example with
+crate type `rlib` never counts. The plan records only the resolutions that owe
+a stream in `doc_required`.
 
 A carrier **completed** when all of these hold:
 
@@ -4474,12 +4109,11 @@ is implied by them.
 
 A carrier that didn't complete fails certification, the green invariant,
 though it moves no binary accounting count, which is scoped to enumerable
-binary tests. A failing doctest fails the test verdict through its cargo
-status. The block names, per carrier, the owed resolutions that presented
-nothing (`missing`) and the libraries a derived carrier declined
-(`declined`, see "Rustdoc handshake"). A decline is policy evidence, journaled
-as its own record, never a stream the carrier must close, and never counted
-toward what it owes.
+binary tests. A failing doctest fails its lane. The block names, per carrier,
+the owed resolutions that presented nothing (`missing`) and the libraries a
+derived carrier declined (`declined`, see "Running doctests"). A decline is
+policy evidence, journaled as its own record, never a stream the carrier must
+close, and never counted toward what it owes.
 
 ### Inventory and certification
 
@@ -4499,12 +4133,10 @@ preparing at all):
   dead filters. It exists only under `certifies = "complete"`, whose claim it
   is.
 
-A run that certifies nothing therefore keeps the execution modes a complete
-claim refuses, and says what that costs. A serial lane under cargo-mediated
-parallelism (`test_threads` other than 1), or with no harness shim, can't be
-attributed to binaries. Its inventory is **unavailable**, with the reason, and
-no execution is invented for it. The only test names it can offer are the
-suspects its shared stream blamed at a stop, listed as such, with no binary.
+A lane that couldn't be prepared, or whose plan was superseded, has an
+**unavailable** inventory, with the reason, and no execution is invented for it.
+An older brokkr's plan can also name a lane that ran through cargo on one shared
+stream (`CargoThreaded`, `NoShim`). Nothing writes those reasons now.
 
 A binary that answers no libtest `--list` is kept as **unenumerable**, with
 the reason. Its lane's inventory is `partial`, and the tests in it are outside
@@ -4542,51 +4174,42 @@ explicitly rejects a JSON option before emitting stdout. Focused discovery
 requires JSON. Both commands report a timeout ahead of incomplete pipe
 capture, then check the exit status and decode the finished capture.
 
-The one added exposure is a **serial lane under a partial profile**, which
-runs its binaries only through cargo and still has an inventory. There, a
+A **serial lane under a partial profile** is the exception. There, a
 `harness = false` target is recognised from its package manifest, the same
 classification `brokkr test` uses to leave such targets out of a focused run.
 It is **never executed** to ask, since it's arbitrary code that may ignore
-`--list` and run its real workload. It's kept as unenumerable with the reason,
-and cargo runs it as usual. A manifest that can't be read leaves the same
-unknown, and the binary is likewise not run.
+`--list` and run its real workload. It's kept as unenumerable with the reason.
+The lane runs it like any other binary and goes by its exit status. A manifest
+that can't be read leaves the same unknown.
 
 ### Preparation failures outside a complete claim
 
 A lane that fails to prepare outside a complete claim is a lane with no
-inventory rather than a refusal. Its failure is recorded, not retried: what
-preparation printed is held back for the log. When the lane's turn comes, a
-serial lane runs through cargo as usual, while a parallel, isolated or nextest
-lane, which needs a selection to execute, reports the recorded failure instead
-of preparing again. Preparing again would execute every binary's `--list` a
-second time in one invocation.
+inventory rather than a refusal of the run. Its failure is recorded, not
+retried: what preparation printed is held back. When the lane's turn comes, it
+needs a selection to execute, so it reports the recorded failure instead of
+preparing again. A doc-only lane has no selection and runs. Preparing again
+would execute every binary's `--list` a second time in one invocation.
 
 The one re-preparation left is a lane whose inventory went stale because
 another lane's build replaced an artifact after a *successful* preparation.
-The shim stays permissive: the plan attributes the harness streams, it doesn't
-fail closed.
 
 ### Preparation cost
 
-On a partial check, preparing a serial lane costs, on top of the lane itself:
+On a partial check, preparing a lane costs, on top of running it:
 
 - the lane's `build_packages` support builds, twice: the warm-up, then the
   no-op authoritative build
 - one `cargo metadata`
-- two `cargo test --no-run` builds per cargo resolution, for the same reason
+- two test builds per resolution, for the same reason
 - two `--list` executions of every listable binary: the selection, then the
   ignored-only subset
 - a content hash of every executable at the snapshot, just before the
   listings, and again after them
 
-When the lane's turn comes and the harness shim is attached, the snapshot is
-hashed again. The support builds rerun only when it no longer holds, and the
-lane's own `cargo test` build is held to the plan from its stream, every
-executable hashed once more. Without the shim, the lane takes the rebuild path
-instead: the support builds and the same `--no-run` build run again, and every
-executable is hashed again before the lane's own `cargo test`. That rerun is a
-no-op build when nothing changed, and a support-bin re-uplift when another
-lane's build replaced one. Every run writes a record.
+When the lane's turn comes, the snapshot is hashed again. Only when it no
+longer holds are the support builds and the lane's build run again, and every
+executable hashed once more. Every run writes a record.
 
 ### Ignored tests
 
@@ -4629,22 +4252,9 @@ Deciding it there, from metadata, keeps the sweep's support builds from
 running and lets `--timeout` stand, which only an attempted doc-only sweep
 refuses. An operand that selects no member is left to cargo.
 
-One Cargo stderr adapter classifies launch banners, build completion,
-failure wrappers, process exits and backtrace hints. Its fixtures cover
-coloured and plain banners, verbose rustdoc launches, and target paths
-under both `deps` and build-script output directories. The stderr forwarder
-ends compile filtering at a launch banner and keeps `Doc-tests` visible.
-The build timer uses the same `Finished` classification.
-
-To classify a doc-only failure, brokkr requests a JSON `build-finished`
-record from cargo. It suppresses cargo's machine records on stdout through
-that record and keeps rendered compiler diagnostics on stderr. If cargo exits unsuccessfully without a build status,
-a launch banner or test activity, brokkr falls back to stderr error
-diagnostics. Cargo can fail before it emits a build status. If the build
-succeeded or the runner observed test activity, but no launch banner
-arrived, brokkr recovers filtered diagnostic blocks from the capture. They
-go to the run log and also print on failure. Cargo and rustdoc share stderr,
-so the recovered blocks can include compiler diagnostics.
+A doc-only sweep builds its libraries during preparation, and that build says
+how to start each library's doctests. So `BUILD FAILED` is known from the
+build, and nothing about it is read out of rustdoc's output.
 
 Preparing every sweep up front must not let one sweep's build stand in for
 another's. Two feature sweeps sharing a `build_packages` executable would
@@ -4673,8 +4283,8 @@ If it differs, the plan is superseded, as a partial `check` lane's is:
 The cost per sweep, on top of the sweep itself, is:
 
 - one extra run of each of its support builds
-- one extra `cargo test --no-run` build: a no-op rebuild when nothing changed,
-  which re-reads the whole artifact stream
+- one extra test build: a no-op rebuild when nothing changed, which re-reads the
+  whole artifact stream
 - a full content hash of **every test executable the build produced**, once
   when the sweep is prepared and once more at the recheck. That covers all of
   them, not only the harnesses holding a match, `harness = false` targets

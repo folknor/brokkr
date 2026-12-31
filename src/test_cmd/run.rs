@@ -16,10 +16,10 @@ use crate::test_runner;
 
 use super::display::{RepeatState, lone_test_tag, show_failed_invocation, show_reproduction};
 use super::plan::{
-    BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepOutcome,
-    build_doctests, direct_libtest_args, exclusion_describe, focused_runtime, lint_allow_flags,
-    prebuild_targets, prepare_sweep, project_targets, resolve_eligible, resolve_package,
-    resolve_sweeps, run_pre_build, single_run, sweep_env, sweep_plan_line,
+    BuildShape, FocusedPlan, NoMatchNote, ReadySweep, Searched, SweepContext, SweepInputs,
+    SweepOutcome, build_doctests, direct_libtest_args, exclusion_describe, focused_runtime,
+    lint_allow_flags, prebuild_targets, prepare_sweep, project_targets, resolve_eligible,
+    resolve_package, resolve_sweeps, run_pre_build, single_run, sweep_env, sweep_plan_line,
 };
 use super::verdict::{
     OneRun, Outcome, RunReport, SweepReport, aggregate_exit, ceilings_for, format_repeat_summary,
@@ -195,7 +195,7 @@ pub(super) fn run_sweeps(
     {
         return Err(super::plan::doc_only_timeout_refusal(sweep));
     }
-    let mut ready: Vec<ReadySweep<'_>> = Vec::new();
+    let mut pending = Vec::new();
     // `ordinal` is the sweep's position among the planned ones, assigned
     // before the ready partition: it tags the sweep's reports for the summary.
     for (ordinal, (sweep, entry)) in sweeps.iter().zip(selection.entries().iter()).enumerate() {
@@ -228,7 +228,16 @@ pub(super) fn run_sweeps(
                 continue;
             }
         };
-        match prepare_sweep(console, sweep, ordinal, attempt, &cx)? {
+        pending.push((ordinal, sweep, attempt, SweepInputs::new(&cx, sweep)?));
+    }
+    if pending.len() > 1 || pending.iter().any(|(_, _, a, _)| !a.support().is_empty()) {
+        for (_, sweep, attempt, inputs) in &pending {
+            inputs.validate(&cx, sweep, attempt)?;
+        }
+    }
+    let mut ready: Vec<ReadySweep<'_>> = Vec::new();
+    for (ordinal, sweep, attempt, inputs) in pending {
+        match prepare_sweep(console, sweep, ordinal, attempt, &cx, inputs)? {
             SweepOutcome::Ready(r) => ready.push(*r),
             SweepOutcome::Done(report) => {
                 reports.push(sweep_report(ordinal, sweep, multi, report));
@@ -572,6 +581,7 @@ pub(super) fn settle_sweep<'s>(
             prepared.ordinal,
             &prepared.attempt,
             cx,
+            SweepInputs::new(cx, prepared.sweep)?,
         )? {
             SweepOutcome::Ready(f) => Settled::Rebuilt(f),
             SweepOutcome::Done(report) => Settled::Failed(report),

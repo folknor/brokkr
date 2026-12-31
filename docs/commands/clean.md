@@ -183,7 +183,7 @@ Some files exist only while their writer runs, and a writer killed with
 SIGKILL leaves them behind. Only commands that hold the brokkr lock make
 them:
 
-- `~/.brokkr/harness/PID-NANOS-N/`, a `check` or `test` harness session
+- `~/.brokkr/harness/PID-NANOS-N/`, a session of the retired test runner
 - `.brokkr/nextest-synth.PID-N.toml` and
   `.brokkr/nextest-sweep-env.PID-N.toml`, one private config file per
   nextest-lane read
@@ -234,9 +234,10 @@ those three and still runs the rest:
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
   A host `target` plays no part.
-- **Isolated targets**: the rustflags, feature-unification, member-check
-  and fixture-lint caches in `TARGET/.brokkr-targets/` under Cargo's
-  resolved target directory, removed under the global lock. Clean removes a
+- **Isolated targets**: the caches of script benches with rustflags, and those
+  older versions kept for sweeps, member-check and fixture-lint, in
+  `TARGET/.brokkr-targets/` under Cargo's resolved target directory. They are
+  removed under the global lock. Clean removes a
   cache only when brokkr's ownership marker in it shows brokkr allocated it,
   and names anything else it finds there. A reservation overlapping this
   container keeps the caches for a later clean. A `--commit` bench's cache sits

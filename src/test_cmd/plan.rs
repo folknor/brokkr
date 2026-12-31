@@ -165,6 +165,67 @@ pub(super) struct ReadySweep<'s> {
     pub(super) runtime_fingerprint: Vec<String>,
 }
 
+/// The same profile and environment for resolution and compilation.
+pub(super) struct SweepInputs {
+    profile: SweepProfile,
+    env: SweepEnv,
+}
+
+impl SweepInputs {
+    pub(super) fn new(cx: &SweepContext<'_>, sweep: &PlannedSweep) -> Result<Self, DevError> {
+        let profile = resolve_profile(cx.profile_override, cx.test_cfg, sweep.profile());
+        let env = sweep_env(
+            cx.console,
+            sweep,
+            &cx.project,
+            cx.project_root,
+            cx.target_dir,
+            profile.target_subdir(),
+            cx.allow_flags,
+        )?;
+        Ok(Self { profile, env })
+    }
+
+    /// A later resolution can fail after an earlier build. Ask cargo about
+    /// every request first when there is more than one.
+    pub(super) fn validate(
+        &self,
+        cx: &SweepContext<'_>,
+        sweep: &PlannedSweep,
+        attempt: &check_cmd::Attempt,
+    ) -> Result<(), DevError> {
+        let (env, config_args) = &self.env;
+        let plan = |args: &[String], part: Option<&str>| {
+            check_cmd::plan_args(
+                cx.console,
+                cx.project_root,
+                args,
+                env,
+                build_owner(sweep, self.profile, part),
+                check_cmd::Phase::Test,
+            )
+            .map(|_| ())
+        };
+        for req in attempt.support() {
+            let args = pre_build_argv(sweep, req, config_args, self.profile, cx.jobs);
+            plan(&args, sweep.part_of(req.package()))?;
+        }
+        let shape = BuildShape {
+            sweep,
+            config_args,
+            run: single_run(sweep, attempt)?,
+            jobs: cx.jobs,
+            profile: self.profile,
+        };
+        let args = if sweep.lane_exec.is_doc_only() {
+            doctest_argv(&shape)
+        } else {
+            prebuild_argv(&shape)
+        };
+        plan(&args, shape.run.resolution.as_deref())
+    }
+}
+
 /// Build one attempted sweep's support binaries and test harnesses and
 /// discover the harnesses holding a match. Only an attempt reaches here: a
 /// sweep the selection excludes or dedupes builds nothing.
@@ -174,26 +235,14 @@ pub(super) fn prepare_sweep<'s>(
     ordinal: usize,
     attempt: &check_cmd::Attempt,
     cx: &SweepContext<'_>,
+    inputs: SweepInputs,
 ) -> Result<SweepOutcome<'s>, DevError> {
-    let (project_root, name) = (cx.project_root, cx.name);
-    let (profile_override, timeout) = (cx.profile_override, cx.timeout);
-    // Open a fresh `test` phase window for this build and discovery.
+    let (project_root, name, timeout) = (cx.project_root, cx.name, cx.timeout);
     check_cmd::enter_phase(check_cmd::Phase::Test);
-
-    // Only an attempt reaches here, so the selection has already ruled out
-    // a flag contradicting a required profile: precedence alone decides.
-    let profile = resolve_profile(profile_override, cx.test_cfg, sweep.profile());
-    let profile_dir = profile.target_subdir();
-
-    let (env_owned, config_args) = sweep_env(
-        console,
-        sweep,
-        &cx.project,
-        project_root,
-        cx.target_dir,
-        profile_dir,
-        cx.allow_flags,
-    )?;
+    let SweepInputs {
+        profile,
+        env: (env_owned, config_args),
+    } = inputs;
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))

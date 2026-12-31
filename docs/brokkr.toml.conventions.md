@@ -849,8 +849,8 @@ same vocabulary as `[member_check]` and `[[fixture_lint]]`:
 
 The defaults differ on purpose. A `[[script_check]]` entry without `when`
 runs everywhere, and `[[lint_sweep]]` (`brokkr man sweeps`) also defaults to
-`always`. `[member_check]` and `[[fixture_lint]]` are expensive by nature and
-default to gate-only.
+`always`, as does `[member_check]`. `[[fixture_lint]]` compiles a graph of its
+own and defaults to gate-only.
 
 Use `gate` for an expensive check, such as a full documentation site build,
 that belongs in the pre-landing run and not the edit loop. It avoids a
@@ -1140,7 +1140,7 @@ table and package errors until every selected manifest parses.
 ## rustdoc
 
 The `[rustdoc]` section turns on `brokkr check`'s rustdoc phase. The phase
-runs `cargo doc --no-deps --message-format=json` per build shape, fails on any
+documents each build shape as `cargo doc --no-deps` does, fails on any
 rustdoc diagnostic and renders it like clippy's. An empty table enables the
 phase. brokkr probes rustdoc once per run and uses lint-only mode
 (`--check`) when the probe lists that option. If the probe fails or omits the
@@ -1216,27 +1216,22 @@ clean = true
 ```
 
 **The fixture.** `path` and `manifest` must resolve inside the project tree,
-after `..` and symlinks. `name` is letters, digits, `-` and `_`, since it
-names the target dir. The fixture's `Cargo.toml` is its own single-package
-workspace with `[package]` and `[workspace]` tables. brokkr checks the
-expectation manifest and its disk inventory before resolving or seeding the
-fixture. The lint selects its lib target, or its only bin when it has no lib,
-and brokkr refuses any other shape.
+after `..` and symlinks. `name` is letters, digits, `-` and `_`, and labels
+reports and the fixture's builds. The fixture's `Cargo.toml` is its own
+single-package workspace with `[package]` and `[workspace]` tables. brokkr
+checks the expectation manifest and its disk inventory before resolving or
+seeding the fixture. The lint selects its lib target, or its only bin when it
+has no lib, and brokkr refuses any other shape.
 
-**The run, per variant.** brokkr first runs `cargo clean -p FIXTURE`, then
-`cargo clippy --no-deps --locked TARGET --message-format=json -- LINT_ARGS`.
-Both run under the variant's environment and the persistent target dir
-`TARGET_DIR/.brokkr-targets/.fixture-NAME`, whose size the ok line reports
-(as a lower bound when part of it can't be read). A name with an uppercase
-letter gets `.fixture.HASH` instead, so two names differing only in case
-never share a directory on a case-folding filesystem. The same
-directory holds intermediate files by default. A variant can set or unset
-`CARGO_BUILD_BUILD_DIR`. brokkr resolves the fixture under the base
-environment. For clippy, `[cargo_env]` can
-override values from a variant's `env`. brokkr applies `unset` last to
-remove variables from the child's environment.
+**The run, per variant.** brokkr plans the variant's build, removes what it
+already has of the fixture package, and then builds what `cargo clippy
+--locked TARGET -- --no-deps LINT_ARGS` describes. The builds are kept with
+the project's own, so the fixture reuses its dependencies. brokkr resolves the
+fixture under the base environment. For clippy, `[cargo_env]` can override
+values from a variant's `env`. brokkr applies `unset` last to remove variables
+from the child's environment.
 
-The clean is there because cargo replays a fresh unit's cached diagnostics.
+The removal is there because cargo replays a fresh unit's cached diagnostics.
 Without it, a variant whose difference clippy didn't fingerprint would
 silently report the previous variant's output. The run must also produce the
 selected fixture target's artifact with `fresh: false` and
@@ -1312,7 +1307,7 @@ checkout restores the pending lock before inspecting fixtures. If the
 previous Cargo resolver is still active, the phase reports the pending seed
 and leaves it for a later run.
 
-With `--commands`, brokkr shows the target-directory probe and both locked
+With `--commands`, brokkr shows the workspace query and both locked
 metadata queries with their working directories. A main-workspace query
 can reuse a result from earlier in the same check.
 
@@ -1469,13 +1464,12 @@ A rule without `sweep` checks direct edges only: brokkr rejects `app -> db`
 when `db` appears in `app`'s manifest dependencies, whether or not any
 feature enables it.
 
-A rule with `sweep` checks what that sweep's cargo would compile. brokkr
-plans the sweep as `brokkr check` plans it: its packages, its features
-projected onto them, its `feature_unification`, profile, `target`, `env` and
-`rustflags`. It does this whichever sweeps or `-p` the current run selected.
-It then runs `cargo check --unit-graph` and follows the graph from each
-`from` package. Every forbidden package version the rule reaches is a
-violation, reported with the shortest path and the sweep's unification and
+A rule with `sweep` checks what that sweep would compile. brokkr plans the
+sweep's build as `brokkr check` does: its packages, features, `resolve`,
+profile, `target`, `env` and `rustflags`. It does this whichever sweeps or `-p`
+the current run selected, and compiles nothing. It then follows the plan from
+each `from` package. Every forbidden package version the rule reaches is a
+violation, reported with the shortest path, how the sweep resolves and its
 target:
 
 ```toml
@@ -1491,7 +1485,7 @@ kinds = ["normal", "build"]
 ```
 
 ```text
-[core-no-wgpu] sweep core (selected unification, host): sluggrs 0.1.0 -> wgpu 30.0.2
+[core-no-wgpu] sweep core (resolve group, host): sluggrs 0.1.0 -> wgpu 30.0.2
 ```
 
 How the keys read under `sweep`:
@@ -1509,9 +1503,8 @@ How the keys read under `sweep`:
 - **`from`**, **`from_paths`** and **`except`** select roots as above. Every
   root must be a package the sweep selects: the members its `packages` select
   (`brokkr man sweeps check-package-operands`), or cargo's default members
-  when it has none. The selection resolves as in the
-  sweep's own build: together, or one package at a time under
-  `feature_unification = "package"`.
+  when it has none. They resolve as in the sweep's own build
+  (`brokkr man sweeps resolve`).
 - A path of length zero is the root itself and never matches. Another
   version of the root's name does.
 
@@ -1521,7 +1514,7 @@ A `sweep` rule refuses these:
   graph.
 - **`optional`**, since a resolved graph holds only what the sweep's
   features turn on.
-- **`kinds` with `dev` but not `normal`**. In the unit graph, a crate declared
+- **`kinds` with `dev` but not `normal`**. In the graph, a crate declared
   both normal and dev is one edge, and a test harness looks like its
   library, so dev edges can't all be told apart. Include `normal`, or omit
   `sweep` to check declared direct dependencies.
@@ -1531,12 +1524,11 @@ between build scripts, and the standard library units `-Zbuild-std` adds. A
 `links` override that replaces a build script removes that script's
 dependencies, since the build no longer compiles them.
 
-A `sweep` rule needs a nightly cargo (`-Zunstable-options`), even for an
-unpinned sweep. The phase refuses, and never passes, when cargo refuses the
-flags, when the graph has no unit for a root or doesn't decode, or when a
-reached package isn't in `cargo metadata --all-features --locked`. That
-metadata query resolves every feature and target, so offline it needs every
-optional dependency already downloaded, including ones no sweep builds.
+The phase refuses, and never passes, when cargo can't resolve the sweep, when
+the graph has no unit for a root, or when a reached package isn't in `cargo
+metadata --all-features --locked`. That metadata query resolves every feature
+and target, so offline it needs every optional dependency already downloaded,
+including ones no sweep builds.
 
 The target in a violation is read from the graph's root units, so it names
 the build cargo resolved, whether the sweep's `target`, `CARGO_BUILD_TARGET`

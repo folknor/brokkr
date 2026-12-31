@@ -22,17 +22,22 @@ brokkr_test_scratch::declare!(SCRATCH, root = "../..");
 struct Graph<'a> {
     units: &'a [(&'a str, &'a [u64])],
     roots: usize,
+    /// What is done with the roots.
+    mode: Mode,
     rustc: &'a str,
 }
 
 impl Graph<'_> {
     fn plan(&self, target: &Path) -> Plan {
-        let units = self
+        let mut units = self
             .units
             .iter()
             .zip(0..)
             .map(|(&(name, deps), index)| unit(target, name, index, deps))
             .collect::<Vec<_>>();
+        for root in units.iter_mut().take(self.roots) {
+            root.mode = self.mode;
+        }
         Plan {
             cargo: "cargo".to_owned(),
             rustc: self.rustc.to_owned(),
@@ -50,6 +55,7 @@ fn graph<'a>(roots: usize, units: &'a [(&'a str, &'a [u64])]) -> Graph<'a> {
     Graph {
         units,
         roots,
+        mode: Mode::Build,
         rustc: "rustc 1",
     }
 }
@@ -935,6 +941,31 @@ fn usage_says_what_each_root_has_to_itself() {
     // Reading takes nothing over, and finds the same.
     let reader = Store::existing(&fixture.target).unwrap().unwrap();
     assert_eq!(reader.usage().unwrap(), usage);
+}
+
+#[test]
+fn test_executables_are_counted_once_and_for_the_sweep_that_alone_needs_them() {
+    let fixture = Fixture::new("spending");
+    let store = fixture.open();
+    let tests = |roots, units| Graph {
+        mode: Mode::Test,
+        ..graph(roots, units)
+    };
+    let all: &[(&str, &[u64])] = &[("one", &[2]), ("two", &[2]), ("both", &[])];
+    fixture.build(&store, "a", &tests(2, all));
+    fixture.build(&store, "b", &tests(1, &[("one", &[1]), ("both", &[])]));
+    let spending = store.test_spending(&fixture.checkout).unwrap();
+    let one = TestSpace {
+        executables: 1,
+        bytes: spending.bytes / 3,
+    };
+    assert_eq!(
+        spending.packages,
+        [("one".to_owned(), one), ("two".to_owned(), one)].into()
+    );
+    assert_eq!(spending.sweeps, [("a".to_owned(), one)].into());
+    let elsewhere = store.test_spending(Path::new("/elsewhere")).unwrap();
+    assert_eq!(elsewhere, TestSpending::default());
 }
 
 #[test]

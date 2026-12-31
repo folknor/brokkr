@@ -50,7 +50,7 @@ pub struct Stamp {
 }
 
 impl Stamp {
-    /// Read the environment of the `cargo bench` about to launch.
+    /// Read the environment of the benchmark about to be built.
     ///
     /// Called under the global lock, after tree policy and before the run,
     /// with `env` the frozen environment that launch spawns with, so the
@@ -202,7 +202,7 @@ impl Stamp {
 }
 
 /// The stamp key of the Cargo workspace root's `Cargo.lock` digest, read
-/// after `cargo bench` returns: a post-run observation of the file's bytes,
+/// after the benchmark returns: a post-run observation of the file's bytes,
 /// not of the resolution the build used: something that rewrites the file
 /// during the run decides what it reads. A resolver.lockfile-path override
 /// is outside the reading.
@@ -223,8 +223,8 @@ pub const CRITERION_HOME: &str = "CRITERION_HOME";
 /// variable.
 ///
 /// A config that cannot be read or merged refuses too, for a comparison as
-/// for a measurement, and `--lenient` doesn't lift it. Both launch
-/// `cargo bench`, which loads the same files, and a comparison sent to
+/// for a measurement, and `--lenient` doesn't lift it. Both build
+/// with cargo, which loads the same files, and a comparison sent to
 /// another store would report a delta between baselines nobody named. This
 /// differs from a stamp reading that failed, which leaves a field out: some
 /// hosts never report a CPU model, while a broken Cargo config is an edit

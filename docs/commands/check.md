@@ -9,10 +9,10 @@ phase, then "Exit codes", "Sweep log lines" and "Sweep selection".
 
 - gremlins, header, textlint, manifest and bench
 - script checks, dependency rules and publish cycle
-- clippy and the optional rustdoc
+- clippy, the optional rustdoc and member-check
 - prepare and the tests
 - coverage, under a complete claim
-- member-check and fixture-lint, when configured
+- fixture-lint, when configured
 
 `brokkr test` runs the cargo tests matching one name against the same sweep
 set. The config behind both (`[[check]]`, `[[dependency_rule]]`, `[test]`,
@@ -21,7 +21,8 @@ The rest lives in sibling topics:
 
 - `brokkr man test-lanes`: the test phase and its lanes (serial, parallel,
   process-isolated, nextest, doctests), coverage, diagnostic continuation,
-  feature unification, member-check, dead filters and required tests
+  sweeps that resolve packages alone, member-check, dead filters and required
+  tests
 - `brokkr man conventions fixture_lint`: the fixture-lint phase
 - `brokkr man test`: `brokkr test`
 - `brokkr man hygiene`: time ceilings and the per-test cap, strays, the rustc
@@ -32,15 +33,14 @@ The rest lives in sibling topics:
 You pass test arguments to `brokkr check` after a leading `--`. brokkr splits
 them on a second literal `--`:
 
-- Tokens before it go to `cargo test`: `brokkr check -- --test cli_sort`
+- Tokens before it are read as `cargo test`'s: `brokkr check -- --test cli_sort`
   scopes the run to one test crate.
 - Tokens after it go to the libtest lanes. For example,
   `brokkr check -- -- --ignored` selects ignored tests.
 
 With no second separator, every token is cargo-level. The leading `--` is
 required: `check` doesn't collect trailing arguments, so an unrecognised
-brokkr flag is a parse error rather than a token silently forwarded to
-`cargo test`.
+brokkr flag is a parse error rather than a token silently forwarded.
 
 A Cargo positional test name also filters tests in the direct and nextest
 lanes. For example, `brokkr check -- --test cli_sort parses_paths` builds
@@ -57,13 +57,13 @@ The test phase fails when a lane ran zero tests because no test binary was
 built or its filters excluded everything, so a too-narrow profile and filter
 combination can't green-light a check. On the serial and nextest lanes a unit
 that legitimately ran zero tests, with nothing filtered out, still passes. An
-all-doctest crate is one, since `--tests` excludes doctests, and so is a crate
-whose every test is `#[ignore]`d. The parallel and process-isolated lanes
-refuse a selection with nothing to run. The test line names such a unit as
-`no tests ran in SWEEP` rather than folding it into the total. On an explicit
-`-p PKG` spot-check, brokkr also warns when the unit ran no tests and
-reported no ignored tests. The warning names the sweep and package. Only
-a hand-typed `-p` gets that warning.
+all-doctest crate is one, since doctests are left out by default, and so is a
+crate whose every test is `#[ignore]`d. The parallel and process-isolated
+lanes refuse a selection with nothing to run. The test line names such a unit
+as `no tests ran in SWEEP` rather than folding it into the total. On an
+explicit `-p PKG` spot-check, brokkr also warns when the unit ran no tests and
+reported no ignored tests. The warning names the sweep and package. Only a
+hand-typed `-p` gets that warning.
 
 ## Lock wait
 
@@ -131,9 +131,12 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 
 `check` takes these flags:
 
-- **`-p`, `--package PKG`** (repeatable): scope every sweep's cargo
-  invocation (clippy, rustdoc, test, member-check) to the named packages. See
+- **`-p`, `--package PKG`** (repeatable): compile and test only the named
+  packages of every sweep (clippy, rustdoc, test, member-check). See
   "Package scope" below. A `certifies = "complete"` profile rejects it.
+- **`--group`, `--alone`**: check the `-p` packages by themselves, in place of
+  the configured sweeps. See "Package scope". They conflict with each other,
+  `--profile` and `--gate`.
 - **`--features`, `--no-default-features`**: run one ad-hoc sweep with no
   `build_packages`. These override sweep selection only; the resolved
   profile's run shaping (skips, filters, thread policy) still applies. See
@@ -155,6 +158,7 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 - **`--timings`**: after the check, print every test that ran, slowest
   first, by wall-clock time with build time excluded.
 - **`--audit`**: explain the run without running it (see "Audit").
+- **`--graph`**: print what a check builds and runs, and stop (see "Graph").
 - **`--textlint NAME`, `--script NAME`**: run only the named entries (see
   "Selected entries").
 - **`--force-rust`**: waive the markdown-only shortcut (see "Markdown-only
@@ -162,9 +166,23 @@ brokkr refuses at once instead (see `brokkr man hygiene descendant`).
 
 ## Package scope
 
-The `-p` set replaces each sweep's own package selection. Cargo unions
-selection flags, so composing `--workspace --exclude ...` with `--package`
-would silently un-scope the run.
+`-p` picks which packages of a sweep are compiled and tested, in place of the
+sweep's own selection. It doesn't change what the sweep resolves together, so
+each package keeps the features it has in the whole sweep (`brokkr man sweeps
+resolve`). A narrowed run therefore builds the same crates as the full one,
+and the two reuse each other's work.
+
+To ask what packages prove by themselves, add `--group` or `--alone`:
+
+```sh
+brokkr check --group -p app -p core   # these two together, nobody's help
+brokkr check --alone -p app -p core   # each by itself
+```
+
+Either runs one sweep of exactly those packages, named `group` or `alone`, in
+place of the configured ones. It has the features you give with `--features`
+or `--no-default-features`, and is otherwise an ad-hoc run (see "Ad-hoc runs").
+brokkr keeps its builds until the next run with the same flag.
 
 Per sweep, brokkr intersects the set with the sweep's scope. A package that
 the sweep's `packages` list, or (in the test phase only) its
@@ -182,10 +200,8 @@ sweep that lists `foo@1.2.3` or `fo*`.
 
 In the test phase, brokkr also skips each `doc_only` resolution that your
 `-p` leaves without a library to test (see `brokkr man test-lanes doctests`).
-A sweep that admits everything you named runs with your `-p` as you wrote it.
-When it admits only some of the members your glob selects, brokkr passes cargo
-the package ID of each one it admits. A package-mode sweep gets one cargo run
-per member your glob selects.
+When a sweep admits only some of the members your glob selects, it runs with
+those. A `resolve = "alone"` sweep gets one build per member.
 
 The `invocation:` line up front shows `-p PKG ...`. When the sweeps' package
 rules narrow the selection, one `package rules narrow this selection`
@@ -229,13 +245,13 @@ The convention phases, gremlins through publish cycle, share one line with
 their counts. Each build phase prints one line with its wall time as it
 completes:
 
-- clippy and rustdoc
+- clippy, rustdoc and member-check
 - prepare, on a complete profile (any other run logs it)
 - test, which closes with `test: N passed (S sweeps; ...)`, adding
   `, M ignored` and `, K filtered out` when non-zero, so a green run always
   says how much it ran
 - coverage, which adds the accounting line
-- member-check and fixture-lint
+- fixture-lint
 
 brokkr streams these per phase rather than rendering them at the end, so a run
 the watchdog kills still shows which phases finished. A pre-test or post-test
@@ -296,6 +312,29 @@ Two more warnings fire on otherwise green runs:
   `target.*.rustflags` selector it can't evaluate) warns that the allows may
   be inert.
 
+Three more are advice. brokkr can see that something looks wasteful, but the
+config can have a reason it doesn't know, so none of them fails a check. A
+narrowed check (`-p`, `--features` or cargo arguments) skips them:
+
+- **A reduced sweep that isn't one**: the sweep resolves as a `group` or
+  `alone`, or sets `no_default_features`, but its all-targets check uses only
+  units that a full workspace sweep checks too. State what the sweep keeps out in
+  `without`, or remove it. A sweep with `requires`, `without`, `env` or a test
+  selection of its own, or that a dependency rule names, isn't judged.
+- **Many large test executables**: a package's test executables, 10 or more,
+  take at least 5 GB and half of what the checkout has built. Cargo links each
+  file in `tests/` into a program of its own. Modules of one test target are
+  linked once.
+- **More executables than tests**: the test executables that only this sweep
+  needs take over 1 GB, and there are more of them than tests it runs. Its
+  `tests` and `lib_tests` keys choose which ones brokkr builds. brokkr skips
+  this comparison if it couldn't list the sweep's tests.
+
+brokkr gives the last two when they are new, and again when the size has grown
+by half. With test profiles, only a profile that declares
+`certifies = "complete"` gets those two warnings. `brokkr env` always shows
+the one about a package.
+
 ### Failures
 
 A failed check closes with what failed, by name, after everything else. These
@@ -315,10 +354,10 @@ no cap. The whole message of every failed test prints just above it (see
 `brokkr man test-lanes test-failing-tests`).
 
 A failure also prints what the green run left out. Each failing sweep prints
-its shape (`test threaded/default: default selection, unification workspace,
-parallel`) beside its diagnostics. On the screen a list of more than three
-packages, features or filters is a count. The full command goes to the run
-log. The shape's package part describes the package flags for this run:
+its shape (`test threaded/default: default selection, parallel`) beside its
+diagnostics. On the screen a list of more than three packages, features or
+filters is a count. The full command goes to the run log. The shape's package
+part describes the package flags for this run:
 
 - `-p SPEC` for a single entry or once per entry in an override
 - `N package entries` for a sweep with two or more entries in `packages`
@@ -326,14 +365,14 @@ log. The shape's package part describes the package flags for this run:
 - `default selection` when no package flag is passed: cargo's default
   members, which is not a claim about the whole workspace
 
-The sweep and coverage lines count list entries. A glob counts once even
-when it matches five members. `foo` and `foo@1.2.3` count twice even when
-they select the same member.
+The sweep and coverage lines count the members the entries select, so a glob
+that matches five counts as five.
 
 Every failure site has its own context. The diagnostic phases report after
 all their sweeps ran, and a parallel lane after its join, so no ambient
 "current sweep" could say which one a failure belongs to. An error from a
-grouped clippy or rustdoc invocation names its sweep and Cargo resolution.
+grouped clippy or rustdoc invocation names its sweep and, under
+`resolve = "alone"`, its package.
 
 A failure whose site printed its own findings (gremlins, lint diagnostics,
 the test failure list, a coverage worksheet) ends in `check failed in ...`
@@ -667,23 +706,21 @@ that. An edit made later than this check isn't seen.
 
 ## Feature projection
 
-A `[[check]]` entry's `features` are written against the entry's own
-selection. An entry over `vm`, `strategy` and `harness` may list
-`vm/opcode-counts` and `strategy/hotpath`, and the full run is fine because
-some selected package routes every token. A run that selects fewer packages
-differs: cargo rejects every token none of its packages routes ("the package
-does not contain these features").
+A `[[check]]` entry's `features` belong to what the entry resolves together.
+Under `resolve = "workspace"` and `"group"` every build of the sweep gets the
+whole list, whatever `-p` selects.
 
-Three things narrow a run below the entry's selection:
+A package that resolves by itself is different. An `"alone"` entry over `vm`,
+`strategy` and `harness` may list `vm/opcode-counts` and `strategy/hotpath`, but
+cargo rejects a token the one package doesn't route ("the package does not
+contain these features"). So brokkr projects the entry's tokens onto the
+package in these builds:
 
-- **`-p`** on `check` or `brokkr clippy`, or `brokkr test`'s resolved package
-  (which always overrides)
-- **Package mode** (`feature_unification = "package"`), which runs one cargo
-  resolution per package with no `-p` at all
-- **Support builds**: each `build_packages` pre-build selects its one package
+- each package of a `resolve = "alone"` sweep, with or without `-p`
+- a `build_packages` pre-build of such a sweep, or of a package that isn't in a
+  group's `packages`
 
-So brokkr projects the entry's tokens onto the packages each request selects.
-For a token and the run's packages P:
+For a token and the build's packages P:
 
 - A bare `f` is routed by a package that has a feature `f`, or an optional
   dependency (any kind, any target) named `f`, its implicit feature.
@@ -700,16 +737,15 @@ domain routes is kept, so cargo rejects it with its own message, as the full
 run does. Malformed tokens are always kept.
 
 The domain is the entry's own selection for the phase, resolved to workspace
-members before any `-p` or per-package split. That is its `packages`, or
-every member minus `test_exclude_packages`, or the workspace's default
-members. A support build's domain adds every `build_packages` entry.
+members before any `-p` or per-package split. A support build's domain adds
+every `build_packages` entry.
 `--all-features` and `--no-default-features` are flags, not tokens, and pass
 through unchanged. When every token is dropped, brokkr omits `--features`.
 
-A package that depends on the others keeps their qualified tokens. Under
-`-p harness` (depending on `vm` and `strategy`) the run above keeps both
-tokens. Under `-p strategy` (depending on `vm`) it keeps `vm/opcode-counts`
-and `strategy/hotpath` but not a `runner/...` token.
+A package that depends on the others keeps their qualified tokens. In the
+example, `harness` (depending on `vm` and `strategy`) keeps both tokens, and so
+does `strategy` (depending on `vm`), but neither would keep a `runner/...`
+token.
 
 brokkr states every drop once per lane, before any phase runs, in the run log
 and in `check --audit`'s plan, not on the console. `brokkr test` logs them the
@@ -727,18 +763,16 @@ brokkr doesn't project features the invocation names itself: `check
 --features`, `--no-default-features` and `brokkr clippy`'s ad-hoc flags. You
 asked cargo for exactly those, and a token cargo rejects is yours to see.
 `brokkr clippy --sweep NAME` replays an entry, so it projects that entry's
-features like any gate sweep's. That is an identity over the entry's own
-selection, but a package-mode entry still projects per package.
+features like any gate sweep's.
 
 The routing reads one `cargo metadata --no-deps` per invocation (each
 member's `features` and declared dependencies), fetched without feature flags
-and cached. brokkr reads it only when some request with tokens selects
-something other than its domain, so an ordinary full run pays nothing.
+and cached. brokkr reads it only when a build with tokens resolves by itself.
 
-A lane's own test runs project against the entry's selection only. A token
+A lane's own builds project against the entry's selection only. A token
 that only a `build_packages` package routes is kept there, and cargo rejects
-it on the lane's run. Put support-only features on a sweep whose selection
-includes that package.
+it. Put support-only features on a sweep whose selection includes that
+package.
 
 ## Selected entries
 
@@ -817,8 +851,8 @@ these lines.
   carriers, and the `-p` package-rule and feature-drop announcements.
 - One `lane LABEL (tested | lint only): configured ...` line per lane: its
   packages (or the `test_exclude_packages` workspace, or the default
-  members), features, target, pinned unification and support builds. This is
-  the configured shape; a narrowed or per-package resolution can have less,
+  members), features, target, `resolve` and support builds. This is the
+  configured shape; a package that resolves by itself can have fewer features,
   and the feature-drop lines name every drop.
 - One `phase NAME: ...` line per phase: `skipped` (profile `skip_phases` or
   the markdown-only tree), `not configured`, `none owed` (every entry ruled
@@ -863,12 +897,11 @@ The audit prints each finding as a warning:
 - A `test_exclude_packages` entry in any `[[check]]` sweep that matches no
   workspace member.
 - Every `[[dependency_rule]]` `from` name that isn't a workspace package,
-  every `from_paths` glob that selects no member, and every `except` name
-  that `from` and `from_paths` don't select, and every root of a `sweep` rule
-  that its sweep doesn't select. The audit lists all of them, where the
-  dependency-rules phase refuses on the first. It asks cargo for no unit
-  graph. Names in `forbid` and `allow` are never findings, since absence is
-  never a violation.
+  every `from_paths` glob that selects no member, and every `except` name that
+  `from` and `from_paths` don't select, and every root of a `sweep` rule that
+  its sweep doesn't select. The audit lists all of them, where the
+  dependency-rules phase refuses on the first. It resolves no graph. Names in
+  `forbid` and `allow` are never findings, since absence is never a violation.
 - A `[[quarantine]]` `package` that isn't a workspace package, so the entry
   justifies nothing.
 - A `[lints] allow_exact` entry whose path is absent under the build root (a
@@ -899,6 +932,38 @@ today, so a warning on every run would be noise. The one opt-in exception is a
 phase on its dead `paths` globs and on an `exclude` that excuses everything,
 judged by the same code as the audit. The audit ends with `audit: N findings`
 and exits 0 whatever it finds.
+
+## Graph
+
+`brokkr check --graph` prints what a check builds and runs, and compiles
+nothing. Use it to see what a change of the config or a manifest does: save the
+output before and after, and compare the two with `diff`.
+
+It plans the check of every profile, and also the check without a profile
+unless `default_profile` rules that out. A line starts with the sweep, the
+operation and the profiles that do this, and goes on with one of these:
+
+- **`root UNIT`**: something the operation asks for
+- **`unit UNIT needs [UNITS]`**: a crate it compiles, and what that depends
+  on. A dependency from another table than `[dependencies]` says so, as in
+  `(dev)`.
+- **`runs UNIT`**: a test program or a library's doctests that are run
+- **`lane KIND`** and **`filter FILTER`**: how the sweep's tests run
+- **`the same as in SWEEP`**: the sweep is deduped onto another
+
+A `UNIT` is the package and version, the target, what is done with it, the
+profile, the platform and the features that are on:
+
+```text
+all test [check] root app@0.1.0 lib:app test test host{default}
+```
+
+A line ending in `x2` stands for two crates that differ in nothing shown. The
+output has no paths or hashes, so two checkouts can be compared. Two builds are
+left out: a fixture's, and the listing of all tests that a complete claim makes
+besides its lanes.
+
+brokkr takes the lock for it, and refuses the flags that shape a run.
 
 ## Markdown-only shortcut
 
@@ -1205,8 +1270,9 @@ the JSON `failed_phase`; the output names the failing entry regardless.
 
 ## dependency_rules
 
-The dependency_rules phase runs next, only when `[[dependency_rule]]` entries
-exist in `brokkr.toml`; without them brokkr skips it silently. It reads
+The dependency_rules phase runs next, only when `brokkr.toml` has
+`[[dependency_rule]]` entries or a sweep with `requires` or `without`; without
+them brokkr skips it silently. It reads
 `cargo metadata --no-deps` and fails on configured direct-dependency boundary
 violations: `from = "app"` with `forbid = "db"` rejects `app -> db`. Its ok
 line counts the rules, the packages they check and, when any sets `sweep`,
@@ -1219,11 +1285,13 @@ dev-dependency". A rule with `allow` instead of `forbid` inverts the
 polarity: every in-scope direct dependency not on the list is a violation,
 which keeps a leaf boundary closed as new crates appear.
 
-A rule with `sweep` judges that sweep's resolved graph from
-`cargo check --unit-graph` instead, transitively, whichever sweeps this run
-selected. It needs a nightly cargo. Its violations name the sweep, its
-unification and target, and the shortest path. See `brokkr man conventions
+A rule with `sweep` judges what that sweep would build instead, transitively,
+whichever sweeps this run selected. Its violations name the sweep, how it
+resolves, its target and the shortest path. See `brokkr man conventions
 dependency_rule`.
+
+The phase also judges every sweep's `requires` and `without`
+(`brokkr man sweeps requires`), and its ok line counts them.
 
 A bad selector fails the phase. brokkr also reports violations from rules
 whose selectors resolve.
@@ -1295,10 +1363,10 @@ Cargo's own manifest lints are the one exception: they reach stderr only, as
 text, and brokkr parses them into the same model (see "clippy manifest
 lints").
 
-The invocation is `cargo clippy --keep-going --all-targets
---message-format=json SWEEP-FEATURES -- --cap-lints=warn`. The last two flags
-make one run surface every lint across a whole workspace, instead of one
-error per run on a large multi-crate graph:
+The build is what `cargo clippy --keep-going --all-targets SWEEP-FEATURES --
+--cap-lints=warn` describes. `--keep-going` and `--cap-lints=warn` make one
+run surface every lint across a whole workspace, instead of one error per run
+on a large multi-crate graph:
 
 - `--cap-lints=warn` caps every lint at warn level, so a deny-level lint no
   longer aborts its crate's compile. The crate still produces its `.rmeta`,
@@ -1316,10 +1384,10 @@ error per run on a large multi-crate graph:
 
 ### Concurrency
 
-The phase runs one cargo per build shape, or one per package under package
-mode. brokkr groups these runs by the target directory they write: the shared
-directory Cargo resolves under the sweep's environment, or a sweep's isolated
-`.unify-*` or `.rustflags-*` dir under `TARGET/.brokkr-targets/`. brokkr resolves symlinked ancestors even
+The phase makes one build per build shape, or one per package under
+`resolve = "alone"`. brokkr groups these runs by the target directory Cargo
+resolves under the sweep's environment, so a workspace usually has one group.
+brokkr resolves symlinked ancestors even
 when Cargo has yet to create the directory. Runs sharing a
 directory go one after another in configured order, since cargo would only
 queue them on its build-dir lock; the groups run concurrently. Every run is
@@ -1493,11 +1561,10 @@ Rustdoc is the one compiler pass neither clippy nor the tests run. Without
 this phase a project's `rustdoc::` lints are declared and never evaluated,
 and a doc link broken by a file split rots unseen.
 
-The invocation is `cargo doc --no-deps --keep-going --message-format=json`.
-brokkr adds `--document-private-items` when
-`[rustdoc] document_private_items = true`, and the sweep's selection exactly
-as clippy builds it: profile, feature unification, packages, features, env
-and isolated target dir. Rustdoc resolves `cfg` like the build does, so
+The build is what `cargo doc --no-deps --keep-going` describes. brokkr adds
+`--document-private-items` when `[rustdoc] document_private_items = true`, and
+the sweep's selection exactly as clippy builds it: profile, `resolve`,
+packages, features and env. Rustdoc resolves `cfg` like the build does, so
 documenting under any other shape would judge doc comments on code that shape
 never compiles.
 
@@ -1512,9 +1579,7 @@ loop, so the two phases can't disagree about what a sweep covers. A
 `doc_only` sweep is not applicable
 (`skipped (doctest carrier, no build shape of its own)`). It exists to run
 doctests, so documenting it would re-report another sweep's diagnostics under
-a second label. It can't always be deduped either, since a carrier that
-inherits feature unification from `.cargo/config.toml` differs on argv from a
-sibling that passes it.
+a second label.
 
 If the first rustdoc capability probe finds `--check`, brokkr requests
 lint-only mode with `-Zunstable-options --check`. The reported lints are the
@@ -1558,11 +1623,10 @@ answer. The partial success line lists what was narrowed (skipped phases,
 `-p` scope) and never contains the word `passed`. `skip_phases` on a partial
 profile skips the named phases and announces them up front.
 
-A `complete` profile rejects `-p` before anything compiles. A scoped build's
-green isn't comparable to the full build's, because feature unification
-changes with the package set. It rejects trailing `-- ...` test args the same
-way: a libtest `--skip` or a cargo `--lib` narrows the real run but not the
-plan, which brokkr builds from the sweeps' own filters.
+A `complete` profile rejects `-p` before anything compiles, because a scoped
+green says nothing about the packages it left out. It rejects trailing `--
+...` test args the same way: a libtest `--skip` or a cargo `--lib` narrows the
+real run but not the plan, which brokkr builds from the sweeps' own filters.
 
 The other exit codes:
 
@@ -1614,10 +1678,9 @@ The package part of a shape is the phase's selection for that sweep (see
 package flag, so it reads `default selection`, while its test line shows the
 `test_exclude_packages` exclusion.
 
-Resolved facts the config doesn't spell out, such as
-`feature_unification = "auto"` promoting a lane or the topology-derived
-parallel budget, are machine- and tree-stable and stay log-only. They are
-data for a cross-host comparison, not for reading a verdict.
+Resolved facts the config doesn't spell out, such as the topology-derived
+parallel budget, stay log-only. They are data for a cross-host comparison, not
+for reading a verdict.
 
 The full command is about 90% profile boilerplate repeated per sweep. On
 nautilus_trader the three `cargo test` lines are about 1,100 characters each,
@@ -1626,7 +1689,8 @@ varies is package scope and features, which is what the shape shows.
 
 ### Shape
 
-The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
+The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, resolve ...][,
+TEST-BITS]`:
 
 - **Package scope**: see [Failures](#failures) for the labels.
   `test_exclude_packages` affects only tests. Clippy uses Cargo's default
@@ -1637,9 +1701,11 @@ The shape is `PACKAGE-SCOPE[, FEATURES][, rustflags ...][, TEST-BITS]`:
   projection"). A lane-level line shows the tokens some run of the lane
   passes. A fragment that merely restates the sweep's name is dropped; the
   legacy no-`[[check]]` path names its synthesized sweep `all-features`.
-- **`rustflags FLAGS (isolated target)`**: always part of the shape, because
-  `rustflags` silently redirects the sweep to `target/.brokkr-targets/.rustflags-v1-sweep-HASH`, and the
-  log is where an unexplained full recompile gets explained.
+- **`rustflags FLAGS`**: always part of the shape, because the flags give the
+  sweep builds of its own, and the log is where an unexplained full recompile
+  gets explained.
+- **`resolve group` or `resolve alone`**: what resolves together, when that
+  isn't the workspace.
 - **Test-phase bits**: `N skips`, `include-ignored`, any `--test NAME`
   filters, and the lane (`serial` under the per-test watchdog, `parallel`
   otherwise).
@@ -1672,6 +1738,17 @@ appear in the printed block itself. `--commands` prints a failing command again
 beside its failure: the line it streamed earlier can't be attributed among
 several runs.
 
+### Flags cargo doesn't take
+
+A command brokkr prints is written in cargo's flags, but brokkr's own front end
+does the build. Two of the flags are brokkr's, and cargo doesn't take them:
+
+- `--resolve=workspace` or `--resolve=group`: what the sweep resolves together
+- `--group=PACKAGE`, once for each package of a group
+
+Take them out to run the command with cargo. Cargo then resolves only the
+packages `-p` names, so features can differ from the sweep's.
+
 ### commands
 
 `--commands` streams Cargo invocations for sweeps, support builds, test
@@ -1695,11 +1772,8 @@ Member-check's green line has only the run's counts and profile
 `1 of 3 members, ...` under a `-p` that narrowed the set). The constant
 explanation of the phase (each member resolved on its own like
 `cargo install`, shared lockfile, no codegen) is log-only. Fixture-lint's
-line names each fixture's variants, files, expectations and target-dir size.
+line names each fixture's variants, files and expectations.
 If a variant changes the fixture lock, the failure names that variant.
-
-The shim-fallback warning (`harness isolation unavailable (...)`) prints once
-per sweep per run, not once per cargo resolution of a package-mode sweep.
 
 ## Sweep selection
 
@@ -1712,6 +1786,7 @@ The invocation decides the sweep set and the libtest filters:
 | `[[check]]` + `default_profile = "tier1"`, no flags | the entries `tier1.sweeps` references | tier1's filters |
 | `--profile tier1` | the entries `tier1.sweeps` references | tier1's filters |
 | `--features X` (or `--no-default-features`) | one ad-hoc sweep, no `build_packages` | the resolved profile's filters (see below) |
+| `--group` or `--alone` with `-p` | one ad-hoc sweep of those packages, no `build_packages` | the default profile's filters |
 
 Every row but the ad-hoc one also lints and documents the `[[lint_sweep]]`
 entries its claim owes, after the sweeps above. They aren't sweeps of the
@@ -1719,12 +1794,12 @@ test phase.
 
 ### Ad-hoc runs
 
-CLI features override sweep selection, not run shaping. Sweep selection
-decides what cargo compiles. A profile's run-shaping keys decide which tests
-run and how: `skip`, `only`, `tests`, `lib_tests`, `exclude_tests`,
-`include_ignored`, `test_threads`, `isolation` and `env`. A test that can't
-pass in-process can't pass in-process at any feature shape. So an ad-hoc run
-inherits the shaping of the profile it would otherwise have used
+CLI features, `--group` and `--alone` override sweep selection, not run
+shaping. Sweep selection decides what cargo compiles. A profile's run-shaping
+keys decide which tests run and how: `skip`, `only`, `tests`, `lib_tests`,
+`exclude_tests`, `include_ignored`, `test_threads`, `isolation` and `env`. A
+test that can't pass in-process can't pass in-process at any feature shape. So
+an ad-hoc run inherits the shaping of the profile it would otherwise have used
 (`--profile NAME`, else `[test] default_profile`).
 
 It also inherits entry-level `env`, unioned across every `[[check]]` entry,
@@ -1739,8 +1814,7 @@ collision, as on non-ad-hoc sweeps.
 brokkr can't tell a load-bearing entry `env` from an inert one, since that
 would mean knowing what every `build.rs` reads, so it applies all of them.
 This doesn't cover a project whose real invariant is a cargo feature rather
-than an env var. There the shape follows feature resolution and so follows
-the CLI scope, which no env union can restore. An entry `env` that nothing
+than an env var. An entry `env` that nothing
 reads is harmless but proves nothing; don't read its presence as evidence
 that a scoped run matched the gate's shape.
 
@@ -1779,8 +1853,8 @@ runs each lane's entry separately, since contradictory filter sets are the
 point. The clippy and rustdoc phases dedupe sweeps that compile the same
 thing and log `clippy LABEL: deduped`. The same thing means the same requests
 (package selections, resolution boundaries and projected features) and the
-same rustflags, env, target, profile and effective unification (see
-"Invocation selection").
+same rustflags, env, target, profile and `resolve` (see "Invocation
+selection").
 `profile` is in the key because `cfg(debug_assertions)` decides which code
 exists: a dev and a release sweep of the same features present different lint
 surfaces, so brokkr lints them separately.

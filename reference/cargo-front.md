@@ -5,8 +5,12 @@ that a request file describes. This page says why it exists, what it promises
 its caller, how it differs from cargo's own command line, and how to move the
 cargo it links. Read it before changing `cargo-front/` or `crates/build-plan/`.
 
-No brokkr command starts it yet. `brokkr install` in the root installs it next
-to brokkr, through an `[[install]]` step.
+Every build brokkr makes goes through it, from `src/front/`. "Builds through
+the front end" in `reference/check-internals.md` has that side. brokkr looks
+for the program next to its own and then on `PATH`. `brokkr install` in the
+root installs it next to brokkr, through an `[[install]]` step. That step
+follows the build of brokkr itself. On a host without the front end, run
+`cargo install --locked --path .` from `cargo-front/` first.
 
 ## Why cargo is linked
 

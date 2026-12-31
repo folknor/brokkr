@@ -1,6 +1,7 @@
 //! What the store's space is spent on.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use crate::{Error, Store, records};
 
@@ -37,6 +38,36 @@ pub struct RootUsage {
     pub bytes: u64,
     /// What no other root needs.
     pub own: u64,
+}
+
+/// What one checkout's test executables cost.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TestSpending {
+    /// All unit directories the checkout's roots need, each counted once.
+    pub bytes: u64,
+    /// By package, over all its sweeps. What a package's executables share
+    /// with each other isn't counted.
+    pub packages: BTreeMap<String, TestSpace>,
+    /// By configured sweep: the executables no other sweep needs.
+    pub sweeps: BTreeMap<String, TestSpace>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TestSpace {
+    pub executables: usize,
+    pub bytes: u64,
+}
+
+/// A target built in one way, whichever sweeps ask for it.
+type Built = [String; 4];
+
+/// Who needs a directory.
+#[derive(Default)]
+struct Needed {
+    by: BTreeSet<Built>,
+    sweeps: BTreeSet<(String, String)>,
+    /// Some root needs it for something other than running tests.
+    otherwise: bool,
 }
 
 impl Store {
@@ -108,6 +139,63 @@ impl Store {
             directories: directories.len(),
             roots,
         })
+    }
+}
+
+impl Store {
+    /// What the test executables of `checkout` take.
+    pub fn test_spending(&self, checkout: &Path) -> Result<TestSpending, Error> {
+        let Some(checkout) = checkout.to_str() else {
+            return Ok(TestSpending::default());
+        };
+        let db = self.db();
+        let closures = records::closures(&db)?;
+        let mut statement = db.prepare_cached(
+            "SELECT adhoc, sweep, operation, mode, package, kind, target, closure
+             FROM obligations WHERE checkout = ?1",
+        )?;
+        let mut rows = statement.query([checkout])?;
+        let mut needed: HashMap<i64, Needed> = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let sweep: (String, String) = (row.get(0)?, row.get(1)?);
+            let (operation, mode): (String, String) = (row.get(2)?, row.get(3)?);
+            let test = operation == "test" && mode == "test";
+            let built: Built = [row.get(4)?, row.get(5)?, row.get(6)?, mode];
+            for id in closures.get(&row.get(7)?).into_iter().flatten() {
+                let needed = needed.entry(*id).or_default();
+                needed.by.insert(built.clone());
+                needed.sweeps.insert(sweep.clone());
+                needed.otherwise |= !test;
+            }
+        }
+        let mut out = TestSpending::default();
+        let mut counted: BTreeSet<(Option<String>, Built)> = BTreeSet::new();
+        for dir in records::directories(&db)? {
+            let Some(needed) = needed.get(&dir.id) else {
+                continue;
+            };
+            let bytes = dir.bytes.unwrap_or(0);
+            out.bytes += bytes;
+            if needed.otherwise || needed.by.len() != 1 {
+                continue;
+            }
+            let Some(built) = needed.by.first() else {
+                continue;
+            };
+            let package = out.packages.entry(built[0].clone()).or_default();
+            package.bytes += bytes;
+            package.executables += usize::from(counted.insert((None, built.clone())));
+            if needed.sweeps.len() == 1
+                && let Some((adhoc, sweep)) = needed.sweeps.first()
+                && adhoc.is_empty()
+            {
+                let own = out.sweeps.entry(sweep.clone()).or_default();
+                own.bytes += bytes;
+                own.executables +=
+                    usize::from(counted.insert((Some(sweep.clone()), built.clone())));
+            }
+        }
+        Ok(out)
     }
 }
 

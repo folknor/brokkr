@@ -19,15 +19,16 @@
 //!
 //! FRESHNESS. Cargo replays a fresh unit's cached diagnostics, so variant two
 //! could silently report variant one's output if clippy did not fingerprint
-//! the variable that differs. Every variant therefore cleans the fixture
-//! package first (in the same environment and target dir) and requires the
+//! the variable that differs. Every variant therefore plans its build first
+//! and removes what the plan has of the fixture package, and then requires the
 //! artifact to be non-fresh - an execution contract, not a toolchain
-//! assumption.
+//! assumption. Dependencies stay, in the project's own build store.
 //!
 //! `--no-deps`: only the fixture is clippy-analysed. Product crates it
 //! depends on are path dependencies, which would otherwise be linted too -
 //! under the variant's `CLIPPY_CONF_DIR`, or their own config discovery -
-//! and could fail the run before the fixture is reached.
+//! and could fail the run before the fixture is reached. It goes among
+//! clippy's own arguments, since the front end ignores it as a cargo flag.
 
 use crate::output::ConsoleSession;
 mod lock;
@@ -89,7 +90,6 @@ pub(super) fn run_fixture_lint_phase(
 struct Fixture {
     dir: PathBuf,
     root_id: crate::cargo::metadata::PackageId,
-    root_name: String,
     /// `--lib` or `--bin NAME`.
     selector: Vec<String>,
     /// The target's name and root source file.
@@ -124,24 +124,21 @@ fn resolve_seed(
     console: &ConsoleSession,
     f: &FixtureLint,
     dir: &Path,
-    env: &[(&str, &str)],
     journal: &std::fs::File,
     commands: bool,
 ) -> Result<bool, DevError> {
     use crate::process::spawn::{self, ChildPolicy};
 
     let query = Query::resolving();
-    metadata_line(console, commands, &query, dir, &f.name, env);
+    metadata_line(console, commands, &query, dir, &f.name, &[]);
     let args = query.cargo_args();
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = ChildPolicy::plain_command("cargo");
-    cmd.args(&arg_refs)
-        .current_dir(dir)
-        .envs(env.iter().copied());
+    cmd.args(&arg_refs).current_dir(dir);
     let profile = output::SpawnProfile::Cargo {
         phase: Some(Phase::FixtureLint),
     };
-    let admission = crate::cargo_env::apply(console, &mut cmd, profile, &arg_refs, Some(dir), env)?;
+    let admission = crate::cargo_env::apply(console, &mut cmd, profile, &arg_refs, Some(dir), &[])?;
     let env = spawn::freeze_env(cmd, admission);
     let isolation = crate::shutdown::ChildIsolation::Inherit;
     let mut cmd = ChildPolicy::full_env("cargo", &arg_refs, Some(dir), &env, isolation);
@@ -197,19 +194,6 @@ fn lint_fixture(
         &[],
     );
     let workspace = metadata::load(console, project_root, workspace_query, &[], None)?;
-    let target_dir = crate::isolated_target::path(
-        Path::new(&workspace.target_directory),
-        &crate::target_namespace::fixture_leaf(&f.name),
-    );
-    // Every variant builds here: the loader refuses a variant's own
-    // `CARGO_TARGET_DIR`.
-    crate::isolated_target::claim(console, &target_dir)?;
-    let target_env = target_dir.to_string_lossy().into_owned();
-    let env = crate::build_purpose::environment::isolated_dir_env(
-        target_env.as_str(),
-        crate::startup::var_os,
-    )
-    .collect::<Vec<_>>();
 
     let main_query = Query {
         locked: true,
@@ -225,9 +209,7 @@ fn lint_fixture(
     )?;
     let inputs = FixtureInputs {
         preflight: &preflight,
-        target_dir: &target_dir,
-        target_env: &target_env,
-        env: &env,
+        target_dir: &workspace.target_directory,
         main_meta: &main_meta,
         commands,
     };
@@ -271,7 +253,7 @@ fn lint_fixture(
         main_lock.as_bytes(),
         &f.name,
         |journal| {
-            if !resolve_seed(console, f, dir, &env, journal, commands)? {
+            if !resolve_seed(console, f, dir, journal, commands)? {
                 return Ok(None);
             }
             validate_fixture(console, f, &inputs, Some(&main_packages))
@@ -281,9 +263,9 @@ fn lint_fixture(
 
 struct FixtureInputs<'a> {
     preflight: &'a FixturePreflight,
-    target_dir: &'a Path,
-    target_env: &'a str,
-    env: &'a [(&'a str, &'a str)],
+    /// Every variant builds in the project's target directory, not in one of
+    /// the fixture's own.
+    target_dir: &'a str,
     main_meta: &'a crate::cargo::metadata::CargoMetadata,
     commands: bool,
 }
@@ -298,24 +280,21 @@ fn validate_fixture(
     let FixtureInputs {
         preflight,
         target_dir,
-        target_env,
-        env,
         main_meta,
         commands,
     } = *inputs;
     let FixturePreflight { dir, manifest } = preflight;
     // A fixture entry can reseed or restore this lock at the same path.
     // Read the graph that belongs to this entry's current lockfile.
-    // Configured variants can use wrappers that only implement clean and
-    // clippy. Keep metadata on the base invocation and check the observed
-    // target against that snapshot.
+    // Keep metadata on the base invocation and check the observed target
+    // against that snapshot.
     let fixture_query = Query {
         locked: true,
         ..Query::resolving()
     };
-    metadata_line(console, commands, &fixture_query, dir, &f.name, env);
+    metadata_line(console, commands, &fixture_query, dir, &f.name, &[]);
     let fixture_meta =
-        metadata::load_fresh(console, dir, &fixture_query, env, Some(Phase::FixtureLint))?;
+        metadata::load_fresh(console, dir, &fixture_query, &[], Some(Phase::FixtureLint))?;
     let fixture = match shape(dir, &fixture_meta) {
         Ok(fx) => fx,
         Err(msg) => {
@@ -348,22 +327,16 @@ fn validate_fixture(
         }
         return Ok(None);
     }
-    if !lint_variants(console, f, &fixture, manifest, target_env, commands)? {
+    if !lint_variants(console, f, &fixture, manifest, target_dir, commands)? {
         return Ok(None);
     }
     let expectations: usize = manifest.files.values().map(Vec::len).sum();
-    let (bytes, complete) = dir_size(target_dir);
     Ok(Some(format!(
-        "{}: {}, {}, {}, target {}",
+        "{}: {}, {}, {}",
         f.name,
         output::count(f.variants.len(), "variant"),
         output::count(manifest.files.len(), "file"),
         output::count(expectations, "expectation"),
-        if complete {
-            output::format_bytes(bytes)
-        } else {
-            output::format_at_least_bytes(bytes)
-        }
     )))
 }
 
@@ -373,7 +346,7 @@ fn lint_variants(
     f: &FixtureLint,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
-    target_env: &str,
+    target_dir: &str,
     commands: bool,
 ) -> Result<bool, DevError> {
     let fixture_lock_path = fixture.dir.join("Cargo.lock");
@@ -387,8 +360,8 @@ fn lint_variants(
     let mut ok = true;
     for variant in &f.variants {
         let label = format!("{}/{}", f.name, variant.name);
-        let invocation = FixtureInvocation::new(fixture, variant, target_env, commands);
-        let outcome = lint_variant(console, &label, f, fixture, manifest, &invocation);
+        let invocation = FixtureInvocation::new(f, fixture, variant, target_dir, commands);
+        let outcome = lint_variant(console, &label, fixture, manifest, &invocation);
         // Check even on an operational error. Stop on drift so the next
         // variant cannot run against a different graph or undo the change.
         let unchanged = lock_before.verify_unchanged(&fixture_lock_path);
@@ -537,7 +510,6 @@ fn shape(dir: &Path, meta: &crate::cargo::metadata::CargoMetadata) -> Result<Fix
     Ok(Fixture {
         dir: dir.to_path_buf(),
         root_id: root_id.clone(),
-        root_name: pkg.name.clone(),
         selector,
         target: (target.name.clone(), PathBuf::from(&target.src_path)),
         class,
@@ -650,67 +622,96 @@ fn module_findings(fixture: &Fixture, manifest: &manifest::Manifest) -> Vec<Stri
     findings
 }
 
-/// Both commands in a variant use the same cwd, additions and removals.
+/// One variant's clippy run. Its plan and its build are of the same request.
 struct FixtureInvocation<'a> {
     cwd: &'a Path,
-    target_env: &'a str,
-    values: Vec<(&'a str, String)>,
+    args: Vec<String>,
+    env: Vec<(&'a str, &'a str)>,
     unset: Vec<&'a str>,
+    owner: crate::front::Owner,
     commands: bool,
 }
 
 impl<'a> FixtureInvocation<'a> {
     /// `variant.env` arrives with `{root}` already expanded at detection.
     fn new(
+        f: &FixtureLint,
         fixture: &'a Fixture,
         variant: &'a crate::config::FixtureVariant,
-        target_env: &'a str,
+        target_dir: &str,
         commands: bool,
     ) -> Self {
+        let mut args: Vec<String> = ["clippy", "--locked", "--target-dir", target_dir]
+            .map(str::to_owned)
+            .to_vec();
+        args.extend(fixture.selector.iter().cloned());
+        args.extend(["--message-format=json", "--", "--no-deps"].map(str::to_owned));
+        args.extend(f.lint_args.iter().cloned());
         Self {
             cwd: &fixture.dir,
-            target_env,
-            values: variant
+            args,
+            env: variant
                 .env
                 .iter()
-                .map(|(name, value)| (name.as_str(), value.clone()))
+                .map(|(name, value)| (name.as_str(), value.as_str()))
                 .collect(),
             unset: variant.unset.iter().map(String::as_str).collect(),
+            // The store drops the variants of earlier runs when this one is
+            // planned, so an entry that is gone keeps nothing.
+            owner: crate::front::Owner::command(
+                "fixture-lint",
+                &format!("{}/{}", f.name, variant.name),
+            ),
             commands,
         }
     }
 
-    fn run(
+    /// Remove what the build has of the fixture package, so that cargo compiles
+    /// it again. `Err` says why that can't be known.
+    fn forget_package(
         &self,
         console: &ConsoleSession,
-        args: &[String],
-    ) -> Result<output::CapturedOutput, DevError> {
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut values: Vec<(&str, &str)> = Vec::with_capacity(self.values.len());
-        for (name, value) in &self.values {
-            values.push((name, value.as_str()));
+        package: &str,
+    ) -> Result<Result<(), String>, DevError> {
+        let planned = self.start(console, crate::front::plan)?;
+        let Some(plan) = planned.plan else {
+            return Ok(Err(String::from_utf8_lossy(&planned.captured.stderr)
+                .trim_end()
+                .to_owned()));
+        };
+        for unit in plan.units.iter().filter(|u| u.package_id == package) {
+            match std::fs::remove_dir_all(&unit.dir) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(DevError::io_at("cannot remove", &unit.dir, error));
+                }
+                _ => {}
+            }
         }
-        let effective = crate::rustflags::EffectiveEnv::unsetting(&values, &self.unset);
-        // A variant's explicit build dir or removal keeps its old meaning.
-        let target_env: &str = self.target_env;
-        let mut env: Vec<(&str, &str)> =
-            crate::build_purpose::environment::isolated_dir_env(target_env, |key| {
-                effective.get_os(key)
-            })
-            .collect();
-        env.extend(values.iter().copied());
-        let command = output::CommandLine::cargo(self.cwd, args)
-            .with_environment(env.iter().map(|&(key, _)| key), &self.unset);
+        Ok(Ok(()))
+    }
+
+    fn lint(&self, console: &ConsoleSession) -> Result<output::CapturedOutput, DevError> {
+        let command = output::CommandLine::cargo(self.cwd, &self.args)
+            .with_environment(self.env.iter().map(|&(key, _)| key), &self.unset);
         cargo_line(console, self.commands, &command);
-        // Keep the shared Cargo hook on clippy for dependency build scripts.
-        // Its computed values can override additions, and removals apply last.
-        output::run_cargo_unsetting(
+        Ok(self.start(console, crate::front::run)?.captured)
+    }
+
+    /// `[cargo_env]` applies too, for dependency build scripts. Its computed
+    /// values can override the variant's, and removals apply last.
+    fn start(
+        &self,
+        console: &ConsoleSession,
+        how: impl Fn(&ConsoleSession, &crate::front::Call<'_>) -> Result<crate::front::Built, DevError>,
+    ) -> Result<crate::front::Built, DevError> {
+        let args: Vec<&str> = self.args.iter().map(String::as_str).collect();
+        how(
             console,
-            &refs,
-            self.cwd,
-            &env,
-            &self.unset,
-            Some(Phase::FixtureLint),
+            &crate::front::Call {
+                unset: &self.unset,
+                phase: Some(Phase::FixtureLint),
+                ..crate::front::Call::new(&args, self.cwd, &self.env, self.owner.clone())
+            },
         )
     }
 }
@@ -719,36 +720,21 @@ impl<'a> FixtureInvocation<'a> {
 fn lint_variant(
     console: &ConsoleSession,
     label: &str,
-    f: &FixtureLint,
     fixture: &Fixture,
     manifest: &manifest::Manifest,
     invocation: &FixtureInvocation<'_>,
 ) -> Result<bool, DevError> {
     console.status(&format!("fixture-lint {label}"));
 
-    let clean = invocation.run(
-        console,
-        &["clean".into(), "-p".into(), fixture.root_name.clone()],
-    )?;
-    if !clean.success() {
+    if let Err(why) = invocation.forget_package(console, &fixture.root_id.to_string())? {
         fail(
             console,
             label,
-            &format!(
-                "cargo clean -p {} failed, so freshness cannot be guaranteed:\n{}",
-                fixture.root_name,
-                String::from_utf8_lossy(&clean.stderr).trim_end()
-            ),
+            &format!("the build could not be planned, so freshness cannot be guaranteed:\n{why}"),
         );
         return Ok(false);
     }
-
-    let mut args: Vec<String> = vec!["clippy".into(), "--no-deps".into(), "--locked".into()];
-    args.extend(fixture.selector.iter().cloned());
-    args.push("--message-format=json".into());
-    args.push("--".into());
-    args.extend(f.lint_args.iter().cloned());
-    let captured = invocation.run(console, &args)?;
+    let captured = invocation.lint(console)?;
     super::runtime_budget::cargo(
         &captured,
         Some(super::Phase::FixtureLint),
@@ -872,34 +858,6 @@ fn fresh_artifact(stdout: &str, fixture: &Fixture) -> bool {
         })
 }
 
-/// Bytes observed under a directory (a report figure), and whether every
-/// listing and metadata read succeeded; when one failed the total is a
-/// lower bound.
-fn dir_size(dir: &Path) -> (u64, bool) {
-    let mut total = 0;
-    let mut complete = true;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            complete = false;
-            continue;
-        };
-        for e in entries {
-            let Ok(meta) = e.and_then(|e| e.metadata().map(|meta| (e.path(), meta))) else {
-                complete = false;
-                continue;
-            };
-            let (path, meta) = meta;
-            if meta.is_dir() {
-                stack.push(path);
-            } else {
-                total += meta.len();
-            }
-        }
-    }
-    (total, complete)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -909,7 +867,6 @@ mod tests {
         Fixture {
             dir: PathBuf::new(),
             root_id: "path+file:///f#seal@0.0.0".into(),
-            root_name: "seal".into(),
             selector: Vec::new(),
             target: ("seal".into(), PathBuf::new()),
             class,

@@ -22,8 +22,7 @@ uses replacement characters for bytes that aren't UTF-8.
 
 brokkr drops inherited `BROKKR_MARKER_FIFO` and `BROKKR_HARNESS_ARTEFACT_DIR`
 when a command starts. A nested brokkr command therefore starts with neither
-of those paths. The test harness shim skips that cleanup and forwards both
-keys when present. Configured environment can set a name explicitly.
+of those paths. Configured environment can set a name explicitly.
 
 Sidecar data is kept even when the child fails: OOM, signal, deadline, or
 non-zero exit (see "Crash preservation").

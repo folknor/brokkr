@@ -7,5 +7,6 @@ debug = true
 # own cargo, several at a time.
 [[check]]
 name = "default"
+resolve = "workspace"
 harness = "nextest"
 fail_fast = false

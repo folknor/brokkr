@@ -210,6 +210,9 @@ fn scan_stores(
     candidate: VisitCandidate<'_>,
 ) -> ScanErrors {
     scan_in(
+        crate::user_dirs::brokkr_state_dir()
+            .map(|dir| dir.join("harness"))
+            .as_deref(),
         crate::user_dirs::launch_dir().as_deref(),
         state_root,
         clean,
@@ -218,6 +221,7 @@ fn scan_stores(
 }
 
 fn scan_in(
+    harness: Option<&Path>,
     launch: Option<&Path>,
     state_root: Option<&Path>,
     clean: bool,
@@ -227,6 +231,13 @@ fn scan_in(
         candidate,
         errors: ScanErrors::default(),
     };
+    if let Some(harness) = harness {
+        scan.matching(
+            &Location::new(harness),
+            Candidate::Leftover,
+            |name, kind| kind.is_dir() && is_session_dir_name(name),
+        );
+    }
     if let Some(launch) = launch {
         scan.open_dir(&Location::new(launch), |scan, launch| {
             launch::scan_leftovers(scan, launch);
@@ -499,6 +510,13 @@ impl ScanErrors {
     }
 }
 
+/// The retired test runner left one PID-NANOS-N directory per session.
+fn is_session_dir_name(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(pid, rest)| {
+        !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && is_number_pair(rest)
+    })
+}
+
 /// `A-B` for two non-empty runs of ASCII digits: the PID and sequence or
 /// timestamp tail the stores put in their leftover names.
 pub(crate) fn is_number_pair(text: &str) -> bool {
@@ -528,7 +546,7 @@ mod tests {
             console,
             true,
             false,
-            |visit| scan_in(None, Some(&root), true, visit),
+            |visit| scan_in(None, None, Some(&root), true, visit),
             || stopped.get(),
             |path, _| {
                 fs::remove_file(&path.lookup)?;
@@ -544,7 +562,7 @@ mod tests {
                 console,
                 clean,
                 false,
-                |visit| scan_in(None, Some(&root), clean, visit),
+                |visit| scan_in(None, None, Some(&root), clean, visit),
                 || false,
                 |_, _| Err(io::ErrorKind::PermissionDenied.into()),
             )
@@ -554,9 +572,13 @@ mod tests {
         }
     }
 
-    fn candidates_in(launch: Option<&Path>, state_root: Option<&Path>) -> Vec<PathBuf> {
+    fn candidates_in(
+        harness: Option<&Path>,
+        launch: Option<&Path>,
+        state_root: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let mut paths = Vec::new();
-        scan_in(launch, state_root, false, &mut |path, _, _| {
+        scan_in(harness, launch, state_root, false, &mut |path, _, _| {
             paths.push(path.report.clone());
         });
         paths
@@ -565,11 +587,15 @@ mod tests {
     /// Each store recognises exactly the names it makes.
     #[test]
     fn each_store_recognises_only_its_own_leftover_names() {
+        use super::is_session_dir_name as session;
         use crate::check_cmd::is_generated_config_name as config;
         use crate::runnables::is_staging_copy_name as staging;
         let synth = ProjectState::new(Path::new("/s")).nextest_synth_file();
         let synth = synth.as_path();
 
+        assert!(session("4242-1730000000000000000-0"));
+        assert!(!session("4242-17300"));
+        assert!(!session("lock"));
         assert!(config(synth, "nextest-synth.4242-3.toml"));
         assert!(!config(synth, "nextest-synth.toml"));
         assert!(!config(synth, "nextest-sweep-env.4242-3.toml"));
@@ -602,7 +628,7 @@ mod tests {
         ] {
             fs::write(file, b"x").unwrap();
         }
-        let mut found = candidates_in(None, Some(&root));
+        let mut found = candidates_in(None, None, Some(&root));
         found.sort();
         let mut expected = vec![
             old,
@@ -635,7 +661,7 @@ mod tests {
         std::os::unix::fs::symlink(&config, artifacts.join(".staging-9-2")).unwrap();
         for clean in [false, true] {
             let mut found = Vec::new();
-            let errors = scan_in(None, Some(&root), clean, &mut |path, kind, _| {
+            let errors = scan_in(None, None, Some(&root), clean, &mut |path, kind, _| {
                 assert!(kind.is_file());
                 found.push(path.report.clone());
             });
@@ -646,14 +672,21 @@ mod tests {
     }
 
     #[test]
-    fn the_candidate_scan_leaves_launch_entries_in_place() {
+    fn the_candidate_scan_leaves_session_and_launch_entries_in_place() {
         let root = crate::test_scratch::SCRATCH.dir("maintenance", "candidate_scan");
+        let harness = root.join("harness");
+        let session = harness.join("4242-1730000000000000000-0");
         let launch = root.join("launch");
         let plan = launch.join("plans/plan");
+        std::fs::create_dir_all(&session).unwrap();
         std::fs::create_dir_all(launch.join("plans")).unwrap();
         std::fs::write(&plan, b"plan").unwrap();
 
-        assert_eq!(candidates_in(Some(&launch), None), vec![plan.clone()]);
+        assert_eq!(
+            candidates_in(Some(&harness), Some(&launch), None),
+            vec![session.clone(), plan.clone()]
+        );
+        assert!(session.is_dir());
         assert_eq!(std::fs::read(plan).unwrap(), b"plan");
         assert!(!launch.join("probes").exists());
     }
@@ -661,15 +694,15 @@ mod tests {
     #[test]
     fn an_unopenable_store_keeps_its_path_and_cause() {
         let root = crate::test_scratch::SCRATCH.dir("maintenance", "unopenable_store");
-        let launch = root.join("launch");
-        std::fs::write(&launch, b"not a directory").unwrap();
+        let harness = root.join("harness");
+        std::fs::write(&harness, b"not a directory").unwrap();
 
-        let scan = scan_in(Some(&launch), None, false, &mut |_, _, _| {});
+        let scan = scan_in(Some(&harness), None, None, false, &mut |_, _, _| {});
         assert!(matches!(
             scan.first,
             Some(DevError::IoContext { action, path: Some(path), source })
                 if action == "cannot open"
-                    && path == launch
+                    && path == harness
                     && source.raw_os_error() == Some(libc::ENOTDIR)
         ));
     }

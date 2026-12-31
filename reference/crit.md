@@ -40,7 +40,7 @@ the `--compare` arguments select the stored baselines.
 
 Live automatic naming compares full HEAD IDs around the status and policy
 blob reads. Under the lock it reads HEAD, dirt and HEAD again twice: just
-before `cargo bench` starts and after it returns, before anything is
+before the benchmark is built and after it returns, before anything is
 published, so an edit left in the tree during the lock wait, the build or
 the run refuses the save. These are endpoint checks. The lock coordinates
 brokkr commands, so an edit made and undone between two reads, or a
@@ -71,11 +71,11 @@ default noise threshold, a toolchain bump is larger than the signal. Hence
 the stamp, and `--compare` refusing on a mismatch.
 
 The stamp is read before cargo starts, from the environment the launch is
-frozen with: `cargo bench` is prepared once, `[cargo_env]` evaluated, and
-the stamp's flag variables, compiler probe and config record all read that
-environment, which the spawn then uses unchanged. A stamp read after the
-run, or from brokkr's own environment, describes a different invocation
-the moment the two differ.
+frozen with: the launch is prepared once, `[cargo_env]` evaluated, and the
+stamp's flag variables, compiler probe and config record all read that
+environment, which the build and the benchmark then both use. A stamp read
+after the run, or from brokkr's own environment, describes a different
+invocation the moment the two differ.
 
 The one reading taken after the run is `cargo_lock`, the digest of the
 `Cargo.lock` at the workspace root Cargo metadata reports, whatever seeded
@@ -200,17 +200,19 @@ refuses every save rather than accepting empty ones.
 
 ## Cargo invocation
 
-The build-purpose resolver in `src/build_purpose.rs` selects the bench
-profile and default features. Discovery and `cargo bench` share the
-worktree directory pins from `src/build_purpose/environment.rs`.
-`-p` comes from the bench target's own package, never the caller:
-building several bench targets in one cargo invocation can link a crate
-declaring `panic = "abort"` against a harness compiled to unwind, which
-fails at link time. Deriving the package makes the one-crate-at-a-time rule
-structural. A target name several packages share is selected as
-`PACKAGE/TARGET`, which no package or target name can spell otherwise. Criterion knobs (`--sample-size`, `--measurement-time`,
-`--noise-threshold`) pass through after `--` and are never fixed by brokkr,
-because a near-noise-floor effect needs them tuned per study.
+The build-purpose resolver in `src/build_purpose.rs` selects the bench profile
+and default features. The front end builds the benchmark, and brokkr starts it
+with the outcome's launch command and `--bench`. Discovery and the build share
+the worktree directory pins from `src/build_purpose/environment.rs`. `-p`
+comes from the bench target's own package, never the caller: building several
+bench targets in one cargo invocation can link a crate declaring `panic =
+"abort"` against a harness compiled to unwind, which fails at link time.
+Deriving the package makes the one-crate-at-a-time rule structural. A target
+name several packages share is selected as `PACKAGE/TARGET`, which no package
+or target name can spell otherwise. Criterion knobs (`--sample-size`,
+`--measurement-time`, `--noise-threshold`) pass through after `--` and are
+never fixed by brokkr, because a near-noise-floor effect needs them tuned per
+study.
 
 ## Toolchain pin and dirty check
 

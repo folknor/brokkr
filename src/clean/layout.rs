@@ -156,6 +156,11 @@ impl ProjectState {
         self.root.join("check-runtime.db")
     }
 
+    /// The size warnings already given (`check_cmd::advice`).
+    pub(crate) fn build_advice_file(&self) -> PathBuf {
+        self.root.join("build-advice.toml")
+    }
+
     pub(crate) fn parallel_timings_file(&self) -> PathBuf {
         self.root.join("parallel-timings.toml")
     }

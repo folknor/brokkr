@@ -168,7 +168,7 @@ impl Planner<'_> {
 
 /// The plan of the build `args` describe. Cargo's refusal of it is an error with
 /// cargo's own words.
-pub(super) fn plan_args(
+pub(crate) fn plan_args(
     console: &ConsoleSession,
     root: &Path,
     args: &[String],

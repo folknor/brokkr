@@ -3,35 +3,33 @@
 This page covers the test-running half of `brokkr check`, and the lanes
 `brokkr test` shares: how sweeps run, what a complete profile audits, and
 what a failed run reports. The reference part is "test" and its lane
-subsections, "nextest", "coverage", "Diagnostic continuation", "Feature
-unification", "member_check", "Dead filters", "Required tests" and "Test
+subsections, "nextest", "coverage", "Diagnostic continuation", "Resolving
+alone", "member_check", "Dead filters", "Required tests" and "Test
 environment". The command, its output and sweep selection are in
 `brokkr man check`; time ceilings are in `brokkr man hygiene`.
 
 ## test
 
-The test phase runs after clippy, one lane per selected sweep:
+The test phase runs after clippy, rustdoc and member-check, one lane per
+selected sweep:
 
+- **One process per test binary.** brokkr builds a lane's tests and starts each
+  binary itself, with the working directory and environment cargo would give
+  it. A serial lane runs them one after another, each on its own stream.
 - **Lint suppression.** `[lints] allow` and `allow_exact` reach every
   compiling call site of the run (pre-builds, prebuilds, `prepare`'s builds)
   through cargo's rustflags. `allow_exact` loses its file scope here and
   applies build-wide. Only rustc's own lints are passed; `clippy::`,
   `rustdoc::` and `cargo::` names never reach a build. See `[lints]` in
   `brokkr man config`.
-- **The failure list names every failure.** The serial lane passes
-  `--no-fail-fast` and isolates each test harness on its own stream, so a
-  harness that crashes can't hide or misattribute the failures of the
-  harnesses after it. A crash shows as `CRASHED HARNESS (signal: ...)`, with
-  the in-flight test as a suspect only.
-- **Without the isolation shim** the sweep drops `--no-fail-fast`, warns, and
-  stops at the first failing harness; a complete profile refuses such a
-  lane. The shim can't be installed under a configured runner or rustdoc, an
-  ambient build target (including the host triple), or a forwarded `--config` or `--target`.
-  It also needs procfs mounted for brokkr's own PID namespace, a known host
-  triple and kernel support for process file descriptors. A sweep whose
-  profile sets `test_threads` to anything but 1 never uses the shim. A `[[check]] target`
-  sweep uses the shim for both the triple's runner and the host's when the
-  shim can be installed.
+- **The failure list names every failure.** A lane goes on after a binary with
+  failed tests or a crash, so neither hides the failures of the binaries after
+  it. A timeout ends the run.
+- **A target runner.** A serial lane starts its binaries under the
+  `[target.TRIPLE].runner` cargo would use. The parallel and process-isolated
+  lanes refuse one. So does a `[[check]] target` sweep, on every lane, for a
+  runner that may apply to its triple (`brokkr man sweeps
+  check-target-execution`).
 - **A failing sweep ends the run** before later sweeps test, so their results
   are absent from a red run.
 - **Warnings** from a passing sweep's build, on every lane, and from its
@@ -40,16 +38,14 @@ The test phase runs after clippy, one lane per selected sweep:
 
 ### Build errors
 
-When a test sweep dies building, brokkr condenses the compiler errors one per
-line, as in the clippy phase, under a summary line labelled with the command
-that failed (`cargo test:`, or `cargo build:` for a support pre-build). The
-serial lane and support pre-builds read the errors from cargo's JSON
-messages, then print the rest of stderr as cargo wrote it, less the
+When the build of a lane's tests fails, brokkr prints the failing command, then
+the compiler's own rendered errors, then the rest of the build's stderr.
+
+A support pre-build condenses its errors one per line, as in the clippy phase,
+under a `cargo build:` summary. It then prints the rest of stderr, less the
 manifest lints the summary already lists. Only a lint's own lines go: a
-build-script print or progress line right after one stays. A lane whose
-build reports in text, such as `brokkr test`'s BUILD FAILED reporter, reads
-them from stderr. The build that prepares a nextest, parallel or isolated
-lane prints the compiler's own rendered errors instead, ahead of cargo's stderr.
+build-script print or progress line right after one stays. `brokkr test`'s
+BUILD FAILED report condenses its errors too, and reads them from stderr.
 
 When cargo exits nonzero on a check support pre-build, the report opens
 with the package and sweep that failed, then the failing command. Support
@@ -64,28 +60,17 @@ reads its errors from stderr and ends with its BUILD FAILED line.
 In the condensed report a `linking with ... failed` error keeps what the
 linker printed as its detail, the linker command line left out, since that
 output names the actual cause; the rendered errors keep rustc's full text.
-Where a captured build is replayed (the serial lane, support pre-builds and
-`brokkr test`'s captured builds), plain stdout lines printed during the
-failed build, such as a proc macro's or a build wrapper's, follow the errors;
-lines that read as cargo JSON records are left out. A build that fails its
-verification against the plan is reported the same way, with no test summary,
-and its verification error ends the run after that report.
+Where a captured build is replayed (support pre-builds and `brokkr test`'s
+captured builds), plain stdout lines printed during the failed build, such as a
+proc macro's or a build wrapper's, follow the errors. Lines that read as cargo
+JSON records are left out.
 
-Once the build has finished, a compiler error on stderr, such as a doctest
-rustdoc rejected, is reported as test output, not as a build failure. A run
-that failed with no test summary and no failing test named says so, then
-shows stderr and what the tests printed.
+A doctest that rustdoc can't compile is a failed test, not a build failure,
+because it is compiled when it runs.
 
-A test binary the parallel or isolated lane launched itself has no cargo
-around it, so all of its stderr is its own. When such a binary fails though
-every test passed, or with failures no test name accounts for, the report
-shows all of its stderr, nothing dropped as cargo chatter.
-
-On the serial lane, every target cargo reported as failed is listed after
-the failing tests, with the stderr it wrote and cargo's `to rerun pass`
-line. A doctest run that died before printing its summary therefore still
-shows, even beside another target's named failures. Long stderr is
-shortened, keeping its start and end.
+A test binary has no cargo around it, so all of its stderr is its own. When
+one fails though every test passed, or with failures no test name accounts for,
+the report shows all of its stderr.
 
 When an undefined symbol is rooted at the failing crate and an object that
 references it is an `.rcgu.o` codegen unit, brokkr suspects a stale
@@ -108,7 +93,7 @@ cargo clean by hand.
 A stale cache has a second form with no hint. Cargo's mtime-based
 fingerprinting can fail to invalidate a dependency crate's rlib, as when a
 source file is written with an mtime older than the cached fingerprint by a
-tool that preserves timestamps. A `-p`-scoped test build then reports a
+tool that preserves timestamps. A test build then reports a
 confident, false `E0599 no method named ...` against code that another shape
 (or the clippy phase) compiles fine. Run `brokkr clean --cargo PKG` with the
 stale dependency crate as `PKG`; touching any file in the stale crate also
@@ -145,7 +130,7 @@ libtest captures what a test prints with Rust's print macros and its panics. It
 doesn't capture a child process that inherits the test's output, so assert on
 the child's collected output to see it in the report. Under a forwarded
 `--nocapture` nothing is captured, and the report shows the stderr of the
-whole binary, or of the whole cargo run on the serial lane.
+whole binary.
 
 ### test_threads
 
@@ -185,13 +170,6 @@ per-test clock is wall-clock, so a test that is merely CPU-starved under heavy
 `test_threads` load can trip it; keep multi-second tests off the parallel
 lane. `brokkr test` always runs serially, whatever the profile's
 `test_threads`.
-
-A `certifies = "complete"` profile refuses this cargo-mediated parallelism at
-config load, and `prepare` refuses the same lane as a backstop. Many tests
-and harnesses share one stream with no harness isolation, so their executions
-can't be attributed. Use `parallel = { budget = N }` there: it runs the
-binaries concurrently, each on its own stream. Its worker count is bounded by
-the in-flight budget, and queued binaries don't each reserve an OS thread.
 
 ### Process isolation
 
@@ -242,7 +220,7 @@ and runs them in a pass of its own, apart from the test build: each example
 separately before edition 2024, and in 2024 every example it can't merge
 (`compile_fail`, `standalone_crate` and the like). That can make them too slow
 for the edit loop in a project with many examples; the gate checks them
-instead. Each sweep's `cargo test` is scoped to `--tests` (lib, bins and
+instead. Each sweep runs what `cargo test --tests` selects (lib, bins and
 integration tests, no doctests). A sweep that already has an explicit target
 selector is the exception, and its selector decides the targets: a profile's
 `--test NAME`, or a `--test`, `--lib`, `--doc`, ... token after
@@ -250,19 +228,24 @@ selector is the exception, and its selector decides the targets: a profile's
 
 You can opt back in two ways:
 
-- `[test] doctests = true` restores the full `cargo test` default, doctests
-  included. A Cargo target selector suppresses the default doctest pass; a
+- `[test] doctests = true` runs a serial sweep's doctests after its tests,
+  whatever the tests did. A Cargo target selector suppresses this pass; a
   positional Cargo test name only filters it.
-- `doc_only = true` on an entry makes a sweep that runs `cargo test --doc` and
-  nothing else, whatever the `[test]` flag. That's how a `parallel` or
+- `doc_only = true` on an entry makes a sweep that runs doctests and nothing
+  else, whatever the `[test]` flag. That's how a `parallel` or
   nextest build's doctests run outside a complete claim; see `doc_only` in
   `brokkr man sweeps`, including its refusals.
 
+brokkr builds the libraries, then starts rustdoc once for each library, with the
+command cargo would use. Each library's doctests are a stream of their own, so
+one library's failures don't stop the next, and the per-test cap applies. A
+timeout ends the run.
+
 A `certifies = "complete"` profile runs doctests whatever the flag says, once
 per tested build. For each lane whose build no `doc_only` entry of the same
-build carries, it derives a `cargo test --doc` lane of exactly that build
+build carries, it derives a doctest lane of exactly that build
 (`ENTRY (doctests)`). brokkr announces it at the top of the run and accounts
-for it per cargo resolution in the doctest block. The serial lanes run no
+for it per resolution in the doctest block. The serial lanes run no
 doctests inline, so none runs twice or under a lane's `skip` or `only`. A
 `[[quarantine]] category = "doctests"` entry suppresses the derived carriers,
 and the run names what it suppressed. The rules (which lanes owe doctests,
@@ -277,7 +260,7 @@ doctests unchecked unless it sets the key or selects them explicitly.
 No CLI switch overrides `[test] doctests`, and `--skip` can't stand in for
 one. Doctests share libtest's filter namespace with unit tests, so skipping
 them by pattern would also skip legitimate module tests. `brokkr test NAME`
-runs a named doctest only in a `doc_only` sweep, with `cargo test --doc NAME`.
+runs a named doctest only in a `doc_only` sweep.
 
 With `brokkr check -p`, brokkr applies the sweep's `packages` or
 `test_exclude_packages` rules first. For a `doc_only` sweep, it then skips
@@ -287,8 +270,7 @@ library with `doctest = false` counts because you asked for `--doc`. A
 bin-only package or a `cdylib`-only library doesn't count.
 
 For example, if `foo` has a library and `tool` has only a binary,
-`-p foo -p tool` keeps both in a combined run. Removing `tool` could change
-the features Cargo builds `foo` with. With `feature_unification = "package"`,
+`-p foo -p tool` keeps both in a combined run. Under `resolve = "alone"`,
 brokkr skips the separate run for `tool`. If no resolution remains, brokkr
 excludes the sweep from the test phase. That sweep then allows a forwarded
 target selector such as `--bins`.
@@ -300,40 +282,36 @@ inline doctests or a forwarded `--doc`.
 ### Parallel test binaries
 
 A `[[check]]` entry with `parallel = { budget = N }` runs its test binaries
-concurrently rather than letting cargo run them one at a time, under a budget
-of tests in flight across the sweep. It exists for the wall-clock floor.
-Cargo runs binaries sequentially and `--test-threads` parallelizes only
-within one. So a sweep can't finish faster than the sum, over binaries, of
-each binary's slowest test, a floor `test_threads` can't move.
+concurrently rather than one at a time, under a budget of tests in flight
+across the sweep. It exists for the wall-clock floor. A serial lane runs
+binaries one after another and `--test-threads` parallelizes only within one.
+So a sweep can't finish faster than the sum, over binaries, of each binary's
+slowest test, a floor `test_threads` can't move.
 
 The sweep builds once, then fans out by executing the prebuilt test binaries
-directly, never re-entering cargo. What runs is exactly what the prebuild
-built, on every selection shape, `test_exclude_packages` included. brokkr
-reproduces cargo's launch contract for each binary: cwd, loader path,
-`[env]`, build-script env, `CARGO_PKG_*` and `CARGO_BIN_EXE_*`. The
+directly. What runs is exactly what the prebuild built, on every selection
+shape, `test_exclude_packages` included. Every lane gives each binary cargo's
+launch contract: cwd, loader path, `[env]`, build-script env, `CARGO_PKG_*` and
+`CARGO_BIN_EXE_*`. The
 prebuild's generated `OUT_DIR` is a compile-time input. A supplied runtime
 `OUT_DIR` can reach the test. Direct execution refuses a bin
 target with conflicting runtime executable paths. The lane also applies
 these rules:
 
-- A configured target runner or ambient build target refuses the lane, and
-  every other direct-execution path, `brokkr test` included, rather than
-  being bypassed. A sweep's own `target` key is the supported way to run for
-  another triple; see `brokkr man sweeps`.
-- Forwarded cargo args only cargo can honour (`--no-run`, `--target`,
-  `--config`, `--manifest-path`, `--target-dir`) are rejected.
+- A configured target runner or ambient build target refuses the lane, as it
+  does the process-isolated lane and `brokkr test`. A sweep's own `target` key
+  is the supported way to run for another triple; see `brokkr man sweeps`.
+- These forwarded cargo args are rejected: `--no-run`, `--target`, `--config`,
+  `--manifest-path` and `--target-dir`.
 - Cargo target selectors after `--` (`--test NAME`, `--lib`, `--bins`, ...)
   narrow which binaries the sweep plans, unioned with the sweep's own
   `tests` and `lib_tests`.
 - The sweep's `exclude_tests` then drops its targets from the plan, after the
   build. This lane, the process-isolated lane and the nextest lane (as a
-  filterset term) can do that, since a serial lane hands cargo its selection
-  whole. An exclusion matching no integration-test target the lane built
-  fails the lane, as a stale `tests` name fails cargo. The re-verification
-  before the lane runs holds the same binaries out.
-- On a sweep selecting exactly the whole workspace,
-  `feature_unification = "auto"` still promotes the prebuild to workspace
-  unification; an explicit `selected` is honoured.
+  filterset term) do that; a serial lane refuses the key. An exclusion matching
+  no integration-test target the lane built fails the lane, as a stale `tests`
+  name fails the build. The re-verification before the lane runs holds the same
+  binaries out.
 
 Each binary claims a share of the budget proportional to its cost for this
 run: the sum of the recorded durations of the tests it will execute
@@ -405,11 +383,11 @@ must not get a vote in what a brokkr gate runs.
 
 brokkr and the engine split the work this way:
 
-- **brokkr owns the compile shape.** The build is brokkr's own
-  `cargo test --no-run` with the sweep's selection, features, unification
-  pin, cargo profile, `[lints]` allows and env, streamed into nextest's
+- **brokkr owns the compile shape.** The build is brokkr's own, with the
+  sweep's selection, features, `resolve`, cargo profile, `[lints]` allows and
+  env, streamed into nextest's
   binary list builder. So a nextest lane and a libtest lane with equal compile
-  inputs share the target dir and dedupe in clippy. `harness` is execution
+  inputs share their builds and dedupe in clippy. `harness` is execution
   policy, never part of the build shape. The run and the coverage listing
   require valid Cargo artifact records and a `build-finished` record with
   `success: true`. An incomplete or invalid stream fails the lane.
@@ -421,8 +399,8 @@ brokkr and the engine split the work this way:
   engine lists and runs every host binary under that one runner. A complete
   check lists each binary a second time for its coverage, and brokkr runs
   those listings under the same runner.
-- **brokkr owns the test env.** The sweep env the libtest lanes set on
-  `cargo test` reaches every test process and listing run the engine starts:
+- **brokkr owns the test env.** The sweep env the libtest lanes give their
+  tests reaches every test process and listing run the engine starts:
   `[[check]] env`, a profile's `env`, `BROKKR_TEST_BIN_DIR`, and host-specific
   values like nidhogg's `CARGO_TARGET_TMPDIR`. The engine builds its own
   commands, so brokkr passes the pairs through the one route it applies to
@@ -519,8 +497,8 @@ The lane refuses:
 These config compositions are load errors:
 
 - `harness = "nextest"` with `parallel`, since that's two execution owners
-- `harness = "nextest"` with `feature_unification = "package"`, which has no
-  per-package plan
+- `harness = "nextest"` with `resolve = "alone"`, since the lane runs one build
+  per sweep
 - `harness = "nextest"` on a profile that sets `isolation = "process"`. The
   engine already runs every test in its own process, and the intent should
   have one spelling.
@@ -604,8 +582,8 @@ certifies only that the failed run's record is complete, never the gate.
 ### prepare
 
 Before any test runs, brokkr builds every attempted lane (support builds
-first, then its shape, `cargo test --no-run`) and lists every binary with
-nothing compiling alongside. It writes the plan to
+first, then its tests) and lists every binary with nothing compiling
+alongside. It writes the plan to
 `.brokkr/accounting/RUN-ID/plan.json`: the selected executions per lane, each
 test executable's content hash, and the support executables. The plan can
 use up to 64 MiB. The journal beside it writes observations as they happen,
@@ -644,11 +622,12 @@ writes stdout, brokkr retries its listing with plain `--list`.
 A support build inventory requires valid artifact records and a successful
 build-finished record.
 
-A lane that runs its binaries directly (parallel, isolated, nextest) re-hashes
-them before it runs. If they still match, it runs them with no cargo call. If
-they changed, brokkr rebuilds the lane and checks it against the plan. Under a
-complete claim any difference is a hard error ("artifacts changed since the
-plan"), never a silent re-plan.
+Every lane that runs test binaries re-hashes them before it runs. If they still
+match, it runs them without building. If they changed, brokkr rebuilds the
+lane, its support builds first, and checks it against the plan. Under a complete
+claim any difference is a hard error ("artifacts changed since the plan"), never
+a silent re-plan. Otherwise the lane runs what it builds now, and its inventory
+is reported unavailable with the reason.
 
 Every one of these checks reads the files in full. On a project with large
 debug test executables, preparing costs read time proportional to their total
@@ -656,19 +635,11 @@ size several times over. The run log names what each hash site read in the
 prepare phase and in the test phase
 (`prepare: hashed N files at SITE, BYTES read in TIME`). Restore builds,
 logged as `prepare: sweep 'LABEL': rebuilt before listing`, add more. They
-come from sweeps that share one target dir and overwrite each other's
-uplifted binaries. Folding disjoint feature sweeps into one package-mode
-entry gives them a directory of their own (see `brokkr man sweeps`).
+come from sweeps that build a program under the same name, such as
+`debug/tool`, and overwrite each other's.
 
-A serial or doc-only lane makes no build of its own before it runs. The lane
-enters cargo once, for its `cargo test`, and that run's own build is what
-gets checked. Its `build_packages` support builds run again first only when a
-file the plan listed changed. When cargo reports the build finished, before
-it starts any test, brokkr holds what it built to the plan, and the harness
-isolation holds every test binary until that's done. Under a complete claim a
-difference refuses that run's binaries before any test runs. Otherwise the
-lane runs, and its inventory is reported unavailable with the reason. A
-serial lane without harness isolation has no inventory to hold it to.
+A doc-only lane has no binaries to list. Its support builds run again before it
+runs, since another lane may have put its own in their place.
 
 The run log names any test binary a lane listed with no tests at all, when
 the lane neither filters by name nor selects targets explicitly. Every check
@@ -676,12 +647,7 @@ builds and spawns it for nothing; `test = false` on that target in
 `Cargo.toml` skips both.
 
 Under a complete claim, a lane that can't be prepared leaves the plan
-incomplete and no tests run (`failed_phase: "prepare"`). Two lane shapes can't
-be attributed and are refused there:
-
-- a serial lane whose harness isolation can't be installed
-- cargo-mediated parallelism (`test_threads` other than 1); use
-  `parallel = { budget = N }` instead
+incomplete and no tests run (`failed_phase: "prepare"`).
 
 ### Green invariant
 
@@ -793,10 +759,9 @@ the doctest block and the run's termination:
 
 A doctest carrier entry also lists two fields when non-empty:
 
-- **`missing`**: the cargo resolutions it owed a rustdoc stream that
-  presented none (a package name, or `the lane's selection` for a combined
-  one)
-- **`declined`**: the libraries a derived carrier declined for their
+- **`missing`**: the resolutions it owed a rustdoc stream that presented none
+  (a package name, or `the lane's selection` for a combined one)
+- **`declined`**: the libraries a derived carrier left out for their
   manifest's `doctest = false`
 
 `policy_coverage.status` is `passed`, `failed` (orphans, stale entries, dead
@@ -847,15 +812,15 @@ This works because every run that runs tests, partial profiles and
 "coverage prepare"), without the policy universe a complete claim adds. The
 inventory has three degraded states:
 
-- **unavailable**: a lane that can't be attributed to binaries
-  (cargo-mediated parallelism, no harness isolation). Only the suspects its
-  shared stream blamed can be named.
+- **unavailable**: a lane that couldn't be prepared, or that ran a newer build
+  than the plan describes.
 - **unenumerable**: a binary that answers no libtest `--list`.
 - **partial**: the inventory of a lane holding an unenumerable binary.
 
-Outside a complete claim, brokkr records preparation failures and the lane
-runs as it always does. A `harness = false` target in a partial profile's
-serial lane is never executed to ask for a listing.
+Outside a complete claim, brokkr records a preparation failure in the plan and
+reports it when the lane's turn comes. A `harness = false` target in a partial
+profile's serial lane is never executed to ask for a listing. The lane runs it
+and goes by its exit status.
 
 ### Report
 
@@ -951,26 +916,11 @@ with nothing else to explain it is an `unclean_exit` anomaly, so the run isn't
 green. A nonzero exit that a failed test, a kill or a stop explains isn't
 counted twice.
 
-## Feature unification
+## Resolving alone
 
-A `[[check]]` entry's `feature_unification` chooses which feature graph its
-cargo invocations resolve against:
-
-| Value | Meaning |
-|---|---|
-| `auto` (default) | brokkr policy: pin nothing, except the parallel lane's whole-workspace promotion (see "test parallel test binaries"). |
-| `selected` | Pin cargo's default: each selected package resolved with only the features that selection requires. |
-| `workspace` | Pin workspace-wide unification: every member contributes features, whatever the selection. |
-| `package` | Pin per-package resolution, the shape `cargo install` produces. Requires a non-empty `packages`. |
-
-The three explicit values mirror cargo's own `resolver.feature-unification`
-vocabulary. Each pins its value on the argv (`-Zfeature-unification` plus a
-`--config`), so a lane's resolution doesn't depend on whether the consuming
-repository has a matching `[resolver]` block in `.cargo/config.toml`. A CLI
-`--config` outranks a config file, so the pin wins. `auto` is the one value
-that defers to ambient config, which is why the default is spelled `auto`
-rather than `selected`: absence and `auto` mean the same thing, so writing
-the default out can't change behaviour.
+A sweep with `resolve = "alone"` builds each of its `packages` by itself, the
+shape `cargo install` produces (`brokkr man sweeps resolve`). This section
+covers when to test that shape, and what changes in a lane that has it.
 
 ### Install shape
 
@@ -978,110 +928,88 @@ The member_check phase compiles the install shape but runs no tests, so it
 can't see a runtime defect: a crate whose behaviour depends on a feature a
 sibling workspace member enables. Take a daemon that depends on a crate with
 `default-features = false` and calls a `#[cfg(feature)]`-gated path. It
-compiles identically either way. Under workspace resolution a sibling donates
-the feature and every dev build passes, while every installed binary takes
-the other arm. Only running that package's tests in package resolution tells
-them apart. These two entries run two such lanes:
+compiles either way. In the workspace a sibling donates the feature and every
+dev build passes, while every installed binary takes the other arm. Only running
+that package's tests alone tells them apart. These two entries run two such
+lanes:
 
 ```toml
 [[check]]
 name = "daemon-install-shape"
+resolve = "alone"
 packages = ["broadarrow-daemon"]
-feature_unification = "package"
 
 [[check]]
 name = "run-prep-adapter-free"
+resolve = "alone"
 packages = ["broadarrow-run-prep"]
-feature_unification = "package"
 no_default_features = true
 ```
 
-The second lane is why this is an explicit key rather than a flag derived from
-`[bin] install`. A crate's install shape and its adapter-free consumer shape
-are different questions, and only the first could be derived.
+A crate's install shape and its adapter-free consumer shape are different
+questions, so each has its own entry. To ask the first one once, for any
+package, run `brokkr check --alone -p PKG` (`brokkr man check package-scope`).
 
-### Package mode
+### One build per package
 
-`feature_unification = "package"` has these consequences:
+A lane that resolves its packages alone differs from any other in these ways:
 
-- **One cargo invocation per `packages` entry**, never a batched multi-`-p`,
-  for the same measured reason as the member_check phase (see
-  "member_check"). This applies to clippy, the prebuild, the test run, the
-  parallel fan-out and the `prepare` phase's enumeration alike.
-- **A glob in `packages` is one entry**, so the members it matches share an
-  invocation. That invocation can fail with the type errors "member_check"
-  describes, on code that is fine. A parallel or isolated lane can also leave
-  out a configured target whose manifest sets `test = false`. List the packages
-  by name to give each its own invocation. A glob you pass with `-p` is split
-  into one invocation per member.
-- **Its own target dir** (`TARGET/.brokkr-targets/.unify-package[-v1-sweep-HASH]`). A
-  different resolution re-fingerprints units and would otherwise rebuild
-  against every ordinary sweep on every run, in both directions. The lane's
-  per-package resolutions share the dir: cargo fingerprints independent
-  invocations correctly within one directory. A lane exports a single
-  `BROKKR_TEST_BIN_DIR`, so a directory per package would leave a
-  multi-package lane with no one place holding the binaries its tests spawn.
-- **Its own coverage shape per resolution.** Under `certifies = "complete"` a
-  two-package package-mode lane audits as two shape resolutions, labelled
-  `ENTRY/PACKAGE`, its pairs tagged with the resolution. It doesn't need
-  `curated = true`: package scoping narrows the universe and the selection
-  together, so an unfiltered lane selects its whole universe and leaves no
-  orphans.
-- **Forwarded package selectors are refused.** Under package mode, brokkr
-  refuses forwarded selectors such as `-p other`, `--workspace` and its
-  alias `--all`. Cargo unions selection flags, which would widen a
-  resolution that must hold exactly one package.
-- **Each resolution gets only its package's features.** brokkr projects an
-  entry's package-qualified tokens onto each resolution's one package, so
-  `strategy/hotpath` doesn't reach the `vm` resolution (see
-  `brokkr man check feature-projection`).
-- **Each resolution gets only its package's target selectors.** Serial,
-  parallel and isolated lanes combine configured and forwarded selectors.
-  Each configured target, glob or `lib_tests` must match a package in the
-  entry's own `packages`, whatever `-p` leaves of them, and each forwarded one
-  a package selected for the run. Only packages with a matching target receive
-  that selector, even when its manifest sets `test = false`.
+- **Each package is a build of its own**, in clippy, rustdoc, the tests and
+  `prepare`'s listing. That includes each member a glob in `packages` or `-p`
+  matches. brokkr never builds several in one go, for the same measured reason
+  as in the member_check phase (see "member_check").
+- **Each package has a coverage shape of its own.** Under
+  `certifies = "complete"` a lane over two packages audits as two shapes,
+  labelled `ENTRY/PACKAGE`. It doesn't need `curated = true`: package scoping
+  narrows the universe and the selection together, so an unfiltered lane
+  selects its whole universe and leaves no orphans.
+- **Forwarded package selectors are refused**, such as `-p other`,
+  `--workspace` and its alias `--all`. They would widen a build that must hold
+  exactly one package.
+- **Each build gets only its package's features.** `strategy/hotpath` doesn't
+  reach the build of `vm` (see `brokkr man check feature-projection`).
+- **Each build gets only its package's target selectors.** Serial,
+  parallel and process-isolated lanes combine configured and forwarded
+  selectors. Each configured target, glob or `lib_tests` must match a package in
+  the entry's own `packages`, whatever `-p` leaves of them, and each forwarded
+  one a package selected for the run. Only packages with a matching target
+  receive that selector, even when its manifest sets `test = false`.
 - **A package with none of the configured targets runs no tests.** A parallel
-  or isolated lane still builds its default test set, which the selectors then
-  narrow to nothing. A serial lane skips it, and so does any lane when you
-  forward a target selector the package lacks. A serial lane left with no
-  package to test fails.
-- **The mode is part of the build shape**, and of what `brokkr test` dedupes
-  on. A package-mode and a workspace-mode lane never dedupe into each other in
-  clippy, in `brokkr test`, or in the coverage audit.
+  or process-isolated lane still builds its default test set, which the
+  selectors then narrow to nothing. A serial lane skips it, and so does any lane
+  when you forward a target selector the package lacks. A serial lane left with
+  no package to test fails.
+
+`resolve` is part of the build shape, and of what `brokkr test` dedupes on. Two
+lanes that resolve differently never dedupe into each other, in clippy, in
+`brokkr test` or in the coverage audit.
 
 ## member_check
 
-The member_check phase resolves each workspace member alone. Every other
-compiling phase resolves features over a selection that includes sibling
-workspace members, so a shared dependency's features are the union of what
-all members ask for. `cargo install -p MEMBER`, and `brokkr install` per
+The member_check phase resolves each workspace member alone, before the tests. A
+sweep that resolves members together gives a shared dependency the union of the
+features they ask for. `cargo install -p MEMBER`, and `brokkr install` per
 `[bin] install` package, resolves each package alone. A call site that
 compiles only because a sibling enables a third-party feature (a tokio,
 hyper or upstream-crate feature, not only the workspace's own) is green under
-every workspace-selected sweep and fails at install time, on the deploy path.
+every `resolve = "workspace"` sweep and fails at install time, on the deploy
+path.
 
-The phase closes that gap with one `cargo check` per workspace member under
-`-Zfeature-unification` with `resolver.feature-unification="package"`. That
-cargo mode resolves a selected package as though it were selected alone,
-which is `cargo install`'s boundary. The invocation also passes `--locked`,
-`--keep-going`, the configured profile, and the `[lints]` allows through the
-same rustflags plumbing as the test phase. The CLI `--config` outranks a
-repo's committed `.cargo/config.toml`, so a workspace-mode unification pin
-(adopted for the parallel lane) and this phase coexist.
+The phase closes that gap with one check build per workspace member, which has
+only the features that member asks for. The build uses the lockfile as it is
+(`--locked`), the configured profile, and the `[lints]` allows through the same
+rustflags plumbing as the test phase.
 
 brokkr checks every member even after an earlier one fails, so one run
-reports the whole workspace. The member builds and their `--bin NAME`
-eligibility probes all use the `.brokkr-targets/.unify-package` target directory under
-Cargo's metadata-resolved target dir. That keeps this package graph out of
-the workspace-shared cache while every member and every run reuse it
-incrementally.
+reports the whole workspace. A member that fails also stops the check before
+its tests run. The builds are kept between runs, so a run compiles only what
+changed. The phase never skips a member because its manifest is unchanged.
 
 The `[member_check]` table configures the phase; this one shows each key:
 
 ```toml
 [member_check]
-when = "gate"               # "off" | "gate" (default) | "always"
+when = "always"             # "off" | "gate" | "always" (default)
 targets = ["lib", "bins"]   # default; any non-empty subset
 profile = "dev"             # "dev" (default) | "release"
 skip = [{ package = "xtask", reason = "tooling, never installed" }]
@@ -1098,22 +1026,21 @@ The keys mean:
 - **`targets`** spells `lib` and `bins`, nothing else: production targets
   only. Tests, benches and examples pull the member's dev-dependencies into
   the same resolve, and a dev-dependency can donate a feature to a dependency
-  the production targets also use. Package unification isolates members from
-  each other, not a member's targets from each other. A member with no target
+  the production targets also use. Resolving alone isolates members from each
+  other, not a member's targets from each other. A member with no target
   of one selected class is fine as long as it has one of the other; a member
   with none at all fails (skip it with a reason).
 - **`profile`** is part of the claim and named on the ok line. Code can
   differ under `debug_assertions`, so a dev check says nothing about release.
 
-The phase invokes cargo per package rather than once with a batched
-multi-`-p`, because of a measured false positive. Cargo dedupes units across a
+The phase builds each package separately rather than all at once, because of a
+measured false positive. Cargo dedupes units across a
 batched graph. With two feature variants of a shared dependency in the batch,
 a path dependency whose own features don't vary dedupes onto one variant,
 while a crate between them compiles against both. That produced
 "expected `AccountId`, found `AccountId`" errors in an innocent intermediate
-crate, a shape no real `cargo install` can resolve into. Per-package
-invocations are the advertised boundary, and they attribute every error to
-the member whose resolve produced it.
+crate, a shape no real `cargo install` can resolve into. Separate builds also
+attribute every error to the member whose resolve produced it.
 
 When one resolve builds more than one feature set of a crate version, the
 failure output names the crate as a candidate cause. Otherwise rustc's
@@ -1136,31 +1063,19 @@ dependency graph with `brokkr install`, which passes `--locked` (see
 re-resolve instead, and then this phase's green says nothing about the
 versions they pick.
 
-Two refusals keep it honest:
+A member can't pass without having compiled something. Cargo silently skips a
+bin whose `required-features` are unsatisfied, so brokkr compares what was built
+with each member's declared production targets. It keys them by the member's
+exact package id, target class and name, and credits only non-test compiles:
 
-- **Zero-target refusal.** `--bins` silently skips a bin whose
-  `required-features` are unsatisfied, so brokkr compares the artifact stream
-  against each member's declared production targets. It keys them by the
-  member's exact package id, target class and name, and credits only non-test
-  compiles, so a gate that checked nothing can't read as green. A lib missing
-  from a successful stream fails, since a lib has no `required-features` to
-  excuse it. A bin missing from the stream is put to cargo by name
-  (`--bin NAME`, every other resolution argument identical). A build whose
-  stream has the bin's artifact credits it, a compile error fails the member,
-  and cargo's own `requires the features` refusal naming that target waives
-  it, since `cargo install` would skip it too. Anything else fails closed.
-  brokkr names waived bins and leaves them out of the checked bin count.
-  A member whose targets are all waived still fails.
-- **No toolchain fallback.** A cargo without package-mode support fails with
-  a named remedy: update nightly, or turn the phase off
-  (`[member_check] when = "off"`, or `[bin] install_feature_check = "off"`
-  for the install gate). Falling back to selected mode would silently
-  recreate the workspace-unified graph the phase exists to leave. That
-  classification aborts the phase, so it requires a positive match on cargo's
-  own option rejection and the absence of rustc diagnostics. A substring test
-  for "nightly" would match ordinary compile output and a dependency named
-  `nightly-helper` alike, and abort the remaining members with a false
-  remedy.
+- A missing lib fails, since a lib has no `required-features` to excuse it.
+- brokkr asks cargo for a missing bin by name (`--bin NAME`, every other
+  argument identical). If the build then has the bin, it counts. A compile
+  error fails the member. Cargo's own `requires the features` refusal naming
+  that target waives the bin, since `cargo install` would skip it too.
+  Anything else fails.
+- brokkr names waived bins and leaves them out of the checked bin count. A
+  member whose targets are all waived still fails.
 
 brokkr deliberately doesn't decide bin eligibility from `required-features`
 itself. That would mean reproducing namespaced features, `dep:` suppression
@@ -1184,24 +1099,27 @@ one-line form like every other phase. For a low-noise debug loop, run with
 
 ### when
 
-`when` takes `off`, `gate` or `always`, default `gate`: the phase runs only
-under a `certifies = "complete"` profile. Per-member resolution deliberately
-compiles duplicate variants of shared dependencies, so it's priced for the
-pre-landing run, not the edit loop. `[[script_check]]` takes the same key but
-defaults to `always`.
+`when` takes `off`, `gate` or `always`, default `always`. With `gate` the phase
+runs only under a `certifies = "complete"` profile. The first run compiles
+variants of shared dependencies that no other phase has. After that only what
+changed is compiled.
 
-Without a `[member_check]` table, a non-empty `[bin] install` or
-`install_paths` implies an install gate. The phase runs over the install
-packages only, their bins only, at the profile `brokkr install` builds
-(`[bin] install_profile`, else `profile` or `debug`), at
-`[bin] install_feature_check`'s cadence (default `gate`). With `install`
-alone, a package there that isn't a workspace member fails the phase. With
-`install_paths` or `install_except`, the phase resolves the selection as
-`brokkr install` does, once per package, before `-p` narrows it, and
-fails on whatever would refuse the install. A `[member_check]` table supersedes
-the implied gate with every member and its own targets, profile and `when`, so
-`install_feature_check` beside one is a load error. With neither, the phase is
-inert.
+Without a `[member_check]` table the config decides:
+
+- **`[[check]]` entries**: the phase runs on every check, over every member,
+  with the defaults above.
+- **`[bin] install_feature_check`** beside a non-empty `[bin] install` or
+  `install_paths`: the phase runs over the install packages only, their bins
+  only, at that key's cadence. The profile is the one `brokkr install` builds
+  (`[bin] install_profile`, else `profile` or `debug`), or release for a
+  custom one.
+- **Neither**: the phase is inert.
+
+With `install` alone, a package there that isn't a workspace member fails the
+phase. With `install_paths` or `install_except`, the phase resolves the
+selection as `brokkr install` does, once per package, before `-p` narrows it,
+and fails on whatever would refuse the install. A `[member_check]` table
+replaces all of this, so `install_feature_check` beside one is a load error.
 
 A partial profile may name `member_check` in `skip_phases`; `install_feature`
 is accepted there as the same phase. The phase budget is the test phase's,
@@ -1299,8 +1217,7 @@ sweep it applies to. brokkr logs the sweep, filters and reason when a sweep
 is unjudged:
 
 - not attempted by this invocation (a CLI `-p` that leaves it out), couldn't
-  be prepared, or has no inventory (a serial lane whose harnesses can't be
-  attributed)
+  be prepared, or has no inventory
 - a nextest lane, since a lane's engine listing is never existence evidence
   (a package-scoped filterset reports a whole suite as skipped with no
   testcases), or a `doc_only` lane
@@ -1379,18 +1296,15 @@ nextest lanes.
   `lanes` meets the requirement through either. A profile that runs only the
   half without the test fails.
 - **Each build answers for itself.** Two lanes with different `env` compile
-  the entry twice, and the test must run in both. Under
-  `feature_unification = "package"`, so must each `packages` entry that
-  selects the test's package. If a test belongs in only one of the builds,
-  give that build an entry of its own.
+  the entry twice, and the test must run in both. If a test belongs in only
+  one of the builds, give that build an entry of its own.
 
 ### Missing evidence
 
 On a green test phase, a requirement brokkr can't show to be met counts as
 unmet. That happens when no lane shows the test ran and:
 
-- a lane has no inventory (`test_threads` other than 1 on a plain libtest
-  sweep, or no harness isolation)
+- a lane has no inventory
 - the test's binary can't be listed
 - a lane was rebuilt after the plan was made, so the plan no longer describes
   it
@@ -1418,8 +1332,8 @@ its target can't take its requirement away. A requirement isn't owed when:
 - a forwarded test name, `--skip`, `--exact` or `--ignored` leaves out the
   test's name
 - a forwarded argument replaces what is built: package selection, features,
-  the cargo profile, `--target`, `--config`, `--manifest-path` or
-  `--no-run`. brokkr doesn't check whether the replacement changes anything.
+  the cargo profile, `--target`, `--config` or `--manifest-path`. brokkr doesn't
+  check whether the replacement changes anything.
 
 Any other forwarded argument, such as `--offline`, leaves it owed. An ad-hoc
 `--features` run takes no `[[check]]` entry, `brokkr test` runs one test, and
@@ -1428,7 +1342,7 @@ a run that skips the test phase runs none, so none of them judges the key.
 ## Test environment
 
 Both `brokkr check` (test phase) and `brokkr test` set `BROKKR_TEST_BIN_DIR`
-on every `cargo test` invocation, sweeps with empty `build_packages`
+for every test and test build, sweeps with empty `build_packages`
 included. It names the directory holding the just-rebuilt `build_packages`
 artefacts:
 
@@ -1440,12 +1354,14 @@ artefacts:
   `--debug` or `[test] debug` applies. It follows the sweep's own `profile`
   when the sweep declares one.
 
-The profile tracks the cargo invocation one to one; it doesn't track whatever
-profile cargo compiles the test harness with. `TARGET` comes from
-`cargo metadata --no-deps`. A sweep with a `target` triple or a single Cargo
-build target (`CARGO_BUILD_TARGET` or `build.target`, even the host triple) gets
-`TARGET/TRIPLE/PROFILE`, where its own artifacts go. Host units cargo builds
-alongside, such as a proc-macro's test harness, receive the same directory.
+The profile is the one the sweep builds under; it doesn't track whatever
+profile cargo compiles the test harness with. `TARGET` is where brokkr's
+builds are kept, `.brokkr-build/target` in the target directory that `cargo
+metadata --no-deps` gives. A sweep with a `target` triple or a single Cargo
+build target (`CARGO_BUILD_TARGET` or `build.target`, even the host triple)
+gets `TARGET/TRIPLE/PROFILE`, where its own artifacts go. Host units cargo
+builds alongside, such as a proc-macro's test harness, receive the same
+directory.
 
 For a shared sweep in a worktree, brokkr gives Cargo the same directory
 pins it uses for metadata. A support build needs one output directory.
