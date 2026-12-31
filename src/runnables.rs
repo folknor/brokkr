@@ -744,6 +744,14 @@ fn build_config(
     }
 }
 
+/// Target and workspace from the same fresh Cargo query.
+pub(crate) struct BenchTarget {
+    pub package: crate::build::BuildPackage,
+    pub target: String,
+    pub example: bool,
+    pub workspace_root: PathBuf,
+}
+
 /// A script bench's build target, resolved as `brokkr build` resolves NAME
 /// (`name` > `[bin] default` > the sole runnable) in `build_root`. The
 /// package retains its ID from this discovery for the artifact lookup.
@@ -760,7 +768,7 @@ pub(crate) fn resolve_build_target(
     build_root: &Path,
     cfg: Option<&BinConfig>,
     name: Option<&str>,
-) -> Result<(crate::build::BuildPackage, String, bool), DevError> {
+) -> Result<BenchTarget, DevError> {
     let pins = worktree_env(console, build_root)?;
     let env: Vec<_> = pins
         .iter()
@@ -773,11 +781,15 @@ pub(crate) fn resolve_build_target(
             "no target chosen: name one in the bench's `target` or set [bin] default".into(),
         ));
     };
-    Ok((
-        crate::build::BuildPackage::discovered(target.package.clone(), target.package_id.clone()),
-        target.name.clone(),
-        target.example,
-    ))
+    Ok(BenchTarget {
+        package: crate::build::BuildPackage::discovered(
+            target.package.clone(),
+            target.package_id.clone(),
+        ),
+        target: target.name.clone(),
+        example: target.example,
+        workspace_root: PathBuf::from(&metadata.workspace_root),
+    })
 }
 
 /// Copy `exe` to `store/<xxh128>/<file name>` and return that path and the

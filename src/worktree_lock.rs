@@ -11,7 +11,7 @@
 //! manifests; a seed only equalizes the starting bytes. A lock the commit does
 //! track is never seeded: `worktree::restore` puts it back to the commit's.
 //!
-//! Only the conventional layout is managed: the root `Cargo.toml` is its own
+//! Only the conventional layout is seeded: the root `Cargo.toml` is its own
 //! workspace root (a `[workspace]` table, or a standalone `[package]`) on
 //! both sides. Cargo metadata reports the workspace root, but no stable
 //! pre-resolution interface reports the effective lockfile path. The
@@ -237,6 +237,43 @@ pub(crate) fn install(
     Ok(())
 }
 
+/// Admission only inspected the build directory. For a member, use the
+/// workspace Cargo identified during target discovery. A worktree's parent
+/// lock was never seeded. Only a tracked lock inside this checkout has a
+/// known origin there. The store rejects a digest for an unmanaged lock.
+pub(crate) fn workspace_source(
+    console: &ConsoleSession,
+    build_root: &Path,
+    workspace: &Path,
+    admitted: Source,
+    committed: bool,
+) -> Source {
+    if workspace == build_root {
+        return admitted;
+    }
+    if !committed {
+        return Source::Live;
+    }
+    let inspected = crate::git::checkout_root(console, build_root).and_then(|checkout| {
+        if workspace.starts_with(checkout) {
+            tracked(console, workspace)
+        } else {
+            Ok(false)
+        }
+    });
+    match inspected {
+        Ok(true) => Source::Tracked,
+        Ok(false) => Source::Unmanaged,
+        Err(error) => {
+            console.warn(&format!(
+                "lockfile: cannot establish the origin of {}: {error}",
+                crate::output::path(&workspace.join(ROOT_LOCKFILE))
+            ));
+            Source::Unmanaged
+        }
+    }
+}
+
 /// The xxh3-128 digest of `root/Cargo.lock` once a build there succeeded:
 /// `None` for an unmanaged layout, an absent or non-regular lockfile, or a
 /// failed read. Read errors are warned about without failing the build.
@@ -333,6 +370,54 @@ mod tests {
         assert_eq!(digest(console, &dir, Source::Unmanaged), None);
         let d = digest(console, &dir, Source::Live).expect("digest");
         assert_eq!(d.len(), 32);
+    }
+
+    #[test]
+    fn member_evidence_uses_the_workspace_lock_without_seeding_it() -> Result<(), DevError> {
+        let console = &ConsoleSession::new();
+        let root = tree("member_lock", "[workspace]\nmembers = ['member']\n");
+        let member = root.join("member");
+        std::fs::create_dir(&member)?;
+        std::fs::write(member.join("Cargo.toml"), "[package]\nname = 'member'\n")?;
+        std::fs::write(root.join(ROOT_LOCKFILE), "workspace")?;
+        std::fs::write(member.join(ROOT_LOCKFILE), "stale")?;
+        let source = workspace_source(console, &member, &root, live(&member), false);
+        assert_eq!(source, Source::Live);
+        assert_eq!(
+            digest(console, &root, source),
+            Some(format!(
+                "{:032x}",
+                xxhash_rust::xxh3::xxh3_128(b"workspace")
+            ))
+        );
+        let git = |args: &[&str]| crate::git::run(console, &root, "fixture", args.iter().copied());
+        git(&["init", "-q", "--template="])?;
+        git(&["add", "--force", "Cargo.toml"])?;
+        let commit = || {
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--no-gpg-sign",
+                "-qm",
+                "fixture",
+            ])
+        };
+        commit()?;
+        let origin = || workspace_source(console, &member, &root, Source::Unmanaged, true);
+        assert_eq!(origin(), Source::Unmanaged);
+        git(&["add", "--force", ROOT_LOCKFILE])?;
+        commit()?;
+        assert_eq!(origin(), Source::Tracked);
+        assert_eq!(
+            workspace_source(console, &root, &root, Source::Seeded, true),
+            Source::Seeded
+        );
+        Ok(())
     }
 
     #[test]

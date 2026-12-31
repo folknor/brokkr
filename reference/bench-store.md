@@ -158,7 +158,13 @@ groups or compares on it. Storing native bytes would be a new
 decision, so it is not done; the admission warning previews native bytes
 while the checkout is live.
 
-**`lockfile`** is the build root's `Cargo.lock` as `{source, digest}`:
+**`lockfile`** records the Cargo workspace's `Cargo.lock` as
+`{source, digest}`. For a member, brokkr uses the workspace root Cargo
+reports during target discovery. A live member uses the workspace's own
+lock. In a commit worktree, brokkr records a workspace lock outside the
+member as `tracked` only if the checkout contains it and the commit tracks
+it. Otherwise its origin stays `unmanaged` because admission only checks
+the member directory for seeding.
 
 - `source` is one of `live`, `tracked`, `seeded`, `retained`, `fresh` or
   `unmanaged`, observed before the build.
