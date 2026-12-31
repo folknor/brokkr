@@ -64,7 +64,8 @@ fn the_target_source_is_decided_on_merged_flags() {
 /// unmodelled rather than the host.
 #[test]
 fn build_target_merges_across_the_chain() {
-    let root: &dyn Fn() -> Option<String> = &|| Some("x86_64-unknown-linux-gnu".to_owned());
+    let root: &dyn Fn() -> Result<String, crate::error::DevError> =
+        &|| Ok("x86_64-unknown-linux-gnu".to_owned());
     let none = EffectiveEnv::new(&[]);
     let arrays = vec![
         (
@@ -77,7 +78,7 @@ fn build_target_merges_across_the_chain() {
         ),
     ];
     assert_eq!(
-        target_triples_for_sink(root, &arrays, none),
+        target_triples_for_sink(root, &arrays, none).unwrap(),
         Some(vec![
             "wasm32-unknown-unknown".into(),
             "x86_64-unknown-none".into()
@@ -93,13 +94,13 @@ fn build_target_merges_across_the_chain() {
             doc("[build]\ntarget = [\"wasm32-unknown-unknown\"]\n"),
         ),
     ];
-    assert_eq!(target_triples_for_sink(root, &mixed, none), None);
+    assert_eq!(target_triples_for_sink(root, &mixed, none).unwrap(), None);
 }
 
 /// `host-tuple` is Cargo's own host, asked only when an entry names it;
-/// an unanswered lookup leaves the whole list unmodelled.
+/// a failed lookup fails the whole list with its own error.
 #[test]
-fn host_tuple_takes_cargos_host_or_leaves_the_list_unmodelled() {
+fn host_tuple_takes_cargos_host_or_reports_why_it_cannot() {
     let none = EffectiveEnv::new(&[]);
     let files = vec![(
         PathBuf::from("/a"),
@@ -108,28 +109,34 @@ fn host_tuple_takes_cargos_host_or_leaves_the_list_unmodelled() {
     let asked = std::cell::Cell::new(0);
     let cargo = || {
         asked.set(asked.get() + 1);
-        Some("aarch64-unknown-linux-musl".to_owned())
+        Ok("aarch64-unknown-linux-musl".to_owned())
     };
     assert_eq!(
-        target_triples_for_sink(&cargo, &files, none),
+        target_triples_for_sink(&cargo, &files, none).unwrap(),
         Some(vec![
             "aarch64-unknown-linux-musl".into(),
             "wasm32-unknown-unknown".into()
         ])
     );
     assert_eq!(asked.get(), 1);
-    assert_eq!(target_triples_for_sink(&|| None, &files, none), None);
+    let failed = || Err(crate::error::DevError::Build("probe failed".into()));
+    let error = target_triples_for_sink(&failed, &files, none).unwrap_err();
+    assert!(error.to_string().contains("probe failed"), "{error}");
     let plain = vec![(
         PathBuf::from("/a"),
         doc("[build]\ntarget = \"wasm32-unknown-unknown\"\n"),
     )];
-    let never = || -> Option<String> { panic!("no host-tuple entry, no lookup") };
+    let never =
+        || -> Result<String, crate::error::DevError> { panic!("no host-tuple entry, no lookup") };
     assert_eq!(
-        target_triples_for_sink(&never, &plain, none),
+        target_triples_for_sink(&never, &plain, none).unwrap(),
         Some(vec!["wasm32-unknown-unknown".into()])
     );
     // No target configured is the implicit host build.
-    assert_eq!(target_triples_for_sink(&never, &[], none), Some(vec![]));
+    assert_eq!(
+        target_triples_for_sink(&never, &[], none).unwrap(),
+        Some(vec![])
+    );
 }
 
 #[cfg(unix)]

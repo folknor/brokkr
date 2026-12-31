@@ -35,6 +35,11 @@ fn configured_tree() -> Option<crate::tree_policy::TreeTarget<'static>> {
         .map(|(dir, policy)| crate::tree_policy::TreeTarget { dir, policy })
 }
 
+/// Whether the invocation's config hides toolchain pins (`disable_toolchain`).
+pub(crate) fn hides_toolchain_pins() -> bool {
+    configured_tree().is_some_and(|tree| tree.policy.disable_toolchain)
+}
+
 /// Another guard on the hold dispatch or [`with_worktree`] took. It never
 /// acquires one: a fresh hold needs the invocation's roots and project, which
 /// a handler that only re-enters does not have.
@@ -167,9 +172,10 @@ where
             // waiter's message show for the whole run (the closure's re-entrant
             // acquires never rewrite it), so it carries the caller's project
             // and the invoked command, not a bookkeeping name.
-            // The live build root's tree is unrelated to this run. Leave it
-            // alone and explicitly activate the worktree's tree below, once
-            // its checkout exists.
+            // The live build root's tree is not what this run builds, so no
+            // edit stands in it. Asking rustup for its toolchain can move its
+            // pin for a moment (`worktree::origin_target_root`). The
+            // worktree's tree is activated below, once its checkout exists.
             let lock = lockfile::acquire_without_tree(
                 console,
                 &lockfile::LockContext {

@@ -31,6 +31,10 @@
 //! committed pin would be honoured there. (The worktree is reserved, so the
 //! watchdog can restore it, for its own lifetime.)
 //!
+//! A worktree's target directory lies under the live checkout's target root,
+//! so Cargo is asked for that root in the live checkout, where no edit
+//! stands. [`selected_without_pin`] names the toolchain for that query.
+//!
 //! ## Serialisation
 //!
 //! Activation is owned by [`crate::tree_policy`], which also owns the cargo
@@ -164,6 +168,36 @@ fn exists(dir: &Directory, name: &Path) -> Result<bool, DevError> {
 
 /// The toolchain files rustup recognises, in the order we disable them.
 pub const FILES: [&str; 2] = ["rust-toolchain.toml", "rust-toolchain"];
+
+/// The environment variable that outranks every pin and directory override.
+pub(crate) const TOOLCHAIN_ENV: &str = "RUSTUP_TOOLCHAIN";
+
+/// The toolchain rustup selects in `dir` without the pin there, for
+/// [`TOOLCHAIN_ENV`] of a Cargo that has to run while the pin is in place.
+/// `None` when there is nothing to override: no pin, no rustup, or a
+/// toolchain already named in the environment.
+///
+/// The pin is hidden only while rustup is asked. Asking from another
+/// directory would miss an override set for `dir` itself.
+pub(crate) fn selected_without_pin(
+    console: &ConsoleSession,
+    lock: &crate::lockfile::LockGuard,
+    dir: &Path,
+) -> Result<Option<String>, DevError> {
+    let env = crate::rustflags::EffectiveEnv::new(&[]);
+    if env.contains(TOOLCHAIN_ENV) {
+        return Ok(None);
+    }
+    let pin_only = crate::tree_policy::TreePolicy {
+        disable_toolchain: true,
+        ..crate::tree_policy::TreePolicy::default()
+    };
+    let edit = lock.edit_tree(console, dir, &pin_only)?;
+    if !edit.moved_a_pin() {
+        return Ok(None);
+    }
+    crate::target_platform::active_rustup_toolchain(console, dir, env)
+}
 
 /// Suffix appended to a disabled toolchain file while it is moved aside.
 pub const SUFFIX: &str = ".brokkr-disabled";

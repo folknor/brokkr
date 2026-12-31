@@ -251,9 +251,7 @@ pub fn isolated_target_dir(
     console: &ConsoleSession,
     build_root: &Path,
 ) -> Result<Option<PathBuf>, DevError> {
-    match isolated_target_dir_with(build_root, |origin| {
-        Ok(crate::build::project_info(console, origin)?.target_dir)
-    })? {
+    match isolated_target_dir_with(build_root, |origin| origin_target_root(console, origin))? {
         SlotTarget::Pinned(dir) => Ok(Some(dir)),
         SlotTarget::Ordinary => Ok(None),
         SlotTarget::Undetermined(reason) => Err(DevError::Config(format!(
@@ -261,6 +259,71 @@ pub fn isolated_target_dir(
             output::path(build_root)
         ))),
     }
+}
+
+/// Cargo's target root in the checkout a slot is cut from.
+///
+/// The command's tree edits are in the slot, so the origin's own pin is in
+/// place here. Under `disable_toolchain` Cargo is given the toolchain rustup
+/// selects without it ([`origin_toolchain`]). `strip_rustflags` needs no such
+/// care: flags do not decide where the target root is.
+pub(crate) fn origin_target_root(
+    console: &ConsoleSession,
+    origin: &Path,
+) -> Result<PathBuf, DevError> {
+    let toolchain = origin_toolchain(console, origin)?;
+    let env = toolchain
+        .as_deref()
+        .map(|toolchain| (crate::toolchain::TOOLCHAIN_ENV, toolchain));
+    let metadata = crate::cargo::metadata::load(
+        console,
+        origin,
+        crate::cargo::metadata::Query::workspace(),
+        env.as_slice(),
+        None,
+    )?;
+    Ok(PathBuf::from(&metadata.target_directory))
+}
+
+/// The toolchain to name for a Cargo query in `origin`, `None` where rustup
+/// may read the checkout as it is: the config hides no pins, there is none,
+/// or this command has already hidden it, as `clean` run from the origin has.
+///
+/// Asked once per checkout and command. Asking moves the pin aside for a
+/// moment, and a run asks for its target root many times. A command without
+/// the lock may not move it and gets `None`.
+fn origin_toolchain(console: &ConsoleSession, origin: &Path) -> Result<Option<String>, DevError> {
+    static ASKED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<String>>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let pinned = || {
+        crate::toolchain::FILES
+            .iter()
+            .any(|name| origin.join(name).symlink_metadata().is_ok())
+    };
+    if !crate::context::hides_toolchain_pins() {
+        return Ok(None);
+    }
+    // Held while rustup is asked: a second edit of the checkout is refused.
+    let mut asked = ASKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(toolchain) = asked.get(origin) {
+        return Ok(toolchain.clone());
+    }
+    if !pinned() || crate::tree_policy::is_reserved(origin) {
+        return Ok(None);
+    }
+    let lock = match crate::lockfile::hold_for_new_work() {
+        Ok(lock) => lock,
+        Err(crate::lockfile::NoHold::Absent) => return Ok(None),
+        Err(crate::lockfile::NoHold::Stopped) => {
+            crate::lockfile::announce_stopped(console);
+            return Err(DevError::Interrupted);
+        }
+    };
+    let toolchain = crate::toolchain::selected_without_pin(console, &lock, origin)?;
+    asked.insert(origin.to_owned(), toolchain.clone());
+    Ok(toolchain)
 }
 
 /// [`isolated_target_dir`] with the origin's Cargo target root found by
@@ -870,7 +933,7 @@ fn furnish(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
-    let base = crate::build::project_info(console, git_root)?.target_dir;
+    let base = origin_target_root(console, git_root)?;
     let dir = target_destination(&base, slot, linked.as_deref())?
         .ok_or_else(|| unverified_link(&target_link))?;
     let create_target = !directory_present(&dir)?;
@@ -1569,8 +1632,8 @@ fn remove_slot(
             )));
         }
         Ok(linked) => {
-            let candidate = crate::build::project_info(console, git_root)
-                .and_then(|info| target_destination(&info.target_dir, slot, Some(&linked)));
+            let candidate = origin_target_root(console, git_root)
+                .and_then(|base| target_destination(&base, slot, Some(&linked)));
             match candidate {
                 Ok(Some(dest)) => match std::fs::metadata(&dest) {
                     Ok(meta) => meta.is_dir().then_some(dest),

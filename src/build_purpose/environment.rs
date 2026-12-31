@@ -57,7 +57,7 @@ pub(crate) fn metadata_worktree_env(
     build_root: &Path,
 ) -> Result<Vec<(String, String)>, DevError> {
     let slot = crate::worktree::isolated_target_dir_with(build_root, |origin| {
-        Ok(crate::build::project_info(console, origin)?.target_dir)
+        crate::worktree::origin_target_root(console, origin)
     })?;
     match slot {
         crate::worktree::SlotTarget::Pinned(dir) => pins_for(&dir),
@@ -261,8 +261,9 @@ pub(crate) fn check_runtime_env(
     let profile = if sweep.target().is_none()
         && let Ok(files) = chain.files()
     {
-        let host = || crate::target_platform::cargo_host(console, project_root, env).ok();
-        let targets = crate::rustflags::target_triples_for_sink(&host, files, env);
+        let host = || crate::target_platform::cargo_host(console, project_root, env);
+        let targets = crate::rustflags::target_triples_for_sink(&host, files, env)
+            .or_else(|error| unknown_host(console, sweep, error))?;
         ambient_profile(sweep, profile_dir, targets.as_deref())?
     } else {
         profile_dir.to_owned()
@@ -271,6 +272,37 @@ pub(crate) fn check_runtime_env(
     let mut out = sweep_runtime_env(sweep, project, dir, &profile, allow_flags)?;
     add_shared_pins(console, project_root, sweep, &mut out)?;
     Ok(out)
+}
+
+/// What a host sweep does when Cargo's own host, which `host-tuple` stands
+/// for, cannot be learned. Cargo builds into a directory named after it, so
+/// the plain one can hold nothing or an earlier build's programs. A sweep
+/// with support builds has tests that run them from there, and refuses. Any
+/// other may never look, so it goes on with the plain directory and says so.
+/// A sweep whose own env names the directory uses no prediction.
+fn unknown_host(
+    console: &ConsoleSession,
+    sweep: &PlannedSweep,
+    error: DevError,
+) -> Result<Option<Vec<String>>, DevError> {
+    if matches!(error, DevError::Interrupted) {
+        return Err(error);
+    }
+    if sweep.env.contains_key(brokkr_child_env::TEST_BIN_DIR_ENV) {
+        return Ok(None);
+    }
+    let why = format!(
+        "sweep '{}': cannot resolve the host-tuple build target for BROKKR_TEST_BIN_DIR: {error}",
+        sweep.label
+    );
+    if !sweep.build_packages.is_empty() {
+        return Err(DevError::Build(why));
+    }
+    console.warn(&format!(
+        "{why}; it names the directory of a build without a target, which may hold no programs \
+         or old ones"
+    ));
+    Ok(None)
 }
 
 /// The profile directory under the target root for a sweep that names no
@@ -556,16 +588,43 @@ mod sweep_env_tests {
         let vars = [("CARGO_BUILD_TARGET", triple)];
         for (config, vars) in [(&files[..], &[][..]), (&[][..], &vars[..])] {
             let targets = crate::rustflags::target_triples_for_sink(
-                &|| Some(triple.into()),
+                &|| Ok(triple.into()),
                 config,
                 crate::rustflags::EffectiveEnv::new(vars),
-            );
+            )
+            .unwrap();
             let profile = ambient_profile(&sweep, "debug", targets.as_deref()).unwrap();
             assert_eq!(profile, format!("{triple}/debug"));
         }
         let two = [triple.to_owned(), "another".to_owned()];
         assert!(ambient_profile(&sweep, "debug", Some(&two)).is_err());
         assert_eq!(ambient_profile(&sweep, "debug", None).unwrap(), "debug");
+    }
+
+    #[test]
+    fn an_unknown_host_refuses_only_a_sweep_whose_tests_run_support_programs() {
+        let console = &ConsoleSession::new();
+        let sweep = |packages: &[&str], env: &[(&str, &str)]| {
+            PlannedSweep::from(crate::profile::SweepDecl {
+                build_packages: packages.iter().map(|name| (*name).into()).collect(),
+                env: env
+                    .iter()
+                    .map(|&(key, value)| (key.into(), value.into()))
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        let failed = || DevError::Build("probe failed".into());
+        let error = unknown_host(console, &sweep(&["tools"], &[]), failed()).unwrap_err();
+        assert!(error.to_string().contains("probe failed"), "{error}");
+        let own = [(brokkr_child_env::TEST_BIN_DIR_ENV, "/own")];
+        for sweep in [sweep(&[], &[]), sweep(&["tools"], &own)] {
+            assert_eq!(unknown_host(console, &sweep, failed()).unwrap(), None);
+            assert!(matches!(
+                unknown_host(console, &sweep, DevError::Interrupted),
+                Err(DevError::Interrupted)
+            ));
+        }
     }
 
     #[test]

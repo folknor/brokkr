@@ -23,18 +23,19 @@ pub(crate) fn build_target_value(doc: &toml::Table) -> Option<&toml::Value> {
     doc.get("build")?.as_table()?.get("target")
 }
 
-/// The runtime profile only needs the list when every entry is known.
+/// The targets that place a host sweep's programs. `None` is a config shape
+/// brokkr cannot interpret. The error is `cargo_host`'s own, so a caller can
+/// say why the list is unknown.
 pub(crate) fn target_triples_for_sink(
-    cargo_host: &dyn Fn() -> Option<String>,
+    cargo_host: &dyn Fn() -> Result<String, DevError>,
     files: &[(PathBuf, toml::Table)],
     cargo_env: EffectiveEnv<'_>,
-) -> Option<Vec<String>> {
-    resolve_targets(
-        || cargo_host().ok_or(TargetError::Unmodelled),
-        files,
-        cargo_env,
-    )
-    .ok()
+) -> Result<Option<Vec<String>>, DevError> {
+    match resolve_targets(|| cargo_host().map_err(TargetError::Host), files, cargo_env) {
+        Ok(targets) => Ok(Some(targets)),
+        Err(TargetError::Unmodelled) => Ok(None),
+        Err(TargetError::Host(error)) => Err(error),
+    }
 }
 
 #[derive(Debug)]

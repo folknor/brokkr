@@ -117,7 +117,10 @@ fn a_host_with_no_triple_never_reads_as_a_certain_target_layer() {
     let env = EffectiveEnv::new(&[]);
     // A failed `-vV` and no `build.target`: no triples to judge.
     let observed = crate::target_platform::CompilerHost::default();
-    let triples = target_triples_for_sink(&|| None, &files, env).unwrap();
+    let unasked = || panic!("no host-tuple entry, no lookup");
+    let triples = target_triples_for_sink(&unasked, &files, env)
+        .unwrap()
+        .unwrap();
     assert!(triples.is_empty());
     let decision = decide_config_platforms(FlagKind::Rustc, &files, &[observed.platform()], env);
     assert_eq!(decision.sink, Sink::BuildConfig);

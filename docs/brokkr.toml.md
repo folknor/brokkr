@@ -702,7 +702,11 @@ there. Any other command prints it as a `[run]` line.
 
 **Worktrees.** A `--commit` build runs in a separate checkout that may have
 its own committed pin. brokkr re-points the disable there for the build, so
-the worktree's pin is disabled too. One command never edits a directory
+the worktree's pin is disabled too. The worktree's target directory lies under
+your own checkout's, so brokkr also asks cargo where that is. For this it moves
+your checkout's pin aside for a moment, asks rustup which toolchain it selects
+without it, and passes that one to cargo as `RUSTUP_TOOLCHAIN`. A command you
+start inside a worktree does the same. One command never edits a directory
 twice at once: when two checkouts it holds (a `run --with` peer and its
 program, say) would share one, because their `.cargo` resolves to the same
 directory, brokkr refuses rather than let preparing the second undo the

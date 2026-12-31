@@ -119,3 +119,79 @@ fn taking_the_lock_asks_rustup_nothing() {
     let asked = fs::read_to_string(&asked).unwrap_or_default();
     assert_eq!(asked, "");
 }
+
+/// A worktree's target directory lies under the live checkout's target root,
+/// so Cargo is asked there, where the pin is not the one being hidden.
+#[test]
+fn a_worktree_run_does_not_ask_cargo_under_the_live_pin() {
+    let (home, checkout) = checkout("live_pin");
+    let pin = checkout.join("rust-toolchain.toml");
+    // Cargo could not run under this pin.
+    let channel = "[toolchain]\nchannel = \"brokkr-no-such-toolchain\"\n";
+    fs::write(&pin, channel).unwrap();
+    fs::write(
+        checkout.join("brokkr.toml"),
+        "project = \"sample\"\ndisable_toolchain = true\n",
+    )
+    .unwrap();
+    fs::write(
+        checkout.join(".gitignore"),
+        "/target\n/.brokkr\nCargo.lock\n",
+    )
+    .unwrap();
+    for args in [
+        &["init", "--quiet", "--template="][..],
+        &["add", "--force", "--all"],
+        &[
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let git = Command::new("git")
+            .args(args)
+            .current_dir(&checkout)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{}", stderr(&git));
+    }
+
+    // The crate has nothing to run, which is found out in the worktree.
+    let ran = brokkr(&home, &checkout, &["run", "--commit", "HEAD", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(ran.status.code(), Some(1), "{}", stderr(&ran));
+    let slots = home.join(".brokkr/worktrees");
+    let only = |dir: &Path| {
+        let mut entries = fs::read_dir(dir).unwrap();
+        let entry = entries.next().unwrap().unwrap().path();
+        assert!(entries.next().is_none(), "{}", dir.display());
+        entry
+    };
+    let slot = only(&only(&slots));
+    let target = fs::read_link(slot.join(".brokkr-target")).unwrap();
+    assert!(target.starts_with(checkout.join("target")), "{target:?}");
+    assert_eq!(fs::read_to_string(&pin).unwrap(), channel);
+
+    // A command started inside the worktree asks the same checkout.
+    let inside = slot.join("checkout");
+    let ran = brokkr(&home, &inside, &["deps", "--metadata"])
+        .output()
+        .unwrap();
+    assert!(ran.status.success(), "{}", stderr(&ran));
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    assert!(stdout.contains(target.to_str().unwrap()), "{stdout}");
+    assert_eq!(fs::read_to_string(&pin).unwrap(), channel);
+    assert_eq!(
+        fs::read_to_string(inside.join("rust-toolchain.toml")).unwrap(),
+        channel
+    );
+}

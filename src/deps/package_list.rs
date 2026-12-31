@@ -21,11 +21,9 @@ use crate::cargo::packages::{PackageSelection, WorkspaceMembers};
 use crate::error::DevError;
 use crate::lockfile::{LockGuard, TreeEdit};
 use crate::output::{self, ConsoleSession};
-use crate::rustflags::EffectiveEnv;
 use crate::shutdown::check_stop;
+use crate::toolchain::TOOLCHAIN_ENV;
 use crate::tree_policy::TreePolicy;
-
-const TOOLCHAIN_ENV: &str = "RUSTUP_TOOLCHAIN";
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename = "package_list")]
@@ -113,19 +111,8 @@ fn original_tree<'g>(
     root: &Path,
     disable_toolchain: bool,
 ) -> Result<(TreeEdit<'g>, Option<String>), DevError> {
-    let env = EffectiveEnv::new(&[]);
-    // An override in the environment already outranks the pin.
-    let toolchain = if disable_toolchain && env.get_os(TOOLCHAIN_ENV).is_none() {
-        let pin_only = TreePolicy {
-            disable_toolchain: true,
-            ..TreePolicy::default()
-        };
-        let edit = lock.edit_tree(console, root, &pin_only)?;
-        if edit.moved_a_pin() {
-            crate::target_platform::active_rustup_toolchain(console, root, env)?
-        } else {
-            None
-        }
+    let toolchain = if disable_toolchain {
+        crate::toolchain::selected_without_pin(console, lock, root)?
     } else {
         None
     };
