@@ -387,11 +387,15 @@ remaining snapshots.
 ## prepare
 
 `prepare INPUT.html OUTPUT.html` normalizes raw email HTML into a
-self-contained litehtml fixture. It does these:
+self-contained litehtml fixture. Relative HTML paths start in the working
+directory after any `-C` options. The font and image cache stay relative to
+the directory containing `brokkr.toml`.
+
+`prepare` performs these steps:
 
 - replaces images with correctly-sized gray PNGs
 - removes external stylesheet links and external `@import` rules
-- strips `background-image` and remote-URL legacy `background` attributes
+- removes external background images from CSS and legacy `background` attributes
 - injects the Ahem font
 - pretty-prints
 
@@ -420,6 +424,9 @@ these fidelity rules:
 - It drops `srcset` even when an image lacks `src` or uses a relative path.
   It replaces a whole `background-image` value if any layer uses an external
   URL. It keeps data URLs when all layers use local data or gradients.
+- In the `background` shorthand, it replaces each image function that uses
+  an external URL with `none`. It keeps other layers and settings, including
+  the background color.
 - It never overwrites author `width` and `height` attributes. The fetched
   natural size fills in only when the author provided neither, since the
   placeholder PNG itself has the natural size.
@@ -431,8 +438,8 @@ these fidelity rules:
 - In a stylesheet or `style` attribute that doesn't parse, such as one
   wrapped in `<!-- -->`, it matches `font-family`, `url()` backgrounds and
   the `background-color` of a bare `img` rule by pattern instead, and says so
-  on stderr. It leaves layered backgrounds there
-  as they are.
+  on stderr. In that case it handles `background` shorthand by layer but
+  only matches a leading `url()` in `background-image`.
 - The pretty-printer keeps runs of inline siblings and comments verbatim
   on one line regardless of length. It also preserves script and style text
   after CSS rewriting.
@@ -459,7 +466,8 @@ setting up either cache.
 `html-extract INPUT.html [--selector S | --from S --to S] OUTPUT.html`
 extracts a sub-fixture from prepared HTML: `--selector` for a single
 element, `--from` and `--to` for a sibling range. It keeps ancestor
-attributes, including those on `<body>`.
+attributes, including those on `<body>`. Relative input and output paths
+start in the working directory after any `-C` options.
 
 Extraction keeps `<colgroup>` definitions and empties unselected sibling
 cells in place. It preserves the contents of retained script and style
@@ -470,7 +478,10 @@ in the full email.
 
 `outline INPUT.html [--depth N] [--full] [--selectors]` prints a structural
 overview of prepared HTML: sections, image dimensions, text previews and
-suggested CSS selectors for `html-extract`. `--depth` limits ordinary rows.
+suggested CSS selectors for `html-extract`. Relative input paths start in the
+working directory after any `-C` options.
+
+`--depth` limits ordinary rows.
 Deeper sections still appear, with their selectors when you pass
 `--selectors`. The outline goes to stdout and operator messages go to stderr.
 The command fails if writing or flushing the outline fails.

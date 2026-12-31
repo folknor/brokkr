@@ -657,7 +657,7 @@ function parseCss(css) {
 // still loses its external backgrounds, img background-color hack and author
 // fonts.
 function rewriteUnparsedCss(css, useAhem) {
-	let result = css.replace(
+	let result = rewriteUnparsedBackgrounds(css).replace(
 		/(?<![-\w])background-image\s*:\s*url\(\s*(?!['"]?\s*data:)(?:"[^"]*"|'[^']*'|[^)'"]*)\s*\)/gi,
 		(match) => {
 			warn(`stripped background-image: ${match.slice(0, 80)}`);
@@ -686,9 +686,43 @@ function rewriteUnparsedCss(css, useAhem) {
 	return result;
 }
 
-function hasExternalImage(value) {
+// Keep strings, comments and URL tokens intact when finding the end of
+// a shorthand in a stylesheet that PostCSS could not parse.
+function rewriteUnparsedBackgrounds(css) {
+	let start = 0;
+	let output = "";
+	function append(end) {
+		output += css.slice(start, end).replace(/^(\s*background\s*:)([\s\S]*)$/i,
+			(_, prefix, value) => prefix + rewriteBackground(value));
+	}
+	for (const match of css.matchAll(CSS_TOKEN)) {
+		if (!/^[{};]$/.test(match[0])) continue;
+		append(match.index);
+		output += match[0];
+		start = match.index + 1;
+	}
+	append(css.length);
+	return output;
+}
+
+// Replace the complete image function, including image-set alternatives.
+// Leaving the rest of the shorthand intact preserves color and geometry.
+function rewriteBackground(value) {
+	const parsed = parseValue(value);
+	let changed = false;
+	for (const node of parsed.nodes) {
+		if (node.type !== "function" || !hasExternalImage([node])) continue;
+		warn(`stripped background image: ${parseValue.stringify(node).slice(0, 80)}`);
+		node.type = "word";
+		node.value = "none";
+		changed = true;
+	}
+	return changed ? parsed.toString() : value;
+}
+
+function hasExternalImage(nodes) {
 	let external = false;
-	parseValue(value).walk((node) => {
+	parseValue.walk(nodes, (node) => {
 		if (node.type !== "function") return;
 		if (decodeCssEscapes(node.value).toLowerCase() === "url") {
 			const url = parseValue.stringify(node.nodes).trim().replace(/^["']/, "").trimStart();
@@ -709,7 +743,9 @@ function rewriteCss(root, useAhem) {
 	});
 	root.walkDecls((decl) => {
 		const property = decl.prop.toLowerCase();
-		if (property === "background-image" && hasExternalImage(decl.value)) {
+		if (property === "background") {
+			decl.value = rewriteBackground(decl.value);
+		} else if (property === "background-image" && hasExternalImage(parseValue(decl.value).nodes)) {
 			warn(`stripped background-image: ${decl.value.slice(0, 80)}`);
 			decl.value = "none";
 		} else if (useAhem && property === "font-family") {

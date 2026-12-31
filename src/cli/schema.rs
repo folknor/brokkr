@@ -1922,16 +1922,16 @@ pub(crate) struct ReportCmd {
 // `brokkr prepare`'s arguments; see `Command::Prepare`.
 #[derive(Args)]
 pub(crate) struct PrepareCmd {
-    /// Input HTML file (raw email)
+    /// Input HTML file (raw email), relative to the working directory after -C
     pub(crate) input: String,
-    /// Output HTML file (self-contained fixture)
+    /// Output HTML file (self-contained fixture), relative to the working directory after -C
     pub(crate) output: String,
 }
 
 // `brokkr html-extract`'s arguments; see `Command::HtmlExtract`.
 #[derive(Args)]
 pub(crate) struct HtmlExtractCmd {
-    /// Input HTML file (already prepared)
+    /// Input HTML file (already prepared), relative to the working directory after -C
     pub(crate) input: String,
     /// CSS selector to extract (single element)
     #[arg(long, conflicts_with_all = ["from", "to"])]
@@ -1942,14 +1942,14 @@ pub(crate) struct HtmlExtractCmd {
     /// End of sibling range to extract (inclusive)
     #[arg(long, requires = "from", conflicts_with = "selector")]
     pub(crate) to: Option<String>,
-    /// Output HTML file (extracted sub-fixture)
+    /// Output HTML file (extracted sub-fixture), relative to the working directory after -C
     pub(crate) output: String,
 }
 
 // `brokkr outline`'s arguments; see `Command::Outline`.
 #[derive(Args)]
 pub(crate) struct OutlineCmd {
-    /// Input HTML file (prepared)
+    /// Input HTML file (prepared), relative to the working directory after -C
     pub(crate) input: String,
     /// Maximum nesting depth before collapsing
     #[arg(long, default_value_t = DEFAULT_OUTLINE_DEPTH)]

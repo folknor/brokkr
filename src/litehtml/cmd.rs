@@ -1360,6 +1360,14 @@ fn print_fixture_status(
 // Prepare command
 // ---------------------------------------------------------------------------
 
+// Node runs in the runtime cache. Anchor HTML operands before crossing
+// that boundary, even when the project config lives one directory up.
+fn script_input(input: &str) -> Result<PathBuf, DevError> {
+    let path = crate::startup::cwd()?.join(input);
+    check_script_input(&path, "input file")?;
+    Ok(path)
+}
+
 /// Check the path before setup. Node opens it later and handles stream inputs.
 fn check_script_input(path: &Path, label: &str) -> Result<(), DevError> {
     let shown = output::path(path);
@@ -1385,8 +1393,7 @@ pub(crate) fn prepare(
     input: &str,
     output_path: &str,
 ) -> Result<(), DevError> {
-    let input_path = project_root.join(input);
-    check_script_input(&input_path, "input file")?;
+    let input_path = script_input(input)?;
     let input_str = child_path(&input_path)?;
 
     // Prepare embeds fixtures/Ahem.ttf from the directory with brokkr.toml.
@@ -1396,7 +1403,7 @@ pub(crate) fn prepare(
     check_script_input(&ahem_path, "Ahem font")?;
     let ahem_str = child_path(&ahem_path)?;
 
-    let output_resolved = project_root.join(output_path);
+    let output_resolved = crate::startup::cwd()?.join(output_path);
     let output_str = child_path(&output_resolved)?;
 
     let state = crate::clean::layout::ProjectState::new(project_root);
@@ -1461,11 +1468,10 @@ pub(crate) fn extract(
     to: Option<&str>,
     output_path: &str,
 ) -> Result<(), DevError> {
-    let input_path = project_root.join(input);
-    check_script_input(&input_path, "input file")?;
+    let input_path = script_input(input)?;
     let input_str = child_path(&input_path)?;
 
-    let output_resolved = project_root.join(output_path);
+    let output_resolved = crate::startup::cwd()?.join(output_path);
     let output_str = child_path(&output_resolved)?;
     let runtime = Runtime::prepare(console, lock, project_root)?;
     let script = runtime.script("prepare.js");
@@ -1522,8 +1528,7 @@ pub(crate) fn outline(
     full: bool,
     selectors: bool,
 ) -> Result<(), DevError> {
-    let input_path = project_root.join(input);
-    check_script_input(&input_path, "input file")?;
+    let input_path = script_input(input)?;
     let input_str = child_path(&input_path)?;
 
     let runtime = Runtime::prepare(console, lock, project_root)?;

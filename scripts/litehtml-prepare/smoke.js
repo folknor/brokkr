@@ -84,15 +84,18 @@ img { background-color: #d0d0d0; }
 @media screen { .x::before {
 	content: "font-family: Literal";
 	--font-family: original;
+	background: url(data:image/png;base64,AAAA), red image-set("remote.png" 1x) center/cover !important;
 	font-family: Serif ! important;
 	background-image: linear-gradient(red,blue), image-set(url("https://example.org/a).png") 1x);
 } }
 </style>
 <style id="commented"><!--
+.b { background: blue url("b;.png") no-repeat; }
 .o { font-family: Verdana; background-image: url(https://example.org/o.png); }
 img { background-color: #c0c0c0; }
 --></style>
 <div style="display:none; stray"><section id="stray-hidden"></section></div>
+<div id="short" style="BACKGROUND:#fff url(remote.png) no-repeat"></div>
 <div id="quoted" style='background-image:url("https://example.org/a).png"); color:red'></div>
 <div style="max-height:0.9em; overflow:hidden"><section id="fraction"></section></div>
 <div style="--display:none"><section id="custom"></section></div>
@@ -312,10 +315,14 @@ check("custom property preserved", declarations.get("--font-family")?.value === 
 check("priority preserved", declarations.get("font-family")?.important &&
 	declarations.get("font-family").value === "'ahem'");
 check("nested external image stripped", declarations.get("background-image")?.value === "none");
+check("shorthand keeps local layers, priority and geometry", declarations.get("background")?.important &&
+	declarations.get("background").value === "url(data:image/png;base64,AAAA), red none center/cover");
+check("inline shorthand keeps color", $("#short").attr("style") === "BACKGROUND:#fff none no-repeat");
 const quoted = postcss.parse($("#quoted").attr("style")).nodes;
 check("quoted parenthesis", quoted.length === 2 && quoted[0].value === "none" && quoted[1].value === "red");
 const commented = $("#commented").text();
 check("unparseable stylesheet still normalized", commented.includes("font-family: 'ahem'") &&
+	commented.includes("background: blue none no-repeat") &&
 	commented.includes("background-image: none") && !commented.includes("#c0c0c0") &&
 	commented.trimEnd().endsWith("-->"));
 const outline = execFileSync(process.execPath, [
