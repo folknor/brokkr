@@ -351,7 +351,11 @@ fn a_config_with_an_unfinished_repair_is_read_and_then_repaired() {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    let fixture = Fixture::new("config_repair", "# a \u{2014} b\n", &[]);
+    // Cargo searches the parents of scratch too. Give this fixture its own
+    // empty workspace so it can never build the enclosing project.
+    let config = format!("# a \u{2014} b\n{NO_TODO}");
+    let files = [("Cargo.toml", "[workspace]\n"), ("a.txt", "FIXME\n")];
+    let fixture = Fixture::new("config_repair", &config, &files);
     let path = fixture.project.join("brokkr.toml");
     let original = fs::read_to_string(&path).unwrap();
     let fixed = original.replace('\u{2014}', "-");
@@ -387,9 +391,11 @@ fn a_config_with_an_unfinished_repair_is_read_and_then_repaired() {
     assert_eq!(fs::read_to_string(&path).unwrap(), torn);
     assert_eq!(fs::read(&saved).unwrap(), backup);
 
-    // This tree has nothing to build, so only the repair is judged.
+    // The locked run must reach textlint after repair and stop before builds.
     fixture.held.unlock().unwrap();
-    let (stdout, _) = fixture.check(&[]);
+    let (stdout, status) = fixture.check(&[]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("[no-todo] finish it"), "{stdout}");
     assert_eq!(fs::read_to_string(&path).unwrap(), fixed, "{stdout}");
     assert!(!saved.exists());
 }

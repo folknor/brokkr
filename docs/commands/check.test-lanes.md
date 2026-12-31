@@ -1403,6 +1403,12 @@ The declaration fixes the location at build time, so it doesn't depend on
 the current directory, `CARGO_TARGET_DIR` or where cargo checked the
 allocator out. A root that holds no `Cargo.toml` is refused.
 
+Give a fixture that runs Cargo or a full `brokkr check` its own `Cargo.toml`
+with a `[workspace]` table. An empty workspace suffices when the fixture has
+nothing to build. Without a manifest, Cargo can find your project's manifest
+above scratch and rebuild your project in its usual target directory. A
+private `HOME` can change the registry source paths that Cargo records there.
+
 Scratch lives in `.brokkr/test-scratch/` under the root, in brokkr's project
 state directory. Nothing moves it, and `.brokkr` and `test-scratch` must be
 real directories, not symlinks. Each test process gets one private (mode
