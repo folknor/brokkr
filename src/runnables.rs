@@ -365,7 +365,7 @@ pub fn cmd_run(
     let _interrupts = crate::shutdown::SigtermGuard::install(console);
     let inputs = CargoInputs::prepare(console, &build_args, build_root, &shape.env)?;
     let launch = prepare_launch(console, build_root, run_dir, &inputs)?;
-    crate::build::cargo_captured(
+    let (_, cargo_dir) = crate::build::cargo_captured(
         console,
         lock,
         &build_args,
@@ -373,8 +373,7 @@ pub fn cmd_run(
         build_root,
         "cargo build failed",
         crate::build::CompilerWarnings::LeaveToRun,
-    )
-    .map(drop)?;
+    )?;
     if crate::shutdown::should_unwind() {
         return Err(DevError::Interrupted);
     }
@@ -398,15 +397,9 @@ pub fn cmd_run(
         cargo_args.push("--".into());
         cargo_args.extend(args.iter().cloned());
     }
-    let pairs: Vec<(&str, &str)> = shape
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    let metadata = metadata::load(console, build_root, Query::workspace(), &pairs, None)?;
     let mut env = inputs.env().clone();
     env.extend(
-        crate::front::pins_for(Path::new(&metadata.target_directory))?
+        prebuild_pins(cargo_dir)?
             .into_iter()
             .map(|(key, value)| (key.into(), value.into())),
     );
@@ -1416,7 +1409,6 @@ pub fn cmd_install(
         None
     };
 
-    let target_dir = crate::build::project_info(console, build_root)?.target_dir;
     for (package, stamp, publication, cargo_args, mut env, cwd, bootstrap) in planned {
         if !bootstrap && !unlocked && !has_lock {
             console.run_msg(&format!(
@@ -1427,7 +1419,7 @@ pub fn cmd_install(
         }
         // Plain cargo install must work without any usable front end.
         if !bootstrap {
-            build_for_install(
+            let pins = build_for_install(
                 console,
                 lock,
                 &package.name,
@@ -1436,9 +1428,9 @@ pub fn cmd_install(
                 &env,
                 build_root,
             )?;
-            env.extend(crate::front::pins_for(&target_dir)?);
+            env.extend(pins);
         }
-        let stdout = crate::build::cargo_captured(
+        let (stdout, _) = crate::build::cargo_captured(
             console,
             lock,
             &cargo_args,
@@ -1546,7 +1538,7 @@ fn build_for_install(
     locked: bool,
     env: &[(String, String)],
     build_root: &Path,
-) -> Result<(), DevError> {
+) -> Result<Vec<(String, String)>, DevError> {
     let mut args: Vec<String> = vec![
         "build".into(),
         "--color=never".into(),
@@ -1560,7 +1552,7 @@ fn build_for_install(
     if locked {
         args.push("--locked".into());
     }
-    crate::build::cargo_captured(
+    let (_, cargo_dir) = crate::build::cargo_captured(
         console,
         lock,
         &args,
@@ -1569,7 +1561,12 @@ fn build_for_install(
         &format!("cargo build failed for {package}"),
         crate::build::CompilerWarnings::Print,
     )?;
-    Ok(())
+    prebuild_pins(cargo_dir)
+}
+
+fn prebuild_pins(dir: Option<PathBuf>) -> Result<Vec<(String, String)>, DevError> {
+    let dir = dir.ok_or_else(|| DevError::Internal("missing prebuild directory".into()))?;
+    crate::front::pins(&dir)
 }
 
 enum Publication {

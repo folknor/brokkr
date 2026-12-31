@@ -698,8 +698,10 @@ report shows.
 
 The test phase takes from the outcome how to start each test program and each
 library's doctests. `cargo run` and `cargo install` still launch and publish.
-They get the store's target directory in their environment (`pins_for`) and
-find the front end's work fresh.
+brokkr passes the front end's actual Cargo directory to both in their
+environment. Test lanes reserve the same directory before they set
+`BROKKR_TEST_BIN_DIR`. A launch probe recovers it from the executable path.
+See `reference/build-store.md` for the checkout rules.
 
 `src/check_cmd/sweep_plans.rs` plans a configured sweep without building it,
 with no invocation overrides. The resolved dependency rules and `requires` and

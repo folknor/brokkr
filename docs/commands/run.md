@@ -57,8 +57,8 @@ If cargo config or the environment sets `resolver.feature-unification`,
 brokkr passes `selected` on cargo's command line for the launch and for the
 launch probe used by `serve`, stacks and script benches. Programs that call
 cargo themselves keep their own resolver settings. brokkr keeps the
-build in its build store, `TARGET/.brokkr-build/target/`, and `cargo run` starts
-it from there (`brokkr man config build_budget`).
+build in this checkout's Cargo directory inside the build store.
+`cargo run` starts it from there (`brokkr man config build_budget`).
 A failing build prints `cargo build failed` with Cargo's diagnostics and
 exits 1, as under `--commit`. A successful build prints only the warnings
 the quiet run wouldn't: build-script

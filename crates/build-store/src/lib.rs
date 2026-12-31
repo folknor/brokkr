@@ -30,6 +30,7 @@
 
 mod attempt;
 mod budget;
+mod checkouts;
 mod closures;
 mod collect;
 mod files;
@@ -49,6 +50,7 @@ use rusqlite::Connection;
 
 pub use attempt::{Attempt, Built, Sweep, Work};
 pub use budget::{Budget, Evicted, Space, enforce};
+pub use checkouts::{Members, artifact_target};
 pub use closures::{Census, CensusTarget, ConfiguredBuild};
 pub use collect::{Collected, Disposed, dispose, trash_bytes, wait_for_disposal};
 pub use libraries::pin_libraries;
@@ -159,7 +161,7 @@ impl Store {
         &self.root
     }
 
-    /// Cargo's target directory for every build in the store.
+    /// The shared cargo directory and base for recorded paths.
     pub fn target(&self) -> PathBuf {
         self.root.join(TARGET)
     }

@@ -821,7 +821,8 @@ pub(crate) enum CargoCaptureEnv<'a> {
 /// under the headline `failure`. On success build-script `cargo::warning` lines and
 /// cargo's own warnings are printed, and compiler warnings as `compiler`
 /// says. Returns cargo's captured JSON stdout, which `install` reads for the
-/// bins Cargo built.
+/// bins Cargo built. A front end build also returns the Cargo directory
+/// for the launch or install that follows.
 pub(crate) fn cargo_captured(
     console: &ConsoleSession,
     hold: &LockGuard,
@@ -830,7 +831,7 @@ pub(crate) fn cargo_captured(
     project_root: &Path,
     failure: &str,
     compiler: CompilerWarnings,
-) -> Result<Vec<u8>, DevError> {
+) -> Result<(Vec<u8>, Option<PathBuf>), DevError> {
     use crate::process::spawn::ChildPolicy;
     use crate::shutdown::ChildIsolation;
 
@@ -839,6 +840,7 @@ pub(crate) fn cargo_captured(
     with_cargo_hold(console, hold, |hold| {
         let start = Instant::now();
         let isolation = ChildIsolation::Inherit;
+        let mut cargo_dir = None;
         let captured = match env {
             _ if crate::front::is_build(&arg_refs) => {
                 let (pairs, prepared) = match env {
@@ -850,15 +852,16 @@ pub(crate) fn cargo_captured(
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
                 let owner = crate::front::Owner::program(&arg_refs);
-                crate::front::run(
+                let built = crate::front::run(
                     console,
                     &crate::front::Call {
                         prepared,
                         hold: Some(hold),
                         ..crate::front::Call::new(&arg_refs, project_root, &env_refs, owner)
                     },
-                )?
-                .captured
+                )?;
+                cargo_dir = Some(built.cargo_dir);
+                built.captured
             }
             CargoCaptureEnv::Evaluate(env) => {
                 let env_refs: Vec<(&str, &str)> =
@@ -897,7 +900,7 @@ pub(crate) fn cargo_captured(
             "done in {}",
             output::format_duration(start.elapsed())
         ));
-        Ok(captured.stdout)
+        Ok((captured.stdout, cargo_dir))
     })
 }
 

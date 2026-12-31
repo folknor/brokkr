@@ -625,6 +625,13 @@ directory brokkr has built in. brokkr deletes nothing else in a target
 directory for them. The store keeps what your configured builds need,
 including the default profile for named tests.
 
+You can build two copies of a workspace in the same target directory.
+The first keeps its builds. When another checkout has a workspace member
+with the same package name, brokkr gives that checkout its own Cargo
+directory inside the store. Both count toward the same budget. After you
+remove a checkout, brokkr removes its private directory when it next
+collects the idle store.
+
 For ad hoc builds such as `check --alone`, brokkr keeps the latest build per
 command, sweep, part and package in each checkout. A part distinguishes
 members that resolve alone and lanes with different build settings. Changing

@@ -185,11 +185,17 @@ impl TargetRoots {
         let Some(profile) = root.file_name() else {
             return (false, false);
         };
-        let is_target = self
+        // A store build may also have an explicit --target-dir. Its
+        // executable identifies the cargo directory even in that case.
+        let bases = self
             .bases
             .iter()
+            .map(PathBuf::as_path)
+            .chain(brokkr_build_store::artifact_target(root));
+        let is_target = bases
+            .clone()
             .any(|base| root == base.join(&self.triple).join(profile));
-        let is_host = self.bases.iter().any(|base| root == base.join(profile));
+        let is_host = bases.into_iter().any(|base| root == base.join(profile));
         (is_target, is_host)
     }
 

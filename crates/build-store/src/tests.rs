@@ -204,7 +204,9 @@ impl Fixture {
         mut request: Request,
         graph: &Graph<'_>,
     ) -> Attempt<'s> {
-        let attempt = store.begin(work, &mut request).unwrap();
+        let attempt = store
+            .begin(work, &crate::Members::new(), &mut request)
+            .unwrap();
         let written: Request = brokkr_build_plan::read(&attempt.request()).unwrap();
         assert_eq!(written, request);
         let plan = graph.plan(&request.target_dir);
@@ -589,7 +591,9 @@ fn a_live_attempt_holds_what_it_planned() {
     assert_eq!(fixture.units(), ["low", "one"]);
 
     // Before there is a plan, anything may be needed.
-    let resolving = store.begin(&fixture.work("b"), &mut request()).unwrap();
+    let resolving = store
+        .begin(&fixture.work("b"), &crate::Members::new(), &mut request())
+        .unwrap();
     assert!(running.release().unwrap().deferred);
     assert_eq!(fixture.units(), ["low", "one"]);
     assert_eq!(resolving.release().unwrap().directories, 1);
@@ -602,7 +606,9 @@ fn a_killed_build_keeps_what_it_finished() {
     let store = fixture.open();
     fixture.build(&store, "a", &graph(1, &[("one", &[1]), ("old", &[])]));
     let mut request = request();
-    let attempt = store.begin(&fixture.work("a"), &mut request).unwrap();
+    let attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request)
+        .unwrap();
     let plan = graph(1, &[("one", &[1]), ("new", &[])]).plan(&store.target());
     brokkr_build_plan::write(&request.plan, &plan).unwrap();
     make(&plan.units[0], false);
@@ -632,7 +638,9 @@ fn recovery_that_was_killed_itself_is_repeated() {
     let fixture = Fixture::new("recovery");
     let store = fixture.open();
     let mut request = request();
-    let attempt = store.begin(&fixture.work("a"), &mut request).unwrap();
+    let attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request)
+        .unwrap();
     let plan = graph(1, &[("one", &[])]).plan(&store.target());
     brokkr_build_plan::write(&request.plan, &plan).unwrap();
     make(&plan.units[0], true);
@@ -669,7 +677,9 @@ fn a_running_build_keeps_its_directories_and_names() {
 
     // A lane is building another variant of `two`, and has just linked it.
     let mut other = request();
-    let lane = store.begin(&fixture.work("b"), &mut other).unwrap();
+    let lane = store
+        .begin(&fixture.work("b"), &crate::Members::new(), &mut other)
+        .unwrap();
     let plan = graph(1, &[("two#2", &[1]), ("low", &[])]).plan(&store.target());
     brokkr_build_plan::write(&other.plan, &plan).unwrap();
     make(&plan.units[0], true);
@@ -677,7 +687,9 @@ fn a_running_build_keeps_its_directories_and_names() {
 
     // Meanwhile an attempt that shares `low` with it turns out to be killed.
     let mut killed = request();
-    let attempt = store.begin(&fixture.work("c"), &mut killed).unwrap();
+    let attempt = store
+        .begin(&fixture.work("c"), &crate::Members::new(), &mut killed)
+        .unwrap();
     let both = graph(1, &[("one", &[1]), ("low", &[])]).plan(&store.target());
     brokkr_build_plan::write(&killed.plan, &both).unwrap();
     drop(attempt);
@@ -700,11 +712,15 @@ fn a_refused_request_and_a_bare_plan_change_nothing() {
     let fixture = Fixture::new("refused");
     let store = fixture.open();
     fixture.build(&store, "a", &graph(1, &[("one", &[])]));
-    let refused = store.begin(&fixture.work("a"), &mut request()).unwrap();
+    let refused = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request())
+        .unwrap();
     assert_eq!(refused.release().unwrap(), Collected::default());
     let mut only_plan = request();
     only_plan.action = Action::Plan;
-    let attempt = store.begin(&fixture.work("a"), &mut only_plan).unwrap();
+    let attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut only_plan)
+        .unwrap();
     let plan = graph(1, &[("two", &[])]).plan(&store.target());
     brokkr_build_plan::write(&only_plan.plan, &plan).unwrap();
     attempt.release().unwrap();
@@ -908,7 +924,9 @@ fn documentation_counts_and_goes_with_its_unit() {
     request.operation = Operation::Doc {
         private_items: false,
     };
-    let mut attempt = store.begin(&fixture.work("a"), &mut request).unwrap();
+    let mut attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request)
+        .unwrap();
     let target = store.target();
     let mut plan = graph(1, &[("one", &[])]).plan(&target);
     let unit = &mut plan.units[0];
@@ -1279,4 +1297,75 @@ fn identical_closures_own_their_units_together() {
         assert_eq!(root.group_own, usage.bytes / 3);
         assert_eq!(root.bytes, root.group_own * 2);
     }
+}
+
+#[test]
+fn a_copy_cannot_claim_existing_builds_and_leaves_no_target() {
+    let fixture = Fixture::new("copies");
+    let graph = graph(1, &[("one", &[])]);
+    let store = fixture.open();
+    fixture.build(&store, "main", &graph);
+    let bytes = store.usage().unwrap().bytes;
+    // A store with closures and no checkout reservations.
+    store
+        .db()
+        .execute_batch("DROP TABLE shared_members; DROP TABLE checkouts; PRAGMA user_version = 3;")
+        .unwrap();
+    drop(store);
+
+    let store = fixture.open();
+    let main = fixture.checkout.as_path();
+    let copy = main.join("copy");
+    fs::create_dir(&copy).unwrap();
+    let members = crate::Members::from([("one".into(), "path+file:///copy#1".into())]);
+    let private = store.cargo_target(&copy, &members).unwrap();
+    assert_ne!(private, store.target());
+    assert_eq!(store.cargo_target(main, &members).unwrap(), store.target());
+    assert_eq!(store.usage().unwrap().bytes, bytes);
+    let unrelated = crate::Members::from([("other".into(), "path+file:///other#1".into())]);
+    assert_eq!(
+        store.cargo_target(&fixture.target, &unrelated).unwrap(),
+        store.target()
+    );
+
+    let work = Work {
+        checkout: copy.clone(),
+        ..fixture.work("copy")
+    };
+    let mut live = fixture.start(&store, &work, request(), &graph);
+    live.finish().unwrap();
+    let program = private.join("debug/libone.so");
+    assert!(program.exists());
+    assert_eq!(artifact_target(&program), Some(private.as_path()));
+    assert_eq!(store.usage().unwrap().bytes, bytes * 2);
+    let reopened = fixture.open();
+    assert_eq!(reopened.cargo_target(&copy, &members).unwrap(), private);
+    let stray = private.join("debug/build/lost/0123456789abcdef");
+    fs::create_dir_all(&stray).unwrap();
+    reopened.collect().unwrap();
+    assert!(!stray.exists());
+    fs::remove_dir(&copy).unwrap();
+    reopened.collect().unwrap();
+    assert!(program.exists());
+    live.release().unwrap();
+    reopened.collect().unwrap();
+    assert!(!private.exists());
+    assert!(store.target().join("debug/libone.so").exists());
+    assert_eq!(store.usage().unwrap().bytes, bytes);
+}
+
+#[test]
+fn a_replacement_at_the_same_path_cannot_use_the_previous_copy() {
+    let fixture = Fixture::new("replacement");
+    let store = fixture.open();
+    let members = crate::Members::from([("one".into(), "path+file:///one#1".into())]);
+    let copy = fixture.checkout.join("copy");
+    fs::create_dir(&copy).unwrap();
+    store.cargo_target(&fixture.checkout, &members).unwrap();
+    let private = store.cargo_target(&copy, &members).unwrap();
+    fs::rename(&copy, fixture.checkout.join("moved")).unwrap();
+    fs::create_dir(&copy).unwrap();
+    let reopened = fixture.open();
+    assert_ne!(reopened.cargo_target(&copy, &members).unwrap(), private);
+    assert!(!private.exists());
 }

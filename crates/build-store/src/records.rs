@@ -14,13 +14,15 @@ use crate::Error;
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,
-    version: 3,
+    version: 4,
     legacy_version_zero: false,
     legacy: &[],
 };
 
-/// Everything recorded can be built again, so another version starts over.
+/// Only stores older than version 3 need to start over.
 const DROP: &str = "
+DROP TABLE IF EXISTS shared_members;
+DROP TABLE IF EXISTS checkouts;
 DROP TABLE IF EXISTS configured;
 DROP TABLE IF EXISTS selections;
 DROP TABLE IF EXISTS obligations;
@@ -103,6 +105,23 @@ CREATE TABLE configured (
 CREATE INDEX configured_build ON configured(checkout, sweep, part, operation);
 ";
 
+// Also the entire migration from version 3. Leave the units, their
+// relative paths, closures and live attempts where they are.
+const CHECKOUTS: &str = "
+CREATE TABLE shared_members (
+    package TEXT NOT NULL,
+    checkout TEXT NOT NULL,
+    PRIMARY KEY(package, checkout)
+) STRICT, WITHOUT ROWID;
+INSERT OR IGNORE INTO shared_members SELECT package, checkout FROM obligations;
+CREATE TABLE checkouts (
+    checkout TEXT PRIMARY KEY,
+    identity TEXT,
+    token TEXT UNIQUE
+) STRICT;
+INSERT INTO checkouts(checkout) SELECT DISTINCT checkout FROM shared_members;
+";
+
 pub fn open(path: &Path) -> Result<Connection, Error> {
     match prepare(Writable::create(path)?) {
         // Records brokkr can't read are worth nothing, and what they described
@@ -125,9 +144,12 @@ pub fn existing(path: &Path) -> Result<Option<Connection>, Error> {
 
 fn prepare(db: Writable) -> Result<Connection, Error> {
     db.prepare(SCHEMA, "wal")?;
-    db.migrate::<Error>(SCHEMA, |conn, _| {
-        conn.execute_batch(DROP)?;
-        Ok(conn.execute_batch(TABLES)?)
+    db.migrate::<Error>(SCHEMA, |conn, version| {
+        if version < 3 {
+            conn.execute_batch(DROP)?;
+            conn.execute_batch(TABLES)?;
+        }
+        Ok(conn.execute_batch(CHECKOUTS)?)
     })?;
     let conn = db.into_connection();
     // A lost transaction costs a rebuild, so commits needn't wait for the disk.

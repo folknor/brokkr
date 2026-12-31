@@ -1360,8 +1360,8 @@ artefacts:
 
 The profile is the one the sweep builds under; it doesn't track whatever
 profile cargo compiles the test harness with. `TARGET` is where brokkr's
-builds are kept, `.brokkr-build/target` in the target directory that `cargo
-metadata --no-deps` gives. A sweep with a `target` triple or a single Cargo
+builds for this checkout go inside the build store
+(`brokkr man config build_budget`). A sweep with a `target` triple or a single Cargo
 build target (`CARGO_BUILD_TARGET` or `build.target`, even the host triple)
 gets `TARGET/TRIPLE/PROFILE`, where its own artifacts go. Host units cargo
 builds alongside, such as a proc-macro's test harness, receive the same

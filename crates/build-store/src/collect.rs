@@ -62,6 +62,7 @@ impl Store {
             .iter()
             .map(|dir| (dir.id, dir.path.as_str()))
             .collect();
+        let retained = crate::checkouts::retained(conn)?;
         closures::expire_adhoc(conn)?;
         let closures = records::closures(conn)?;
         let mut held: HashSet<&str> = closures
@@ -70,12 +71,14 @@ impl Store {
             .filter_map(|id| by_id.get(id).copied())
             .collect();
         // What only an attempt holds is dead once that is released.
-        let mut more = false;
+        let mut more = retained.is_none();
         for path in &attempted.directories {
             more |= held.insert(path);
         }
         let mut batch = Batch::new(self)?;
         let target = self.target();
+        let copies = target.join(crate::checkouts::COPIES);
+        let tokens = crate::checkouts::private_targets(&copies)?;
         self.take_outside(
             conn,
             |dir| held.contains(dir),
@@ -88,7 +91,14 @@ impl Store {
             .collect();
         let mut collected = Collected::default();
         let recorded = known.iter().map(|dir| dir.path.clone());
-        for path in unit_directories(&target)?.into_iter().chain(recorded) {
+        let mut units = unit_directories(&target)?;
+        for token in &tokens {
+            let prefix = format!("{}/{token}", crate::checkouts::COPIES);
+            for unit in unit_directories(&target.join(&prefix))? {
+                units.push(format!("{prefix}/{unit}"));
+            }
+        }
+        for path in units.into_iter().chain(recorded) {
             if held.contains(path.as_str()) {
                 continue;
             }
@@ -114,6 +124,13 @@ impl Store {
             "DELETE FROM closures WHERE id NOT IN (SELECT closure FROM obligations)",
             [],
         )?;
+        if let Some(retained) = retained {
+            for token in tokens {
+                if !retained.contains(&token) {
+                    batch.take(&copies.join(token))?;
+                }
+            }
+        }
         batch.bytes += collected.bytes;
         batch.close()?;
         self.stale.store(more, Ordering::SeqCst);
@@ -254,7 +271,7 @@ fn unit_directories(target: &Path) -> Result<Vec<String>, Error> {
     const DOCUMENTATION: &str = "doc";
     let mut out = Vec::new();
     for outer in files::directories(target)? {
-        if outer == DOCUMENTATION {
+        if outer == DOCUMENTATION || outer == crate::checkouts::COPIES {
             continue;
         }
         let mut builds = Vec::new();

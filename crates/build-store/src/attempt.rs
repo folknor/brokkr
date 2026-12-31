@@ -99,7 +99,12 @@ impl Store {
     /// Begin the build `request` describes. This fills in where it builds and
     /// where its plan and outcome go, and writes it to
     /// [`Attempt::request`] for the front end.
-    pub fn begin(&self, work: &Work, request: &mut Request) -> Result<Attempt<'_>, Error> {
+    pub fn begin(
+        &self,
+        work: &Work,
+        members: &crate::Members,
+        request: &mut Request,
+    ) -> Result<Attempt<'_>, Error> {
         let checkout = work.checkout.to_str().ok_or_else(|| {
             Error::Refused(format!(
                 "{} is not UTF-8, which a build's records need",
@@ -108,7 +113,6 @@ impl Store {
         })?;
         let token = mint()?;
         let dir = self.root.join(ATTEMPTS).join(&token);
-        request.target_dir = self.target();
         request.plan = dir.join(PLAN);
         request.outcome = dir.join(OUTCOME);
         let (adhoc, sweep) = work.sweep.columns();
@@ -116,6 +120,7 @@ impl Store {
         // The transaction keeps `recover` in another process from seeing the
         // directory before its lock is taken.
         let owner = write(&db, |conn| {
+            request.target_dir = self.reserve(conn, checkout, members)?;
             files::create_dir_all(&dir)?;
             let owner = own(&dir)?
                 .ok_or_else(|| Error::Refused(format!("{} is in use", brokkr_paths::path(&dir))))?;

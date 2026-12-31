@@ -23,7 +23,8 @@ A store is `TARGET/.brokkr-build/`, with links in `TARGET` resolved:
 | Name | Holds |
 |---|---|
 | `.brokkr-build-store` | The marker that brokkr made the directory |
-| `target/` | Cargo's target directory for every build in the store |
+| `target/` | Shared Cargo directory and base for recorded paths |
+| `target/.checkouts/TOKEN/` | Cargo directory for one checkout |
 | `owner` | Device and inode of the global lock while the marker is locked |
 | `records.db` | Attempts, unit directories, closures and obligations |
 | `attempts/TOKEN/` | Request, plan and outcome of one attempt, and its lock |
@@ -31,6 +32,31 @@ A store is `TARGET/.brokkr-build/`, with links in `TARGET` resolved:
 
 brokkr deletes nothing outside this directory. It refuses a directory of that
 name without the marker, as `src/isolated_target.rs` does for its caches.
+
+## Copies of a workspace
+
+Cargo hashes a member's path relative to the workspace. Two checkouts can
+therefore share a unit hash even when their sources differ. If both sources
+predate the first build, Cargo can accept the first binary in both trees.
+
+Before Cargo runs, brokkr reserves every workspace member name in the
+transaction that starts the attempt. A test lane can reserve earlier to
+set its program search path. Even a narrow build can compile other members
+as dependencies. A checkout that overlaps another in the shared directory
+gets a private directory and keeps it even if the first checkout goes away.
+Unrelated workspaces can still share dependencies.
+
+Schema version 4 keeps version 3's paths and closures. The migration takes
+shared names from existing obligations. For members built only as dependencies,
+brokkr compares the path sources of recorded units with Cargo's package IDs.
+
+Private paths include the prefix below `target/` in every record. The
+same collection and budget therefore cover both directories. Collection
+scans each Cargo directory for unrecorded units. Once no attempts remain,
+it releases missing checkouts' names and moves their private directories
+to the trash, including files Cargo shares between units. To recognize a
+replacement at the same path, brokkr records the checkout directory's
+device and inode, plus its creation time where available.
 
 ## What a build proves, and what that needs
 
@@ -249,7 +275,8 @@ A command that builds does this:
 1. Take brokkr's lock, and open the store with `build_store::open`.
 2. Reconcile it with the config.
 3. Call `build_store::fit` with `When::Before`.
-4. Begin an attempt. It fills in the request's paths, so set the rest first.
+4. Begin an attempt with all workspace member names and package IDs. It
+   fills in the request's paths, so set the rest first.
 5. Start the front end, and finish the attempt however that ended.
 6. Release the attempt when nothing runs from its directories any more.
 7. Call `fit` with `When::After`.

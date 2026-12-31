@@ -219,8 +219,7 @@ pub(crate) fn sweep_runtime_env(
         Some(triple) => format!("{triple}/{profile_dir}"),
         None => profile_dir.to_owned(),
     };
-    let cargo_dir = crate::front::cargo_target(target_dir);
-    let mut out = build_test_env(project, &cargo_dir, &profile_dir);
+    let mut out = build_test_env(project, target_dir, &profile_dir);
     out.extend(composed_rustflags_env(&sweep.rustflags, allow_flags)?);
     Ok(out)
 }
@@ -269,7 +268,8 @@ pub(crate) fn check_runtime_env(
         profile_dir.to_owned()
     };
     let dir = target_override.as_deref().unwrap_or(&base);
-    let mut out = sweep_runtime_env(sweep, project, dir, &profile, allow_flags)?;
+    let cargo_dir = crate::front::cargo_target(console, project_root, dir)?;
+    let mut out = sweep_runtime_env(sweep, project, &cargo_dir, &profile, allow_flags)?;
     add_shared_pins(console, project_root, sweep, &mut out)?;
     Ok(out)
 }
@@ -560,8 +560,14 @@ mod sweep_env_tests {
     fn a_sweeps_programs_are_looked_up_where_the_store_builds_them() {
         let plain = PlannedSweep::from(crate::profile::SweepDecl::default());
         for sweep in [&plain, &rustflags_sweep()] {
-            let env =
-                sweep_runtime_env(sweep, None, Path::new("/meta/target"), "debug", &[]).unwrap();
+            let env = sweep_runtime_env(
+                sweep,
+                None,
+                Path::new("/meta/target/.brokkr-build/target"),
+                "debug",
+                &[],
+            )
+            .unwrap();
             assert_eq!(
                 get(&env, "BROKKR_TEST_BIN_DIR"),
                 Some("/meta/target/.brokkr-build/target/debug")
@@ -630,6 +636,12 @@ mod sweep_env_tests {
     #[test]
     fn shared_slot_build_and_runtime_reach_the_same_tool() {
         let root = crate::test_scratch::cargo_fixture("shared_slot");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\n[package]\nname='tool'\nversion='0.1.0'\n[lib]\npath='lib.rs'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("lib.rs"), "").unwrap();
         let slot = root.join("target");
         let ordinary = root.join("ordinary");
         let sweep = PlannedSweep::from(crate::profile::SweepDecl::default());
@@ -651,8 +663,11 @@ mod sweep_env_tests {
         )
         .unwrap();
         let cargo_root = crate::front::cargo_target(
+            &console,
+            &root,
             get(&env, "CARGO_TARGET_DIR").map_or(ordinary.as_path(), Path::new),
-        );
+        )
+        .unwrap();
         let artifact = cargo_root.join("x86_64-unknown-linux-gnu/debug/tool");
         let lookup = Path::new(get(&env, "BROKKR_TEST_BIN_DIR").unwrap()).join("tool");
         std::fs::create_dir_all(lookup.parent().unwrap()).unwrap();
@@ -680,8 +695,14 @@ mod sweep_env_tests {
         let env = sweep_cargo_env(&console, &root, &plain).unwrap();
         assert!(rustflags_value(&env).is_none());
         let allows = vec!["-Aclippy::assert_is_empty".to_owned()];
-        let env =
-            sweep_runtime_env(&plain, None, Path::new("/meta/target"), "debug", &allows).unwrap();
+        let env = sweep_runtime_env(
+            &plain,
+            None,
+            Path::new("/meta/target/.brokkr-build/target"),
+            "debug",
+            &allows,
+        )
+        .unwrap();
         assert!(
             rustflags_value(&env)
                 .expect("allow flags reach the env")

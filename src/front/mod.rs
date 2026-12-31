@@ -139,6 +139,7 @@ impl<'a> Call<'a> {
 
 /// What a build printed, planned and made.
 pub(crate) struct Built {
+    pub(crate) cargo_dir: PathBuf,
     pub(crate) captured: CapturedOutput,
     /// `None` if cargo refused the request.
     pub(crate) plan: Option<Plan>,
@@ -201,9 +202,26 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     } else {
         call.cwd.join(&request.target_dir)
     };
+    // A forwarded manifest can select another checkout from the same
+    // working directory. Keep the caller's target and config scope.
+    let manifest = call.cwd.join(&request.manifest_path);
+    let other;
+    let (checkout, workspace) = if let Some(parent) = manifest.parent()
+        && parent != call.cwd
+        && parent != Path::new(&metadata.workspace_root)
+        && !metadata
+            .packages
+            .iter()
+            .any(|p| Path::new(&p.manifest_path) == manifest)
+    {
+        other = metadata::load(console, parent, Query::workspace(), call.env, call.phase)?;
+        (Path::new(&other.workspace_root), &*other)
+    } else {
+        (call.cwd, &*metadata)
+    };
     let prepared = output::child::prepare_front_end(console, call)?;
     let work = Work {
-        checkout: call.cwd.to_owned(),
+        checkout: checkout.to_owned(),
         sweep: call.owner.sweep.clone(),
         part: call.owner.part.clone(),
         environment: if action == Action::Compile {
@@ -222,8 +240,17 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
             Vec::new()
         },
     };
-    let store = store(console, call.hold, &target, &work, &metadata, action)?;
-    let mut attempt = store.begin(&work, &mut request).map_err(refused)?;
+    let store = store(
+        console,
+        call.hold,
+        &target,
+        &work.checkout,
+        workspace,
+        (action == Action::Compile).then_some(&work),
+    )?;
+    let mut attempt = store
+        .begin(&work, &member_ids(workspace), &mut request)
+        .map_err(refused)?;
     let captured = output::child::run_front_end(
         console,
         &program()?,
@@ -250,6 +277,7 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         attempt.release_deferred()?;
     }
     let mut built = Built {
+        cargo_dir: request.target_dir.clone(),
         captured,
         plan: built.plan,
         outcome: built.outcome,
@@ -464,38 +492,40 @@ fn definition(cwd: &Path, env: &FullEnv) -> Result<Vec<(String, String)>, DevErr
     Ok(inputs)
 }
 
-/// Where cargo puts builds for a workspace whose target directory is `target`.
-pub(crate) fn cargo_target(target: &Path) -> PathBuf {
-    let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_owned());
-    target.join(brokkr_build_store::CONTAINER).join("target")
+fn member_ids(metadata: &CargoMetadata) -> brokkr_build_store::Members {
+    metadata
+        .packages
+        .iter()
+        .filter(|p| metadata.is_member(&p.id))
+        .map(|p| (p.name.clone(), p.id.to_string()))
+        .collect()
+}
+
+/// Reserve the build directory before constructing the sweep environment.
+pub(crate) fn cargo_target(
+    console: &ConsoleSession,
+    checkout: &Path,
+    target: &Path,
+) -> Result<PathBuf, DevError> {
+    let metadata = metadata::load(console, checkout, Query::workspace(), &[], None)?;
+    let store = store(console, None, target, checkout, &metadata, None)?;
+    Ok(store.cargo_target(checkout, &member_ids(&metadata))?)
 }
 
 /// The variables that make the toolchain's cargo build where `artifact`, which
 /// the front end built, already is. For the steps cargo still does itself,
 /// `run` and `install`: they then find everything fresh.
 pub(crate) fn pins_beside(artifact: &Path) -> Result<Vec<(String, String)>, DevError> {
-    let dir = artifact
-        .ancestors()
-        .find(|dir| {
-            dir.parent().and_then(Path::file_name)
-                == Some(std::ffi::OsStr::new(brokkr_build_store::CONTAINER))
-        })
-        .ok_or_else(|| {
-            DevError::Internal(format!(
-                "{} is not in the build store",
-                output::path(artifact)
-            ))
-        })?;
+    let dir = brokkr_build_store::artifact_target(artifact).ok_or_else(|| {
+        DevError::Internal(format!(
+            "{} is not in the build store",
+            output::path(artifact)
+        ))
+    })?;
     pins(dir)
 }
 
-/// [`pins_beside`] for the builds of a workspace whose target directory is
-/// `target`.
-pub(crate) fn pins_for(target: &Path) -> Result<Vec<(String, String)>, DevError> {
-    pins(&cargo_target(target))
-}
-
-fn pins(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
+pub(crate) fn pins(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
     let dir = crate::utf8_path::path_str(dir)?;
     Ok(
         crate::build_purpose::environment::isolated_dir_env(dir, crate::startup::var_os)
@@ -540,9 +570,9 @@ fn store(
     console: &ConsoleSession,
     hold: Option<&LockGuard>,
     target: &Path,
-    work: &Work,
+    checkout: &Path,
     metadata: &CargoMetadata,
-    action: Action,
+    compile: Option<&Work>,
 ) -> Result<&'static Store, DevError> {
     let mut stores = STORES.lock().unwrap_or_else(PoisonError::into_inner);
     let own;
@@ -574,7 +604,7 @@ fn store(
                     builds: configured.list(&WorkspaceMembers::of(metadata)),
                     targets: Some(census(metadata)),
                 };
-                store.reconcile(&work.checkout, &census)?;
+                store.reconcile(checkout, &census)?;
             }
             entry.insert(OpenStore {
                 store: Box::leak(Box::new(store)),
@@ -582,7 +612,7 @@ fn store(
             })
         }
     };
-    if action == Action::Compile
+    if let Some(work) = compile
         && !opened.fitted
         && CONFIGURED.get().is_some()
         && let Some(hold) = hold.filter(|_| !cfg!(test))
@@ -766,3 +796,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod checkout_tests;
