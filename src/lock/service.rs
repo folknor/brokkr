@@ -367,24 +367,24 @@ fn handle(stream: UnixStream, line: &str, shared: &Shared, reports: &SyncSender<
     let deadline = Instant::now() + IO_DEADLINE;
     let (verb, id) = line.split_once(' ').unwrap_or((line, ""));
     if AcqId::parse(id).as_ref() != Some(&shared.id) || !is_live(shared) {
-        write_head(&stream, GONE, deadline).ok();
+        reply_line(&stream, GONE, deadline);
         return;
     }
     match Verb::parse(verb) {
         Some(Verb::Held) => {
             let answer = format!("{STATUS_HELD_SECS}={}", shared.started.elapsed().as_secs());
-            write_head(&stream, &answer, deadline).ok();
+            reply_line(&stream, &answer, deadline);
         }
         Some(Verb::Status) => {
             if let Err(TrySendError::Full(job) | TrySendError::Disconnected(job)) =
                 reports.try_send(StatusJob { stream, deadline })
             {
-                write_head(&job.stream, BUSY, deadline).ok();
+                reply_line(&job.stream, BUSY, deadline);
             }
         }
         Some(Verb::Stop) => stop(&stream, shared, deadline),
         None => {
-            write_head(&stream, "error unknown request", deadline).ok();
+            reply_line(&stream, "error unknown request", deadline);
         }
     }
 }
@@ -397,7 +397,7 @@ struct StatusJob {
 fn serve_status(pending: &Receiver<StatusJob>, shared: &Shared) {
     while let Ok(job) = pending.recv() {
         if !is_live(shared) {
-            write_head(&job.stream, GONE, job.deadline).ok();
+            reply_line(&job.stream, GONE, job.deadline);
             break;
         }
         if job.deadline > Instant::now() {
@@ -449,12 +449,12 @@ fn stop_with(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !*live {
         drop(live);
-        write_head(stream, GONE, deadline).ok();
+        reply_line(stream, GONE, deadline);
         return;
     }
     if let Some(result) = shared.stop_result.get() {
         drop(live);
-        write_head(stream, ACCEPTED, deadline).ok();
+        reply_line(stream, ACCEPTED, deadline);
         write_signal_error(stream, result.as_deref(), deadline);
         return;
     }
@@ -462,7 +462,7 @@ fn stop_with(
     // release, so replies and the signal need no acquisition mutex.
     commit();
     drop(live);
-    write_head(stream, ACCEPTED, deadline).ok();
+    reply_line(stream, ACCEPTED, deadline);
     let result = shared
         .stop_result
         .get_or_init(|| signal_self().map(|e| e.to_string()));
@@ -471,8 +471,8 @@ fn stop_with(
 
 fn write_signal_error(stream: &UnixStream, error: Option<&str>, deadline: Instant) {
     if let Some(error) = error {
-        let line = format!("{SIGNAL_ERROR}{}\n", crate::lockfile::escape_value(error));
-        write_all(stream, line.as_bytes(), deadline).ok();
+        let error = crate::lockfile::escape_value(error);
+        reply_line(stream, format_args!("{SIGNAL_ERROR}{error}"), deadline);
     }
 }
 
@@ -653,8 +653,10 @@ impl Write for DeadlineWriter<'_> {
     }
 }
 
-fn write_head(stream: &UnixStream, head: &str, deadline: Instant) -> io::Result<()> {
-    write_all(stream, format!("{head}\n").as_bytes(), deadline)
+/// A peer can disconnect or time out. In particular, failure to deliver
+/// `accepted` must never prevent a committed stop from sending its signal.
+fn reply_line(stream: &UnixStream, line: impl std::fmt::Display, deadline: Instant) {
+    write_all(stream, format!("{line}\n").as_bytes(), deadline).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -1129,6 +1131,25 @@ mod tests {
             },
         );
         assert!(committed);
+    }
+
+    #[test]
+    fn stop_still_signals_after_the_client_disconnects() {
+        let shared = shared();
+        let (server, client) = UnixStream::pair().unwrap();
+        drop(client);
+        let mut signalled = false;
+        stop_with(
+            &server,
+            &shared,
+            Instant::now() + IO_DEADLINE,
+            || {},
+            || {
+                signalled = true;
+                None
+            },
+        );
+        assert!(signalled);
     }
 
     /// A failed self-signal still answers `accepted`, with the error on its
