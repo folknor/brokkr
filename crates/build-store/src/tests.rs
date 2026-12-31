@@ -184,7 +184,7 @@ impl Fixture {
     }
 
     fn open(&self) -> Store {
-        Store::open(&self.target).unwrap()
+        Store::open(&self.target, &self.checkout.metadata().unwrap()).unwrap()
     }
 
     fn work(&self, sweep: &str) -> Work {
@@ -1036,13 +1036,13 @@ fn a_container_brokkr_did_not_make_is_left_alone() {
     let root = fixture.target.join(CONTAINER);
     fs::create_dir_all(root.join("debug")).unwrap();
     assert!(matches!(
-        Store::open(&fixture.target),
+        Store::open(&fixture.target, &fixture.checkout.metadata().unwrap()),
         Err(Error::Refused(_))
     ));
     fs::remove_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&fixture.checkout, &root).unwrap();
     assert!(matches!(
-        Store::open(&fixture.target),
+        Store::open(&fixture.target, &fixture.checkout.metadata().unwrap()),
         Err(Error::Refused(_))
     ));
     fs::remove_file(&root).unwrap();
@@ -1215,4 +1215,50 @@ fn a_pin_has_the_directories_the_loader_would_search() {
     // Nothing of cargo's, nothing to do.
     let none = pin_libraries(OsStr::new("/usr/lib:relative"), &pins).unwrap();
     assert!(none.is_none());
+}
+
+#[test]
+fn a_store_admits_one_lock_until_its_last_user_leaves() {
+    let fixture = Fixture::new("owners");
+    let first = fixture.open();
+    let second = fixture.open();
+    drop(first);
+    let other = fixture.target.metadata().unwrap();
+    let target = &fixture.target;
+    assert!(
+        matches!(Store::open(target, &other), Err(Error::Refused(why)) if why.contains("another brokkr lock"))
+    );
+    assert!(matches!(
+        Store::for_budget(target, &other),
+        Err(Error::Refused(_))
+    ));
+    assert!(Store::existing(target).unwrap().is_some());
+    drop(second);
+    let budget = Store::for_budget(target, &other).unwrap().unwrap();
+    assert!(matches!(
+        Store::open(target, &fixture.checkout.metadata().unwrap()),
+        Err(Error::Refused(_))
+    ));
+    drop(budget);
+    drop(Store::open(target, &other).unwrap());
+}
+
+#[test]
+fn identical_closures_own_their_units_together() {
+    let fixture = Fixture::new("twins");
+    let store = fixture.open();
+    let graph = graph(2, &[("one", &[2]), ("two", &[2]), ("both", &[])]);
+    for sweep in ["first", "second"] {
+        fixture.build(&store, sweep, &graph);
+    }
+    let usage = store.usage().unwrap();
+    assert_eq!(usage.roots.len(), 4);
+    let closures: BTreeSet<_> = usage.roots.iter().map(|r| r.closure).collect();
+    assert_eq!(closures.len(), 2);
+    assert!(usage.bytes > 0);
+    for root in usage.roots {
+        assert_eq!(root.own, 0);
+        assert_eq!(root.group_own, usage.bytes / 3);
+        assert_eq!(root.bytes, root.group_own * 2);
+    }
 }

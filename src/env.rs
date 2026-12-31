@@ -219,7 +219,12 @@ pub(crate) fn cmd_env(
         crate::fstrim::env_status(console)
     )?;
     if let Some(target) = &info.target
-        && let Err(error) = crate::build_store::write_env(&mut report, target, args.builds)
+        && let Err(error) = crate::build_store::write_env(
+            &mut report,
+            target,
+            detection.map(|d| d.build_root.as_path()),
+            args.builds,
+        )
     {
         warnings.push(format!("the build store could not be read ({error})"));
     }

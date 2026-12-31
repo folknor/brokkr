@@ -38,6 +38,7 @@ mod records;
 mod usage;
 
 use std::fmt;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,6 +75,7 @@ const CACHEDIR_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
 pub struct Store {
     root: PathBuf,
     db: Mutex<Connection>,
+    _access: Option<File>,
     /// Tells the ad hoc builds of this command from an earlier one's.
     session: String,
     /// Something may be dead: set until a collection has run, and whenever an
@@ -81,25 +83,52 @@ pub struct Store {
     stale: AtomicBool,
 }
 
+/// A listing needs no reservation and cannot start a build or evict one.
+pub struct Listing(Store);
+
+impl Listing {
+    pub fn usage(&self) -> Result<Usage, Error> {
+        self.0.usage()
+    }
+
+    pub fn test_spending(&self, checkout: &Path) -> Result<TestSpending, Error> {
+        self.0.test_spending(checkout)
+    }
+}
+
 impl Store {
     /// The store in `target`, which is made if need be. What killed commands
     /// left is settled and collected first: their finished work is kept and
-    /// the rest is moved aside.
-    pub fn open(target: &Path) -> Result<Self, Error> {
+    /// the rest is moved aside. Pass metadata from the held lock descriptor.
+    pub fn open(target: &Path, lock: &Metadata) -> Result<Self, Error> {
         files::create_dir_all(target)?;
         let root = canonical(target)?.join(CONTAINER);
         claim(&root)?;
+        let access = admit(&root, lock)?;
         for name in [TARGET, ATTEMPTS, TRASH] {
             files::create_dir_all(&root.join(name))?;
         }
-        let store = Self::with_records(root.clone(), records::open(&root.join(RECORDS))?)?;
+        let store = Self::with_records(
+            root.clone(),
+            records::open(&root.join(RECORDS))?,
+            Some(access),
+        )?;
         store.recover()?;
         store.collect()?;
         Ok(store)
     }
 
     /// The store in `target` if there is one. It recovers nothing.
-    pub fn existing(target: &Path) -> Result<Option<Self>, Error> {
+    pub fn existing(target: &Path) -> Result<Option<Listing>, Error> {
+        Ok(Self::lookup(target, None)?.map(Listing))
+    }
+
+    /// Open for budget enforcement without creating a missing store.
+    pub fn for_budget(target: &Path, lock: &Metadata) -> Result<Option<Self>, Error> {
+        Self::lookup(target, Some(lock))
+    }
+
+    fn lookup(target: &Path, lock: Option<&Metadata>) -> Result<Option<Self>, Error> {
         let root = target.join(CONTAINER);
         if !files::exists(&root)? {
             return Ok(None);
@@ -108,16 +137,18 @@ impl Store {
         if !marked(&root)? {
             return Err(foreign(&root));
         }
+        let access = lock.map(|lock| admit(&root, lock)).transpose()?;
         match records::existing(&root.join(RECORDS))? {
-            Some(db) => Self::with_records(root, db).map(Some),
+            Some(db) => Self::with_records(root, db, access).map(Some),
             None => Ok(None),
         }
     }
 
-    fn with_records(root: PathBuf, db: Connection) -> Result<Self, Error> {
+    fn with_records(root: PathBuf, db: Connection, access: Option<File>) -> Result<Self, Error> {
         Ok(Self {
             root,
             db: Mutex::new(db),
+            _access: access,
             session: mint()?,
             stale: AtomicBool::new(true),
         })
@@ -140,6 +171,44 @@ impl Store {
     fn mark_stale(&self) {
         self.stale.store(true, Ordering::SeqCst);
     }
+}
+
+/// Serialize only admission on the directory. The marker stays shared-locked
+/// throughout use. No contender can enter during the non-atomic downgrade,
+/// and after a crash the next exclusive owner replaces any stale identity.
+fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
+    use std::fs::TryLockError;
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let fail = |e| Error::io("lock", root, e);
+    let gate = File::open(root).map_err(fail)?;
+    gate.lock().map_err(fail)?;
+    let marker = File::open(root.join(MARKER)).map_err(fail)?;
+    let owner = root.join("owner");
+    let identity = format!("{}:{}", lock.dev(), lock.ino());
+    match marker.try_lock() {
+        Ok(()) => {
+            files::remove_file(&owner)?;
+            File::create_new(&owner)
+                .and_then(|mut file| file.write_all(identity.as_bytes()))
+                .map_err(|e| Error::io("write", &owner, e))?;
+        }
+        Err(TryLockError::WouldBlock) => {
+            let other =
+                std::fs::read_to_string(&owner).map_err(|e| Error::io("read", &owner, e))?;
+            if identity != other {
+                return Err(Error::Refused(format!(
+                    "build store {} is in use under another brokkr lock (device:inode {other}, \
+                     ours {identity}). Use the same HOME or a separate target directory",
+                    brokkr_paths::path(root)
+                )));
+            }
+        }
+        Err(TryLockError::Error(error)) => return Err(fail(error)),
+    }
+    marker.lock_shared().map_err(fail)?;
+    Ok(marker)
 }
 
 /// Make `root` ours, or refuse a directory somebody else made.

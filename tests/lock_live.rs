@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod support;
+
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 /// For a host under load.
@@ -54,14 +56,7 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // This test runs under a brokkr of its own, whose hold and lease the
-        // fixture's brokkr must not take for an ancestor's.
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            if text.starts_with("BROKKR_") || text.starts_with("XDG_") {
-                command.env_remove(&name);
-            }
-        }
+        support::isolate(&mut command);
         command
     }
 

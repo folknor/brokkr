@@ -13,10 +13,12 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod support;
+
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 /// For a host under load.
-const PATIENCE: Duration = Duration::from_mins(1);
+const PATIENCE: Duration = Duration::from_secs(15);
 
 struct Host {
     project: PathBuf,
@@ -36,6 +38,7 @@ impl Host {
             .create(&state)
             .unwrap();
         fs::create_dir(&project).unwrap();
+        fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut git = Command::new("git");
         for name in brokkr_child_env::GIT_REPOSITORY_ENV {
             git.env_remove(name);
@@ -65,14 +68,7 @@ impl Host {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // This test runs under a brokkr of its own, whose hold and lease the
-        // fixture's brokkr must not take for an ancestor's.
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            if text.starts_with("BROKKR_") || text.starts_with("XDG_") {
-                command.env_remove(&name);
-            }
-        }
+        support::isolate(&mut command);
         command
     }
 

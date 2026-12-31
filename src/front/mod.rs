@@ -559,7 +559,9 @@ fn store(
             let store = match hold {
                 // Unit tests build in stores of their own, which stay off the host's
                 // list.
-                _ if cfg!(test) => Store::open(target)?,
+                _ if cfg!(test) => {
+                    Store::open(target, &std::fs::metadata(env!("CARGO_MANIFEST_DIR"))?)?
+                }
                 Some(hold) => build_store::open(hold, target)?,
                 None => {
                     return Err(DevError::Internal(

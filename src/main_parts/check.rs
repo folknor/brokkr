@@ -186,7 +186,8 @@ fn plan_inputs<'a>(check: &'a cli::CheckCmd, inputs: CheckInputs<'a>) -> check_c
 }
 
 /// What a check can settle before it queues for the lock: a name no entry has,
-/// a failure in its first seconds, or a whole selection of named entries.
+/// raw libtest arguments a selected nextest sweep refuses, a failure in its
+/// first seconds, or a whole selection of named entries.
 pub(super) fn check_before_lock(
     console: &ConsoleSession,
     check: &cli::CheckCmd,

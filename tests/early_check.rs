@@ -14,14 +14,16 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+mod support;
 
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 const WAITING: &str = "waiting for the brokkr lock";
 
 /// Past the pass's own ceiling, for a host under load.
-const PATIENCE: Duration = Duration::from_mins(1);
+const PATIENCE: Duration = Duration::from_secs(15);
 
 struct Fixture {
     project: PathBuf,
@@ -43,6 +45,7 @@ impl Fixture {
             .create(&state)
             .unwrap();
         fs::create_dir(&project).unwrap();
+        fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
         let mut git = Command::new("git");
         for name in brokkr_child_env::GIT_REPOSITORY_ENV {
             git.env_remove(name);
@@ -79,6 +82,7 @@ impl Fixture {
 
     /// The same, but a check that queues is let through after `at_queue`.
     fn check_past(&self, args: &[&str], at_queue: Option<&dyn Fn()>) -> (String, Option<i32>) {
+        let stderr = self.home.join("check.stderr");
         let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
         command
             .arg("check")
@@ -87,15 +91,8 @@ impl Fixture {
             .env("HOME", &self.home)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // This test runs under a brokkr of its own, whose hold and lease the
-        // fixture's brokkr must not take for an ancestor's.
-        for (name, _) in std::env::vars_os() {
-            let name_text = name.to_string_lossy();
-            if name_text.starts_with("BROKKR_") || name_text.starts_with("XDG_") {
-                command.env_remove(&name);
-            }
-        }
+            .stderr(File::create(&stderr).unwrap());
+        support::isolate(&mut command);
         if self.first {
             command.env(brokkr_child_env::QUEUE_FIRST_ENV, "1");
         }
@@ -111,8 +108,9 @@ impl Fixture {
         });
         let mut seen = String::new();
         let mut queued = false;
+        let deadline = Instant::now() + PATIENCE;
         let ended = loop {
-            match lines.recv_timeout(PATIENCE) {
+            match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(line) => {
                     seen.push_str(&line);
                     seen.push('\n');
@@ -136,7 +134,11 @@ impl Fixture {
         let status = child.wait().unwrap();
         drop(lines);
         reader.join().unwrap();
-        assert!(ended, "neither queued nor exited:\n{seen}");
+        assert!(
+            ended,
+            "neither queued nor exited:\n{seen}{}",
+            fs::read_to_string(stderr).unwrap()
+        );
         (seen, if queued { None } else { status.code() })
     }
 
@@ -316,9 +318,7 @@ fn a_tree_that_needs_a_repair_is_left_alone_until_the_lock() {
     );
 }
 
-#[test]
-fn only_a_selected_nextest_sweep_refuses_libtest_args_before_queueing() {
-    let config = r#"
+const MIXED: &str = r#"
 [[check]]
 name = "engine"
 resolve = "group"
@@ -329,7 +329,10 @@ name = "serial"
 resolve = "group"
 packages = ["lib"]
 "#;
-    let fixture = Fixture::new("nextest_args", config, &[]);
+
+#[test]
+fn nextest_refuses_libtest_args_before_queueing() {
+    let fixture = Fixture::new("nextest_args", MIXED, &[]);
     for args in [
         &["--", "--", "name"][..],
         &["-p", "app", "--", "--bin", "app", "--", "name"],
@@ -337,9 +340,21 @@ packages = ["lib"]
         let (stdout, status) = fixture.check(args);
         assert!(status.is_some_and(|code| code != 0), "{stdout}");
         assert!(!stdout.contains(WAITING), "{stdout}");
+        assert!(stdout.contains("brokkr test -p PKG NAME"), "{stdout}");
+        assert!(stdout.contains("every selected sweep"), "{stdout}");
     }
+}
+
+#[test]
+fn libtest_args_outside_nextest_still_queue() {
+    let fixture = Fixture::new("libtest_args", MIXED, &[]);
     fixture.queues(&["-p", "lib", "--", "--", "name"]);
     fixture.queues(&["--no-default-features", "--", "--", "name"]);
+}
+
+#[test]
+fn nextest_accepts_a_name_or_an_empty_tail() {
+    let fixture = Fixture::new("nextest_name", MIXED, &[]);
     fixture.queues(&["--", "--bin", "app", "name"]);
     fixture.queues(&["--", "--"]);
 }
@@ -351,10 +366,8 @@ fn a_config_with_an_unfinished_repair_is_read_and_then_repaired() {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
-    // Cargo searches the parents of scratch too. Give this fixture its own
-    // empty workspace so it can never build the enclosing project.
     let config = format!("# a \u{2014} b\n{NO_TODO}");
-    let files = [("Cargo.toml", "[workspace]\n"), ("a.txt", "FIXME\n")];
+    let files = [("a.txt", "FIXME\n")];
     let fixture = Fixture::new("config_repair", &config, &files);
     let path = fixture.project.join("brokkr.toml");
     let original = fs::read_to_string(&path).unwrap();
@@ -658,7 +671,7 @@ fn a_rule_that_asks_cargo_waits_where_the_pin_would_be_hidden() {
         ("rust-toolchain.toml", "[toolchain]\nchannel = \"stable\"\n"),
         (
             "Cargo.toml",
-            "[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n[lib]\npath = \"a.rs\"\n",
+            "[workspace]\n[package]\nname = \"fixture\"\nversion = \"0.0.0\"\n[lib]\npath = \"a.rs\"\n",
         ),
     ];
     let fixture = Fixture::new("selection_probe", &config, &files);

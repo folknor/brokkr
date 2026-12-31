@@ -8,6 +8,8 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+mod support;
+
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 /// A crate two levels below anything that could hold a `brokkr.toml`.
@@ -40,8 +42,6 @@ fn brokkr(home: &Path, checkout: &Path, args: &[&str]) -> Command {
         .args(args)
         .current_dir(checkout)
         .env("HOME", home)
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
         .stdin(Stdio::null());
     // rustup's default toolchain is the host's, not the fixture home's.
     if std::env::var_os("RUSTUP_HOME").is_none()
@@ -49,14 +49,7 @@ fn brokkr(home: &Path, checkout: &Path, args: &[&str]) -> Command {
     {
         command.env("RUSTUP_HOME", home.join(".rustup"));
     }
-    // This test runs under a brokkr of its own, whose hold and lease the
-    // fixture's brokkr must not take for an ancestor's.
-    for (name, _) in std::env::vars_os() {
-        let text = name.to_string_lossy();
-        if text.starts_with("BROKKR_") || text.starts_with("XDG_") {
-            command.env_remove(&name);
-        }
-    }
+    support::isolate(&mut command);
     command
 }
 

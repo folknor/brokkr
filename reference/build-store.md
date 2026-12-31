@@ -24,6 +24,7 @@ A store is `TARGET/.brokkr-build/`, with links in `TARGET` resolved:
 |---|---|
 | `.brokkr-build-store` | The marker that brokkr made the directory |
 | `target/` | Cargo's target directory for every build in the store |
+| `owner` | Device and inode of the global lock while the marker is locked |
 | `records.db` | Attempts, unit directories, closures and obligations |
 | `attempts/TOKEN/` | Request, plan and outcome of one attempt, and its lock |
 | `trash/` | Batches that wait for deletion |
@@ -99,6 +100,19 @@ keeps its old closures until it is planned again, since only a plan can say what
 new ones are. That is one closure for each root, and not one for each edit.
 
 ## Attempts and recovery
+
+Before recovery, collection or a build, `Store::open` takes a shared flock
+on the store marker for the life of the store handle. `Store::for_budget`
+does the same for other stores before eviction. Observers such as `env`
+use `Store::existing` without reserving the store.
+
+An exclusive flock on the directory serializes admission through the
+downgrade to shared mode. The first opener can lock the marker exclusively
+and replaces `owner` with the device and inode of its held lock descriptor.
+Other openers compare their lock with that identity. A mismatch refuses
+access immediately, since a nested command might otherwise wait for its
+parent. After the last handle closes, the next opener can replace the
+identity even if the previous process died.
 
 An attempt is recorded before the front end starts, and its owner locks a file in
 its directory for as long as it lives. If the lock is free and the record is

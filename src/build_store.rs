@@ -10,13 +10,13 @@
 //! [`dispose`] deletes it after the command has let go of the lock and said
 //! how it went.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use brokkr_build_store::{
-    Budget, CONTAINER, Error, Space, Store, TestSpace, TestSpending, Work, enforce,
+    Budget, CONTAINER, Error, RootUsage, Space, Store, TestSpace, TestSpending, Work, enforce,
 };
 
 use crate::error::DevError;
@@ -86,8 +86,8 @@ pub(crate) fn dispose(console: &ConsoleSession) {
 }
 
 /// Open the store in `target`, and list it.
-pub(crate) fn open(_hold: &LockGuard, target: &Path) -> Result<Store, DevError> {
-    let store = Store::open(target)?;
+pub(crate) fn open(hold: &LockGuard, target: &Path) -> Result<Store, DevError> {
+    let store = Store::open(target, &hold.lock_metadata()?)?;
     let target = target_of(&store);
     wait(Waiting::Store(target.to_owned()));
     if let Some(list) = crate::user_dirs::build_stores() {
@@ -158,12 +158,13 @@ pub(crate) enum When<'a> {
 /// Apply the budget to every store of this host, `store` among them.
 pub(crate) fn fit(
     console: &ConsoleSession,
-    _hold: &LockGuard,
+    hold: &LockGuard,
     store: &Store,
     budget: Budget,
     when: &When<'_>,
 ) -> Result<(), DevError> {
     let mut others = Vec::new();
+    let lock = hold.lock_metadata()?;
     if let Some(list) = crate::user_dirs::build_stores() {
         let known = listed(&list)
             .map_err(|error| DevError::io_at("cannot read the list of stores", &list, error))?;
@@ -171,7 +172,7 @@ pub(crate) fn fit(
             if target == target_of(store) {
                 continue;
             }
-            match Store::existing(&target) {
+            match Store::for_budget(&target, &lock) {
                 Ok(Some(other)) => others.push(other),
                 Ok(None) => {}
                 // Another project's store must not stop this build.
@@ -248,20 +249,91 @@ pub(crate) fn crowded_line(package: &str, tests: TestSpace, spending: &TestSpend
     )
 }
 
-/// The store orders roots by own bytes. Keep those leaders and add the
-/// largest closures, even when two roots share every unit.
-fn shown_roots(bytes: impl Iterator<Item = u64>, limit: usize) -> BTreeSet<usize> {
-    let mut ranked: Vec<_> = bytes.enumerate().collect();
-    ranked.sort_by_key(|&(_, size)| std::cmp::Reverse(size));
-    let own = 0..limit.min(ranked.len());
-    own.chain(ranked.into_iter().take(limit).map(|(index, _)| index))
-        .collect()
+/// Keep the store leaders in both columns and this checkout's largest
+/// builds even when a different project dominates a shared store.
+fn shown_roots(rows: impl Iterator<Item = (u64, bool)>, limit: usize) -> BTreeSet<usize> {
+    let mut ranked: Vec<_> = rows.enumerate().collect();
+    let mut shown: BTreeSet<_> = (0..limit.min(ranked.len())).collect();
+    shown.extend(
+        ranked
+            .iter()
+            .filter(|(_, (_, local))| *local)
+            .take(limit)
+            .map(|(i, _)| *i),
+    );
+    ranked.sort_by_key(|&(_, (size, _))| std::cmp::Reverse(size));
+    shown.extend(ranked.into_iter().take(limit).map(|(i, _)| i));
+    shown
+}
+
+fn sweep(root: &RootUsage) -> String {
+    let mut name = root.sweep.clone();
+    if let Some(command) = &root.adhoc {
+        name.push_str(&format!(" ({command} by hand)"));
+    }
+    if let Some(part) = &root.part {
+        name.push_str(&format!(" for {part}"));
+    }
+    name
+}
+
+/// Detail keeps each obligation. In the preview a row owns what no
+/// other closure needs, even if several sweeps use that closure.
+fn rows(roots: &[RootUsage], all: bool) -> Vec<Vec<&RootUsage>> {
+    if all {
+        return roots.iter().map(|root| vec![root]).collect();
+    }
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for root in roots {
+        groups.entry(root.closure).or_default().push(root);
+    }
+    let mut rows: Vec<_> = groups.into_values().collect();
+    rows.sort_by_key(|row| std::cmp::Reverse((row[0].group_own, row[0].bytes)));
+    rows
+}
+
+/// A shared closure can also span operations or checkouts. Attach each
+/// sweep to its own root description in that case.
+fn describe(row: &[&RootUsage]) -> String {
+    let mut names = BTreeMap::<_, Vec<_>>::new();
+    for root in row {
+        let target = format!(
+            "{} {} {} ({}, {}{})",
+            root.package,
+            root.kind,
+            root.target,
+            root.mode,
+            root.platform,
+            if root.dev {
+                ""
+            } else {
+                ", without dev-dependencies"
+            },
+        );
+        names
+            .entry((target, &root.operation, &root.checkout))
+            .or_default()
+            .push(sweep(root));
+    }
+    names
+        .into_iter()
+        .map(|((target, operation, checkout), sweeps)| {
+            let label = if sweeps.len() == 1 { "sweep" } else { "sweeps" };
+            format!(
+                "{target}, {label} {}, {operation}, in {}",
+                sweeps.join(", "),
+                output::path(Path::new(checkout))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 /// `brokkr env`'s rows for the store in `target`. Nothing if there is no store.
 pub(crate) fn write_env(
     out: &mut impl io::Write,
     target: &Path,
+    checkout: Option<&Path>,
     all: bool,
 ) -> Result<(), DevError> {
     const SHOWN: usize = 10;
@@ -279,52 +351,40 @@ pub(crate) fn write_env(
         size(usage.incremental),
         size(brokkr_build_store::trash_bytes(target)?),
     )?;
-    let shown = shown_roots(usage.roots.iter().map(|root| root.bytes), SHOWN);
+    let rows = rows(&usage.roots, all);
+    let local = |r: &&RootUsage| Some(Path::new(&r.checkout)) == checkout;
+    let shown = shown_roots(
+        rows.iter().map(|row| (row[0].bytes, row.iter().any(local))),
+        SHOWN,
+    );
     let mut rest = 0;
     if !usage.roots.is_empty() {
         writeln!(out, "{:<12} {:>9} {:>9}  root", "", "own", "with deps")?;
     }
-    for (index, root) in usage.roots.iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
+        let root = row[0];
+        let own = if all { root.own } else { root.group_own };
         if !all && !shown.contains(&index) {
-            rest += root.own;
+            rest += own;
             continue;
         }
-        let sweep = root.adhoc.as_ref().map_or_else(
-            || root.sweep.clone(),
-            |command| format!("{} ({command} by hand)", root.sweep),
-        );
-        let part = root
-            .part
-            .as_ref()
-            .map_or_else(String::new, |part| format!(" for {part}"));
         writeln!(
             out,
-            "{:<12} {:>9} {:>9}  {} {} {} ({}, {}{}), sweep {sweep}{part}, {}, in {}",
+            "{:<12} {:>9} {:>9}  {}",
             "",
-            size(root.own),
+            size(own),
             size(root.bytes),
-            root.package,
-            root.kind,
-            root.target,
-            root.mode,
-            root.platform,
-            if root.dev {
-                ""
-            } else {
-                ", without dev-dependencies"
-            },
-            root.operation,
-            output::path(Path::new(&root.checkout)),
+            describe(row)
         )?;
     }
-    if !all && usage.roots.len() > shown.len() {
+    if !all && rows.len() > shown.len() {
         writeln!(
             out,
             "{:<12} {:>9} {:>9}  {} more, listed by `brokkr env --builds`",
             "",
             size(rest),
             "",
-            output::count(usage.roots.len() - shown.len(), "root"),
+            output::count(rows.len() - shown.len(), "build"),
         )?;
     }
     let checkouts: BTreeSet<&str> = usage.roots.iter().map(|r| r.checkout.as_str()).collect();
@@ -350,9 +410,15 @@ mod tests {
 
     #[test]
     fn the_preview_keeps_both_columns_leaders_once() {
-        let sizes = [100, 90, 50, 200];
-        assert_eq!(shown_roots(sizes.into_iter(), 2), [0, 1, 3].into());
-        assert_eq!(shown_roots(sizes.into_iter(), 10), [0, 1, 2, 3].into());
+        let sizes = [
+            (100, false),
+            (90, false),
+            (50, true),
+            (200, false),
+            (10, false),
+        ];
+        assert_eq!(shown_roots(sizes.into_iter(), 2), [0, 1, 2, 3].into());
+        assert_eq!(shown_roots(sizes.into_iter(), 10), [0, 1, 2, 3, 4].into());
     }
 
     #[test]

@@ -488,8 +488,10 @@ when `exclude_tests` left out a whole binary, or when it built no test binary.
 The lane refuses:
 
 - arguments after a second `--`, since the engine takes no raw libtest
-  arguments. Use `brokkr check -- NAME` or `brokkr test NAME` for a name
-  filter. When the config and command line select the lane unambiguously,
+  arguments. Use `brokkr test -p PKG NAME` for a name filter, including
+  ignored tests. Omit `-p PKG` for the default package. To run other phases
+  too, use `brokkr check -p PKG -- NAME` only if every selected sweep has a
+  match. When the config and command line select the lane unambiguously,
   brokkr refuses these arguments before queueing for the lock.
 - the forwarded cargo args the parallel lane rejects
 - a `--format`-style libtest arg smuggled in through a profile
@@ -1408,6 +1410,13 @@ with a `[workspace]` table. An empty workspace suffices when the fixture has
 nothing to build. Without a manifest, Cargo can find your project's manifest
 above scratch and rebuild your project in its usual target directory. A
 private `HOME` can change the registry source paths that Cargo records there.
+
+Give the fixture its own target directory too. Clear `CARGO_TARGET_DIR`
+and `CARGO_BUILD_TARGET_DIR` and check Cargo's config, or set the target
+directory under scratch. Keep `BROKKR_TEST_RUN` even when clearing other
+brokkr variables so the next lock holder can reap orphaned processes.
+A nested brokkr starts a separate process group. Arm a parent-death signal
+to stop it when the test dies.
 
 Scratch lives in `.brokkr/test-scratch/` under the root, in brokkr's project
 state directory. Nothing moves it, and `.brokkr` and `test-scratch` must be

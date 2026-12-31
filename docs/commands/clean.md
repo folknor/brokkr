@@ -14,6 +14,9 @@ brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--dry-run]
 
 A clean takes the brokkr lock, and waits ahead of the other queued commands
 (`brokkr man hygiene queue`). With `--dry-run` it takes no lock.
+If a command under a different brokkr lock uses the same build store,
+brokkr refuses to clean that store. Wait for that command to finish or
+run both commands with the same `HOME`.
 
 ## Disk gate
 

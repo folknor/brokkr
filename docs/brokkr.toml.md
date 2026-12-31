@@ -653,15 +653,26 @@ A command in one project can evict the builds of another, so no project can set
 the limits. A project's `brokkr.toml`, or a file it includes, that sets either key
 to a value is an error naming that file.
 
-`brokkr env` shows the ten largest roots in each column, listing each root
-once. The `own` column counts units only that root needs. The `with deps`
-column counts every unit it needs, so shared units count in several rows.
-The store total counts each unit once. The last row sums only the omitted
-roots' own bytes when there are more roots.
+Use the same `HOME` for commands that share a build store, or give them
+separate target directories. If another brokkr lock protects a store in
+use, brokkr refuses to build or clean there. When applying the budget to
+other stores, it warns and skips that store. You can switch homes between
+runs. Changing Cargo's home can make Cargo rebuild registry dependencies.
 
-`brokkr env --builds` lists every root. Below the roots brokkr names each package
-whose test executables take a large part of the store (`brokkr man check
-output-warnings`).
+`brokkr env` groups roots that need exactly the same units and lists their
+sweeps together. It shows the ten largest groups in each column across the
+store and the ten largest by `own` for this checkout, each group once.
+
+- `own` counts units only that group needs.
+- `with deps` counts every unit the group needs, so several rows can count
+  a shared unit.
+- The store total counts each unit once. The last row sums the omitted
+  groups' own bytes.
+
+`brokkr env --builds` lists every root separately. Here `own` counts units
+only that root needs, so roots with identical units each show zero.
+Below the roots brokkr names each package whose test executables take a
+large part of the store (`brokkr man check output-warnings`).
 
 ## disable_toolchain
 

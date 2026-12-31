@@ -37,9 +37,12 @@ them on a second literal `--`:
   scopes the run to one test crate.
 - Tokens after it go to the libtest lanes. For example,
   `brokkr check -- -- --ignored` selects ignored tests on libtest lanes.
-  Nextest sweeps refuse arguments after the second `--`. Put a test name
-  before it, as in `brokkr check -- --bin app NAME`, or run `brokkr test NAME`
-  to skip the other phases.
+  Nextest sweeps refuse arguments after the second `--`.
+
+For a test name, use `brokkr test -p PKG NAME`. Omit `-p PKG` if the project
+has a default package. To run other phases too, use
+`brokkr check -p PKG -- NAME`. Choose a name that matches in every selected
+sweep. Several sweeps can test the same package.
 
 With no second separator, every token is cargo-level. The leading `--` is
 required: `check` doesn't collect trailing arguments, so an unrecognised
@@ -93,6 +96,11 @@ that session before stopping it. Other agents can have commands queued in
 the same project.
 
 ### Failing before the wait
+
+Before checking the lock, brokkr refuses arguments after a second `--` if
+the command and config unambiguously select a nextest sweep. This planning
+error has no run log or `--json` trailer. If a package spec or glob needs
+the workspace roster, brokkr checks the selection under the lock.
 
 When `check` would have to wait, it first runs the phases that only read, for
 at most 10s:

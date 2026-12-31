@@ -38,6 +38,10 @@ pub struct RootUsage {
     pub bytes: u64,
     /// What no other root needs.
     pub own: u64,
+    /// Roots with the same closure need exactly the same directories.
+    pub closure: i64,
+    /// What no root outside that closure needs.
+    pub group_own: u64,
 }
 
 /// What one checkout's test executables cost.
@@ -93,45 +97,48 @@ impl Store {
         )?;
         let mut roots = statement
             .query_map([], |row| {
-                Ok((
-                    RootUsage {
-                        checkout: row.get(0)?,
-                        adhoc: named(row.get(1)?),
-                        sweep: row.get(2)?,
-                        part: named(row.get(3)?),
-                        operation: row.get(4)?,
-                        dev: row.get(12)?,
-                        package: row.get(5)?,
-                        kind: row.get(6)?,
-                        target: row.get(7)?,
-                        mode: row.get(8)?,
-                        platform: row.get(9)?,
-                        used: row.get(10)?,
-                        bytes: 0,
-                        own: 0,
-                    },
-                    row.get(11)?,
-                ))
+                Ok(RootUsage {
+                    checkout: row.get(0)?,
+                    adhoc: named(row.get(1)?),
+                    sweep: row.get(2)?,
+                    part: named(row.get(3)?),
+                    operation: row.get(4)?,
+                    dev: row.get(12)?,
+                    package: row.get(5)?,
+                    kind: row.get(6)?,
+                    target: row.get(7)?,
+                    mode: row.get(8)?,
+                    platform: row.get(9)?,
+                    used: row.get(10)?,
+                    bytes: 0,
+                    own: 0,
+                    closure: row.get(11)?,
+                    group_own: 0,
+                })
             })?
-            .collect::<Result<Vec<(RootUsage, i64)>, _>>()?;
-        let mut needed: HashMap<i64, usize> = HashMap::new();
-        for id in roots
-            .iter()
-            .filter_map(|(_, closure)| closures.get(closure))
-            .flatten()
-        {
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut copies = HashMap::<i64, usize>::new();
+        for root in &roots {
+            *copies.entry(root.closure).or_default() += 1;
+        }
+        // The records intern identical directory sets. Count each set
+        // once so two sweeps sharing it can't hide its exclusive bytes.
+        let mut needed = HashMap::<i64, usize>::new();
+        for id in closures.values().flatten() {
             *needed.entry(*id).or_default() += 1;
         }
-        for (root, closure) in &mut roots {
-            for id in closures.get(closure).into_iter().flatten() {
+        for root in &mut roots {
+            for id in closures.get(&root.closure).into_iter().flatten() {
                 let bytes = sizes.get(id).copied().unwrap_or(0);
                 root.bytes += bytes;
                 if needed.get(id) == Some(&1) {
-                    root.own += bytes;
+                    root.group_own += bytes;
                 }
             }
+            if copies.get(&root.closure) == Some(&1) {
+                root.own = root.group_own;
+            }
         }
-        let mut roots: Vec<RootUsage> = roots.into_iter().map(|(root, _)| root).collect();
         roots.sort_by(|a, b| (b.own, b.bytes, &a.package).cmp(&(a.own, a.bytes, &b.package)));
         Ok(Usage {
             bytes: sizes.values().sum(),

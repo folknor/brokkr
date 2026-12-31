@@ -2647,6 +2647,24 @@ mod tests {
     }
 
     #[test]
+    fn early_selection_leaves_uncertain_package_matches_to_the_planner() {
+        let mut decl = SweepDecl {
+            test_exclude_packages: s(&["lib"]),
+            ..Default::default()
+        };
+        assert!(!definitely_selected(&decl, &s(&["lib"])));
+        assert!(definitely_selected(&decl, &s(&["lib", "app"])));
+        for spec in ["app@1.0.0", "a*"] {
+            assert!(!definitely_selected(&decl, &s(&[spec])));
+            decl.packages = s(&[spec]);
+            assert!(!definitely_selected(&decl, &s(&["app"])));
+            decl.packages.clear();
+        }
+        decl.test_exclude_packages = s(&["a*"]);
+        assert!(!definitely_selected(&decl, &s(&["app"])));
+    }
+
+    #[test]
     fn a_target_is_build_shape_and_leaves_host_shapes_unchanged() {
         let host = sweep("host");
         let musl = with_sweep(sweep("musl"), |d| {

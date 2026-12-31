@@ -258,6 +258,11 @@ pub(crate) struct MaintenancePhase<'g> {
 }
 
 impl LockGuard {
+    /// Identity of the actual flock, even when HOME has several spellings.
+    pub(crate) fn lock_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.inner.flock.file().metadata()
+    }
+
     /// Check for a committed stop before starting more work under this hold.
     pub(crate) fn admit_new_work(&self, console: &ConsoleSession) -> Result<(), DevError> {
         if crate::shutdown::admits_new_work() {

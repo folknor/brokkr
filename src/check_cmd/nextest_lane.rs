@@ -281,8 +281,9 @@ pub(super) fn report_certifying_failure(
 pub(super) fn raw_args_error(label: &str, args: &[String]) -> DevError {
     DevError::Config(format!(
         "sweep '{label}' runs under the nextest engine, which takes no raw libtest args. \
-         Drop the trailing `-- {}`. For a test name, use `brokkr check -- NAME` \
-         or `brokkr test NAME`.",
+         Drop the trailing `-- {}`. For a test name, use `brokkr test -p PKG NAME`, \
+         which includes ignored tests. Omit -p PKG for the default package. To run other phases too, \
+         use `brokkr check -p PKG -- NAME` only if every selected sweep has a match.",
         args.join(" ")
     ))
 }

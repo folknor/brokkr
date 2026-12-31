@@ -112,9 +112,11 @@ Phases in order: the convention checks (gremlins, header, textlint,
 manifest, script checks, dependency rules, publish cycle), then clippy,
 rustdoc and tests - plus coverage, member-check and fixture-lint where the
 profile and config ask for them. A failing phase stops the run before the next one
-starts. Use `brokkr check -- NAME` to filter tests or `brokkr test NAME`
-to skip the other phases. Put NAME before any second `--`. Arguments after
-that separator go to libtest and nextest sweeps refuse them.
+starts. For a test name use `brokkr test -p PKG NAME` (omit -p PKG if the
+project sets a default package). To run other phases too, use
+`brokkr check -p PKG -- NAME` only if every selected sweep has a match.
+Put NAME before any second `--`. Arguments after that separator go to
+libtest and nextest sweeps refuse them.
 
 Output (default text mode, no flags):
   - Gremlins: every check first rewrites the ones with a built-in
@@ -753,7 +755,8 @@ pub(crate) struct CheckCmd {
     /// `--`); tokens after the second `--` are passed to libtest
     /// (after brokkr's default `--test-threads=1`, which a profile's
     /// `test_threads` replaces). Examples:
-    /// `brokkr check -- NAME` or `brokkr check -- --test read_paths NAME`.
+    /// `brokkr check -p PKG -- NAME` or `brokkr check -- --test read_paths NAME`.
+    /// Choose a name that matches in every selected sweep.
     /// Nextest sweeps refuse arguments after the second `--`. Rejected
     /// under a `certifies = "complete"` profile: they narrow the test
     /// run but not the plan, which would then expect tests that never

@@ -138,6 +138,11 @@ A check that would have to queue for the lock runs its cheap phases once first
 (`src/check_cmd/preflight.rs`). The invariant: before the lock, `check` reads
 and may reject, and every source write belongs to the locked run.
 
+Before the early pass, `check_before_lock` rejects a nonempty libtest tail
+when a nextest sweep certainly runs. It uses the planner's package rules
+and leaves uncertain package specs and globs for the locked planner.
+This refusal precedes the phase report, even with the lock free.
+
 `Phase::early` in `src/check_cmd/phase_type.rs` decides which phases take part,
 in an exhaustive match, so a new phase has to be classified. The early phases
 must stay cheap: they run beside whatever holds the lock, a benchmark included,

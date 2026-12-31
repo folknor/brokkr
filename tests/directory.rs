@@ -9,6 +9,8 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+mod support;
+
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 /// A project with a checkout below it, and a caller who is in neither.
@@ -60,14 +62,7 @@ impl Host {
             .env("HOME", self.root.join("home"))
             .env("PWD", self.root.join("caller"))
             .stdin(Stdio::null());
-        // This test runs under a brokkr of its own, whose hold and lease the
-        // fixture's brokkr must not take for an ancestor's.
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            if text.starts_with("BROKKR_") || text.starts_with("XDG_") {
-                command.env_remove(&name);
-            }
-        }
+        support::isolate(&mut command);
         let output = command.output().unwrap();
         Ran {
             status: output.status.code(),
