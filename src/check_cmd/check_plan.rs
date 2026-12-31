@@ -1896,8 +1896,8 @@ fn verify_doc_only_rules(
             {
                 return Err(format!(
                     "sweep '{}' is doc-only but its profile sets `isolation = \"process\"` or \
-                     `test_threads`; a doc-only sweep runs serially through cargo's own `--doc` \
-                     invocation. Put the doc twin in its own lane without run shaping.",
+                     `test_threads`; a doc-only sweep runs its doctests one library at a time. \
+                     Put the doc twin in its own lane without run shaping.",
                     s.label
                 ));
             }
@@ -2330,7 +2330,8 @@ mod replan_tests {
     }
 
     /// Whatever cargo reads in `packages` and `test_exclude_packages` owes the
-    /// doctests of the members it selects, judged on cargo's own metadata.
+    /// doctests of the members it selects, judged on cargo's own metadata. Three
+    /// spellings of one package are one build, and one carrier.
     #[test]
     fn a_lane_owes_doctests_by_the_members_its_operands_select() {
         let console = &ConsoleSession::new();
@@ -2353,12 +2354,7 @@ mod replan_tests {
         let plan = plan_check(console, &i, &tree, &Narrator::collecting()).unwrap();
         assert_eq!(
             tested(&plan)[entries.len()..],
-            [
-                "default (doctests)",
-                "spec (doctests)",
-                "glob (doctests)",
-                "id (doctests)"
-            ]
+            ["default (doctests)", "spec (doctests)"]
         );
     }
 

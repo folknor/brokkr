@@ -49,9 +49,9 @@ mod user;
 
 pub use user::ResultsServer;
 pub(crate) use user::UserConfigAbsence;
+use user::{BuildLimits, refuse_user_only_keys, take_build_limits, take_results_server};
 #[cfg(not(test))]
 use user::{UserConfigRead, load_user_table};
-use user::{BuildLimits, refuse_user_only_keys, take_build_limits, take_results_server};
 
 /// Where each part of a composed config came from.
 #[derive(Debug, Clone, Default)]

@@ -87,14 +87,14 @@ pub(crate) use crate::build_purpose::features::FeatureOracle;
 pub(crate) use crate::build_purpose::features::feature_fixture;
 pub(crate) use crate::build_purpose::requests::SupportRequest;
 use concurrency::BackgroundScripts;
+#[cfg(test)]
+pub(crate) use selection::SelectionPhase;
 pub(crate) use selection::{
     AdmissionNote, AdmissionRule, Attempt, Excluded, ExclusionCause, GatedPhases, LaneEntry,
     PhaseSelection, Resolution, ResolutionRun, TestPackageSource, plan_sweep,
     resolve_declared_target,
 };
 pub(crate) use selection::{CargoSelectionPurpose, cargo_selection_args, support_selection_args};
-#[cfg(test)]
-pub(crate) use selection::SelectionPhase;
 use selection::{lane_runs_doctests, lane_runs_doctests_with_args};
 mod targets;
 pub(crate) use targets::{configured_domain, require_targets};

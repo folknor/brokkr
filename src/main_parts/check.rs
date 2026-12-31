@@ -245,6 +245,25 @@ pub(super) fn run_check(
     // A tree without a `[lints]` config allows nothing.
     let no_lints = config::LintsConfig::default();
     let lints = config.lints.as_ref().unwrap_or(&no_lints);
+    let plan = check_cmd::PlanInputs {
+        project_root,
+        check_entries: &config.check,
+        lint_sweeps: &config.lint_sweeps,
+        quarantine: &config.quarantine,
+        test_cfg: config.test.as_ref(),
+        gated,
+        script_checks: &config.script_checks,
+        rustdoc_configured: config.rustdoc.is_some(),
+        features: &check.features,
+        no_default_features: check.no_default_features,
+        packages: &check.package,
+        resolve: check.resolve(),
+        profile_name: check.profile.as_deref(),
+        gate: check.gate,
+        force_rust: check.force_rust,
+        extra_args: &check.args,
+        tests_only: false,
+    };
     if matches!(mode, CheckMode::Audit | CheckMode::Early) {
         let policy = crate::tree_policy::TreePolicy::of(config);
         if mode == CheckMode::Early {
@@ -261,25 +280,6 @@ pub(super) fn run_check(
                 return check_cmd::run_early_selection(console, project_root, &policy, &selected);
             }
         }
-        let plan = check_cmd::PlanInputs {
-            project_root,
-            check_entries: &config.check,
-            lint_sweeps: &config.lint_sweeps,
-            quarantine: &config.quarantine,
-            test_cfg: config.test.as_ref(),
-            gated,
-            script_checks: &config.script_checks,
-            rustdoc_configured: config.rustdoc.is_some(),
-            features: &check.features,
-            no_default_features: check.no_default_features,
-            packages: &check.package,
-            resolve: check.resolve(),
-            profile_name: check.profile.as_deref(),
-            gate: check.gate,
-            force_rust: check.force_rust,
-            extra_args: &check.args,
-            tests_only: false,
-        };
         if mode == CheckMode::Early {
             return check_cmd::run_early(
                 console,
@@ -325,12 +325,7 @@ pub(super) fn run_check(
         );
     }
     if check.graph {
-        return check_cmd::cmd_check_graph(
-            console,
-            project_root,
-            &config.check,
-            &config.lint_sweeps,
-        );
+        return check_cmd::cmd_check_graph(console, &plan, config.rustdoc.as_ref(), lints);
     }
     check_cmd::cmd_check(
         console,

@@ -63,6 +63,26 @@ pub(super) fn run_doctests(
     Ok(passed)
 }
 
+/// What one resolution's doctests ask cargo for.
+pub(super) fn selection(
+    sweep: &PlannedSweep,
+    run: &ResolutionRun,
+    forwarded: &ForwardedArgs,
+    config_args: &[String],
+) -> Vec<String> {
+    let mut selection = config_args.to_vec();
+    selection.extend(cargo_selection_args(
+        sweep,
+        run,
+        sweep.cargo_profile(),
+        CargoSelectionPurpose::Shape,
+    ));
+    let (_, rest) = forwarded.partition_targets();
+    selection.extend(rest);
+    selection.push("--doc".to_owned());
+    selection
+}
+
 fn run_resolution(
     console: &ConsoleSession,
     lane: &DoctestLane<'_>,
@@ -71,16 +91,7 @@ fn run_resolution(
     mut timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
     let sweep = lane.sweep;
-    let mut selection = lane.env.config_args.clone();
-    selection.extend(cargo_selection_args(
-        sweep,
-        run,
-        sweep.cargo_profile(),
-        CargoSelectionPurpose::Shape,
-    ));
-    let (_, rest) = lane.forwarded.partition_targets();
-    selection.extend(rest);
-    selection.push("--doc".to_owned());
+    let selection = selection(sweep, run, lane.forwarded, &lane.env.config_args);
     announce_sweep(
         console,
         &format!(

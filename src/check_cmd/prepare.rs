@@ -903,16 +903,14 @@ fn build_serial(
     env: &LaneEnv,
 ) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
-    let defaults = serial_target_args(sweep, inputs.doctests, &forwarded);
-    let selections = lane_selections(
+    let selections = serial_selections(
         console,
         inputs.project_root,
         sweep,
         attempt,
         &forwarded,
         env,
-        &defaults,
-        Untargeted::Skip,
+        inputs.doctests,
     )?;
     let warn = Some(sweep.label.as_str());
     build_resolutions(
@@ -923,6 +921,58 @@ fn build_serial(
         &env.refs(),
         warn,
         selections,
+    )
+}
+
+/// What each resolution of a serial lane asks cargo for.
+pub(super) fn serial_selections(
+    console: &ConsoleSession,
+    root: &Path,
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    forwarded: &ForwardedArgs,
+    env: &LaneEnv,
+    doctests: bool,
+) -> Result<Vec<Option<Vec<String>>>, DevError> {
+    let defaults = serial_target_args(sweep, doctests, forwarded);
+    lane_selections(
+        console,
+        root,
+        sweep,
+        attempt,
+        forwarded,
+        env,
+        &defaults,
+        Untargeted::Skip,
+    )
+}
+
+/// What each resolution of a parallel or isolated lane asks cargo for.
+pub(super) fn direct_selections(
+    console: &ConsoleSession,
+    root: &Path,
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    forwarded: &ForwardedArgs,
+    env: &LaneEnv,
+) -> Result<Vec<Option<Vec<String>>>, DevError> {
+    // `--tests` builds lib, bins and integration harnesses. A selection that
+    // already names a target must not be broadened: Cargo unions selection
+    // flags.
+    let defaults = if super::selection::serial_has_explicit_targets(sweep, forwarded) {
+        Vec::new()
+    } else {
+        vec!["--tests".into()]
+    };
+    lane_selections(
+        console,
+        root,
+        sweep,
+        attempt,
+        forwarded,
+        env,
+        &defaults,
+        Untargeted::Build,
     )
 }
 
@@ -950,24 +1000,8 @@ fn build_direct(
 ) -> Result<CargoBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
     direct_preflight(sweep, &forwarded, env)?;
-    // `--tests` builds lib, bins and integration harnesses. A selection that
-    // already names a target must not be broadened: Cargo unions selection
-    // flags.
-    let defaults = if super::selection::serial_has_explicit_targets(sweep, &forwarded) {
-        Vec::new()
-    } else {
-        vec!["--tests".into()]
-    };
-    let selections = lane_selections(
-        console,
-        inputs.project_root,
-        sweep,
-        attempt,
-        &forwarded,
-        env,
-        &defaults,
-        Untargeted::Build,
-    )?;
+    let root = inputs.project_root;
+    let selections = direct_selections(console, root, sweep, attempt, &forwarded, env)?;
     let warn = Some(sweep.label.as_str());
     build_resolutions(
         console,

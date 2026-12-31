@@ -107,6 +107,9 @@ pub struct SweepDecl {
     /// ever see gate sweeps, and the one sweep that can carry this
     /// runs alone under `cmd_clippy` with nothing to dedupe against.
     pub lib_only: bool,
+    /// The command line set a variable of this sweep's builds (`brokkr clippy
+    /// --env`). They are then not what the config asks for.
+    pub env_overridden: bool,
     /// Where the sweep came from: a configured `[[check]]` entry, or the
     /// doctest carrier a complete claim derived for one. Typed rather than
     /// read off the label, since any printable label is a legal entry name.
@@ -176,9 +179,11 @@ impl PlannedSweep {
 
     /// Whose build this sweep's is, in the records of the build store. `part`
     /// is the package, where each one resolves alone. A sweep the command line
-    /// made up belongs to its `command`.
+    /// made up or changed belongs to its `command`, so that it can't retire what
+    /// the config asks for.
     pub(crate) fn owner(&self, command: &str, part: Option<&str>) -> crate::front::Owner {
-        let owner = if self.features.invocation_explicit || self.lib_only {
+        let made_up = self.features.invocation_explicit || self.lib_only || self.env_overridden;
+        let owner = if made_up {
             crate::front::Owner::command(command, &self.label)
         } else {
             crate::front::Owner::entry(&self.entry_name)
@@ -189,7 +194,7 @@ impl PlannedSweep {
         }
     }
 
-    /// The part of this sweep a build of `package` by name is, for
+    /// The part of this sweep a build of the member `package` is, for
     /// [`Self::owner`]: its own where the package resolves by itself, as one
     /// outside a group does.
     pub(crate) fn part_of<'a>(&self, package: &'a str) -> Option<&'a str> {
@@ -710,17 +715,16 @@ pub(crate) fn target_glob_matches(pattern: &str, target: &str) -> bool {
     globset::Glob::new(pattern).map_or(pattern == target, |g| g.compile_matcher().is_match(target))
 }
 
-/// Refuse an `exclude_tests` the sweep's lane cannot honour. A serial lane
-/// hands cargo its selection and cargo has no complement selector, so the
-/// excluded targets would run - refused, never dropped.
+/// Refuse an `exclude_tests` on a serial lane. It builds and runs what its
+/// selection says, and cargo's selection has no way to leave a target out, so
+/// the excluded targets would run - refused, never dropped.
 pub(crate) fn refuse_unhonoured_exclusions(decl: &SweepDecl) -> Result<(), DevError> {
     if decl.filters.exclude.is_empty() || decl.lane_exec.runs_enumerated_binaries() {
         return Ok(());
     }
     Err(DevError::Config(format!(
-        "sweep '{}' has `exclude_tests`, but its tests run through one `cargo test` \
-         invocation, which cannot leave a target out. Exclusion needs a lane that runs its \
-         test binaries itself: set `parallel = {{}}` or `harness = \"nextest\"` on the \
+        "sweep '{}' has `exclude_tests`, but runs in the serial lane, which runs every target \
+         its selection builds. Set `parallel = {{}}` or `harness = \"nextest\"` on the \
          [[check]] entry, or `isolation = \"process\"` on the profile.",
         decl.label
     )))
@@ -957,6 +961,7 @@ fn sweep_decl_from_entry(
         // A gate sweep always lints every target; only the investigative
         // `brokkr clippy --lib` narrows, and it sets this after construction.
         lib_only: false,
+        env_overridden: false,
         origin: SweepOrigin::Configured,
     }
 }

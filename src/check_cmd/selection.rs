@@ -626,21 +626,48 @@ pub(crate) fn resolve_invocation_sweeps(
         .map(|sweep| {
             let planned = plan_sweep(console, sweep, project_root)?;
             reject_forwarded_package_selectors(&planned, forwarded)?;
+            reject_no_run(&planned, forwarded)?;
             Ok(planned)
         })
         .collect()
 }
 
-/// Plan one declaration: its concrete target. Every production path from a
-/// declaration to a [`PlannedSweep`] comes through here, so a `{host_arch}`
-/// template never reaches a consumer.
+/// Plan one declaration: its concrete target, and the members its package
+/// operands select. Every production path from a declaration to a
+/// [`PlannedSweep`] comes through here, so neither a `{host_arch}` template nor
+/// a package spec or glob reaches a consumer. Two spellings of one group are
+/// then one group, and each package of a sweep that resolves them alone is a
+/// resolution of its own.
 pub(crate) fn plan_sweep(
     console: &ConsoleSession,
-    declaration: SweepDecl,
+    mut declaration: SweepDecl,
     project_root: &Path,
 ) -> Result<PlannedSweep, DevError> {
     let target = resolve_target(console, project_root, &declaration)?;
+    let mut lists = [
+        &mut declaration.packages,
+        &mut declaration.test_exclude_packages,
+        &mut declaration.build_packages,
+    ];
+    if !lists.iter().all(|list| all_plain(list)) {
+        let metadata = crate::cargo::metadata::load(
+            console,
+            project_root,
+            crate::cargo::metadata::Query::workspace(),
+            &[],
+            None,
+        )?;
+        let members = WorkspaceMembers::of(&metadata);
+        for list in &mut lists {
+            **list = members.expand(list);
+        }
+    }
     Ok(PlannedSweep::new(declaration, target))
+}
+
+/// Whether every operand is a bare name, which needs no workspace to read.
+fn all_plain(operands: &[String]) -> bool {
+    operands.iter().all(|operand| is_plain_name(operand))
 }
 
 /// The concrete triple a declaration's `target` names here. A literal is
@@ -713,6 +740,19 @@ pub(crate) fn reject_forwarded_package_selectors(
          Use brokkr's own `-p`, or the entry's `packages`.",
         sweep.label,
         offending.join(" ")
+    )))
+}
+
+/// brokkr builds first and starts the tests itself, so a forwarded `--no-run`
+/// would be read by nobody and the tests would run.
+fn reject_no_run(sweep: &PlannedSweep, forwarded: &ForwardedArgs) -> Result<(), DevError> {
+    if !forwarded.no_run() {
+        return Ok(());
+    }
+    Err(DevError::Config(format!(
+        "sweep '{}' cannot take the forwarded `--no-run`: a check runs the tests it builds. \
+         `brokkr clippy` compiles every target and runs none.",
+        sweep.label
     )))
 }
 
@@ -981,12 +1021,22 @@ struct CompileInputs {
     env: Vec<(String, String)>,
     profile: Option<SweepProfile>,
     resolve: Resolve,
+    /// Who is in the group, sorted. A selection says only which of them are
+    /// compiled, so two groups narrowed to one package still differ.
+    group: Vec<String>,
     target: Option<String>,
 }
 
 impl CompileInputs {
     fn of(sweep: &PlannedSweep, profile: Option<SweepProfile>) -> Self {
+        let mut group = if sweep.resolve == Resolve::Group {
+            sweep.packages.clone()
+        } else {
+            Vec::new()
+        };
+        group.sort_unstable();
         Self {
+            group,
             rustflags: sweep.rustflags.clone(),
             env: sweep
                 .env
@@ -1103,13 +1153,10 @@ impl SelectionPhase {
 pub(crate) enum Resolutions {
     /// One resolution over the whole selection.
     Combined,
-    /// One resolution per operand (`resolve = "alone"`):
-    /// a batched multi-`-p` run resolves a graph none of them install
-    /// under. Always EQUAL to the selection's operand list - same set,
-    /// same order, no duplicates - so a configured glob is one resolution
-    /// over every member it selects. That is accepted and documented, not
-    /// an oversight: splitting the glob would change what a passing config
-    /// runs, and a config that names its packages gets the split.
+    /// One resolution per package (`resolve = "alone"`): a batched
+    /// multi-`-p` run resolves a graph none of them install under. Always
+    /// EQUAL to the selection's list - same set, same order, no duplicates -
+    /// which [`plan_sweep`] has turned into member names.
     PerPackage(Vec<String>),
 }
 
@@ -1362,9 +1409,9 @@ impl Admission {
         Ok(())
     }
 
-    fn keep(&mut self, operand: &str) {
-        if !self.kept.iter().any(|kept| kept == operand) {
-            self.kept.push(operand.to_owned());
+    fn keep(&mut self, package: &str) {
+        if !self.kept.iter().any(|kept| kept == package) {
+            self.kept.push(package.to_owned());
         }
     }
 
@@ -1379,15 +1426,12 @@ impl Admission {
     }
 }
 
-/// The package rules of one sweep in one phase, as the operands it configures.
-/// Every selection shares them. The exclusions come before the packages list,
-/// so a package both rule out is reported as excluded.
+/// The package rules of one sweep in one phase. The exclusions come before the
+/// packages list, so a package both rule out is reported as excluded.
 struct PackageRules<'a> {
     excluded: &'a [String],
     /// Empty when the sweep lists no packages, which admits every one.
     listed: &'a [String],
-    /// The lane runs once per kept operand, so each must select one member.
-    per_package: bool,
 }
 
 impl<'a> PackageRules<'a> {
@@ -1399,105 +1443,39 @@ impl<'a> PackageRules<'a> {
                 &[]
             },
             listed: &sweep.packages,
-            per_package: sweep.resolve.is_per_package(),
         }
     }
 
-    /// Judge the invocation's `-p` operands. The workspace is read only when
-    /// the rules hold something to judge against and some operand is more
-    /// than a plain name: plain names compare as strings, exactly.
-    fn admit(
-        &self,
-        console: &ConsoleSession,
-        operands: &[String],
-        oracle: &FeatureOracle<'_>,
-    ) -> Result<Admission, DevError> {
-        let mut rules = self.excluded.iter().chain(self.listed).peekable();
-        let by_name =
-            rules.peek().is_none() || rules.chain(operands).all(|operand| is_plain_name(operand));
-        if !by_name {
-            return Ok(self.admit_members(operands, oracle.get(console)?.roster()));
-        }
+    /// Judge the invocation's packages. Both sides are member names by now
+    /// ([`plan_sweep`], [`named_overrides`]). What selects no member is left as
+    /// it was written, and its spelling is all there is to compare.
+    fn admit(&self, packages: &[String]) -> Admission {
         let mut out = Admission::default();
-        for operand in operands {
-            self.admit_spelling(operand, &mut out);
-        }
-        Ok(out)
-    }
-
-    fn rule_against(&self, excluded: bool, listed: bool) -> Option<AdmissionRule> {
-        if excluded {
-            Some(AdmissionRule::TestExcluded)
-        } else {
-            (!self.listed.is_empty() && !listed).then_some(AdmissionRule::NotListed)
-        }
-    }
-
-    /// Judge an operand by its spelling. Right for plain names, and all there
-    /// is for one that selects no member.
-    fn admit_spelling(&self, operand: &String, out: &mut Admission) {
-        let (excluded, listed) = (
-            self.excluded.contains(operand),
-            self.listed.contains(operand),
-        );
-        match self.rule_against(excluded, listed) {
-            Some(rule) => out.refuse(operand, rule),
-            None => out.keep(operand),
-        }
-    }
-
-    /// Judge the members each operand selects.
-    ///
-    /// An operand admitted whole stays as the user wrote it. The sweep's own
-    /// spelling of the package never replaces it: `-p foo` then means the same
-    /// in every sweep, and two sweeps narrowed to one package still fold.
-    /// Where the rules split an operand, or a glob must become one resolution
-    /// per member, each member is named by its package ID. Its bare name could
-    /// be ambiguous beside a dependency, which the glob never was.
-    fn admit_members(&self, operands: &[String], members: &WorkspaceMembers) -> Admission {
-        let excluded = members.matching_any(self.excluded);
-        let listed = members.matching_any(self.listed);
-        let mut out = Admission::default();
-        let mut covered: Vec<&str> = Vec::new();
-        for operand in operands {
-            let found = members.matching(operand);
-            if found.is_empty() {
-                self.admit_spelling(operand, &mut out);
-                continue;
-            }
-            let mut admitted = Vec::new();
-            for member in &found {
-                let (excluded, listed) = (
-                    excluded.contains(&member.name),
-                    listed.contains(&member.name),
-                );
-                match self.rule_against(excluded, listed) {
-                    None => admitted.push(*member),
-                    Some(rule) if found.len() == 1 => out.refuse(operand, rule),
-                    Some(rule) => out.refuse(&member.name, rule),
-                }
-            }
-            let whole = admitted.len() == found.len();
-            let fresh: Vec<_> = admitted
-                .iter()
-                .filter(|m| !covered.contains(&m.name.as_str()))
-                .collect();
-            if whole && !self.per_package {
-                // Cargo unions overlapping operands, and judges each one.
-                out.keep(operand);
-            } else if whole && found.len() == 1 {
-                if !fresh.is_empty() {
-                    out.keep(operand);
-                }
+        for package in packages {
+            if self.excluded.contains(package) {
+                out.refuse(package, AdmissionRule::TestExcluded);
+            } else if !self.listed.is_empty() && !self.listed.contains(package) {
+                out.refuse(package, AdmissionRule::NotListed);
             } else {
-                for member in &fresh {
-                    out.keep(&member.id.to_string());
-                }
+                out.keep(package);
             }
-            covered.extend(admitted.iter().map(|m| m.name.as_str()));
         }
         out
     }
+}
+
+/// The invocation's `-p` operands as member names, so that every spelling of a
+/// package means the same in every sweep. The workspace is read only when one is
+/// more than a bare name.
+fn named_overrides(
+    console: &ConsoleSession,
+    operands: &[String],
+    oracle: &FeatureOracle<'_>,
+) -> Result<Vec<String>, DevError> {
+    if all_plain(operands) {
+        return Ok(operands.to_vec());
+    }
+    Ok(oracle.get(console)?.roster().expand(operands))
 }
 
 /// A lane the phase is eligible to attempt.
@@ -2042,11 +2020,12 @@ impl PhaseSelection {
         dedupe: &Dedupe<'_>,
         oracle: &FeatureOracle<'_>,
     ) -> Result<Self, DevError> {
+        let overrides = named_overrides(console, overrides, oracle)?;
         let mut shapes: Vec<(EffectiveBuild, LaneIdx)> = Vec::new();
         let mut projections: Vec<(ExecProjection, LaneIdx)> = Vec::new();
         let entries = Lanes::try_from_sweeps(sweeps, |i, sweep| -> Result<LaneEntry, DevError> {
             let mut admission = match provenance {
-                Some(_) => PackageRules::of(sweep, phase).admit(console, overrides, oracle)?,
+                Some(_) => PackageRules::of(sweep, phase).admit(&overrides),
                 None => Admission::default(),
             };
             if untargeted.get(i.get()).copied().unwrap_or(false) && !admission.kept.is_empty() {
@@ -2161,7 +2140,7 @@ impl PhaseSelection {
         Ok(Self {
             phase,
             enabled: true,
-            overrides: overrides.to_vec(),
+            overrides,
             entries,
             refusal: None,
         })
@@ -2788,12 +2767,22 @@ mod tests {
         )
     }
 
-    /// Admission of operands that must not need the workspace.
     fn admit(sweep: &PlannedSweep, cli: &[&str], phase: SelectionPhase) -> Admission {
-        let console = &crate::output::ConsoleSession::new();
-        PackageRules::of(sweep, phase)
-            .admit(console, &s(cli), &FeatureOracle::unavailable())
-            .unwrap()
+        PackageRules::of(sweep, phase).admit(&s(cli))
+    }
+
+    /// `sweep` as [`plan_sweep`] would leave it in the piners workspace.
+    fn in_piners(sweep: PlannedSweep) -> PlannedSweep {
+        let ws = fixture::piners();
+        with_sweep(sweep, |sweep| {
+            for list in [
+                &mut sweep.packages,
+                &mut sweep.test_exclude_packages,
+                &mut sweep.build_packages,
+            ] {
+                *list = ws.roster().expand(list);
+            }
+        })
     }
 
     #[test]
@@ -2825,107 +2814,129 @@ mod tests {
         let a = admit(&sweep("w"), &["b", "a", "b"], SelectionPhase::Test);
         assert_eq!(a.kept, s(&["b", "a"]));
         assert!(a.notes.is_empty());
-        // Without rules nothing is judged, so not even a glob needs metadata.
-        let a = admit(&sweep("w"), &["b*", "a@1"], SelectionPhase::Test);
-        assert_eq!(a.kept, s(&["b*", "a@1"]));
     }
 
-    /// Admission in a workspace of `foo`, `foobar` and `bar`, all at 0.1.0.
-    fn admit_in_workspace(sweep: &PlannedSweep, cli: &[&str]) -> (Vec<String>, Vec<String>) {
-        let members = WorkspaceMembers::named(&["foo", "foobar", "bar"]);
-        let a = PackageRules::of(sweep, SelectionPhase::Test).admit_members(&s(cli), &members);
-        (a.kept, a.notes.iter().map(ToString::to_string).collect())
-    }
-
+    /// However each side spells a package, `-p` means the member it selects,
+    /// and never moves it out of what the sweep resolves.
     #[test]
-    fn a_package_operand_is_admitted_by_the_member_it_selects() {
-        // However each side spells the member, and always as the user did.
-        for listing in ["foo", "foo@0.1", "fo?", "path+file:///ws/foo#0.1.0"] {
-            for cli in ["foo", "foo@0.1.0", "file:///ws/foo"] {
-                let (kept, notes) = admit_in_workspace(&listed("l", &[listing]), &[cli]);
-                assert_eq!((kept, notes.len()), (s(&[cli]), 0), "{listing} {cli}");
-                let (kept, notes) = admit_in_workspace(&excluding("x", &[listing]), &[cli]);
-                assert!(kept.is_empty(), "{listing} {cli}");
+    fn every_spelling_of_a_package_is_the_same_selection() {
+        let console = &crate::output::ConsoleSession::new();
+        let oracle = FeatureOracle::fixed(fixture::piners());
+        let lane = LaneIdx::new(0);
+        for listing in ["piners-vm", "piners-vm@0.1", "piners-v*"] {
+            let group = with_sweep(listed("g", &[listing, "piners-strategy"]), |sweep| {
+                sweep.resolve = Resolve::Group;
+            });
+            let sweeps = [in_piners(group)];
+            for cli in ["piners-vm", "piners-vm@0.1.0", "piners-v?"] {
+                let run = |phase| {
+                    PhaseSelection::for_check(console, phase, &sweeps, &s(&[cli]), &oracle).unwrap()
+                };
+                let selected = run(SelectionPhase::Test);
+                let attempt = selected.attempt(lane).unwrap();
+                assert_eq!(attempt.selection().packages().unwrap(), ["piners-vm"]);
+                let args = cargo_selection_args(
+                    &sweeps[0],
+                    &attempt.runs()[0],
+                    SweepProfile::Dev,
+                    CargoSelectionPurpose::Shape,
+                );
                 assert_eq!(
-                    notes,
-                    [format!("-p {cli} is in this sweep's test_exclude_packages")]
+                    args,
+                    [
+                        "--resolve=group",
+                        "--group=piners-vm",
+                        "--group=piners-strategy",
+                        "-p",
+                        "piners-vm"
+                    ],
+                    "{listing} {cli}"
                 );
             }
         }
-        // A version the member lacks selects nothing. The spelling decides.
-        let stale = listed("l", &["foo@9"]);
-        assert!(admit_in_workspace(&stale, &["foo"]).0.is_empty());
-        assert_eq!(admit_in_workspace(&stale, &["foo@9"]).0, s(&["foo@9"]));
-    }
-
-    #[test]
-    fn a_glob_the_rules_split_becomes_exact_members() {
-        let id = |name: &str| format!("path+file:///ws/{name}#0.1.0");
-        let both = listed("l", &["foo*"]);
-        assert_eq!(admit_in_workspace(&both, &["f*"]).0, s(&["f*"]));
-        let (kept, notes) = admit_in_workspace(&both, &["*"]);
-        assert_eq!(kept, [id("foo"), id("foobar")]);
-        assert_eq!(notes, ["-p bar is not in this sweep's packages list"]);
-        let (kept, notes) = admit_in_workspace(&excluding("x", &["foob*"]), &["foo*"]);
-        assert_eq!(kept, [id("foo")]);
+        // Bare names need no workspace, and what selects no member stays.
+        let plain = [listed("vm", &["piners-vm"])];
+        assert!(for_check(console, SelectionPhase::Test, &plain, &s(&["piners-vm"])).is_ok());
+        let gone = s(&["piners-vm@9"]);
+        let selected =
+            PhaseSelection::for_check(console, SelectionPhase::Test, &plain, &gone, &oracle)
+                .unwrap();
         assert_eq!(
-            notes,
-            ["-p foobar is in this sweep's test_exclude_packages"]
-        );
-        // Cargo judges every operand that stands, so none is dropped as
-        // covered. A split one adds only what is new.
-        for cli in [["foo", "foo*"], ["foo*", "foo"]] {
-            assert_eq!(admit_in_workspace(&both, &cli).0, s(&cli));
-        }
-        assert_eq!(
-            admit_in_workspace(&both, &["foo", "*"]).0,
-            ["foo".to_owned(), id("foobar")]
+            selected.entry(lane).unwrap().notes()[0].to_string(),
+            "-p piners-vm@9 is not in this sweep's packages list"
         );
     }
 
     #[test]
-    fn package_mode_takes_each_member_once() {
-        let id = |name: &str| format!("path+file:///ws/{name}#0.1.0");
-        let sweep = package_mode(listed("l", &["foo*"]));
-        assert_eq!(
-            admit_in_workspace(&sweep, &["foo", "foo@0.1.0", "foo*"]).0,
-            ["foo".to_owned(), id("foobar")]
-        );
-        assert_eq!(
-            admit_in_workspace(&sweep, &["foo*", "foo"]).0,
-            [id("foo"), id("foobar")]
-        );
-    }
-
-    #[test]
-    fn a_scoped_run_reads_the_workspace_only_for_operands_that_need_it() {
+    fn a_glob_the_rules_split_keeps_the_members_they_admit() {
         let console = &crate::output::ConsoleSession::new();
-        let sweeps = [
-            listed("spec", &["piners-vm@0.1.0"]),
-            listed("vm", &["piners-vm"]),
-        ];
-        let cli = s(&["piners-vm"]);
-        let run = |sweeps: &[PlannedSweep], oracle: &FeatureOracle<'_>| {
-            PhaseSelection::for_check(console, SelectionPhase::Test, sweeps, &cli, oracle)
+        let oracle = FeatureOracle::fixed(fixture::piners());
+        let sweeps = [in_piners(listed("l", &["piners-r*", "piners-vm"]))];
+        let selected =
+            PhaseSelection::for_check(console, SelectionPhase::Test, &sweeps, &s(&["*"]), &oracle)
+                .unwrap();
+        let attempt = selected.attempt(LaneIdx::new(0)).unwrap();
+        let mut kept = attempt.selection().packages().unwrap().to_vec();
+        kept.sort();
+        assert_eq!(kept, ["piners-runner", "piners-vm"]);
+        assert_eq!(attempt.notes().len(), 2);
+    }
+
+    /// A glob is no group in a sweep that resolves each package alone.
+    #[test]
+    fn alone_resolves_each_member_of_a_glob_by_itself() {
+        let console = &crate::output::ConsoleSession::new();
+        let oracle = FeatureOracle::fixed(fixture::piners());
+        let sweeps = [in_piners(package_mode(listed("each", &["piners-*"])))];
+        let of = |cli: &[&str]| {
+            let selected =
+                PhaseSelection::for_check(console, SelectionPhase::Test, &sweeps, &s(cli), &oracle)
+                    .unwrap();
+            let attempt = selected.attempt(LaneIdx::new(0)).unwrap().clone();
+            let mut runs: Vec<_> = attempt
+                .runs()
+                .iter()
+                .map(|run| run.selection.packages().unwrap().to_vec())
+                .collect();
+            runs.sort();
+            runs
         };
-        assert!(run(&sweeps, &FeatureOracle::unavailable()).is_err());
-        run(&sweeps[1..], &FeatureOracle::unavailable()).unwrap();
-        // The scoped requests are equal, so `brokkr test` runs them once.
-        let oracle = FeatureOracle::fixed(crate::build_purpose::features::fixture::piners());
-        let selection = PhaseSelection::for_brokkr_test(
+        let mut members = PINERS.map(|name| vec![name.to_owned()]);
+        members.sort();
+        assert_eq!(of(&[]), members);
+        assert_eq!(of(&["*", "piners-vm"]), members);
+    }
+
+    #[test]
+    fn groups_narrowed_to_one_package_are_still_different_builds() {
+        let console = &crate::output::ConsoleSession::new();
+        let group = |label: &str, packages: &[&str]| {
+            with_sweep(listed(label, packages), |sweep| {
+                sweep.resolve = Resolve::Group;
+            })
+        };
+        let sweeps = [
+            group("ab", &["a", "b"]),
+            group("ac", &["a", "c"]),
+            group("ba", &["b", "a"]),
+        ];
+        let folded = |selected: &PhaseSelection| -> Vec<bool> {
+            let entries = selected.entries().iter();
+            entries.map(|entry| entry.attempt().is_none()).collect()
+        };
+        for phase in [SelectionPhase::Clippy, SelectionPhase::Rustdoc] {
+            let selected = for_check(console, phase, &sweeps, &s(&["a"])).unwrap();
+            assert_eq!(folded(&selected), [false, false, true]);
+        }
+        let focused = for_brokkr_test(
             console,
             &sweeps,
-            "piners-vm",
+            "a",
             TestPackageSource::Cli,
-            &[],
-            &|_| Ok(SweepProfile::Dev),
-            &oracle,
+            &debug_of(false),
         )
         .unwrap();
-        assert!(matches!(
-            selection.entry(LaneIdx::new(1)),
-            Some(LaneEntry::Deduped(_))
-        ));
+        assert_eq!(folded(&focused), [false, false, true]);
     }
 
     #[test]
@@ -4054,6 +4065,7 @@ mod tests {
                 sweep.build_packages = s(support);
                 sweep.resolve = Resolve::Alone;
             });
+            let sweep = in_piners(sweep);
             let sweeps = std::slice::from_ref(&sweep);
             let phase = SelectionPhase::Test;
             PhaseSelection::for_check(console, phase, sweeps, &s(cli), &oracle).unwrap()
@@ -4448,6 +4460,18 @@ mod forwarded_args_tests {
                 "{extra:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_forwarded_no_run_is_refused_on_every_lane() {
+        let console = &ConsoleSession::new();
+        let root = Path::new("/w");
+        let plan = |args: &[&str]| {
+            let forwarded = ForwardedArgs::parse(&v(args));
+            resolve_invocation_sweeps(console, vec![bare_decl()], root, &forwarded)
+        };
+        assert!(plan(&["--no-run"]).is_err());
+        assert!(plan(&["--", "--no-run"]).is_ok());
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use brokkr_build_plan::{DepKind, Plan, Unit};
 
-use super::sweep_plans::Planner;
+use super::sweep_plans::{EntryPlans, Planner};
 use crate::build_purpose::features::FeatureOracle;
 use crate::config::{Cadence, FeatureClaim};
 use crate::deps::DependencyKind;
@@ -63,24 +63,36 @@ fn entries<'a>(planner: &Planner<'a>) -> impl Iterator<Item = Entry<'a>> + use<'
         .filter(|entry| !(entry.requires.is_empty() && entry.without.is_empty()))
 }
 
-/// Every claim that doesn't hold, one line each.
+/// Every claim that doesn't hold, one line each. A sweep without plans in
+/// `planned` is one cargo refused, which is said already.
 pub(super) fn judge(
     console: &ConsoleSession,
     planner: &Planner<'_>,
+    planned: &[EntryPlans],
+    oracle: &FeatureOracle<'_>,
 ) -> Result<Vec<String>, DevError> {
-    let oracle = FeatureOracle::at(planner.project_root);
     let mut findings = Vec::new();
     for entry in entries(planner) {
+        let own =
+            |plans: &&EntryPlans| plans.section == entry.section && plans.entry.name == entry.name;
+        let Some(whole) = planned.iter().find(own) else {
+            continue;
+        };
         let claims = || entry.requires.iter().chain(entry.without);
         let mut parts: Vec<Parts> = Vec::new();
-        for (dev, targets) in [(false, None), (true, Some("--all-targets"))] {
+        for dev in [false, true] {
             let wanted = |kind: &DependencyKind| (*kind == DependencyKind::Dev) == dev;
             if !claims().any(|claim| claim.kinds.iter().any(wanted)) {
                 continue;
             }
-            let leading: Vec<&str> = ["check"].into_iter().chain(targets).collect();
-            let planned = planner.plan(console, entry.name, &leading, "features", &oracle)?;
-            for (position, plan) in planned.plans.iter().enumerate() {
+            let production;
+            let plans = if dev {
+                &whole.plans
+            } else {
+                production = planner.plan(console, entry.name, &["check"], "features", oracle)?;
+                &production.plans
+            };
+            for (position, plan) in plans.iter().enumerate() {
                 let found = Parts::of(plan, dev);
                 match parts.get_mut(position) {
                     Some(parts) => parts.0.extend(found.0),

@@ -270,6 +270,12 @@ fn packages(
     } else {
         reached(PackageSelection::Bare)
     };
+    // An empty selection is all of the domain to the front end.
+    if chosen.is_empty() {
+        return Err(DevError::Config(
+            "the selection leaves no package of this workspace to build".into(),
+        ));
+    }
     let whole = |of: &[String]| of.iter().all(|name| chosen.contains(name));
     let select = |of: &[String]| {
         if whole(of) {
@@ -401,6 +407,9 @@ pub(super) mod tests {
         }
         assert!(request(&[&group[..], &["-p", "b"]].concat()).is_err());
         assert!(request(&["test", "-p", "nope"]).is_err());
+        let mut none = vec!["test", RESOLVE_WORKSPACE, "--workspace"];
+        none.extend(["--exclude", "a", "--exclude", "b", "--exclude", "c"]);
+        assert!(request(&none).is_err());
     }
 
     #[test]

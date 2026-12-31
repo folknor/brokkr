@@ -461,10 +461,11 @@ fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> 
                         root,
                         i.dependency_rules,
                         (i.plan.check_entries, i.plan.lint_sweeps),
+                        i.plan.test_cfg,
                         false,
-                        // A rule over a sweep's resolved graph makes cargo
-                        // resolve, so it waits for the lock.
-                        false,
+                        // Planning a sweep makes cargo resolve, so it waits
+                        // for the lock.
+                        None,
                     ),
                     Phase::PublishCycle => run_publish_cycle(console, root, false),
                     _ => Err(unwired(phase)),

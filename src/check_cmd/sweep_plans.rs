@@ -1,6 +1,7 @@
 //! The build plans of one configured sweep, made without building. What judges a
 //! resolved graph reads these: the resolved dependency rules, and a sweep's
-//! `requires` and `without`.
+//! `requires` and `without`. Planning every sweep before the first build is
+//! also what refuses a feature cargo doesn't accept ([`Planner::plan_all`]).
 //!
 //! THE SWEEP IS THE DECLARATION, NOT THIS INVOCATION'S LANE. It is planned on
 //! its own with no invocation overrides: its packages, projected features, how
@@ -21,7 +22,7 @@ use super::selection::{
 use super::{Phase, cargo_line};
 use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
 use crate::build_purpose::features::FeatureOracle;
-use crate::config::{CheckEntry, LintSweep};
+use crate::config::{Cadence, CheckEntry, LintSweep};
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
 use crate::profile::{PlannedSweep, SweepDecl};
@@ -42,7 +43,57 @@ pub(super) struct SweepPlans {
     pub(super) plans: Vec<Plan>,
 }
 
+/// A configured sweep and all it resolves to: the plans of
+/// `cargo check --all-targets`, one per package if it resolves each alone.
+pub(super) struct EntryPlans {
+    /// `[[check]]` or `[[lint_sweep]]`.
+    pub(super) section: &'static str,
+    /// The entry, a lint sweep in its `[[check]]` form.
+    pub(super) entry: CheckEntry,
+    pub(super) plans: Vec<Plan>,
+}
+
 impl Planner<'_> {
+    /// Every sweep of the config that isn't switched off.
+    fn entries(&self) -> impl Iterator<Item = (&'static str, CheckEntry)> {
+        let checks = self.checks.iter().cloned();
+        let lints = self.lint_sweeps.iter();
+        let lints = lints.filter(|entry| entry.when != Cadence::Off);
+        checks
+            .map(|entry| ("[[check]]", entry))
+            .chain(lints.map(|entry| ("[[lint_sweep]]", entry.as_check_entry())))
+    }
+
+    pub(super) fn count(&self) -> usize {
+        self.entries().count()
+    }
+
+    /// Plan every configured sweep, whichever of them this run builds, and say
+    /// which ones cargo refuses.
+    pub(super) fn plan_all(
+        &self,
+        console: &ConsoleSession,
+        oracle: &FeatureOracle<'_>,
+    ) -> Result<(Vec<EntryPlans>, Vec<String>), DevError> {
+        let mut planned = Vec::new();
+        let mut refused = Vec::new();
+        for (section, entry) in self.entries() {
+            let leading = ["check", "--all-targets"];
+            match self.plan(console, &entry.name, &leading, "sweeps", oracle) {
+                Ok(SweepPlans { plans, .. }) => planned.push(EntryPlans {
+                    section,
+                    entry,
+                    plans,
+                }),
+                Err(DevError::Build(why) | DevError::Config(why)) => {
+                    refused.push(format!("{section} '{}': {why}", entry.name));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok((planned, refused))
+    }
+
     /// Plan `cargo LEADING` for the sweep named `sweep`. `why` says what the
     /// plan is for, beside the command in the log.
     pub(super) fn plan(
@@ -76,8 +127,6 @@ impl Planner<'_> {
         // A `--cfg` in the sweep's rustflags decides which target-specific
         // dependencies exist.
         let env = merged_env(&planned.env, &sweep_cargo_env(console, root, &planned)?);
-        let env_refs: Vec<(&str, &str)> =
-            env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         let mut plans = Vec::new();
         for run in attempt.runs() {
             let mut args: Vec<String> = leading.iter().map(|arg| (*arg).to_owned()).collect();
@@ -94,25 +143,8 @@ impl Planner<'_> {
                 self.commands,
                 &format!("{command} # {why}: sweep {sweep}"),
             );
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let built = crate::front::plan(
-                console,
-                &crate::front::Call {
-                    phase: Some(self.phase),
-                    ..crate::front::Call::new(
-                        &arg_refs,
-                        root,
-                        &env_refs,
-                        planned.owner(why, run.resolution.as_deref()),
-                    )
-                },
-            )?;
-            plans.push(built.plan.ok_or_else(|| {
-                DevError::Build(format!(
-                    "`{command}` could not be planned: {}",
-                    String::from_utf8_lossy(&built.captured.stderr).trim()
-                ))
-            })?);
+            let owner = planned.owner(why, run.resolution.as_deref());
+            plans.push(plan_args(console, root, &args, &env, owner, self.phase)?);
         }
         Ok(SweepPlans {
             sweep: planned,
@@ -132,4 +164,33 @@ impl Planner<'_> {
             "no [[check]] or [[lint_sweep]] is named {sweep:?}"
         )))
     }
+}
+
+/// The plan of the build `args` describe. Cargo's refusal of it is an error with
+/// cargo's own words.
+pub(super) fn plan_args(
+    console: &ConsoleSession,
+    root: &Path,
+    args: &[String],
+    env: &[(String, String)],
+    owner: crate::front::Owner,
+    phase: Phase,
+) -> Result<Plan, DevError> {
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let env_refs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let built = crate::front::plan(
+        console,
+        &crate::front::Call {
+            phase: Some(phase),
+            ..crate::front::Call::new(&arg_refs, root, &env_refs, owner)
+        },
+    )?;
+    built.plan.ok_or_else(|| {
+        let command = output::CommandLine::cargo(root, args)
+            .with_environment(env.iter().map(|(key, _)| key.as_str()), &[]);
+        DevError::Build(format!(
+            "`{command}` could not be planned: {}",
+            String::from_utf8_lossy(&built.captured.stderr).trim()
+        ))
+    })
 }

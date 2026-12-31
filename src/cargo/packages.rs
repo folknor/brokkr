@@ -6,12 +6,14 @@
 //! `path+file:///w/foo#1.2.3`), and as a glob over member names only when it
 //! is no spec and holds a glob character. The configured `packages`,
 //! `test_exclude_packages` and `build_packages`, and the command line's `-p`,
-//! all hold such operands and reach cargo as written.
+//! all hold such operands.
 //!
 //! So a question about members is never answered by comparing an operand with
 //! a member's name. It goes to [`WorkspaceMembers`], the reading of one
-//! metadata snapshot. A selection keeps its operands and carries no resolved
-//! members, since the workspace can change between two readings of one plan.
+//! metadata snapshot. Planning a sweep turns its operands into member names
+//! once ([`WorkspaceMembers::expand`]), and a selection does the same with the
+//! command line's, so what comes after compares names. A run that plans again
+//! reads the workspace again.
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
@@ -371,6 +373,29 @@ impl WorkspaceMembers {
         out
     }
 
+    /// `operands` as the names of the members they select, each once and in
+    /// operand order. One that selects none stays as written, for whoever has
+    /// to refuse or report it.
+    pub(crate) fn expand(&self, operands: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for operand in operands {
+            let mut names: Vec<String> = self
+                .matching(operand)
+                .into_iter()
+                .map(|member| member.name.clone())
+                .collect();
+            if names.is_empty() {
+                names.push(operand.clone());
+            }
+            for name in names {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
     /// The members a selection reaches. An exclusion that matches no member
     /// removes none, as cargo only warns about it.
     pub(crate) fn selected<'a>(&'a self, selection: &'a PackageSelection) -> Selected<'a> {
@@ -528,6 +553,15 @@ mod tests {
         for glob in ["*", "fo?", "foo-[ab]", "foo]", "foo["] {
             assert!(!is_plain_name(glob) && is_glob(glob), "{glob}");
         }
+    }
+
+    #[test]
+    fn operands_expand_to_each_member_once() {
+        let ws = fixture();
+        assert_eq!(
+            ws.expand(&s(&["foo-client", "gone*", "foo@1", "foo*", "foo"])),
+            ["foo-client", "gone*", "foo"]
+        );
     }
 
     #[test]

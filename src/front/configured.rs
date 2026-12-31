@@ -86,14 +86,10 @@ impl Configured {
             targets,
         };
         let resolve = entry.resolve.unwrap_or_default();
+        // As planning names them (`check_cmd::plan_sweep`).
+        let group = members.expand(&entry.packages);
         let parts: Vec<Option<String>> = if resolve == Resolve::Alone {
-            // A run is named by its operand: as the entry writes it, or a
-            // member's name from the command line.
-            let mut parts = entry.packages.clone();
-            parts.extend(names(&members.matching_any(&entry.packages).names()));
-            parts.sort();
-            parts.dedup();
-            parts.into_iter().map(Some).collect()
+            group.iter().cloned().map(Some).collect()
         } else {
             vec![None]
         };
@@ -104,14 +100,15 @@ impl Configured {
                 .map(move |asked| build(part.clone(), asked.clone()))
         });
         // As `PlannedSweep::part_of`.
-        let support = entry.build_packages.iter().map(|package| {
+        let support = members.expand(&entry.build_packages);
+        let support = support.into_iter().map(|package| {
             let own = match resolve {
                 Resolve::Workspace => false,
-                Resolve::Group => !entry.packages.contains(package),
+                Resolve::Group => !group.contains(&package),
                 Resolve::Alone => true,
             };
             let asked = (Operation::Build, Some(Targets::Default));
-            build(own.then(|| package.clone()), asked)
+            build(own.then_some(package), asked)
         });
         own.chain(support).collect()
     }
@@ -205,6 +202,32 @@ fn only(lib: bool, tests: Names) -> Targets {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The parts are the members the operands select, as the builds name them.
+    #[test]
+    fn parts_are_members_however_the_entry_spells_them() {
+        let members = WorkspaceMembers::named(&["api-a", "api-b", "tool"]);
+        let parts = |text: &str| -> Vec<Option<String>> {
+            let sweep = Configured {
+                entry: toml::from_str(text).unwrap(),
+                asked: vec![(clippy(), None)],
+            };
+            let builds = sweep.builds(&members).into_iter();
+            builds.map(|build| build.part).collect()
+        };
+        let part = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            parts("name = 'a'\nresolve = 'alone'\npackages = ['api-*', 'api-a@0.1']"),
+            [part("api-a"), part("api-b")]
+        );
+        assert_eq!(
+            parts(
+                "name = 'g'\nresolve = 'group'\npackages = ['api-*']\n\
+                 build_packages = ['api-a@0.1', 'tool@0.1']"
+            ),
+            [None, None, part("tool")]
+        );
+    }
 
     /// Each lane's targets are those its cargo arguments ask for.
     #[test]

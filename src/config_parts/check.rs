@@ -1408,29 +1408,70 @@ pub(super) fn require_resolve(sweeps: &Sweeps) -> Result<(), DevError> {
 }
 
 /// Refuse two sweeps that do the same: everything they declare is equal but the
-/// name, and the same profiles run both. The same policy over one workspace is
-/// the same graph, so this needs no build. A dependency rule that names one of
-/// them sets it apart.
-pub(super) fn refuse_interchangeable(
-    sweeps: &Sweeps,
+/// name, the same profiles run both, and the same dependency rules judge them.
+/// The same policy over one workspace is the same graph, so this needs no build.
+/// What doesn't matter to it is taken out first: the order of what is unioned,
+/// how a feature list is split, and through `members`, how packages are spelled.
+pub(crate) fn refuse_interchangeable(
+    checks: &[CheckEntry],
+    lint_sweeps: &[LintSweep],
+    test: Option<&TestConfig>,
     rules: &[super::DependencyRule],
+    members: &dyn Fn(&[String]) -> Vec<String>,
 ) -> Result<(), DevError> {
     let nameless = |entry: &CheckEntry| {
         let mut entry = entry.clone();
         entry.name.clear();
+        entry.features = crate::profile::FeatureConfig::split(&entry.features);
+        for packages in [
+            &mut entry.packages,
+            &mut entry.test_exclude_packages,
+            &mut entry.build_packages,
+        ] {
+            *packages = members(packages);
+        }
         for list in [
             &mut entry.features,
             &mut entry.packages,
             &mut entry.test_exclude_packages,
+            &mut entry.build_packages,
+            &mut entry.tests,
+            &mut entry.exclude_tests,
+            &mut entry.skip,
+            &mut entry.only,
         ] {
             list.sort_unstable();
             list.dedup();
         }
+        for claims in [&mut entry.requires, &mut entry.without] {
+            claims.sort_by_cached_key(|claim| format!("{claim:?}"));
+        }
+        entry
+            .required_tests
+            .sort_by_cached_key(|test| format!("{test:?}"));
         entry
     };
-    let ruled = |name: &str| rules.iter().any(|rule| rule.sweep.as_deref() == Some(name));
+    let judged = |name: &str| {
+        let own = rules
+            .iter()
+            .filter(|rule| rule.sweep.as_deref() == Some(name));
+        let mut own: Vec<super::DependencyRule> = own.cloned().collect();
+        for rule in &mut own {
+            rule.name = None;
+            rule.sweep = None;
+            let named = [&mut rule.forbid, &mut rule.allow];
+            let lists = named.into_iter().filter_map(Option::as_mut);
+            for list in lists.chain([&mut rule.from, &mut rule.from_paths, &mut rule.except]) {
+                list.sort_unstable();
+                list.dedup();
+            }
+            rule.kinds.sort_by_cached_key(|kind| format!("{kind:?}"));
+        }
+        own.sort_by_cached_key(|rule| format!("{rule:?}"));
+        own
+    };
     let reached = |name: &str| -> BTreeSet<&str> {
-        let profiles = sweeps.test.iter().flat_map(|test| &test.profiles);
+        let profiles = test.iter().flat_map(|test| &test.profiles);
         profiles
             .filter(|(_, profile)| {
                 let named = profile.sweeps.iter().flatten();
@@ -1445,25 +1486,23 @@ pub(super) fn refuse_interchangeable(
              the second proves nothing the first doesn't. Remove one, or say how they differ."
         )))
     };
-    for (i, entry) in sweeps.check.iter().enumerate() {
+    for (i, entry) in checks.iter().enumerate() {
         let same = |other: &&CheckEntry| {
             nameless(entry) == nameless(other)
                 && reached(&entry.name) == reached(&other.name)
-                && !ruled(&entry.name)
-                && !ruled(&other.name)
+                && judged(&entry.name) == judged(&other.name)
         };
-        if let Some(other) = sweeps.check[i + 1..].iter().find(same) {
+        if let Some(other) = checks[i + 1..].iter().find(same) {
             return refuse("[[check]]", &entry.name, &other.name);
         }
     }
-    for (i, entry) in sweeps.lint_sweeps.iter().enumerate() {
+    for (i, entry) in lint_sweeps.iter().enumerate() {
         let same = |other: &&LintSweep| {
             entry.when == other.when
                 && nameless(&entry.as_check_entry()) == nameless(&other.as_check_entry())
-                && !ruled(&entry.name)
-                && !ruled(&other.name)
+                && judged(&entry.name) == judged(&other.name)
         };
-        if let Some(other) = sweeps.lint_sweeps[i + 1..].iter().find(same) {
+        if let Some(other) = lint_sweeps[i + 1..].iter().find(same) {
             return refuse("[[lint_sweep]]", &entry.name, &other.name);
         }
     }
@@ -1770,93 +1809,8 @@ fn validate_check_against_test(
             }
         }
     }
-    let resolved_profiles = crate::profile::resolve_profiles_for_validation(t, check)?;
-    validate_complete_test_threads(t, &resolved_profiles)?;
+    crate::profile::resolve_profiles_for_validation(t, check)?;
     Ok(())
-}
-
-/// A complete claim cannot attribute a plain libtest sweep run with cargo-
-/// mediated parallelism (`test_threads` other than 1): every test shares one
-/// output stream. Preparation refuses such a lane too, but only after clippy
-/// and every build - and then nothing runs. Decided here from the config
-/// alone, naming the profile and entry to change. Parallel-binaries, nextest
-/// and doc-only entries carry their own concurrency and are not affected
-/// (a count over a parallel entry is refused for every profile, in
-/// `LaneExec::resolve`, before this runs).
-fn validate_complete_test_threads(
-    t: &TestConfig,
-    resolved_profiles: &BTreeMap<String, Vec<crate::profile::SweepDecl>>,
-) -> Result<(), DevError> {
-    for (claim, def) in &t.profiles {
-        if !Claim::new(def.certifies).requires_attribution() {
-            continue;
-        }
-        let mut runs: BTreeSet<String> = BTreeSet::new();
-        collect_run_profiles(&t.profiles, claim, &mut BTreeSet::new(), &mut runs);
-        for run in &runs {
-            let mut serial = BTreeSet::new();
-            let mut configured_threads = None;
-            for sweep in resolved_profiles.get(run).into_iter().flatten() {
-                if let crate::profile::LaneExec::Serial { threads } = sweep.lane_exec()
-                    && threads.is_cargo_mediated()
-                {
-                    configured_threads = threads.configured_count();
-                    serial.insert(sweep.entry_name.clone());
-                }
-            }
-            if serial.is_empty() {
-                continue;
-            }
-            return Err(DevError::Config(format!(
-                "[test.profiles.{run}] sets `test_threads = {}` and runs the libtest \
-                 [[check]] entr{} {}, which [test.profiles.{claim}] certifies \"complete\". \
-                 Cargo-mediated parallelism shares one output stream across tests and \
-                 harnesses, so those executions cannot be attributed. Either drop \
-                 `test_threads` from [test.profiles.{run}] or move {} to a profile without \
-                 it; then `parallel = {{ budget = N }}` on {} is the concurrency the claim \
-                 can attribute (a profile carrying `test_threads` may not reference a \
-                 parallel entry). Either way the claim still runs the entry's doctests, in \
-                 the doctest carrier it derives for a tested build no `doc_only` entry \
-                 carries.",
-                configured_threads.unwrap_or_default(),
-                if serial.len() == 1 { "y" } else { "ies" },
-                serial
-                    .iter()
-                    .map(|s| format!("'{s}'"))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                if serial.len() == 1 { "it" } else { "them" },
-                if serial.len() == 1 {
-                    "the entry"
-                } else {
-                    "each entry"
-                },
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The non-lanes profiles `name` runs: itself, or its lanes, recursively.
-fn collect_run_profiles(
-    profiles: &BTreeMap<String, ProfileDef>,
-    name: &str,
-    visited: &mut BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    if !visited.insert(name.to_owned()) {
-        return;
-    }
-    match profiles.get(name).and_then(|d| d.lanes.as_ref()) {
-        Some(lanes) => {
-            for lane in lanes {
-                collect_run_profiles(profiles, lane, visited, out);
-            }
-        }
-        None => {
-            out.insert(name.to_owned());
-        }
-    }
 }
 
 /// Composition rules for a `lanes` profile,
@@ -2292,14 +2246,29 @@ mod tests {
 
     #[test]
     fn two_sweeps_that_do_the_same_are_refused() {
-        let load = |body: &str, ruled: Option<&str>| {
+        let load = |body: &str, ruled: &[&str]| {
             let table: toml::Table = toml::from_str(body).unwrap();
-            let rule = ruled.map(|sweep| {
-                format!("[[dependency_rule]]\nfrom = \"a\"\nforbid = \"b\"\nsweep = \"{sweep}\"\n")
-            });
-            let rules: toml::Table = toml::from_str(&rule.unwrap_or_default()).unwrap();
+            let rules: String = ruled
+                .iter()
+                .enumerate()
+                .map(|(n, sweep)| {
+                    format!(
+                        "[[dependency_rule]]\nname = \"r{n}\"\nfrom = \"a\"\nforbid = \"b\"\n\
+                         sweep = \"{sweep}\"\n"
+                    )
+                })
+                .collect();
+            let rules: toml::Table = toml::from_str(&rules).unwrap();
             let rules = super::super::dependency_rules::parse(&rules).unwrap();
-            refuse_interchangeable(&parse(&table).unwrap(), &rules)
+            let sweeps = parse(&table).unwrap();
+            let workspace = crate::cargo::packages::WorkspaceMembers::named(&["a", "b", "tool"]);
+            refuse_interchangeable(
+                &sweeps.check,
+                &sweeps.lint_sweeps,
+                sweeps.test.as_ref(),
+                &rules,
+                &|operands| workspace.expand(operands),
+            )
         };
         let pair = |second: &str| {
             format!(
@@ -2307,14 +2276,22 @@ mod tests {
                  [[check]]\nname = \"two\"\nresolve = \"group\"\npackages = [\"b\", \"a\"]\n{second}"
             )
         };
-        let error = load(&pair(""), None).unwrap_err().to_string();
+        let error = load(&pair(""), &[]).unwrap_err().to_string();
         assert!(error.contains("'one' and 'two'"), "{error}");
-        assert!(load(&pair("without = [\"serde/rc\"]\n"), None).is_ok());
-        assert!(load(&pair("skip = [\"slow\"]\n"), None).is_ok());
-        assert!(load(&pair(""), Some("two")).is_ok());
+        assert!(load(&pair("without = [\"serde/rc\"]\n"), &[]).is_ok());
+        assert!(load(&pair("skip = [\"slow\"]\n"), &[]).is_ok());
+        assert!(load(&pair(""), &["two"]).is_ok());
+        // The same rule over both tells them apart no more, whatever its name.
+        assert!(load(&pair(""), &["one", "two"]).is_err());
         let split =
             "[test.profiles.p]\nsweeps = [\"one\"]\n[test.profiles.q]\nsweeps = [\"two\"]\n";
-        assert!(load(&pair(split), None).is_ok());
+        assert!(load(&pair(split), &[]).is_ok());
+        // Nor does another spelling of the same packages, features or claims.
+        let spelled = "[[check]]\nname = 'one'\nresolve = 'group'\npackages = ['a', 'b']\n\
+                       features = ['x,y']\nwithout = ['p/f', 'q/g']\n\
+                       [[check]]\nname = 'two'\nresolve = 'group'\npackages = ['b@0.1.0', '[a]']\n\
+                       features = ['y', 'x']\nwithout = ['q/g', 'p/f']\n";
+        assert!(load(spelled, &[]).is_err());
     }
 
     #[test]
@@ -3497,60 +3474,6 @@ sweeps = ["default"]
         )
         .unwrap();
         let check = check_entries(&["default", "ffi", "live"]);
-        validate_check_against_test(&check, Some(&cfg)).unwrap();
-    }
-
-    /// A lane profile with `test_threads = 8` over plain libtest entries,
-    /// composed into the gate beside a parallel lane that carries no count.
-    /// The libtest entries cannot be attributed, so the config is refused at
-    /// load, naming the lane and the entries - not minutes later in
-    /// preparation - and the parallel entry is not among them.
-    #[test]
-    fn complete_claim_refuses_cargo_threaded_libtest_entry() {
-        let cfg: TestConfig = toml::from_str(
-            r#"
-doctests = true
-[profiles.gate]
-certifies = "complete"
-lanes = ["fanned", "threaded", "serial"]
-[profiles.fanned]
-sweeps = ["default"]
-[profiles.threaded]
-sweeps = ["telemetry", "replay"]
-test_threads = 8
-[profiles.serial]
-sweeps = ["doc-carrier"]
-"#,
-        )
-        .unwrap();
-        let mut check = check_entries(&["default", "telemetry", "replay", "doc-carrier"]);
-        check[0].parallel = Some(ParallelBinaries {
-            budget: Some(BudgetSpec::Count(8)),
-        });
-        let err = validate_check_against_test(&check, Some(&cfg))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("[test.profiles.threaded]"), "got: {err}");
-        assert!(err.contains("'replay', 'telemetry'"), "got: {err}");
-        assert!(!err.contains("'default'"), "got: {err}");
-        assert!(err.contains("drop `test_threads`"), "got: {err}");
-
-        // Without the count, the libtest entries run serial: attributable.
-        let cfg: TestConfig = toml::from_str(
-            r#"
-doctests = true
-[profiles.gate]
-certifies = "complete"
-lanes = ["fanned", "threaded", "serial"]
-[profiles.fanned]
-sweeps = ["default"]
-[profiles.threaded]
-sweeps = ["telemetry", "replay"]
-[profiles.serial]
-sweeps = ["doc-carrier"]
-"#,
-        )
-        .unwrap();
         validate_check_against_test(&check, Some(&cfg)).unwrap();
     }
 

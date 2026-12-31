@@ -234,6 +234,7 @@ fn resolve_sweeps(
     };
     for sweep in &mut sweeps {
         sweep.env.extend(inputs.env_overrides.iter().cloned());
+        sweep.env_overridden = !inputs.env_overrides.is_empty();
     }
     // Every path a test run's sweeps take passes here - an entry on its own,
     // a profile, an ad-hoc sweep carrying a profile's shaping - so an
@@ -569,6 +570,17 @@ mod clippy_sweep_tests {
         let s =
             build_clippy_sweep(&entries, &[], &[], false, &[], false, Some("ffi"), &ov).unwrap();
         assert_eq!(s.env.get("HP").map(String::as_str), Some("0"));
+        // Its builds are not the entry's, whose own they would retire.
+        let plain =
+            build_clippy_sweep(&entries, &[], &[], false, &[], false, Some("ffi"), &[]).unwrap();
+        let owner = |sweep| {
+            crate::profile::PlannedSweep::literal(sweep)
+                .owner("clippy", None)
+                .sweep
+        };
+        use brokkr_build_store::Sweep;
+        assert!(matches!(owner(s), Sweep::AdHoc { .. }));
+        assert!(matches!(owner(plain), Sweep::Configured(_)));
     }
 }
 

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use brokkr_build_plan::{Action, Outcome, Plan, TargetKind, Targets};
+use brokkr_build_plan::{Action, Operation, Outcome, Plan, Request, TargetKind, Targets, Unit};
 use brokkr_build_store::{Attempt, Budget, Census, CensusTarget, Store, Sweep, Work};
 
 use crate::build_store::{self, When};
@@ -197,13 +197,81 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     let captured = captured?;
     let built = settled.map_err(refused)?;
     hold(attempt);
-    let built = Built {
+    let mut built = Built {
         captured,
         plan: built.plan,
         outcome: built.outcome,
     };
+    keep_selected(&mut built, &request);
     refuse_empty_selection(call, &request.targets, &built)?;
     Ok(built)
+}
+
+/// Leave what was not selected out of the answer. A profile with link-time
+/// optimization has the whole domain built, and whoever asked for a part of it
+/// would otherwise run every member's tests.
+fn keep_selected(built: &mut Built, request: &Request) {
+    let Some(plan) = built.plan.as_mut().filter(|plan| plan.widened) else {
+        return;
+    };
+    if request.select.is_empty() {
+        return;
+    }
+    let units: BTreeMap<u64, &Unit> = plan.units.iter().map(|unit| (unit.index, unit)).collect();
+    // `select` names packages here, never targets (`request::packages`).
+    let selected: BTreeSet<u64> = plan
+        .roots
+        .iter()
+        .filter(|root| {
+            units.get(root).is_some_and(|unit| {
+                let mut wanted = request.select.iter();
+                wanted.any(|select| select.package == unit.package)
+            })
+        })
+        .copied()
+        .collect();
+    let packages: BTreeSet<&str> = selected
+        .iter()
+        .filter_map(|root| units.get(root))
+        .map(|unit| unit.package_id.as_str())
+        .collect();
+    if let Some(outcome) = &mut built.outcome {
+        for launches in [&mut outcome.programs, &mut outcome.doctests] {
+            launches.retain(|launch| selected.contains(&launch.unit));
+        }
+    }
+    // A test needs its package's programs, which are no roots. Asked for by a
+    // build, a program is one.
+    let tests_only = request.operation != Operation::Build;
+    let stdout = String::from_utf8_lossy(&built.captured.stdout);
+    let kept: String = stdout
+        .split_inclusive('\n')
+        .filter(|line| !is_unselected_program(line, &packages, tests_only))
+        .collect();
+    built.captured.stdout = kept.into_bytes();
+    plan.roots.retain(|root| selected.contains(root));
+}
+
+/// Whether `line` is cargo's message of an executable outside `packages`: a
+/// test, or any program unless `tests_only`.
+fn is_unselected_program(line: &str, packages: &BTreeSet<&str>, tests_only: bool) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Artifact {
+        reason: String,
+        package_id: String,
+        executable: Option<String>,
+        profile: Profile,
+    }
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        test: bool,
+    }
+    serde_json::from_str::<Artifact>(line).is_ok_and(|artifact| {
+        artifact.reason == "compiler-artifact"
+            && artifact.executable.is_some()
+            && (artifact.profile.test || !tests_only)
+            && !packages.contains(artifact.package_id.as_str())
+    })
 }
 
 /// Cargo refuses a target name nothing has. The front end judges names against
@@ -405,8 +473,9 @@ fn program() -> Result<PathBuf, DevError> {
     let path = crate::startup::var_os("PATH");
     crate::process::spawn::lookup_executable(name, Path::new("/"), path.as_deref()).map_err(|_| {
         DevError::Refused(format!(
-            "{name} is not installed next to brokkr or on PATH, and brokkr builds with it; run \
-             `brokkr install` in brokkr's checkout"
+            "{name} is not installed next to brokkr or on PATH, and brokkr builds with it, itself \
+             included; run `cargo install --locked --path .` in the cargo-front \
+             directory of brokkr's checkout"
         ))
     })
 }

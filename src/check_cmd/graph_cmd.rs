@@ -1,113 +1,453 @@
-//! `check --graph`: what every configured sweep builds, as text to compare.
+//! `check --graph`: what a check builds and runs, as text to compare.
 //!
-//! For each sweep and operation it names the roots, then every unit below them
-//! with its features and dependencies, then the programs the operation starts.
+//! It plans the check of every profile as a run would, or the one check of a
+//! config without profiles, and asks cargo's front end about each build the
+//! phases would then ask for, with the same arguments. So a key that changes
+//! what is linted, tested, documented or left out changes this output. For each
+//! sweep and operation it names the roots, every unit below them with its
+//! features and dependencies, and what a test operation then starts.
+//!
 //! Paths, hashes and cargo's unit numbers are left out. They differ between two
 //! checkouts, and a unit's hash changes with every manifest edit above it.
+//! Units that are the same but for those are counted.
+//!
+//! Two builds are not here. A complete claim also builds each shape's tests to
+//! list them, which runs nothing its lanes don't. And a `[[fixture_lint]]` is
+//! about a workspace of its own.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 
-use brokkr_build_plan::{Mode, Plan, TargetKind, Unit};
+use brokkr_build_plan::{DepKind, Mode, Plan, TargetKind, Unit};
 
-use super::Phase;
-use super::sweep_plans::Planner;
-use crate::build_purpose::features::FeatureOracle;
-use crate::config::{CheckEntry, LintSweep};
+use super::check_plan::{CheckPlan, Narrator, PlanInputs, plan_check};
+use super::conventions::LazyTree;
+use super::lanes::{LaneIdx, LaneKind};
+use super::prepare::{LaneEnv, direct_selections, serial_selections, sweep_doc_facts};
+use super::selection::{
+    Attempt, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection, Resolution,
+    ResolutionRun, lane_kind, lane_runs_doctests,
+};
+use super::sweep_plans::plan_args;
+use super::{Phase, diagnostics, doctests, member_check, nextest_lane, support};
+use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
+use crate::config::{LintsConfig, RustdocConfig};
 use crate::error::DevError;
 use crate::output::ConsoleSession;
+use crate::profile::{Filter, LaneFilters, PlannedSweep};
 
-/// An operation's name and the start of its cargo command line.
-type Operation = (&'static str, &'static [&'static str]);
-
-const LINT: [Operation; 2] = [
-    ("clippy", &["clippy", "--all-targets"]),
-    ("rustdoc", &["doc", "--no-deps"]),
-];
-const TEST: Operation = ("test", &["test", "--no-run", "--tests"]);
-const DOCTEST: Operation = ("doctest", &["test", "--doc"]);
+/// What the plan of a run without profiles is called.
+const NO_PROFILE: &str = "check";
 
 pub(crate) fn cmd_check_graph(
     console: &ConsoleSession,
-    project_root: &Path,
-    checks: &[CheckEntry],
-    lint_sweeps: &[LintSweep],
+    inputs: &PlanInputs<'_>,
+    rustdoc: Option<&RustdocConfig>,
+    lints: &LintsConfig,
 ) -> Result<(), DevError> {
-    let planner = Planner {
-        project_root,
-        checks,
-        lint_sweeps,
-        commands: false,
-        phase: Phase::DependencyRules,
+    let mut graph = Graph {
+        console,
+        root: inputs.project_root,
+        blocks: Vec::new(),
+        plans: HashMap::new(),
     };
-    let oracle = FeatureOracle::at(project_root);
-    let sweeps = checks
-        .iter()
-        .map(|entry| {
-            let tests = if entry.doc_only { DOCTEST } else { TEST };
-            (entry.name.as_str(), Some(tests))
-        })
-        .chain(lint_sweeps.iter().map(|entry| (entry.name.as_str(), None)));
-    let mut text = String::new();
-    for (sweep, tests) in sweeps {
-        for (operation, leading) in LINT.into_iter().chain(tests) {
-            let planned = planner.plan(console, sweep, leading, "graph", &oracle)?;
-            for plan in &planned.plans {
-                for line in describe(plan) {
-                    text.push_str(&format!("{sweep} {operation} {line}\n"));
-                }
-            }
+    let tree = LazyTree::new(inputs.project_root);
+    for profile in profiles(inputs)? {
+        let of_profile = PlanInputs {
+            profile_name: profile.as_deref(),
+            force_rust: true,
+            ..*inputs
+        };
+        let plan = plan_check(console, &of_profile, &tree, &Narrator::collecting())?;
+        let profile = profile.as_deref().unwrap_or(NO_PROFILE);
+        graph.lint(&plan, profile, rustdoc, lints)?;
+        graph.test(&plan, profile)?;
+        for (member, args) in
+            member_check::builds(console, inputs.project_root, &plan.selections.members)?
+        {
+            let plan = graph.plan(&args, Vec::new(), Phase::MemberCheck)?;
+            let operation = format!("check -p {member}");
+            graph.add(profile, "[member_check]", &operation, describe(&plan));
         }
     }
-    if text.is_empty() {
-        return Err(DevError::Refused(
-            "this project has no [[check]] or [[lint_sweep]] to describe".into(),
-        ));
+    console
+        .write_stdout(&graph.render())
+        .map_err(DevError::from)
+}
+
+/// The profiles a check can run under. `None` is a run without one, which a
+/// default profile rules out.
+fn profiles(inputs: &PlanInputs<'_>) -> Result<Vec<Option<String>>, DevError> {
+    let Some(test) = inputs.test_cfg else {
+        return Ok(vec![None]);
+    };
+    let resolved = crate::profile::resolve_profiles_for_validation(test, inputs.check_entries)?;
+    let runnable = resolved
+        .into_iter()
+        .filter(|(_, sweeps)| !sweeps.is_empty())
+        .map(|(name, _)| Some(name));
+    let without = test.default_profile.is_none().then_some(None);
+    Ok(without.into_iter().chain(runnable).collect())
+}
+
+type Env = Vec<(String, String)>;
+
+/// One operation of one sweep, and the profiles that do just this.
+struct Block {
+    sweep: String,
+    operation: String,
+    lines: Vec<String>,
+    profiles: Vec<String>,
+}
+
+struct Graph<'a> {
+    console: &'a ConsoleSession,
+    root: &'a Path,
+    blocks: Vec<Block>,
+    /// Profiles share most builds, and each is planned once.
+    plans: HashMap<(Vec<String>, Env), Rc<Plan>>,
+}
+
+impl Graph<'_> {
+    fn plan(&mut self, args: &[String], env: Env, phase: Phase) -> Result<Rc<Plan>, DevError> {
+        let key = (args.to_vec(), env);
+        if let Some(plan) = self.plans.get(&key) {
+            return Ok(Rc::clone(plan));
+        }
+        let owner = crate::front::Owner::command("graph", "");
+        let plan = Rc::new(plan_args(
+            self.console,
+            self.root,
+            args,
+            &key.1,
+            owner,
+            phase,
+        )?);
+        self.plans.insert(key, Rc::clone(&plan));
+        Ok(plan)
     }
-    console.write_stdout(&text).map_err(DevError::from)
+
+    fn add(&mut self, profile: &str, sweep: &str, operation: &str, lines: Vec<String>) {
+        let same = |block: &&mut Block| {
+            block.sweep == sweep && block.operation == operation && block.lines == lines
+        };
+        if let Some(block) = self.blocks.iter_mut().find(same) {
+            if !block.profiles.iter().any(|known| known == profile) {
+                block.profiles.push(profile.to_owned());
+            }
+            return;
+        }
+        self.blocks.push(Block {
+            sweep: sweep.to_owned(),
+            operation: operation.to_owned(),
+            lines,
+            profiles: vec![profile.to_owned()],
+        });
+    }
+
+    fn env(&self, sweep: &PlannedSweep) -> Result<Env, DevError> {
+        let own = sweep_cargo_env(self.console, self.root, sweep)?;
+        Ok(merged_env(&sweep.env, &own))
+    }
+
+    fn lint(
+        &mut self,
+        plan: &CheckPlan<'_>,
+        profile: &str,
+        rustdoc: Option<&RustdocConfig>,
+        lints: &LintsConfig,
+    ) -> Result<(), DevError> {
+        let lanes = plan.linted.all();
+        let clippy =
+            |sweep: &PlannedSweep, run: &ResolutionRun| diagnostics::clippy_args(sweep, run, lints);
+        self.diagnostic(lanes, &plan.selections.clippy, profile, &clippy)?;
+        if let Some(cfg) = rustdoc {
+            let doc =
+                |sweep: &PlannedSweep, run: &ResolutionRun| diagnostics::doc_args(sweep, run, cfg);
+            self.diagnostic(lanes, &plan.selections.rustdoc, profile, &doc)?;
+        }
+        Ok(())
+    }
+
+    fn diagnostic(
+        &mut self,
+        lanes: &[PlannedSweep],
+        selection: &PhaseSelection,
+        profile: &str,
+        args: &dyn Fn(&PlannedSweep, &ResolutionRun) -> Vec<String>,
+    ) -> Result<(), DevError> {
+        let operation = selection.phase().name();
+        for (_, sweep, entry) in selection.entries().iter_with(lanes) {
+            match entry {
+                LaneEntry::Attempt(attempt) => {
+                    for run in attempt.runs() {
+                        let env = self.env(sweep)?;
+                        let plan = self.plan(&args(sweep, run), env, Phase::Clippy)?;
+                        let operation = of_resolution(operation, run.resolution.as_deref());
+                        self.add(profile, entry_of(sweep), &operation, describe(&plan));
+                    }
+                }
+                LaneEntry::Deduped(folded) => {
+                    let onto = lanes.get(folded.onto().get()).map_or("?", entry_of);
+                    let line = format!("the same as in {onto}");
+                    if onto != entry_of(sweep) {
+                        self.add(profile, entry_of(sweep), operation, vec![line]);
+                    }
+                }
+                LaneEntry::Disabled(_) | LaneEntry::Excluded(_) | LaneEntry::NotApplicable(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn test(&mut self, plan: &CheckPlan<'_>, profile: &str) -> Result<(), DevError> {
+        for (index, sweep) in plan.tests.sweeps.iter().enumerate() {
+            let Some(attempt) = plan.tests.selection.attempt(LaneIdx::new(index)) else {
+                continue;
+            };
+            let env = LaneEnv {
+                env: self.env(sweep)?,
+                ..LaneEnv::default()
+            };
+            for request in attempt.support() {
+                let args = support::pre_build_args(sweep, request, &[]);
+                let plan = self.plan(&args, env.env.clone(), Phase::Prepare)?;
+                let operation = format!("build {}", request.package());
+                self.add(profile, entry_of(sweep), &operation, describe(&plan));
+            }
+            self.lane(sweep, attempt, &env, plan.tests.doctests, profile)?;
+            if lane_runs_doctests(sweep, plan.tests.doctests) {
+                self.doctests(sweep, attempt, &env, profile)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The test programs of one lane.
+    fn lane(
+        &mut self,
+        sweep: &PlannedSweep,
+        attempt: &Attempt,
+        env: &LaneEnv,
+        doctests: bool,
+        profile: &str,
+    ) -> Result<(), DevError> {
+        let none = ForwardedArgs::parse(&[]);
+        let (console, root) = (self.console, self.root);
+        let selections = match lane_kind(sweep) {
+            LaneKind::DocOnly => return Ok(()),
+            LaneKind::Nextest => {
+                vec![Some(nextest_lane::selection(sweep, attempt, &none, env)?)]
+            }
+            LaneKind::Serial => {
+                serial_selections(console, root, sweep, attempt, &none, env, doctests)?
+            }
+            LaneKind::Parallel | LaneKind::Isolated => {
+                direct_selections(console, root, sweep, attempt, &none, env)?
+            }
+        };
+        for (run, selection) in attempt.runs().iter().zip(selections) {
+            let Some(selection) = selection else {
+                continue;
+            };
+            let mut args = vec!["test".to_owned(), "--no-run".to_owned()];
+            args.extend(selection);
+            let plan = self.plan(&args, env.env.clone(), Phase::Prepare)?;
+            let mut lines = describe(&plan);
+            lines.extend(test_programs(&plan, sweep.lane_filters()));
+            lines.extend(policy(sweep));
+            let operation = of_resolution("test", run.resolution.as_deref());
+            self.add(profile, entry_of(sweep), &operation, lines);
+        }
+        Ok(())
+    }
+
+    fn doctests(
+        &mut self,
+        sweep: &PlannedSweep,
+        attempt: &Attempt,
+        env: &LaneEnv,
+        profile: &str,
+    ) -> Result<(), DevError> {
+        // A derived carrier runs what owes doctests, and a configured lane
+        // whatever `--doc` finds (`doctests::run_doctests`).
+        let owed = if sweep.origin.is_derived_carrier() {
+            Some(sweep_doc_facts(self.console, self.root, sweep)?)
+        } else {
+            None
+        };
+        for run in attempt.runs() {
+            let resolution = Resolution::from_option(run.resolution.as_deref());
+            if owed
+                .as_ref()
+                .is_some_and(|facts| !facts.obliged_resolutions(attempt).contains(&resolution))
+            {
+                continue;
+            }
+            let mut args = vec!["test".to_owned(), "--no-run".to_owned()];
+            args.extend(doctests::selection(
+                sweep,
+                run,
+                &ForwardedArgs::parse(&[]),
+                &[],
+            ));
+            let plan = self.plan(&args, env.env.clone(), Phase::Test)?;
+            let declined: BTreeSet<String> = owed
+                .iter()
+                .flat_map(|facts| facts.rustdoc_dispositions().into_values())
+                .filter(|library| !library.doctested)
+                .map(|library| library.package)
+                .collect();
+            let mut lines = describe(&plan);
+            lines.extend(programs(&plan, |unit| {
+                unit.mode == Mode::Doctest && !declined.contains(&unit.package)
+            }));
+            let operation = of_resolution("doctest", run.resolution.as_deref());
+            self.add(profile, entry_of(sweep), &operation, lines);
+        }
+        Ok(())
+    }
+
+    fn render(&self) -> String {
+        let mut text = String::new();
+        for block in &self.blocks {
+            let profiles = block.profiles.join(", ");
+            for line in &block.lines {
+                text.push_str(&format!(
+                    "{} {} [{profiles}] {line}\n",
+                    block.sweep, block.operation
+                ));
+            }
+        }
+        text
+    }
+}
+
+/// The config entry a sweep is, whichever profile gave it another label.
+fn entry_of(sweep: &PlannedSweep) -> &str {
+    if sweep.entry_name.is_empty() {
+        &sweep.label
+    } else {
+        &sweep.entry_name
+    }
+}
+
+fn of_resolution(operation: &str, package: Option<&str>) -> String {
+    match package {
+        Some(package) => format!("{operation} -p {package}"),
+        None => operation.to_owned(),
+    }
+}
+
+/// How a lane's tests run beyond which programs hold them.
+fn policy(sweep: &PlannedSweep) -> Vec<String> {
+    let filters = sweep.lane_filters();
+    let mut lines = vec![format!("lane {:?}", lane_kind(sweep))];
+    let names: BTreeSet<String> = filters.filters.iter().map(Filter::label).collect();
+    lines.extend(names.into_iter().map(|filter| format!("filter {filter}")));
+    if filters.include_ignored {
+        lines.push("filter include_ignored".to_owned());
+    }
+    lines
+}
+
+/// The test programs a lane starts: a package without the selected targets is
+/// built and not run, and so is what `exclude_tests` names.
+fn test_programs(plan: &Plan, filters: &LaneFilters) -> Vec<String> {
+    let selectors: Vec<CargoTargetSelector> = filters
+        .targets
+        .iter()
+        .map(CargoTargetSelector::from)
+        .collect();
+    programs(plan, |unit| {
+        let kind = kind(unit.kind);
+        let selected = selectors.is_empty()
+            || selectors
+                .iter()
+                .any(|selector| selector.selects(kind, &unit.target));
+        unit.mode == Mode::Test && selected && !filters.excludes(kind, &unit.target)
+    })
+}
+
+fn programs(plan: &Plan, starts: impl Fn(&Unit) -> bool) -> Vec<String> {
+    let started: BTreeSet<String> = plan
+        .units
+        .iter()
+        .filter(|unit| plan.roots.contains(&unit.index) && starts(unit))
+        .map(|unit| format!("runs {}", name(unit)))
+        .collect();
+    started.into_iter().collect()
 }
 
 fn describe(plan: &Plan) -> Vec<String> {
     let names: BTreeMap<u64, String> = plan.units.iter().map(|u| (u.index, name(u))).collect();
     let name_of = |index: &u64| names.get(index).map_or("?", String::as_str);
-    let roots: BTreeSet<&str> = plan.roots.iter().map(name_of).collect();
-    let mut lines: Vec<String> = roots.iter().map(|root| format!("root {root}")).collect();
-    let mut units: BTreeSet<String> = BTreeSet::new();
-    for unit in &plan.units {
-        let deps: BTreeSet<&str> = unit.deps.iter().map(|dep| name_of(&dep.unit)).collect();
-        units.insert(format!(
-            "unit {} needs [{}]",
-            name_of(&unit.index),
-            join(deps)
-        ));
-    }
-    lines.extend(units);
-    let programs: BTreeSet<&str> = plan
-        .units
-        .iter()
-        .filter(|unit| {
-            plan.roots.contains(&unit.index) && matches!(unit.mode, Mode::Test | Mode::Doctest)
-        })
-        .map(|unit| name_of(&unit.index))
-        .collect();
-    lines.extend(
-        programs
-            .into_iter()
-            .map(|program| format!("runs {program}")),
+    let mut lines = counted(
+        plan.roots
+            .iter()
+            .map(|root| format!("root {}", name_of(root))),
     );
+    lines.extend(counted(plan.units.iter().map(|unit| {
+        let deps: BTreeSet<String> = unit
+            .deps
+            .iter()
+            .map(|dep| format!("{}{}", name_of(&dep.unit), edge(&dep.kinds)))
+            .collect();
+        let deps: Vec<String> = deps.into_iter().collect();
+        format!("unit {} needs [{}]", name_of(&unit.index), deps.join(", "))
+    })));
     lines
 }
 
-/// What a unit is: enough to tell two variants of a package apart.
-fn name(unit: &Unit) -> String {
-    let kind = match unit.kind {
+/// `lines` sorted, each once, with how often it came when that is more.
+fn counted(lines: impl Iterator<Item = String>) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for line in lines {
+        *counts.entry(line).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(line, count)| {
+            if count > 1 {
+                format!("{line} x{count}")
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+/// The manifest tables an edge comes from, unless it is a normal one or one
+/// cargo makes itself.
+fn edge(kinds: &[DepKind]) -> String {
+    if matches!(kinds, [] | [DepKind::Normal]) {
+        return String::new();
+    }
+    let names: Vec<&str> = kinds
+        .iter()
+        .map(|kind| match kind {
+            DepKind::Normal => "normal",
+            DepKind::Dev => "dev",
+            DepKind::Build => "build",
+        })
+        .collect();
+    format!(" ({})", names.join(", "))
+}
+
+fn kind(kind: TargetKind) -> &'static str {
+    match kind {
         TargetKind::Lib => "lib",
         TargetKind::Bin => "bin",
         TargetKind::Example => "example",
         TargetKind::Test => "test",
         TargetKind::Bench => "bench",
         TargetKind::BuildScript => "build-script",
-    };
+    }
+}
+
+/// What a unit is: enough to tell two variants of a package apart.
+fn name(unit: &Unit) -> String {
     let mode = match unit.mode {
         Mode::Build => "build",
         Mode::Test => "test",
@@ -122,16 +462,109 @@ fn name(unit: &Unit) -> String {
         .package_id
         .rsplit_once(['#', '@'])
         .map_or("", |(_, version)| version);
+    let features: BTreeSet<&str> = unit.features.iter().map(String::as_str).collect();
+    let features: Vec<&str> = features.into_iter().collect();
     format!(
-        "{}@{version} {kind}:{} {mode} {} {}{{{}}}",
+        "{}@{version} {}:{} {mode} {} {}{{{}}}",
         unit.package,
+        kind(unit.kind),
         unit.target,
         unit.profile,
         unit.platform,
-        join(unit.features.iter().map(String::as_str).collect())
+        features.join(", ")
     )
 }
 
-fn join(names: BTreeSet<&str>) -> String {
-    names.into_iter().collect::<Vec<_>>().join(", ")
+#[cfg(test)]
+mod tests {
+    use brokkr_build_plan::Dep;
+
+    use super::*;
+    use crate::profile::{TargetName, TargetSelector};
+
+    fn unit(index: u64, target: &str, kind: TargetKind, mode: Mode, deps: Vec<Dep>) -> Unit {
+        Unit {
+            index,
+            package_id: "path+file:///w/a#0.1.0".to_owned(),
+            package: "a".to_owned(),
+            target: target.to_owned(),
+            kind,
+            mode,
+            platform: "host".to_owned(),
+            std: false,
+            profile: "test".to_owned(),
+            features: Vec::new(),
+            hash: String::new(),
+            dir: "/t".into(),
+            shared_dir: false,
+            incremental: None,
+            outputs: Vec::new(),
+            deps,
+        }
+    }
+
+    fn plan() -> Plan {
+        let dep = |unit, kinds: &[DepKind]| Dep {
+            unit,
+            name: String::new(),
+            kinds: kinds.to_vec(),
+        };
+        let lib = |index, deps| unit(index, "a", TargetKind::Lib, Mode::Build, deps);
+        Plan {
+            cargo: String::new(),
+            rustc: String::new(),
+            domain_roots: 2,
+            domain_units: 4,
+            widened: false,
+            unmatched: Vec::new(),
+            roots: vec![0, 1],
+            units: vec![
+                unit(0, "a", TargetKind::Lib, Mode::Test, Vec::new()),
+                unit(
+                    1,
+                    "cli",
+                    TargetKind::Test,
+                    Mode::Test,
+                    vec![dep(2, &[]), dep(3, &[DepKind::Dev])],
+                ),
+                lib(2, Vec::new()),
+                lib(3, Vec::new()),
+            ],
+        }
+    }
+
+    #[test]
+    fn units_are_counted_and_edges_say_their_table() {
+        let lines = describe(&plan());
+        assert!(
+            lines.contains(&"unit a@0.1.0 lib:a build test host{} needs [] x2".to_owned()),
+            "{lines:?}"
+        );
+        let edge = "needs [a@0.1.0 lib:a build test host{}, a@0.1.0 lib:a build test host{} (dev)]";
+        assert!(lines.iter().any(|line| line.ends_with(edge)), "{lines:?}");
+    }
+
+    #[test]
+    fn only_the_programs_a_lane_starts_are_run() {
+        let of = |filters: LaneFilters| test_programs(&plan(), &filters);
+        let (lib, cli) = (
+            "runs a@0.1.0 lib:a test test host{}",
+            "runs a@0.1.0 test:cli test test host{}",
+        );
+        assert_eq!(of(LaneFilters::default()), [lib, cli]);
+        assert_eq!(
+            of(LaneFilters {
+                targets: vec![TargetSelector::Lib],
+                ..LaneFilters::default()
+            }),
+            [lib]
+        );
+        assert_eq!(
+            of(LaneFilters {
+                exclude: vec![TargetName::new("cl*")],
+                ..LaneFilters::default()
+            }),
+            [lib]
+        );
+    }
 }

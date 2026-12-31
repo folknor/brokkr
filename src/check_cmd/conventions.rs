@@ -937,10 +937,13 @@ pub(super) fn run_dependency_rules(
     project_root: &Path,
     rules: &[DependencyRule],
     sweeps: (&[crate::config::CheckEntry], &[crate::config::LintSweep]),
+    test: Option<&crate::config::TestConfig>,
     commands: bool,
-    // Whether to judge the rules that name a sweep, which resolves its graph.
-    resolve: bool,
+    // Where to leave the plan of every configured sweep. Without it, nothing
+    // that has cargo resolve a graph is judged.
+    plans: Option<&std::cell::OnceCell<Vec<super::sweep_plans::EntryPlans>>>,
 ) -> Result<(), DevError> {
+    let resolve = plans.is_some();
     let planner = super::sweep_plans::Planner {
         project_root,
         checks: sweeps.0,
@@ -949,15 +952,20 @@ pub(super) fn run_dependency_rules(
         phase: Phase::DependencyRules,
     };
     let claims = super::feature_claims::count(&planner);
-    if rules.is_empty() && claims == 0 {
+    let resolves = if resolve { planner.count() } else { 0 };
+    refuse_interchangeable_members(console, project_root, sweeps, test, rules)?;
+    if rules.is_empty() && claims == 0 && resolves == 0 {
         phase_inert(console, Phase::DependencyRules);
         return Ok(());
     }
-    let unmet = if resolve && claims > 0 {
-        super::feature_claims::judge(console, &planner)?
-    } else {
-        Vec::new()
-    };
+    let mut unmet = Vec::new();
+    if let Some(cell) = plans {
+        let oracle = crate::build_purpose::features::FeatureOracle::at(project_root);
+        let (planned, refused) = planner.plan_all(console, &oracle)?;
+        unmet = super::feature_claims::judge(console, &planner, &planned, &oracle)?;
+        unmet.extend(refused);
+        cell.set(planned).ok();
+    }
     let scopes = dependency_rules::SweepScopes::new(sweeps.0, sweeps.1);
 
     // The displayed argv is the query's own construction, so it cannot drift
@@ -1015,6 +1023,9 @@ pub(super) fn run_dependency_rules(
                 output::count(report.resolved.len(), "rule")
             ));
         }
+        if resolves > 0 {
+            counts.push_str(&format!(", {}", output::count(resolves, "planned sweep")));
+        }
         if claims > 0 {
             counts.push_str(&format!(", {}", super::feature_claims::counted(claims)));
         }
@@ -1033,6 +1044,42 @@ pub(super) fn run_dependency_rules(
         Some(error) => Err(error),
         None => findings,
     }
+}
+
+/// What config load can't see: two sweeps that name the same packages, one of
+/// them by a spec or a glob.
+fn refuse_interchangeable_members(
+    console: &ConsoleSession,
+    project_root: &Path,
+    (checks, lints): (&[crate::config::CheckEntry], &[crate::config::LintSweep]),
+    test: Option<&crate::config::TestConfig>,
+    rules: &[DependencyRule],
+) -> Result<(), DevError> {
+    use crate::cargo::packages::{WorkspaceMembers, is_plain_name};
+
+    let named = checks.iter().flat_map(|entry| {
+        let lists = [
+            &entry.packages,
+            &entry.test_exclude_packages,
+            &entry.build_packages,
+        ];
+        lists.into_iter().flatten()
+    });
+    let mut operands = named.chain(lints.iter().flat_map(|entry| &entry.packages));
+    if operands.all(|operand| is_plain_name(operand)) {
+        return Ok(());
+    }
+    let metadata = crate::cargo::metadata::load(
+        console,
+        project_root,
+        crate::cargo::metadata::Query::workspace(),
+        &[],
+        Some(Phase::DependencyRules),
+    )?;
+    let members = WorkspaceMembers::of(&metadata);
+    crate::config::check::refuse_interchangeable(checks, lints, test, rules, &|operands| {
+        members.expand(operands)
+    })
 }
 
 /// The `publish_cycle` phase: refuse a dependency cycle among publishable

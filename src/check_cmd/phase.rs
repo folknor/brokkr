@@ -197,6 +197,7 @@ pub(crate) fn cmd_check(
     let mut ledger = ReachLedger::default();
     let scripts = ScriptLedger::default();
 
+    let sweep_plans = std::cell::OnceCell::new();
     let (background, conventions) = run_convention_phases(
         console,
         &ConventionPhaseArgs {
@@ -212,6 +213,8 @@ pub(crate) fn cmd_check(
             dependency_rules,
             check_entries,
             lint_sweeps,
+            test_cfg,
+            sweep_plans: &sweep_plans,
             commands,
         },
         &plan.schedule,
@@ -614,6 +617,10 @@ struct ConventionPhaseArgs<'a> {
     /// whichever sweeps this run selected.
     check_entries: &'a [CheckEntry],
     lint_sweeps: &'a [LintSweep],
+    test_cfg: Option<&'a TestConfig>,
+    /// The plans the dependency rules phase makes of every configured sweep.
+    /// Empty when the run skips that phase.
+    sweep_plans: &'a std::cell::OnceCell<Vec<super::sweep_plans::EntryPlans>>,
     commands: bool,
 }
 
@@ -688,8 +695,9 @@ fn run_convention_phases_inner(
                 a.project_root,
                 a.dependency_rules,
                 (a.check_entries, a.lint_sweeps),
+                a.test_cfg,
                 a.commands,
-                true,
+                Some(a.sweep_plans),
             )
         })?;
     }

@@ -289,7 +289,7 @@ pub(crate) fn build_nextest(
     env: &LaneEnv,
 ) -> Result<NextestBuilt, DevError> {
     let forwarded = ForwardedArgs::parse(extra_args);
-    let (cargo_extra, libtest_extra) = (forwarded.cargo(), forwarded.libtest());
+    let libtest_extra = forwarded.libtest();
     if !libtest_extra.is_empty() {
         return Err(DevError::Config(format!(
             "sweep '{}' runs under the nextest engine, which takes no raw libtest args; drop \
@@ -302,6 +302,24 @@ pub(crate) fn build_nextest(
     // flags direct execution cannot honour are refused here (with advice that
     // fits an engine lane, not a parallel one).
     reject_direct_execution_args(sweep, &forwarded)?;
+    build_nextest_shape(
+        console,
+        inputs,
+        sweep,
+        selection(sweep, attempt, &forwarded, env)?,
+        forwarded.positional_test_name(),
+        env,
+    )
+    .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))
+}
+
+/// What the lane's one build asks cargo for.
+pub(super) fn selection(
+    sweep: &PlannedSweep,
+    attempt: &Attempt,
+    forwarded: &ForwardedArgs,
+    env: &LaneEnv,
+) -> Result<Vec<String>, DevError> {
     let mut selection = env.config_args.clone();
     // The engine lane is one cargo build over the whole selection: it does not
     // run per-package resolutions (config refuses package mode on it).
@@ -318,19 +336,11 @@ pub(crate) fn build_nextest(
         sweep.cargo_profile(),
         CargoSelectionPurpose::TestLane,
     ));
-    selection.extend(cargo_extra.iter().cloned());
+    selection.extend(forwarded.cargo().iter().cloned());
     if sweep.lane_filters().targets.is_empty() && !forwarded.has_target_selector() {
         selection.push("--tests".into());
     }
-    build_nextest_shape(
-        console,
-        inputs,
-        sweep,
-        selection,
-        forwarded.positional_test_name(),
-        env,
-    )
-    .inspect_err(|e| report_certifying_failure(console, inputs, sweep, attempt, e))
+    Ok(selection)
 }
 
 /// The engine's build platforms: the host, with the libdir of the compiler

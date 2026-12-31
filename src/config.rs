@@ -78,8 +78,8 @@ pub mod textlint;
 
 pub(crate) use check::{CONFIG_PARSER_POLICIES, Claim, referenced_check_entries};
 pub use check::{
-    Cadence, Certifies, CheckEntry, CheckRuntimeConfig, Harness, Isolation, Resolve,
-    LintSweep, ParallelBinaries, ProfileDef, ProfilePin, QuarantineEntry, SkipSpec, SweepProfile,
+    Cadence, Certifies, CheckEntry, CheckRuntimeConfig, Harness, Isolation, LintSweep,
+    ParallelBinaries, ProfileDef, ProfilePin, QuarantineEntry, Resolve, SkipSpec, SweepProfile,
     TestConfig,
 };
 pub use compose::{ConfigSources, ResultsServer, compose, compose_user_only};
@@ -349,7 +349,13 @@ fn parse_dev_config(sources: &ConfigSources) -> Result<DevConfig, DevError> {
     let dependency_rules = dependency_rules::parse(table)?;
     let sweeps = check::parse(table)?;
     check::require_resolve(&sweeps)?;
-    check::refuse_interchangeable(&sweeps, &dependency_rules)?;
+    check::refuse_interchangeable(
+        &sweeps.check,
+        &sweeps.lint_sweeps,
+        sweeps.test.as_ref(),
+        &dependency_rules,
+        &|operands| operands.to_vec(),
+    )?;
     let check::Sweeps {
         check,
         lint_sweeps,

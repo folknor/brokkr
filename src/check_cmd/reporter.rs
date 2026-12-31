@@ -204,7 +204,7 @@ fn describe(
 
     if !sweep.rustflags.is_empty() {
         let flags = listed(&sweep.rustflags, " ", "flag", most);
-        parts.push(format!("rustflags {flags} (isolated target)"));
+        parts.push(format!("rustflags {flags}"));
     }
 
     // Surfaced for the same reason as `rustflags` below it: a pinned
@@ -532,7 +532,7 @@ mod describe_sweep_tests {
             ..sweep("sim").declaration().clone()
         });
         assert!(describe(&sim, false, &Selection::Bare).contains("rustflags --cfg madsim"));
-        assert!(describe(&sim, false, &Selection::Bare).contains("isolated target"));
+        assert!(describe(&sim, false, &Selection::Bare).contains("rustflags"));
     }
 
     #[test]

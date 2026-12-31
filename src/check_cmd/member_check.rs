@@ -445,6 +445,30 @@ fn member_check_args(
     args
 }
 
+/// Each member the phase would check, with what it asks cargo for.
+pub(super) fn builds(
+    console: &ConsoleSession,
+    project_root: &Path,
+    selection: &MemberSelection,
+) -> Result<Vec<(String, Vec<String>)>, DevError> {
+    let MemberSelection::Eligible { cfg, cli } = selection else {
+        return Ok(Vec::new());
+    };
+    let query = crate::cargo::metadata::Query::workspace();
+    let metadata =
+        crate::cargo::metadata::load(console, project_root, query, &[], Some(Phase::MemberCheck))?;
+    let members = member_set(&metadata, cfg.only.as_ref())?;
+    let (admitted, _) = admit_members(&members, &cfg.skip, &named_members(&metadata, cli))?;
+    Ok(plan_members(&metadata, &admitted, &cfg.targets)
+        .iter()
+        .filter(|member| !member.expected.is_empty())
+        .map(|member| {
+            let args = member_check_args(member, &member.selectors(), cfg.profile, &[]);
+            (member.name.clone(), args)
+        })
+        .collect())
+}
+
 /// What cargo says about one bin that the `--bins` stream never produced.
 enum BinVerdict {
     /// Cargo built it when asked by name, and its artifact is in the stream.

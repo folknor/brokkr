@@ -440,7 +440,7 @@ impl Display for UnavailableReason {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::CargoThreaded => f.write_str(
-                "cargo-mediated parallelism (`test_threads` other than 1) shares one output stream across tests and harnesses, so no test can be attributed to a binary",
+                "cargo-mediated parallelism (`test_threads` other than 1) shared one output stream across tests and harnesses, so no test could be attributed to a binary",
             ),
             Self::NoShim(reason) => write!(
                 f,

@@ -35,7 +35,7 @@ use crate::error::DevError;
 /// - `optional` (when set) restricts the rule to deps whose `optional` flag
 ///   equals it. `optional = false` matches only non-optional deps, i.e. "if
 ///   this crate is present it must be `optional = true`, or it's a violation".
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DependencyRule {
     /// Optional human label surfaced in violation output.
