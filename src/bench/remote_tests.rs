@@ -216,6 +216,8 @@ fn a_run_publishes_and_reads_back_through_the_wire_with_the_protocol_on_every_re
         panic!("a full uuid names one run");
     };
     assert_eq!(whole.doc, documents[0]);
+    let view = super::super::results::format_single(whole, &found.marks, &found.ids, 10);
+    assert!(!view.contains("--invocation"), "{view}");
     let c = reader.compare_sides("a", "b", &filter()).unwrap();
     assert_eq!((c.a.len(), c.b.len()), (1, 1));
 
@@ -367,6 +369,24 @@ fn reading_the_answer_body_uses_the_write_deadline() {
     assert!(began.elapsed() < Duration::from_secs(2), "{error}");
     assert!(error.contains("answer could not be read"), "{error}");
     assert!(error.contains("after 1 attempt"), "{error}");
+}
+
+#[test]
+fn a_refusal_before_sending_names_the_unstored_run() {
+    let (server, seen) = serve(|_| Reply::Hang);
+    let mut doc = run(91, "cat", 'a', 1_000, 500);
+    doc.format = 0;
+    let outbox = super::super::outbox::Outbox::open().unwrap();
+    let error = outbox
+        .publish(&ConsoleSession::new(), &client(&server), &doc)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("run {} was not stored", doc.uuid)),
+        "{error}"
+    );
+    assert!(error.contains("document format 0"), "{error}");
+    assert!(seen.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -633,9 +653,8 @@ fn an_invocation_reads_its_cells_together_and_its_plan_once() {
         client.publish(console, document).unwrap();
     }
     let before = seen.lock().unwrap().len();
-    let cells = BenchReader::remote(client, "pbfhogg")
-        .invocation("AB", None)
-        .unwrap();
+    let reader = BenchReader::remote(client, "pbfhogg");
+    let cells = reader.invocation("AB", None).unwrap();
     let out = super::super::results::format_rounds("AB", &cells);
     assert!(
         out.contains("osmium: median 0.500 ms of 3, 3 planned"),
@@ -659,6 +678,16 @@ fn an_invocation_reads_its_cells_together_and_its_plan_once() {
     };
     assert_eq!(all.len(), 6);
     assert_eq!(rest, &all[2..]);
+
+    let lookup = reader.lookup(&documents[0].uuid, &filter()).unwrap();
+    let Found::One(run) = &lookup.found else {
+        panic!("a full uuid names one run");
+    };
+    let view = super::super::results::format_single(run, &lookup.marks, &lookup.ids, 10);
+    assert!(
+        view.contains(&format!("brokkr results --invocation {invocation}")),
+        "{view}"
+    );
 }
 
 #[test]

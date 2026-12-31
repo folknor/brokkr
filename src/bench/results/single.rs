@@ -119,6 +119,15 @@ fn identity(out: &mut String, run: &StoredRun, marks: &MarkView, ids: &RunIds) {
             &hidden_detail(kind, origin),
         );
     }
+    // The lookup knows run ids only. A unique run prefix says nothing
+    // about which invocations share that prefix.
+    if let Some(schedule) = &doc.schedule {
+        field(
+            out,
+            "invocation",
+            &format!("brokkr results --invocation {}", schedule.invocation),
+        );
+    }
     params(out, doc);
     let outcome = match &doc.outcome {
         RunOutcome::Completed => "completed".to_owned(),

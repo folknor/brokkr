@@ -37,7 +37,13 @@ impl Outbox {
         client: &Client,
         document: &store::RunDocument,
     ) -> Result<(), DevError> {
-        document.validate()?;
+        document.validate().map_err(|error| {
+            DevError::Database(format!(
+                "run {} was not stored at {}: {error}",
+                document.uuid,
+                client.shown()
+            ))
+        })?;
         let path = self.entry(&document.uuid);
         match std::fs::symlink_metadata(&path) {
             Ok(_) => return Err(outbox_error(&path, "an entry already exists for this UUID")),

@@ -153,6 +153,7 @@ These print whole ids:
 - a list of the runs or invocations an ambiguous prefix names, except the
   table, which gives each as many characters as it needs
 - a run not known to be stored, or another project's
+- the invocation in a single run's lookup
 - `--json`
 
 If brokkr can't read the other runs' ids, a view prints whole ones too.
@@ -171,6 +172,8 @@ The block's run-level fields are these, in order:
   that differs.
 - **`hidden`**: one field per mark hiding the run: what, when, on which
   host, why, and the mark's uuid.
+- **`invocation`** shows `brokkr results --invocation ID` for a run from
+  `brokkr bench --rounds`, including a failed or interrupted build.
 - **Params**: each value with its `from` path and file digest.
 - **Outcome and result**: the outcome, the result's wall with every
   iteration's in execution order, and its verdict (nil, or the string
