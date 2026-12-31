@@ -179,21 +179,29 @@ Before starting the front end, brokkr records the attempt and locks
 its `owner` file. Recovery skips attempts whose owners still hold that
 lock. This allows parallel builds under one hold.
 
-The front end inherits a separate shared flock on the attempt directory.
-Only the child clears close-on-exec. Build scripts inherit the descriptor
-even if the front end later dies. Neither the store handle nor history
-writing keeps this lock alive.
+Before reading its request, the front end opens the attempt directory
+and takes a shared flock. It keeps that descriptor close-on-exec. A
+helper that a compiler wrapper or build script starts can keep running
+without delaying this build or a later one.
 
-Before settling an attempt, brokkr checks for an exclusive lock on its
-directory. Recovery checks all recorded writers before settling the
-first plan, then checks each directory again in case its owner died
-during the scan or the records were lost. Both passes share 3s for
-surviving writers to exit. A busy directory leaves the attempt intact
-and stops recovery before collection.
+Cargo releases its directory locks between planning and building.
+Another attempt can also hold the same profile's locks. The attempt
+lock identifies the front end throughout both phases and the gap.
 
-An open store also checks unfinished attempts without
-owners before starting another build or collecting. This covers a child
-that survives the loss of its parent after the store opened.
+Recovery checks all recorded unfinished attempts without owners before
+settling the first plan. It checks each directory again in case its
+owner died during the scan or the store lost its records. Both passes
+share 3s to take exclusive locks. A busy directory stops recovery before
+collection. An open store repeats the check on unfinished attempts before
+starting a build or collecting.
+
+Under the exclusive lock, brokkr removes the request if there's no plan.
+This prevents a late start if the owner died before the front end took
+its lock. A plan proves that the attempt's only front end already read
+the request. Recovery needs that request to settle the plan.
+
+If the front end dies too, a hidden build script can still write during
+recovery. The process scan can reap it only where it's visible.
 
 The result is committed before the attempt's files are deleted. If brokkr is
 killed in between, the next one finds an attempt that is settled and deletes the

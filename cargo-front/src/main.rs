@@ -18,8 +18,8 @@
 //!   isn't in the plan and gives each unit its own incremental directory.
 //! - `launch` says how to start the built programs and doctests.
 //!
-//! It takes no brokkr lock. The caller holds it, and between the plan and the
-//! build that lock is all that protects the target directory. Exit statuses:
+//! The caller holds the global lock. The front end locks the request
+//! directory for recovery, including the gap between Cargo locks. Exit statuses:
 //! 0 done, 101 cargo or a compiler failed, 2 a usage error or a file the front
 //! end can't read or write.
 
@@ -58,7 +58,27 @@ fn main() -> ExitCode {
         complain("usage: brokkr-cargo REQUEST. brokkr writes the request file");
         return ExitCode::from(USAGE);
     };
-    let request: Request = match brokkr_build_plan::read(Path::new(request)) {
+    let request = Path::new(request);
+    // Take this before reading the request. Recovery can withdraw it if
+    // the caller died before we started. File::open sets close-on-exec.
+    let directory = request
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _attempt = match std::fs::File::open(directory).and_then(|file| {
+        file.try_lock_shared()?;
+        Ok(file)
+    }) {
+        Ok(file) => file,
+        Err(error) => {
+            complain(&format!(
+                "cannot lock request directory {}: {error}",
+                directory.display()
+            ));
+            return ExitCode::from(USAGE);
+        }
+    };
+    let request: Request = match brokkr_build_plan::read(request) {
         Ok(request) => request,
         Err(error) => {
             complain(&error.to_string());

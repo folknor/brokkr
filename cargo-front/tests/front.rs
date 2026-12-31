@@ -562,6 +562,20 @@ fn a_request_cargo_refuses_has_no_plan() {
 }
 
 #[test]
+fn recovery_excludes_a_late_front_end_before_it_reads_the_request() {
+    let project = Project::new("recovering");
+    let directory = fs::File::open(&project.root).unwrap();
+    directory.try_lock().unwrap();
+    let output = project
+        .command(env!("CARGO_BIN_EXE_brokkr-cargo"))
+        .arg("request.json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("cannot lock request directory"));
+}
+
+#[test]
 fn an_unreadable_request_is_a_usage_error() {
     let project = Project::new("usage");
     let path = project.root.join("request.json");

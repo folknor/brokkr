@@ -191,7 +191,7 @@ pub fn reserve_existing(target: &Path, lock: &Metadata) -> Result<Option<File>, 
 /// stale owner file. The gate covers the gap in
 /// the marker's exclusive-to-shared downgrade. An interrupted removal may
 /// already have removed the marker.
-pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
+pub fn idle_store(root: &Path) -> io::Result<Option<Vec<File>>> {
     use std::fs::TryLockError;
 
     let idle = |file: &File| match file.try_lock() {
@@ -217,21 +217,24 @@ pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
         Ok(meta) if meta.is_file() => idle(&File::open(marker)?)?,
         Ok(_) => {}
     }
-    // A killed owner drops the marker while its children can still
-    // write to the cache. With admissions excluded no new attempts start.
+    // Keep attempt directories locked through retirement too. A front
+    // end forked before its owner died may still be starting up.
+    let mut gates = vec![gate];
     match std::fs::read_dir(root.join(ATTEMPTS)) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry?;
                 if entry.file_type()?.is_dir() {
-                    idle(&File::open(entry.path())?)?;
+                    let attempt = File::open(entry.path())?;
+                    idle(&attempt)?;
+                    gates.push(attempt);
                 }
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    Ok(Some(gate))
+    Ok(Some(gates))
 }
 
 fn lock_identity(lock: &Metadata) -> String {

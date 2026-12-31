@@ -603,14 +603,15 @@ fn a_live_attempt_holds_what_it_planned() {
 }
 
 #[test]
-fn a_build_lease_allows_siblings_and_drains_before_recovery() {
+fn a_live_front_end_allows_siblings_and_drains_before_recovery() {
     let fixture = Fixture::new("build_lease");
     let store = fixture.open();
     let running = store
         .begin(&fixture.work("a"), &crate::Members::new(), &mut request())
         .unwrap();
-    let lease = running.build_lease().unwrap();
     let path = running.request();
+    let lease = File::open(path.parent().unwrap()).unwrap();
+    lease.try_lock_shared().unwrap();
     let sibling = fixture.open();
     fixture.build(&sibling, "b", &graph(1, &[("two", &[])]));
     assert!(path.exists());
@@ -632,6 +633,32 @@ fn a_build_lease_allows_siblings_and_drains_before_recovery() {
     let _store = fixture.open();
     assert!(!path.exists());
     done.join().unwrap();
+}
+
+#[test]
+fn collection_withdraws_an_orphaned_request_before_a_late_start() {
+    let fixture = Fixture::new("late_front");
+    let store = fixture.open();
+    let attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request())
+        .unwrap();
+    let path = attempt.request();
+    store.collect().unwrap();
+    assert!(path.exists());
+    drop(attempt);
+    store.collect().unwrap();
+    assert!(!path.exists());
+    drop(store);
+    let gates = idle_store(&fixture.target.join(CONTAINER))
+        .unwrap()
+        .unwrap();
+    let dir = File::open(path.parent().unwrap()).unwrap();
+    assert!(matches!(
+        dir.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(gates);
+    dir.try_lock_shared().unwrap();
 }
 
 #[test]

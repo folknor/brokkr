@@ -42,9 +42,9 @@ it has no records yet. A bench holds a shared flock on the cache container
 from before publication through the build. Clean takes that flock
 exclusively for the sweep. This covers the interval before a leaf has a
 store. For each marked leaf, clean also takes the store admission gate
-through retirement and deletion. It checks that the marker and all
-attempt directories are free, since a script can outlive the marker
-holder.
+through retirement and deletion. It checks that the marker is free and
+locks each attempt directory exclusively through removal. A front end
+can outlive its caller or still be starting when the caller dies.
 These checks work across distinct global locks, where launch reservations
 alone cannot exclude a writer.
 

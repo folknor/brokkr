@@ -155,9 +155,12 @@ judges them as it does cargo's.
 
 ## Locks
 
-The front end takes no brokkr lock, and its caller must hold it. Cargo's lock on
-the build directory is released between the plan and the build, since each
-takes it. In that gap only brokkr's lock keeps others away.
+The caller holds brokkr's global lock. Before reading the request, the
+front end takes a shared flock on the request directory. It keeps the
+lock until it exits, including the gap between Cargo's locks for the
+plan and the build. Store recovery can then detect a surviving front end
+if the caller dies. The descriptor closes on exec so helpers can outlive
+the build.
 
 ## Moving the pinned cargo
 

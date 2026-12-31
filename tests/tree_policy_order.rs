@@ -380,6 +380,17 @@ impl Compile {
 fn main() {
     use std::time::{Duration, Instant};
     println!("cargo:rerun-if-env-changed=WAIT_FOR_TEST");
+    if std::path::Path::new("start-helper").exists() {
+        use std::process::{Command, Stdio};
+        // Let the launcher exit before the crash. A direct child of
+        // the waiting script would be reaped with it by the host.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "/usr/bin/sleep 30 & echo $! > helper"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().unwrap();
+        assert!(status.success());
+        std::fs::remove_file("start-helper").unwrap();
+    }
     if std::env::var("WAIT_FOR_TEST").unwrap() != "yes" { return; }
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
     let parent = stat.rsplit_once(')').unwrap().1.split_whitespace().nth(1).unwrap();
@@ -551,10 +562,58 @@ fn sandbox_handoff_with_script_only() {
     sandbox_handoff("hidden_script", true);
 }
 
+fn helper(fixture: &Compile) -> Process {
+    let pid = fs::read_to_string(fixture.project.join("helper")).unwrap();
+    Process::open(pid.trim().parse().unwrap(), "sleep")
+}
+
+#[test]
+fn build_script_helper_outlives_success_and_two_more_builds() {
+    successful_helper("script_helper", false);
+}
+
+#[test]
+fn wrapper_helper_outlives_success_and_two_more_builds() {
+    successful_helper("wrapper_helper", true);
+}
+
+fn successful_helper(name: &str, wrapper: bool) {
+    let fixture = Compile::new(name);
+    make_peer(&fixture);
+    let mut command = brokkr(&fixture.home, &fixture.project, RUN);
+    if wrapper {
+        let path = fixture.project.join("wrapper");
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+case " $* " in
+    *" --crate-name sample "*)
+        if mkdir "$HOME/once" 2>/dev/null; then
+            /usr/bin/sleep 30 </dev/null >/dev/null 2>&1 &
+            echo $! > helper
+        fi ;;
+esac
+exec "$@"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        command.env("RUSTC_WRAPPER", path);
+    } else {
+        fs::write(fixture.project.join("start-helper"), "").unwrap();
+    }
+    fixture.spawn(command, "first").finish(true);
+    let daemon = helper(&fixture);
+    handoff(&fixture, Command::new(env!("CARGO_BIN_EXE_brokkr")), None);
+    assert!(daemon.alive());
+}
+
 fn sandbox_handoff(name: &str, script_only: bool) {
     let fixture = Compile::new(name);
     make_peer(&fixture);
+    fs::write(fixture.project.join("start-helper"), "").unwrap();
     let mut build = fixture.start();
+    let daemon = helper(&fixture);
     build.orphan();
     if script_only {
         assert!(build.front.signal(libc::SIGKILL));
@@ -574,9 +633,33 @@ fn sandbox_handoff(name: &str, script_only: bool) {
         "--mount-proc",
         env!("CARGO_BIN_EXE_brokkr"),
     ]);
+    handoff(&fixture, sandbox, Some(&build));
+    assert!(daemon.alive());
+    fixture.run(&fixture.home, "again", RUN).finish(true);
+    assert!(daemon.alive());
+}
+
+fn handoff(fixture: &Compile, command: Command, orphan: Option<&Build>) {
+    let blocked = orphan.is_some_and(|build| build.front.alive());
+    // Keep even a fast successful peer under the lock until the third
+    // command has queued. The host can release it across namespaces.
+    let peer = fixture.project.with_file_name("peer");
+    fs::write(
+        peer.join("build.rs"),
+        r#"
+fn main() {
+    let start = std::time::Instant::now();
+    while !std::path::Path::new("continue").exists() {
+        assert!(start.elapsed().as_secs() < 15);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+"#,
+    )
+    .unwrap();
     let mut beta = fixture.spawn(
         command_in(
-            sandbox,
+            command,
             &fixture.home,
             &fixture.project,
             &["-C", "../peer", "run", "--debug", "peer"],
@@ -599,8 +682,21 @@ fn sandbox_handoff(name: &str, script_only: bool) {
             .unwrap()
             .contains("waiting for the brokkr lock")
     });
-    assert!(build.script.alive());
-    beta.finish(false);
-    assert!(beta.output().contains("earlier build"), "{}", beta.output());
-    fixture.recovered(&build, third);
+    if let Some(build) = orphan {
+        assert!(build.script.alive());
+    }
+    fs::write(peer.join("continue"), "").unwrap();
+    beta.finish(!blocked);
+    if blocked {
+        assert!(
+            beta.output().contains("earlier build front end"),
+            "{}",
+            beta.output()
+        );
+    }
+    if let Some(build) = orphan {
+        fixture.recovered(build, third);
+    } else {
+        third.finish(true);
+    }
 }

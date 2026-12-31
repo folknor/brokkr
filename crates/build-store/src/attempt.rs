@@ -3,8 +3,8 @@
 //!
 //! An attempt is a row, and a directory with the request, plan and outcome.
 //! Its owner keeps a lock on a file there, so an attempt whose lock is free
-//! lost its owner. The front end and its descendants lock the directory
-//! itself until they exit. Only then may [`Store::recover`] settle it.
+//! lost its owner. The front end locks the directory until it exits.
+//! Its children do not inherit the lock. Only then may [`Store::recover`] settle it.
 
 use std::collections::HashSet;
 use std::fs::{File, TryLockError};
@@ -27,20 +27,27 @@ const OWNER: &str = "owner";
 const BUILD_WAIT: Duration = Duration::from_secs(3);
 const BUILD_POLL: Duration = Duration::from_millis(20);
 
-/// The caller has excluded the attempt owner. No new writer can start,
-/// but a child can outlive the owner even after a successful stray scan.
+/// The owner is gone. If the front end hasn't even read the request
+/// yet, withdraw it under the same lock it must take before reading.
+/// Once there's a plan the front end has started and settlement needs
+/// the request. Each attempt starts at most one front end.
 fn wait_for_build(dir: &Path, deadline: Instant) -> Result<(), Error> {
     let file = File::open(dir).map_err(|e| Error::io("open", dir, e))?;
     loop {
         match file.try_lock() {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                if !files::exists(&dir.join(PLAN))? {
+                    files::remove_file(&dir.join(REQUEST))?;
+                }
+                return Ok(());
+            }
             Err(TryLockError::Error(e)) => return Err(Error::io("lock", dir, e)),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(BUILD_POLL);
             }
             Err(TryLockError::WouldBlock) => {
                 return Err(Error::Refused(format!(
-                    "an earlier build still holds {} after {BUILD_WAIT:?}, possibly in another PID namespace. \
+                    "an earlier build front end still holds {} after {BUILD_WAIT:?}, possibly in another PID namespace. \
                      Retry outside the sandbox so brokkr can reap leftover processes",
                     brokkr_paths::path(dir)
                 )));
@@ -190,7 +197,7 @@ impl Store {
     }
 
     /// A store can remain open across attempts. A sibling may have lost
-    /// its front end since admission, leaving a script and no owner.
+    /// its owner since admission, leaving a front end running.
     /// Only committed rows are visible, so begin already took its lock.
     fn check_writers(&self, conn: &Connection, deadline: Instant) -> Result<(), Error> {
         let mut statement = conn.prepare_cached("SELECT token FROM attempts WHERE settled = 0")?;
@@ -407,21 +414,11 @@ impl Attempt<'_> {
         self.dir.join(REQUEST)
     }
 
-    /// Pass this shared lock through exec to the front end. Drop the
-    /// parent's copy before calling [`Self::finish`].
-    pub fn build_lease(&self) -> Result<File, Error> {
-        let file = File::open(&self.dir).map_err(|e| Error::io("open", &self.dir, e))?;
-        file.try_lock_shared()
-            .map_err(|e| Error::io("lock", &self.dir, e.into()))?;
-        Ok(file)
-    }
-
     /// Record what the build made, once the front end has ended in whatever
     /// way. The roots in the plan get new closures and no others do, except
     /// that a new definition retires every closure of the old one. The
     /// attempt goes on holding what it built.
     pub fn finish(&mut self) -> Result<Built, Error> {
-        wait_for_build(&self.dir, Instant::now() + BUILD_WAIT)?;
         let built = Built {
             plan: read_if_there(&self.dir.join(PLAN))?,
             outcome: read_if_there(&self.dir.join(OUTCOME))?,

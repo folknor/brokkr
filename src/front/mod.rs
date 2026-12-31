@@ -284,7 +284,7 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     let captured = output::child::run_front_end(
         console,
         &program()?,
-        &attempt,
+        &attempt.request(),
         call,
         prepared,
         action == Action::Compile,
