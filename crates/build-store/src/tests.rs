@@ -7,8 +7,8 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 
 use brokkr_build_plan::{
-    Action, Compiled, Dep, Domain, Members, Messages, Mode, Operation, Outcome, Output, Plan,
-    Request, Select, TargetKind, Targets, Unit,
+    Action, Compiled, Dep, Domain, Members, Messages, Mode, Names, Operation, Outcome, Output,
+    Plan, Request, Select, TargetKind, Targets, Unit,
 };
 
 use crate::*;
@@ -287,6 +287,86 @@ fn a_selection_replaces_only_its_own_roots() {
     part.select = select(&["two"]);
     fixture.build_as(&store, &flags, part, &graph(1, &[("two#2", &[])]));
     assert_eq!(fixture.units(), ["two-2"]);
+}
+
+fn tests(names: Names) -> Targets {
+    Targets::Only {
+        lib: false,
+        bins: Names::Only(Vec::new()),
+        examples: Names::Only(Vec::new()),
+        tests: names,
+        benches: Names::Only(Vec::new()),
+    }
+}
+
+#[test]
+fn a_narrower_choice_of_targets_leaves_other_roots_alone() {
+    let fixture = Fixture::new("targets");
+    let store = fixture.open();
+    let work = fixture.work("a");
+    let all = [
+        ("one", &[3_u64][..]),
+        ("two", &[]),
+        ("three", &[]),
+        ("low", &[]),
+    ];
+    fixture.build(&store, "a", &graph(3, &all));
+
+    let mut narrow = request();
+    narrow.targets = tests(Names::All);
+    narrow.select = select(&["one"]);
+    fixture.build_as(
+        &store,
+        &work,
+        narrow.clone(),
+        &graph(1, &[("one", &[1]), ("low", &[])]),
+    );
+    narrow.select.clear();
+    narrow.targets = tests(Names::Only(vec!["two".to_owned()]));
+    fixture.build_as(&store, &work, narrow.clone(), &graph(1, &[("two", &[])]));
+    assert_eq!(fixture.units(), ["low", "one", "three", "two"]);
+
+    // They share a root's closure, so `low` goes though two of them had it.
+    fixture.build(
+        &store,
+        "a",
+        &graph(3, &[("one", &[]), ("two", &[]), ("three", &[])]),
+    );
+    assert_eq!(fixture.units(), ["one", "three", "two"]);
+
+    // The choice that asked for `three` no longer finds it, nor `two`, which
+    // another choice still has.
+    fixture.build(&store, "a", &graph(1, &[("one", &[])]));
+    assert_eq!(fixture.units(), ["one", "two"]);
+
+    // A new compiler retires them all, whatever asked for them.
+    let new = Graph {
+        rustc: "rustc 2",
+        ..graph(1, &[("two#2", &[])])
+    };
+    fixture.build_as(&store, &work, narrow, &new);
+    assert_eq!(fixture.units(), ["two-2"]);
+}
+
+#[test]
+fn builds_with_and_without_dev_dependencies_live_side_by_side() {
+    let fixture = Fixture::new("dev");
+    let store = fixture.open();
+    let work = fixture.work("a");
+    let mut plain = request();
+    plain.operation = Operation::Check;
+    let mut with_dev = plain.clone();
+    with_dev.targets = Targets::All;
+    for _ in 0..2 {
+        fixture.build_as(&store, &work, plain.clone(), &graph(1, &[("one", &[])]));
+        fixture.build_as(
+            &store,
+            &work,
+            with_dev.clone(),
+            &graph(1, &[("one#2", &[])]),
+        );
+        assert_eq!(fixture.units(), ["one", "one-2"]);
+    }
 }
 
 #[test]

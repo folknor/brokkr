@@ -23,7 +23,8 @@ const OWNER: &str = "owner";
 
 /// Whose builds an attempt makes. Together with the request's operation this
 /// names the obligations, and what the request says beyond that is their
-/// definition: a new one retires the closures of the one before it.
+/// definition: a new one retires the closures of the one before it. The
+/// request's targets are no part of it, so a sweep may be built with several.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Work {
     pub checkout: PathBuf,

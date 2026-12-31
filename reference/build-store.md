@@ -40,8 +40,8 @@ These terms are used in the code:
 - **Obligation**: a root of one sweep and operation in one checkout. A sweep
   that resolves each package alone also has a *part*, the package.
 - **Definition**: a digest of everything that decides the obligation's units.
-  It has the domain, targets, cargo config, the variables the caller names, and
-  the versions of cargo and rustc.
+  It has the domain, cargo config, the variables the caller names, and the
+  versions of cargo and rustc. The request's targets aren't in it.
 - **Closure**: the unit directories a root needs, itself and all it depends on.
 - **Attempt**: one run of the front end, from before it starts until nothing
   uses what it built.
@@ -60,10 +60,19 @@ hours. The rules are these:
 - A new definition retires every obligation of the old one, in that sweep, part
   and operation. What the old compiler built is dead also for roots that this
   command didn't select.
-- If the whole domain was planned, a root that isn't in the plan is gone. The
-  same goes for a package that was selected whole.
+- A root is gone when no selection of targets has it any more. The store
+  records which selections have had a root in their plan. One takes its root
+  back when it is planned again for the whole domain, or for the whole package,
+  and the root isn't there.
 - An ad hoc build retires the ad hoc builds of earlier commands of the same name
   in that checkout, but not those of its own command.
+
+One sweep is built with several selections of targets: a check takes all tests,
+and `brokkr test` one of them. Targets only pick roots, so the selections share
+a root's closure, and a narrow one leaves the others' roots alone. There is one
+exception. For everything but tests, cargo lets dev-dependencies take part in
+resolving features only if the selection has a test, example or benchmark. The
+same root then has other units, so it is two obligations, and both are kept.
 
 `Store::reconcile` drops obligations whose sweep, package or target is gone from
 the config, and those of checkouts that no longer exist.

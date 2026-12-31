@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use brokkr_build_plan::{Mode, Operation, Outcome, Plan, Request, TargetKind, Unit};
+use brokkr_build_plan::{
+    Mode, Names, Operation, Outcome, Plan, Request, TargetKind, Targets, Unit,
+};
 use rusqlite::{Connection, params};
 
 use crate::attempt::Row;
@@ -127,13 +129,22 @@ impl Settle<'_> {
         }
         let ids = self.record(conn, &paths)?;
         let before = self.held(conn)?;
-        self.retire(conn)?;
         let definition = self.definition()?;
+        self.retire(conn, &definition)?;
+        let targets = digest(&self.request.targets)?;
         let now = now();
         for (key, root) in self.roots(&ids) {
             let closure = records::closure(conn, &root)?;
-            self.oblige(conn, &key, &definition, closure, now)?;
+            let obligation = self.oblige(conn, &key, &definition, closure, now)?;
+            conn.prepare_cached(
+                "INSERT OR IGNORE INTO selections (obligation, targets) VALUES (?1, ?2)",
+            )?
+            .execute(params![obligation, targets])?;
         }
+        conn.execute(
+            "DELETE FROM obligations WHERE id NOT IN (SELECT obligation FROM selections)",
+            [],
+        )?;
         Ok(before != self.held(conn)?)
     }
 
@@ -198,30 +209,17 @@ impl Settle<'_> {
         Ok(())
     }
 
-    /// Drop the obligations this plan shows to be out of date.
-    fn retire(&self, conn: &Connection) -> Result<(), Error> {
+    /// Drop the obligations of an old definition, and take back what this
+    /// selection of targets asked for before in the packages it was built for.
+    /// The plan asks again for the roots that still exist.
+    fn retire(&self, conn: &Connection, definition: &str) -> Result<(), Error> {
         let row = self.row;
+        let operation = operation(&self.request.operation);
         if !row.adhoc.is_empty() {
             conn.execute(
                 "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND session <> ?3",
                 params![row.checkout, row.adhoc, row.session],
             )?;
-        }
-        let scope = params![
-            row.checkout,
-            row.adhoc,
-            row.sweep,
-            row.part,
-            operation(&self.request.operation),
-        ];
-        // The plan has all of the domain's roots, so no other exists.
-        if self.request.select.is_empty() || self.plan.widened {
-            conn.execute(
-                "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-                 AND part = ?4 AND operation = ?5",
-                scope,
-            )?;
-            return Ok(());
         }
         conn.execute(
             "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
@@ -231,26 +229,38 @@ impl Settle<'_> {
                 row.adhoc,
                 row.sweep,
                 row.part,
-                operation(&self.request.operation),
-                self.definition()?,
+                operation,
+                definition
             ],
         )?;
-        // Nor has a package selected whole any root that isn't in the plan.
-        for select in &self.request.select {
-            if select.target.is_none() {
-                conn.execute(
-                    "DELETE FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
-                     AND part = ?4 AND operation = ?5 AND package = ?6",
-                    params![
-                        row.checkout,
-                        row.adhoc,
-                        row.sweep,
-                        row.part,
-                        operation(&self.request.operation),
-                        select.package,
-                    ],
-                )?;
-            }
+        let mut take_back = conn.prepare_cached(
+            "DELETE FROM selections WHERE targets = ?6 AND obligation IN (
+                 SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
+                 AND part = ?4 AND operation = ?5 AND (?7 IS NULL OR package = ?7))",
+        )?;
+        let targets = digest(&self.request.targets)?;
+        // `None` is every package. The plan has all of the domain's roots then.
+        let whole = self.request.select.is_empty() || self.plan.widened;
+        let packages: Vec<Option<&str>> = if whole {
+            vec![None]
+        } else {
+            self.request
+                .select
+                .iter()
+                .filter(|select| select.target.is_none())
+                .map(|select| Some(select.package.as_str()))
+                .collect()
+        };
+        for package in packages {
+            take_back.execute(params![
+                row.checkout,
+                row.adhoc,
+                row.sweep,
+                row.part,
+                operation,
+                targets,
+                package
+            ])?;
         }
         Ok(())
     }
@@ -285,6 +295,8 @@ impl Settle<'_> {
         out
     }
 
+    /// Give a root its closure, whichever selections have asked for it: they
+    /// all build the same units.
     fn oblige(
         &self,
         conn: &Connection,
@@ -292,33 +304,42 @@ impl Settle<'_> {
         definition: &str,
         closure: i64,
         now: i64,
-    ) -> Result<(), Error> {
+    ) -> Result<i64, Error> {
         let row = self.row;
-        conn.prepare_cached(
-            "INSERT OR REPLACE INTO obligations (checkout, adhoc, sweep, part, operation,
+        Ok(conn
+            .prepare_cached(
+                "INSERT INTO obligations (checkout, adhoc, sweep, part, operation, dev,
              package, kind, target, mode, platform, definition, session, closure, used)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )?
-        .execute(params![
-            row.checkout,
-            row.adhoc,
-            row.sweep,
-            row.part,
-            operation(&self.request.operation),
-            package,
-            kind,
-            target,
-            mode,
-            platform,
-            definition,
-            row.session,
-            closure,
-            now,
-        ])?;
-        Ok(())
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT DO UPDATE SET definition = excluded.definition,
+             session = excluded.session, closure = excluded.closure, used = excluded.used
+             RETURNING id",
+            )?
+            .query_row(
+                params![
+                    row.checkout,
+                    row.adhoc,
+                    row.sweep,
+                    row.part,
+                    operation(&self.request.operation),
+                    dev_dependencies(self.request),
+                    package,
+                    kind,
+                    target,
+                    mode,
+                    platform,
+                    definition,
+                    row.session,
+                    closure,
+                    now,
+                ],
+                |row| row.get(0),
+            )?)
     }
 
     /// Everything that decides what the build's units are, the compiler too.
+    /// The targets aren't in it. They pick roots, and otherwise only decide
+    /// what [`dev_dependencies`] says, which obligations are told apart by.
     fn definition(&self) -> Result<String, Error> {
         let request = self.request;
         let mut features = request.domain.features.clone();
@@ -333,7 +354,6 @@ impl Settle<'_> {
         digest(&(
             domain,
             &request.operation,
-            &request.targets,
             &request.config,
             &request.unstable,
             &self.row.environment,
@@ -445,6 +465,27 @@ fn now() -> i64 {
         .ok()
         .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// Whether cargo lets dev-dependencies take part in resolving features, as its
+/// `CompileFilter::need_dev_deps` has it. A sweep may need builds of both kinds.
+fn dev_dependencies(request: &Request) -> bool {
+    let any = |names: &Names| *names != Names::Only(Vec::new());
+    match &request.operation {
+        Operation::Test | Operation::Doctest => true,
+        Operation::Build | Operation::Check | Operation::Clippy { .. } | Operation::Doc { .. } => {
+            match &request.targets {
+                Targets::Default => false,
+                Targets::All => true,
+                Targets::Only {
+                    examples,
+                    tests,
+                    benches,
+                    ..
+                } => any(examples) || any(tests) || any(benches),
+            }
+        }
+    }
 }
 
 fn operation(operation: &Operation) -> &'static str {

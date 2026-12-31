@@ -14,10 +14,20 @@ use crate::Error;
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,
-    version: 1,
+    version: 2,
     legacy_version_zero: false,
     legacy: &[],
 };
+
+/// Everything recorded can be built again, so another version starts over.
+const DROP: &str = "
+DROP TABLE IF EXISTS selections;
+DROP TABLE IF EXISTS obligations;
+DROP TABLE IF EXISTS closures;
+DROP TABLE IF EXISTS outside;
+DROP TABLE IF EXISTS directories;
+DROP TABLE IF EXISTS attempts;
+";
 
 const TABLES: &str = "
 CREATE TABLE attempts (
@@ -51,11 +61,14 @@ CREATE TABLE closures (
     directories BLOB NOT NULL
 ) STRICT;
 CREATE TABLE obligations (
+    id INTEGER PRIMARY KEY,
     checkout TEXT NOT NULL,
     adhoc TEXT NOT NULL,
     sweep TEXT NOT NULL,
     part TEXT NOT NULL,
     operation TEXT NOT NULL,
+    -- Whether dev-dependencies took part in resolving features.
+    dev INTEGER NOT NULL,
     package TEXT NOT NULL,
     kind TEXT NOT NULL,
     target TEXT NOT NULL,
@@ -65,9 +78,16 @@ CREATE TABLE obligations (
     session TEXT NOT NULL,
     closure INTEGER NOT NULL REFERENCES closures(id),
     used INTEGER NOT NULL,
-    PRIMARY KEY (checkout, adhoc, sweep, part, operation, package, kind, target, mode, platform)
+    UNIQUE (checkout, adhoc, sweep, part, operation, dev, package, kind, target, mode, platform)
 ) STRICT;
 CREATE INDEX obligations_closure ON obligations(closure);
+-- The target selections whose plans had the root. It is gone when none of them
+-- has it any more.
+CREATE TABLE selections (
+    obligation INTEGER NOT NULL REFERENCES obligations(id) ON DELETE CASCADE,
+    targets TEXT NOT NULL,
+    PRIMARY KEY (obligation, targets)
+) STRICT, WITHOUT ROWID;
 ";
 
 pub fn open(path: &Path) -> Result<Connection, Error> {
@@ -92,7 +112,10 @@ pub fn existing(path: &Path) -> Result<Option<Connection>, Error> {
 
 fn prepare(db: Writable) -> Result<Connection, Error> {
     db.prepare(SCHEMA, "wal")?;
-    db.migrate::<Error>(SCHEMA, |conn, _| Ok(conn.execute_batch(TABLES)?))?;
+    db.migrate::<Error>(SCHEMA, |conn, _| {
+        conn.execute_batch(DROP)?;
+        Ok(conn.execute_batch(TABLES)?)
+    })?;
     let conn = db.into_connection();
     // A lost transaction costs a rebuild, so commits needn't wait for the disk.
     conn.pragma_update(None, "synchronous", "NORMAL")?;
