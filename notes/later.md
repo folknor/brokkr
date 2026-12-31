@@ -42,10 +42,6 @@ A row in `history.db` has the command, the project name, the commit and the dirt
 
 `run --with` and a named program's `with` list hand the program the commit and dirty state of each peer's checkout, so the program can refuse after the builds. It cannot make brokkr refuse before building, which natle asked for on its release bundle. That needs an opt-in key on `[program.NAME]` and answers to what an unknown state does, whether every peer is admitted before the first build starts, whether an untracked seeded `Cargo.lock` in a `--with-commit` worktree counts, and what a stack that reuses one build does. Sites: `src/launch/peers.rs`, `src/main_parts/bootstrap.rs`, `src/stack/once.rs`, `src/serve.rs`.
 
-## Non-UTF-8 paths in lease records
-
-FIFO creation and the child environment carry native filesystem bytes, but `Resource` in `src/reservations/store.rs` serializes `PathBuf` fields as JSON. A UTF-8 scratch alias resolving to a non-UTF-8 directory therefore fails record serialization before the FIFO is created, and so does a mutation claim on a non-UTF-8 entry. A lossless native path representation would support them end to end, and would need to keep reading the existing records.
-
 ## External images in the background shorthand
 
 `litehtml prepare` removes external URLs from `background-image`, which is all its page promises. The `background:` shorthand keeps them, so a prepared fixture can still fetch a remote image that way. Covering the shorthand would make the promise that prepared fixtures never fetch a background image. In a stylesheet PostCSS refuses, the pattern fallback also keeps layered backgrounds with an external URL. Site: `rewriteStyles` in `scripts/litehtml-prepare/prepare.js`.

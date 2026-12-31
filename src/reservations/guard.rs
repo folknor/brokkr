@@ -570,6 +570,19 @@ mod tests {
     }
 
     #[test]
+    fn a_non_utf8_entry_can_be_claimed_and_removed() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "claim-bytes");
+        let file = root.join(std::ffi::OsStr::from_bytes(b"input-\xff"));
+        std::fs::write(&file, b"").unwrap();
+        let claim = Mutation::claim(console, &[&file], &[]).unwrap();
+        assert!(is_refusal(&remove_file(console, &file).unwrap_err()));
+        claim.remove_file(&file).unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
     fn a_backup_with_a_non_utf8_name_is_still_a_backup() {
         let console = &crate::output::ConsoleSession::new();
         use std::os::unix::ffi::OsStrExt as _;

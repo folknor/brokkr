@@ -38,7 +38,7 @@ use crate::pending_lock::{
 };
 use crate::removal::{self, Tally};
 
-use super::paths::{Identity, Spelled};
+use super::paths::{Identity, Spelled, wire_path, wire_paths};
 
 const RECORD_VERSION: u32 = 2;
 /// Adds the state of a private directory and the identity of its parent.
@@ -125,7 +125,9 @@ pub(crate) enum Disposition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Resource {
+    #[serde(with = "wire_path")]
     pub(crate) lexical: PathBuf,
+    #[serde(with = "wire_path")]
     pub(crate) resolved: PathBuf,
     pub(crate) access: Access,
     disposition: Disposition,
@@ -133,7 +135,7 @@ pub(crate) struct Resource {
     #[serde(default)]
     identity: Option<(u64, u64)>,
     /// Traversal dependencies, including symlinks and directories exited by ..
-    #[serde(default)]
+    #[serde(default, with = "wire_paths")]
     via: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Identity::is_empty")]
     path_identity: Identity,
@@ -2105,6 +2107,52 @@ mod tests {
             .create_tied(console, vec![private(&dir)], Tie::Borrow("x".into()))
             .unwrap_err();
         assert!(borrow.to_string().contains("private"), "{borrow}");
+    }
+
+    /// Every recorded path field keeps its native bytes: the two spellings,
+    /// a traversed link, and the missing suffix. A UTF-8 path stays the plain
+    /// string every existing record holds.
+    #[test]
+    fn a_record_keeps_non_utf8_paths_and_writes_utf8_ones_as_strings() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let console = &crate::output::ConsoleSession::new();
+        let root = crate::test_scratch::SCRATCH.dir("reservations", "store-native-paths");
+        let store = Store::at(root.clone(), root.join("leases"));
+        let real = root.join(std::ffi::OsStr::from_bytes(b"real-\xff"));
+        std::fs::create_dir(&real).unwrap();
+        let link = root.join(std::ffi::OsStr::from_bytes(b"link-\xfe"));
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::os::unix::fs::symlink(&link, &alias).unwrap();
+        let reserve = |path: &Path| {
+            Resource::new(
+                &Spelled::of(path, &root).unwrap(),
+                Access::Write,
+                Disposition::Reserve,
+            )
+        };
+        let missing = std::ffi::OsStr::from_bytes(b"out-\xfd");
+        let resources = vec![
+            reserve(&alias),
+            reserve(&real.join(missing)),
+            reserve(&root.join("plain")),
+        ];
+        assert!(resources[0].lexical.to_str().is_some());
+        assert!(resources[0].resolved.to_str().is_none());
+        assert!(resources[0].via.contains(&link));
+
+        let lease = store.create(console, resources.clone()).unwrap();
+        let scan = store.scan(console);
+        assert!(scan.unknown.is_empty(), "{scan:?}");
+        assert_eq!(scan.reservations[0].resources, resources);
+
+        let text = std::fs::read(store.path(lease.id(), RECORD_EXT)).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&text).unwrap();
+        let plain = &record["resources"][2];
+        assert_eq!(plain["lexical"], root.join("plain").to_str().unwrap());
+        assert_eq!(plain["path_identity"]["missing"], "plain");
+        lease.release(console).unwrap();
+        assert_no_lease_files(&store);
     }
 
     /// A borrow is written under its own names, and what a power loss can

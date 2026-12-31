@@ -75,7 +75,8 @@ state that every scanner understands. Recursive removals, backup searches,
 Git, and release polling and observers run while individual claims are held.
 
 The scan accepts regular records up to 64 MiB and requires absolute
-resource paths.
+resource paths. A record holds a UTF-8 path as a JSON string and any other
+path as its native bytes, so a lease can name every path Linux allows.
 Version 1 reads as untied. Version 2 records the owner and borrow ties, and
 version 3 records private directory allocation. A held borrow must name an
 owner in the scan and may reserve paths without owning them.

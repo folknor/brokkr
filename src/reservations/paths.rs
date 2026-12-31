@@ -28,9 +28,77 @@ pub(crate) struct Spelled {
 
 type Inode = (u64, u64);
 
+/// A path in a lease record: a JSON string when it is UTF-8, else its native
+/// bytes in serde's `OsString` form. A plain `PathBuf` field would refuse to
+/// serialize the second kind, and with it the whole lease.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum WirePath {
+    Text(String),
+    Native(OsString),
+}
+
+impl From<&Path> for WirePath {
+    fn from(path: &Path) -> Self {
+        path.to_str().map_or_else(
+            || Self::Native(path.as_os_str().to_owned()),
+            |text| Self::Text(text.to_owned()),
+        )
+    }
+}
+
+impl From<WirePath> for PathBuf {
+    fn from(path: WirePath) -> Self {
+        match path {
+            WirePath::Text(text) => text.into(),
+            WirePath::Native(native) => native.into(),
+        }
+    }
+}
+
+/// `#[serde(with)]` for one recorded path.
+pub(super) mod wire_path {
+    use super::{Path, PathBuf, WirePath};
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    pub(in crate::reservations) fn serialize<S: Serializer>(
+        path: &Path,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        WirePath::from(path).serialize(serializer)
+    }
+
+    pub(in crate::reservations) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        WirePath::deserialize(deserializer).map(PathBuf::from)
+    }
+}
+
+/// `#[serde(with)]` for a list of recorded paths.
+pub(super) mod wire_paths {
+    use super::{PathBuf, WirePath};
+    use serde::{Deserialize as _, Deserializer, Serializer};
+
+    pub(in crate::reservations) fn serialize<S: Serializer>(
+        paths: &[PathBuf],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(paths.iter().map(|path| WirePath::from(path.as_path())))
+    }
+
+    pub(in crate::reservations) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<PathBuf>, D::Error> {
+        Vec::<WirePath>::deserialize(deserializer)
+            .map(|paths| paths.into_iter().map(PathBuf::from).collect())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Identity {
     ancestors: Vec<Inode>,
+    #[serde(with = "wire_path")]
     missing: PathBuf,
     // The wire name predates directory dependencies.
     links: Vec<Inode>,
