@@ -34,10 +34,17 @@ unmarked, a link, or a name brokkr does not allocate is kept and named. The
 marker proves who allocated a leaf, not who wrote into it later: a build
 pointed inside a marked leaf goes with it. The guarantee covers process
 interruption, not power loss; a lost marker leaves a named directory, never
-a wrong deletion. Clean and every claimant run under the global lock, which
-already assumes one lock per Cargo target root. A process outside that lock
-that writes into a retired leaf while clean empties it can leave the leaf
-nonempty without its marker, which later cleans keep and name.
+a wrong deletion. An outside writer in a retired leaf can leave it nonempty
+without its marker, which later cleans keep and name.
+
+Before sweeping, clean reserves the main store if it exists, even when
+it has no records yet. A bench holds a shared flock on the cache container
+from before publication through the build. Clean takes that flock
+exclusively for the sweep. This covers the interval before a leaf has a
+store. For each marked leaf, clean also takes the store admission gate
+through retirement and deletion and checks that the store marker is free.
+These checks work across distinct global locks, where launch reservations
+alone cannot exclude a writer.
 
 Flat `rustflags-*`, `unify-*` and `fixture-*` directories at the target
 root, where older brokkrs put these caches, carry no record. Clean names the

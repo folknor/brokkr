@@ -18,10 +18,9 @@
 //! later: a build pointed inside a marked leaf by hand, or through a custom
 //! target named after one, is deleted with it. Removal is guaranteed against
 //! process interruption, not power loss; a lost marker leaves a named,
-//! unremoved directory, never a wrong deletion. Allocation and removal are
-//! serialised by the global brokkr lock, which already assumes one lock per
-//! Cargo target root (`crate::lock`); two homes sharing one root are two
-//! unsynchronised brokkrs here as they are for every shared build. The
+//! unremoved directory, never a wrong deletion. A bench shares a lock on
+//! the container through store admission. Clean takes it exclusively and checks each
+//! store before retirement, including across global lock boundaries. The
 //! pathname handed to Cargo assumes its ancestors stay put while Cargo runs.
 //!
 //! A leaf whose sweep or fixture entry is gone stays until a clean, like
@@ -69,8 +68,10 @@ pub(crate) fn path(base: &Path, leaf: &str) -> PathBuf {
 
 /// Make `dir` (built by [`path`]) a brokkr-owned cache Cargo may build in:
 /// an existing marked leaf is accepted, an absent one is published with its
-/// marker, and anything else at that name is refused.
-pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError> {
+/// marker, and anything else at that name is refused. Keep the returned
+/// container lock through the build so clean cannot retire the new leaf
+/// before it has a store.
+pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<File, DevError> {
     let (base, leaf) = split(dir)?;
     std::fs::create_dir_all(base).map_err(|e| io_err("cannot create", base, &e))?;
     let base_fd = open_followed(base).map_err(|e| io_err("cannot open", base, &e))?;
@@ -82,6 +83,7 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError
     let container_path = base.join(CONTAINER);
     let container = open_dir_at(&base_fd, OsStr::new(CONTAINER))
         .map_err(|e| not_ownable(&container_path, &e))?;
+    container.lock_shared()?;
     // Twice: a concurrent publisher can win the rename, and its leaf is then
     // checked like any existing one.
     for _ in 0..2 {
@@ -90,7 +92,7 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError
                 return if marked(&existing)
                     .map_err(|e| io_err("cannot read the marker of", dir, &e))?
                 {
-                    Ok(())
+                    Ok(container)
                 } else {
                     Err(DevError::Refused(format!(
                         "{} exists without brokkr's ownership marker, so brokkr will not build in \
@@ -103,7 +105,7 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<(), DevError
             Err(e) => return Err(not_ownable(dir, &e)),
         }
         if publish(console, &container, leaf).map_err(|e| io_err("cannot publish", dir, &e))? {
-            return Ok(());
+            return Ok(container);
         }
     }
     Err(DevError::Refused(format!(
@@ -202,6 +204,13 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
             return out;
         }
     };
+    if let Err(error) = container.try_lock() {
+        out.failures.push(format!(
+            "cannot lock {} for cleanup: {error}",
+            crate::output::path(&container_path)
+        ));
+        return out;
+    }
     sweep_claimed(console.reclaimed(), &container, &container_path, out)
 }
 
@@ -290,6 +299,8 @@ fn remove_marked(
     if !marked(&child)? {
         return Ok(Some("no ownership marker"));
     }
+    let _gate =
+        brokkr_build_store::idle_store(&fd_path(&child).join(brokkr_build_store::CONTAINER))?;
     let identity = id(&child)?;
     let retired = if name.as_bytes().starts_with(RETIRED.as_bytes()) {
         name.to_owned()
@@ -504,6 +515,24 @@ mod tests {
         assert_eq!(swept.removed, 1);
         assert!(swept.kept.is_empty() && swept.failures.is_empty());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_claim_and_then_the_leaf_store_protect_a_cache_without_a_base_store() {
+        let console = &crate::output::ConsoleSession::new();
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "busy");
+        let dir = leaf(&base, ".unify-package");
+        let claim = claim(console, &dir).unwrap();
+        assert_eq!(sweep(console, &base).failures.len(), 1);
+        assert!(dir.is_dir());
+        let store = brokkr_build_store::Store::open(&dir, &base.metadata().unwrap()).unwrap();
+        drop(claim);
+        let swept = sweep(console, &base);
+        assert_eq!(swept.removed, 0);
+        assert!(swept.failures[0].contains("build store is in use"));
+        assert!(store.root().is_dir());
+        drop(store);
+        assert_eq!(sweep(console, &base).removed, 1);
     }
 
     #[test]

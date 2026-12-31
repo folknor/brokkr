@@ -418,9 +418,9 @@ fn clean_steps(
             }
         }
         crate::shutdown::check_stop()?;
-        clean_isolated_targets(console, target_dir, &c);
-        crate::shutdown::check_stop()?;
-        c.absorb(console, clean_build_store(console, hold, target_dir, &c))?;
+        if let Some(hold) = hold {
+            c.absorb(console, clean_targets(console, hold, target_dir, &c))?;
+        }
     }
 
     crate::shutdown::check_stop()?;
@@ -1033,19 +1033,18 @@ fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Clean
     report_legacy_isolated_targets(console, target_dir, &mut c.scans.borrow_mut());
 }
 
-/// Move aside what no root in the build store needs, queue what an earlier
-/// command left waiting, and apply the budget.
-fn clean_build_store(
+/// Reserve the main store before removing isolated caches. Then collect
+/// the store, queue outstanding trash and apply the budget.
+fn clean_targets(
     console: &ConsoleSession,
-    hold: Option<&crate::lockfile::LockGuard>,
+    hold: &crate::lockfile::LockGuard,
     target_dir: &Path,
     c: &Cleaner,
 ) -> Result<(), DevError> {
-    let Some((hold, store)) = hold
-        .map(|hold| Ok::<_, DevError>((hold, existing_store(hold, target_dir)?)))
-        .transpose()?
-        .and_then(|(hold, store)| Some((hold, store?)))
-    else {
+    let _access = brokkr_build_store::reserve_existing(target_dir, &hold.lock_metadata()?)?;
+    clean_isolated_targets(console, target_dir, c);
+    crate::shutdown::check_stop()?;
+    let Some(store) = existing_store(hold, target_dir)? else {
         return Ok(());
     };
     let waiting = brokkr_build_store::trash_bytes(target_dir)?;

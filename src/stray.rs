@@ -506,10 +506,18 @@ impl ReapScope<'_> {
 
 /// A live target contains a namespace of independent Cargo destinations.
 fn in_destination(dirs: &[PathBuf], path: &Path) -> bool {
-    dirs.iter().any(|dir| {
+    if !dirs.iter().any(|dir| {
         path.strip_prefix(dir)
             .is_ok_and(|relative| !relative.starts_with(crate::target_namespace::WORKTREES))
-    })
+    }) {
+        return false;
+    }
+    // Check the candidate's own store on both passes. A snapshot taken
+    // before reading procfs could miss a newly started build. A nested
+    // target can have orphans even while the outer store is busy.
+    path.ancestors()
+        .find(|ancestor| ancestor.ends_with(brokkr_build_store::CONTAINER))
+        .is_none_or(|root| brokkr_build_store::idle_store(root).is_ok())
 }
 
 fn same_user(proc: &Path) -> bool {
@@ -1045,6 +1053,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_live_store_does_not_hide_orphans_in_a_nested_store() {
+        let base = crate::test_scratch::SCRATCH.dir("stray", "nested");
+        let lock = base.metadata().unwrap();
+        let outer = brokkr_build_store::Store::open(&base, &lock).unwrap();
+        let inner = brokkr_build_store::Store::open(&outer.target().join("nested"), &lock).unwrap();
+        let dirs = [base.canonicalize().unwrap()];
+        let script = inner.target().join("debug/build/pkg/build-script-build");
+        assert!(!in_destination(&dirs, &script));
+        drop(inner);
+        assert!(in_destination(&dirs, &script));
+        assert!(!in_destination(
+            &dirs,
+            &outer.target().join("debug/.cargo-lock")
+        ));
     }
 
     #[test]

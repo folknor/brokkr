@@ -653,9 +653,10 @@ A command in one project can evict the builds of another, so no project can set
 the limits. A project's `brokkr.toml`, or a file it includes, that sets either key
 to a value is an error naming that file.
 
-Use the same `HOME` for commands that share a build store, or give them
-separate target directories. If another brokkr lock protects a store in
-use, brokkr refuses to build or clean there. When applying the budget to
+Concurrent commands sharing a build store must see the same `~/.brokkr/brokkr.lock`
+file, including inside sandboxes. If another lock protects a store in use,
+brokkr refuses to build or clean there. Wait for the command to finish or
+choose a separate target directory. When applying the budget to
 other stores, it warns and skips that store. You can switch homes between
 runs. Changing Cargo's home can make Cargo rebuild registry dependencies.
 

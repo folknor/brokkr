@@ -20,7 +20,7 @@ mod support;
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 /// For a host under load.
-const PATIENCE: Duration = Duration::from_mins(1);
+const PATIENCE: Duration = Duration::from_secs(15);
 
 struct Host {
     project: PathBuf,

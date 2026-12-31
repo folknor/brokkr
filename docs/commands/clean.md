@@ -240,7 +240,9 @@ those three and still runs the rest:
 - **Isolated targets**: the caches of script benches with rustflags, and those
   older versions kept for sweeps, member-check and fixture-lint, in
   `TARGET/.brokkr-targets/` under Cargo's resolved target directory. They are
-  removed under the global lock. Clean removes a
+  removed under the global lock. If another lock protects the main build
+  store, clean leaves all these caches alone. Clean also checks for a bench
+  building there and skips any cache whose own store is in use. Clean removes a
   cache only when brokkr's ownership marker in it shows brokkr allocated it,
   and names anything else it finds there. A reservation overlapping this
   container keeps the caches for a later clean. A `--commit` bench's cache sits

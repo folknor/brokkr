@@ -173,6 +173,50 @@ impl Store {
     }
 }
 
+/// Reserve an existing store before sweeping adjacent caches. Even the
+/// first opener holds the marker before there are records to look up.
+pub fn reserve_existing(target: &Path, lock: &Metadata) -> Result<Option<File>, Error> {
+    let root = target.join(CONTAINER);
+    if marked(&root)? {
+        admit(&root, lock).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Exclude admissions while retiring a cache, or briefly probe a stray's
+/// store. Never consult the stale owner file. The gate covers the gap in
+/// the marker's exclusive-to-shared downgrade. An interrupted removal may
+/// already have removed the marker.
+pub fn idle_store(root: &Path) -> io::Result<Option<File>> {
+    use std::fs::TryLockError;
+
+    let idle = |file: &File| match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "build store is in use, wait for the other command to finish",
+        )),
+        Err(TryLockError::Error(error)) => Err(error),
+    };
+    match std::fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_dir() => return Ok(None),
+        Ok(_) => {}
+    }
+    let gate = File::open(root)?;
+    idle(&gate)?;
+    let marker = root.join(MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) if meta.is_file() => idle(&File::open(marker)?)?,
+        Ok(_) => {}
+    }
+    Ok(Some(gate))
+}
+
 /// Serialize only admission on the directory. The marker stays shared-locked
 /// throughout use. No contender can enter during the non-atomic downgrade,
 /// and after a crash the next exclusive owner replaces any stale identity.
@@ -189,10 +233,15 @@ fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
     let identity = format!("{}:{}", lock.dev(), lock.ino());
     match marker.try_lock() {
         Ok(()) => {
-            files::remove_file(&owner)?;
-            File::create_new(&owner)
-                .and_then(|mut file| file.write_all(identity.as_bytes()))
-                .map_err(|e| Error::io("write", &owner, e))?;
+            let matches = std::fs::symlink_metadata(&owner)
+                .is_ok_and(|m| m.is_file() && m.len() == identity.len() as u64)
+                && std::fs::read(&owner).is_ok_and(|bytes| bytes == identity.as_bytes());
+            if !matches {
+                files::remove_file(&owner)?;
+                File::create_new(&owner)
+                    .and_then(|mut file| file.write_all(identity.as_bytes()))
+                    .map_err(|e| Error::io("write", &owner, e))?;
+            }
         }
         Err(TryLockError::WouldBlock) => {
             let other =
@@ -200,7 +249,8 @@ fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
             if identity != other {
                 return Err(Error::Refused(format!(
                     "build store {} is in use under another brokkr lock (device:inode {other}, \
-                     ours {identity}). Use the same HOME or a separate target directory",
+                     ours {identity}). Wait for it to finish, share the same ~/.brokkr/brokkr.lock \
+                     or use a separate target directory",
                     brokkr_paths::path(root)
                 )));
             }

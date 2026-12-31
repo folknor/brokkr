@@ -176,7 +176,10 @@ pub(crate) fn fit(
                 Ok(Some(other)) => others.push(other),
                 Ok(None) => {}
                 // Another project's store must not stop this build.
-                Err(error) => console.warn(&error.to_string()),
+                Err(error) => console.warn(&format!(
+                    "skipping build store {}: {error}",
+                    output::path(&target)
+                )),
             }
         }
     }

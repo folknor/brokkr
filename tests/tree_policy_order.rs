@@ -1,5 +1,5 @@
-//! What a command does to a checkout before it reads Cargo there. Drives the
-//! real executable, since dispatch decides the order.
+//! Tree policies and stray reaping before a build. Drives the real
+//! executable, since dispatch decides the order.
 
 #![allow(clippy::unwrap_used, reason = "a broken fixture fails the test")]
 
@@ -186,5 +186,130 @@ fn a_worktree_run_does_not_ask_cargo_under_the_live_pin() {
     assert_eq!(
         fs::read_to_string(inside.join("rust-toolchain.toml")).unwrap(),
         channel
+    );
+}
+
+const RUN: &[&str] = &["run", "--debug", "sample"];
+
+struct Compile {
+    project: PathBuf,
+    other: PathBuf,
+    target: PathBuf,
+}
+
+impl Compile {
+    fn command(&self, home: &Path, args: &[&str]) -> Command {
+        let mut cmd = brokkr(home, &self.project, args);
+        cmd.env("CARGO_TARGET_DIR", &self.target)
+            .env_remove("CARGO_BUILD_BUILD_DIR");
+        cmd
+    }
+
+    /// Hold a real compile until released. A running program alone would
+    /// miss the reaper's Cargo lock and build script checks.
+    #[allow(clippy::panic, reason = "show the failed child output")]
+    fn start(name: &str) -> (Self, std::process::Child) {
+        use std::time::{Duration, Instant};
+
+        let (home, project) = checkout(name);
+        let other = home.with_file_name("other");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(other.join(".brokkr"))
+            .unwrap();
+        fs::write(project.join("brokkr.toml"), "project = \"sample\"\n").unwrap();
+        fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+        fs::write(
+            project.join("build.rs"),
+            r#"
+fn main() {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(12);
+    std::fs::write("building", "").expect("signal build");
+    while !std::path::Path::new("finish").exists() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+"#,
+        )
+        .unwrap();
+        let target = home.with_file_name("shared");
+        let fixture = Self {
+            project,
+            other,
+            target,
+        };
+        let mut first = fixture
+            .command(&home, RUN)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !fixture.project.join("building").exists()
+            && first.try_wait().unwrap().is_none()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !fixture.project.join("building").exists() {
+            if first.try_wait().unwrap().is_none() {
+                first.kill().unwrap();
+            }
+            let failed = first.wait_with_output().unwrap();
+            panic!("build script did not start: {failed:?}");
+        }
+        (fixture, first)
+    }
+}
+
+#[test]
+fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
+    let (fixture, first) = Compile::start("shared_store");
+    let leaf = fixture.target.join(".brokkr-targets/.unify-package");
+    fs::create_dir_all(&leaf).unwrap();
+    let marker = leaf.join(".brokkr-isolated-target");
+    fs::write(&marker, "brokkr isolated target v1\n").unwrap();
+    let second = fixture.command(&fixture.other, RUN).output().unwrap();
+    let clean = fixture
+        .command(&fixture.other, &["clean"])
+        .output()
+        .unwrap();
+    fs::write(fixture.project.join("finish"), "").unwrap();
+    let first = first.wait_with_output().unwrap();
+    assert!(first.status.success(), "{first:?} {second:?} {clean:?}");
+    for result in [second, clean] {
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            stderr(&result).contains("another brokkr lock")
+                || String::from_utf8_lossy(&result.stdout).contains("another brokkr lock"),
+            "{result:?}"
+        );
+    }
+    assert!(marker.is_file());
+    let retry = fixture
+        .command(&fixture.other, &["clean"])
+        .output()
+        .unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(!leaf.exists());
+}
+
+#[test]
+fn another_lock_reaps_the_compile_after_brokkr_dies() {
+    let (fixture, mut first) = Compile::start("orphan_store");
+    first.kill().unwrap();
+    first.wait().unwrap();
+    // Leave the first build script blocked. Only a newly started script
+    // should finish, so remove the wait from the next build.
+    fs::write(fixture.project.join("build.rs"), "fn main() {}").unwrap();
+    let retry = fixture.command(&fixture.other, RUN).output().unwrap();
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(
+        String::from_utf8_lossy(&retry.stdout).contains("[strays]")
+            || stderr(&retry).contains("[strays]"),
+        "{retry:?}"
     );
 }

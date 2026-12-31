@@ -108,11 +108,18 @@ use `Store::existing` without reserving the store.
 
 An exclusive flock on the directory serializes admission through the
 downgrade to shared mode. The first opener can lock the marker exclusively
-and replaces `owner` with the device and inode of its held lock descriptor.
+and writes the device and inode of its held lock descriptor to `owner`
+if the file does not already match.
 Other openers compare their lock with that identity. A mismatch refuses
 access immediately, since a nested command might otherwise wait for its
 parent. After the last handle closes, the next opener can replace the
 identity even if the previous process died.
+
+The target directory reap checks each candidate's nearest enclosing store on
+both process scans. `idle_store` tries the directory gate and then the
+marker exclusively. A busy gate, a busy marker or a probe error spares the
+candidate. The probe ignores `owner` because it survives a crash. Clean
+uses the same probe and keeps the gate while removing an isolated leaf.
 
 An attempt is recorded before the front end starts, and its owner locks a file in
 its directory for as long as it lives. If the lock is free and the record is

@@ -787,7 +787,10 @@ points:
   configuration file's target directory isn't consulted for live builds.
   Each historical checkout gets its own reap before use. Starting inside a
   slot uses the same verified target. Live builds skip the nested
-  `brokkr-worktrees` directory.
+  `brokkr-worktrees` directory. The directory reap also skips Cargo locks
+  and build scripts in a build store while a command holds its marker.
+  If brokkr dies, the kernel releases its hold and the next reap can
+  remove the orphan processes.
 
 A cargo elsewhere on the host, or a rustc left running by a dead cargo, is
 not reaped automatically. Use `brokkr strays --kill` for those.

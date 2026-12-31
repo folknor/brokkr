@@ -335,8 +335,9 @@ fn with_cargo_hold<T>(
 /// How a script bench's `rustflags` reach one cargo build: injected at the
 /// live rustflags layer, never displacing the project's own flags, and built
 /// in a target dir of the recipe's own, intermediates included.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RustflagsInjection {
+    _cache: std::fs::File,
     pub placement: Injected,
     /// `<base>/.brokkr-targets/.rustflags-v1-bench-<hash>`, under the worktree's isolated target
     /// for a `--commit` build, or under Cargo's target directory otherwise.
@@ -409,8 +410,9 @@ impl RustflagsInjection {
         output::with_absolute_paths(|| {
             crate::disk_gate::check_paths(console, &[("bench build cache staging", &cache_parent)])
         })?;
-        crate::isolated_target::claim(console, &target_dir)?;
+        let cache = crate::isolated_target::claim(console, &target_dir)?;
         Ok(Self {
+            _cache: cache,
             placement,
             target_dir,
         })
@@ -1293,6 +1295,7 @@ mod probe_recipe_tests {
             profile: RustProfile::Release,
         };
         let injected = RustflagsInjection {
+            _cache: std::fs::File::open(".").unwrap(),
             placement: Injected::Config {
                 args: vec![
                     "--config".into(),
