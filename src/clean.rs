@@ -419,6 +419,11 @@ fn clean_steps(
         }
         crate::shutdown::check_stop()?;
         clean_isolated_targets(console, target_dir, &c);
+        crate::shutdown::check_stop()?;
+        c.absorb(
+            console,
+            clean_build_store(console, dev_config, hold, target_dir, &c),
+        )?;
     }
 
     crate::shutdown::check_stop()?;
@@ -812,18 +817,8 @@ pub(crate) fn cargo_clean_package(
         }
     };
     let target = Path::new(&metadata.target_directory);
-    let mut destinations = vec![target];
     let build = metadata.build_directory.as_deref().map(Path::new);
-    if let Some(build) = build {
-        if !build.is_absolute() {
-            return Err(DevError::ContractViolation(
-                "cargo metadata did not report an absolute build directory".to_owned(),
-            ));
-        }
-        if build != target {
-            destinations.push(build);
-        }
-    }
+    let destinations = clean_destinations(target, build)?;
 
     let mut failures = 0_usize;
     let mut fail = |what: &str, error: &dyn std::fmt::Display| {
@@ -839,6 +834,13 @@ pub(crate) fn cargo_clean_package(
         &mut fail,
     )?;
 
+    let discarded = discard_builds(console, target, scope, &member_ids);
+    if let Err(error) = discarded {
+        if matches!(error, DevError::Interrupted) {
+            return Err(error);
+        }
+        fail("the build store", &error);
+    }
     let claim = crate::reservations::Mutation::claim(console, &destinations, &[])?;
     console.run_msg(&format!("cargo clean -p {shown}"));
     let passes = clean_passes(&custom, &targets);
@@ -870,6 +872,20 @@ pub(crate) fn cargo_clean_package(
         )));
     }
     Ok(())
+}
+
+/// The roots every pass removes from.
+fn clean_destinations<'a>(
+    target: &'a Path,
+    build: Option<&'a Path>,
+) -> Result<Vec<&'a Path>, DevError> {
+    match build {
+        Some(build) if !build.is_absolute() => Err(DevError::ContractViolation(
+            "cargo metadata did not report an absolute build directory".to_owned(),
+        )),
+        Some(build) if build != target => Ok(vec![target, build]),
+        _ => Ok(vec![target]),
+    }
 }
 
 /// Run one pass under the sweep's claim and print Cargo's removal summary.
@@ -1018,6 +1034,92 @@ fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Clean
         c.fail(console, &failure);
     }
     report_legacy_isolated_targets(console, target_dir, &mut c.scans.borrow_mut());
+}
+
+/// Move aside what no root in the build store needs, queue what an earlier
+/// command left waiting, and apply the budget.
+fn clean_build_store(
+    console: &ConsoleSession,
+    dev_config: &config::DevConfig,
+    hold: Option<&crate::lockfile::LockGuard>,
+    target_dir: &Path,
+    c: &Cleaner,
+) -> Result<(), DevError> {
+    let Some((hold, store)) = hold
+        .map(|hold| Ok::<_, DevError>((hold, existing_store(hold, target_dir)?)))
+        .transpose()?
+        .and_then(|(hold, store)| Some((hold, store?)))
+    else {
+        return Ok(());
+    };
+    let waiting = brokkr_build_store::trash_bytes(target_dir)?;
+    let dead = store.collect()?;
+    let bytes = waiting + dead.bytes;
+    if dead.directories > 0 || waiting > 0 {
+        c.hits.set(c.hits.get() + 1);
+        console.reclaimed().removed(bytes);
+        console.run_msg(&format!(
+            "removing {} that no configured build needs from {}",
+            output::format_bytes(bytes),
+            output::path(store.root())
+        ));
+    }
+    let budget = crate::build_store::budget(Some(dev_config))?;
+    crate::build_store::fit(
+        console,
+        hold,
+        &store,
+        budget,
+        &crate::build_store::When::After,
+    )
+}
+
+/// The build store in `target_dir`, opened for a change, if there is one.
+fn existing_store(
+    hold: &crate::lockfile::LockGuard,
+    target_dir: &Path,
+) -> Result<Option<brokkr_build_store::Store>, DevError> {
+    match brokkr_build_store::Store::existing(target_dir)? {
+        Some(_) => crate::build_store::open(hold, target_dir).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `clean --cargo`'s part in the build store: the units of the workspace's
+/// members, or of the package named.
+fn discard_builds(
+    console: &ConsoleSession,
+    target_dir: &Path,
+    scope: &CargoCleanScope,
+    members: &[String],
+) -> Result<(), DevError> {
+    let hold = crate::context::reenter_command_lock(console)?;
+    let Some(store) = existing_store(&hold, target_dir)? else {
+        return Ok(());
+    };
+    let gone = store.discard(|id| match scope {
+        CargoCleanScope::Workspace => members.iter().any(|member| member == id),
+        CargoCleanScope::Package(package) => package == id || package_name(id) == package,
+    })?;
+    if gone.directories > 0 {
+        console.reclaimed().removed(gone.bytes);
+        console.run_msg(&format!(
+            "removing {} from {}",
+            output::count(gone.directories, "unit"),
+            output::path(store.root())
+        ));
+    }
+    Ok(())
+}
+
+/// The package a full package ID names: `path+file:///w/low#0.1.0`, or
+/// `...#low@0.1.0` where the directory has another name.
+fn package_name(id: &str) -> &str {
+    let (source, fragment) = id.split_once('#').unwrap_or((id, ""));
+    match fragment.split_once('@') {
+        Some((name, _)) => name,
+        None => source.rsplit('/').next().unwrap_or(source),
+    }
 }
 
 /// Name the flat caches an older brokkr left at the target root. A name
@@ -1328,6 +1430,20 @@ mod tests {
         assert!(super::member_specs(&legacy).is_err());
         let bare = vec!["brokkr".to_owned()];
         assert!(super::member_specs(&bare).is_err());
+    }
+
+    #[test]
+    fn a_package_id_names_its_package() {
+        for (id, name) in [
+            ("path+file:///w/low#0.1.0", "low"),
+            (
+                "path+file:///w/crates/lock#brokkr-lock@0.1.0",
+                "brokkr-lock",
+            ),
+            ("registry+https://github.com/x/index#serde@1.0.0", "serde"),
+        ] {
+            assert_eq!(super::package_name(id), name);
+        }
     }
 
     #[test]

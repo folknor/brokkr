@@ -1000,6 +1000,12 @@ pub(crate) struct BuildCmd {
     /// tree. Remove the worktrees with `brokkr clean --worktrees`.
     #[arg(long, value_name = "REF")]
     pub(crate) commit: Option<String>,
+
+    /// Copy the executable into this directory and print the copy's path.
+    /// brokkr deletes its own snapshot a day after it last handed it out, and
+    /// never deletes the copy.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) to: Option<std::path::PathBuf>,
 }
 
 // `brokkr install`'s arguments; see `Command::Install`.
@@ -1239,6 +1245,10 @@ pub(crate) struct EnvCmd {
     /// Also show host values and, when a project exists, its resolved values.
     #[arg(long, requires = "policies")]
     pub(crate) effective: bool,
+
+    /// List the space of every root in the build store, not only the largest.
+    #[arg(long, conflicts_with = "policies")]
+    pub(crate) builds: bool,
 }
 
 /// Keep the literal field name below record.kv, including any dots.

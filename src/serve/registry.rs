@@ -786,7 +786,7 @@ pub(super) fn retire(
     if let Some(generation) = &generation {
         let pinned = pinned_dir(generation);
         ignore_absent(removal::unlink(tally, &pinned.join(super::LAUNCH_ENV_FILE)))?;
-        for slot in [super::PROGRAM_SLOT, super::WITH_SLOT] {
+        for slot in [super::PROGRAM_SLOT, super::WITH_SLOT, super::LIBRARY_SLOT] {
             // The slots can hold the last links to a cleaned snapshot.
             match removal::remove_tree(
                 tally,
@@ -1129,11 +1129,16 @@ mod tests {
         let plan = launch.join("peer.brokkr-plan");
         let env = generation.join(super::super::LAUNCH_ENV_FILE);
         let log = i.log();
-        for path in [&env, &plan, &log] {
+        let library = generation
+            .join(super::super::LIBRARY_SLOT)
+            .join("0/libx.so");
+        fs::create_dir_all(library.parent().unwrap()).unwrap();
+        for path in [&env, &plan, &log, &library] {
             fs::write(path, b"data").unwrap();
         }
         drop(publish(console, &dir, &i, None).unwrap());
         retire(console, &dir, &i, None).unwrap();
+        assert!(!library.exists());
         assert!(!env.exists());
         assert!(!plan.exists());
         assert!(log.exists());

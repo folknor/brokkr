@@ -93,6 +93,8 @@ const CATALOGUES: &[&[Policy]] = &[
     crate::bench::remote::REMOTE_POLICIES,
     crate::sidecar::SIDECAR_POLICIES,
     crate::disk_gate::DISK_GATE_POLICIES,
+    crate::build_store::BUILD_STORE_POLICIES,
+    crate::snapshots::SNAPSHOT_POLICIES,
     crate::worktree_record::WORKTREE_RECORD_POLICIES,
     crate::worktree_lfs::WORKTREE_LFS_POLICIES,
     crate::deps::CCU_POLICIES,

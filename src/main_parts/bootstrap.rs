@@ -343,7 +343,10 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // A measured attempt discards its scratch on interrupt under its hold.
     // A sweep here would run after the lock dropped and remove retained
     // hung-test snapshots, failure artefacts and caches.
-    verdict.render(console).exit();
+    let rendered = verdict.render(console);
+    // The lock is free by now, and the caller has its answer.
+    crate::build_store::dispose(console);
+    rendered.exit();
 }
 
 /// Only commands that never read a project config run past a detection error.
@@ -865,16 +868,21 @@ impl<'a> WithTarget<'a> {
 /// `build` builds the code tree (cwd), or a `--commit` worktree of it, and
 /// prints the snapshot's path as its only stdout record (startup reserved stdout
 /// for it). The snapshot store is the project's own `.brokkr/artifacts`
-/// whichever tree was built, so `brokkr clean` finds every snapshot.
+/// whichever tree was built, so `brokkr clean` finds every snapshot. With
+/// `to`, the path is that of a copy there, which is the caller's.
 pub(super) fn run_build(
     console: &ConsoleSession,
     name: Option<&str>,
     choice: Option<crate::build::RustProfile>,
     feat: &runnables::BuildArgs,
     commit: Option<&str>,
+    to: Option<&Path>,
     detection: Option<&project::Detection>,
 ) -> Result<(), DevError> {
-    let path = build_snapshot(console, name, choice, feat, commit, detection)?;
+    let mut path = build_snapshot(console, name, choice, feat, commit, detection)?;
+    if let Some(to) = to {
+        path = crate::snapshots::copy_to(console, &path, to)?;
+    }
     console.try_path_stdout(&path)?;
     Ok(())
 }

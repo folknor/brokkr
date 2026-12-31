@@ -297,6 +297,11 @@ pub struct HostConfig {
     /// is this times the number of projects in play, which is why it is a
     /// growth damper rather than a bound.
     pub worktree_keep: Option<std::num::NonZeroUsize>,
+    /// The most that brokkr's builds of every project may take together
+    /// (`crate::build_store`). No limit when absent.
+    pub build_budget: Option<ByteSize>,
+    /// The share of a filesystem that brokkr keeps free by evicting builds.
+    pub build_free_percent: Option<FreePercent>,
     /// Retired pbfhogg verify cache budget. Its presence counts toward a
     /// nonempty host and its value keeps the original byte-size validation.
     /// Script benches can still read the composed string.
@@ -319,10 +324,39 @@ pub struct HostConfig {
     pub tilegen: toml::Table,
 }
 
-/// The accepted syntax for `verify_reference_budget`: raw bytes or an
+/// A whole share of a filesystem, 0 to 90. Zero turns the floor off.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[serde(try_from = "u8")]
+pub struct FreePercent(u8);
+
+impl FreePercent {
+    pub(crate) fn get(self) -> u8 {
+        self.0
+    }
+}
+
+impl TryFrom<u8> for FreePercent {
+    type Error = String;
+
+    fn try_from(percent: u8) -> Result<Self, Self::Error> {
+        if percent <= 90 {
+            Ok(Self(percent))
+        } else {
+            Err(format!("expected a percentage from 0 to 90, got {percent}"))
+        }
+    }
+}
+
+/// The accepted syntax for a byte size: raw bytes or an
 /// `M`/`G` (MiB/GiB) suffix. Validation retains the platform-size bound.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ByteSize(usize);
+
+impl ByteSize {
+    pub(crate) fn bytes(self) -> u64 {
+        self.0 as u64
+    }
+}
 
 impl std::str::FromStr for ByteSize {
     type Err = String;
@@ -481,6 +515,8 @@ fn parse_host_config(section: &str, value: &toml::Value) -> Result<HostConfig, D
         && hc.output.is_none()
         && hc.target.is_none()
         && hc.worktree_keep.is_none()
+        && hc.build_budget.is_none()
+        && hc.build_free_percent.is_none()
         && hc.verify_reference_budget.is_none()
         && hc.port.is_none()
         && !drive_settings_present
@@ -802,6 +838,8 @@ mod tests {
                 datasets: host_ds,
                 tilegen: toml::Table::new(),
                 worktree_keep: None,
+                build_budget: None,
+                build_free_percent: None,
                 verify_reference_budget: None,
             },
         );
@@ -816,6 +854,21 @@ mod tests {
                 .as_deref(),
             Some("1,2,3,4")
         );
+    }
+
+    #[test]
+    fn build_limits_alone_make_a_host_section() {
+        let parse = |body: &str| {
+            let root: toml::Table = toml::from_str(&format!("[h]\n{body}")).unwrap();
+            parse_hosts(&root)
+        };
+        let hosts = parse("build_budget = \"300G\"").unwrap();
+        assert_eq!(hosts["h"].build_budget.unwrap().bytes(), 300 << 30);
+        let hosts = parse("build_free_percent = 0").unwrap();
+        assert_eq!(hosts["h"].build_free_percent.unwrap().get(), 0);
+        for bad in ["build_free_percent = 91", "build_budget = \"lots\""] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -849,6 +902,8 @@ mod tests {
                 datasets: HashMap::new(),
                 tilegen: toml::Table::new(),
                 worktree_keep: None,
+                build_budget: None,
+                build_free_percent: None,
                 verify_reference_budget: None,
             },
         );
@@ -912,6 +967,8 @@ mod tests {
                 datasets: host_ds,
                 tilegen: toml::Table::new(),
                 worktree_keep: None,
+                build_budget: None,
+                build_free_percent: None,
                 verify_reference_budget: None,
             },
         );
@@ -962,6 +1019,8 @@ mod tests {
                 datasets: host_ds,
                 tilegen: toml::Table::new(),
                 worktree_keep: None,
+                build_budget: None,
+                build_free_percent: None,
                 verify_reference_budget: None,
             },
         );
@@ -1137,6 +1196,8 @@ xxhash = "000000000000000000000000feedface"
             datasets: HashMap::new(),
             tilegen: toml::Table::new(),
             worktree_keep: None,
+            build_budget: None,
+            build_free_percent: None,
             verify_reference_budget: None,
         };
         let mut ds = Dataset {
@@ -1189,6 +1250,8 @@ xxhash = "000000000000000000000000feedface"
             datasets: HashMap::new(),
             tilegen: toml::Table::new(),
             worktree_keep: None,
+            build_budget: None,
+            build_free_percent: None,
             verify_reference_budget: None,
         };
         let mut ds = Dataset {

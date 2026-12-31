@@ -62,7 +62,9 @@ impl Tally {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn removed(&self, bytes: u64) {
+    /// Credit an entry that went, or was moved aside to go once the lock is
+    /// free.
+    pub(crate) fn removed(&self, bytes: u64) {
         let mut counts = self.counts();
         counts.bytes = counts.bytes.saturating_add(bytes);
         counts.removed = true;

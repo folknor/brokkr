@@ -211,6 +211,10 @@ from `~/.brokkr/launch/helper/`. It keeps the digest of the helper it embeds.
 Helper lookup removes interrupted staging copies in the writable helper
 cache. See [dry-run](#dry-run) for the preview of the maintenance sweep.
 
+The same hold also moves aside `brokkr build` snapshots that have expired
+(`brokkr man run build`), as `.brokkr/artifacts/.expired-TOKEN/`, and deletes
+them once the lock is released.
+
 Nothing sweeps these, and they can accumulate:
 
 - `.NAME.tmp-PID-N` beside a file brokkr replaces atomically (the hash
@@ -225,9 +229,9 @@ Nothing sweeps these, and they can accumulate:
 ## Routine clean
 
 Bare `brokkr clean` removes the following paths after store maintenance.
-The first two need Cargo's resolved target directory; when Cargo can't
+The first three need Cargo's resolved target directory; when Cargo can't
 resolve it, for example under a broken manifest, clean says so, skips
-those two and still runs the rest:
+those three and still runs the rest:
 
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
@@ -242,6 +246,10 @@ those two and still runs the rest:
   `TARGET/rustflags-*`, `unify-*` and `fixture-*` Cargo target dirs, where
   older versions kept these caches, are named as possible leftovers and
   never removed; delete them by hand if they are brokkr's.
+- **Build store**: what no build holds any more in `TARGET/.brokkr-build/`
+  (`brokkr man config build_budget`). Clean moves it aside, and deletes it
+  after it has released the lock. The figure for the freed space includes it.
+  Then clean applies the build budget.
 - **Leases**: in every project, first. Clean reclaims free leases in the
   launch lease store with the private resources their records establish and
   reports how many it reclaimed. A held borrow keeps its script-bench
@@ -349,6 +357,9 @@ workspace member from `cargo metadata`, by full package ID; with `PKG` it
 cleans just that package. A workspace with no members skips the sweep.
 Selecting members needs Cargo 1.77 or newer, whose metadata reports package
 ID specs; older IDs are refused.
+
+In the build store, brokkr removes the same packages' units itself, in every
+profile and for every target. It refuses while a build is using them.
 
 Cargo cleans one profile layout per invocation, so brokkr runs one pass per
 profile and target, all in Cargo's resolved target and build directories.

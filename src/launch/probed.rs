@@ -112,6 +112,10 @@ impl FrozenEnv {
         self.env.insert(name.into(), value.into());
     }
 
+    pub(crate) fn get(&self, name: &str) -> Option<&OsStr> {
+        self.env.get(OsStr::new(name)).map(OsString::as_os_str)
+    }
+
     /// Drop each of `names`: another stack member's private variables
     /// (`[stack.NAME.MEMBER] env_private`).
     pub(crate) fn remove_all<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) {

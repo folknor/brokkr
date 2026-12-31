@@ -288,8 +288,9 @@ gets its own launch cohort (`BROKKR_EXEC`) and the hold's capability at its
 spawn, as any child brokkr starts does, over the recorded values and a
 Cargo `[env]` override of them. The build and its probe share one cohort,
 since a crate that reads it would otherwise see a changed input and the
-probe would find the build stale. Runtime libraries remain in
-cargo's output directories. The snapshot stores only the executable.
+probe would find the build stale. The snapshot stores only the executable.
+Runtime libraries remain in cargo's output directories, except for `serve`,
+which copies them (`brokkr man serve starting-a-serve`).
 
 ## --commit
 
@@ -711,7 +712,7 @@ takes these options:
 
 ```text
 brokkr build [NAME] [--debug|--release|--profile NAME] [--features LIST]
-             [--all-features] [--no-default-features] [--commit REF]
+             [--all-features] [--no-default-features] [--commit REF] [--to DIR]
 ```
 
 Use it from a script that runs a workspace binary itself, such as a
@@ -753,10 +754,16 @@ A program that finds siblings or resources beside its own path
 the snapshot directory instead of `target/PROFILE/`. Like running the
 uplifted file directly, it gets none of cargo's launch environment.
 
-Snapshots accumulate, one per distinct build. `brokkr clean` removes the
-store, and nothing else does: an interrupted command runs no clean. `clean`
-needs a `brokkr.toml`, so in a tree with none the store is yours to delete,
-since `.brokkr/artifacts/` holds nothing else.
+brokkr keeps a snapshot for 24 hours after it last handed out its path. After
+that, the next brokkr command that takes the lock in the project deletes it,
+unless a process that you can inspect runs it or has its path in its arguments.
+Building the same program again counts as handing it out. `brokkr clean`
+removes all snapshots at once, whatever their age.
+
+If you need a program for longer, or beside other files, use `--to DIR`.
+brokkr then copies the executable into `DIR` under its own name, prints the
+copy's path instead, and never deletes the copy. It makes `DIR` if need be and
+replaces a file of that name.
 
 ### Reuse checks
 

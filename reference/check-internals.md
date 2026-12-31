@@ -2411,6 +2411,8 @@ caps, and script budgets at call sites covered by the index.
 | Build minimum free space | 5% | Fixed | `src/disk_gate.rs` |
 | State storage pressure warning threshold | 10% | Fixed | `src/disk_gate.rs` |
 | Cargo destination probe deadline | 5s | Fixed | `src/disk_gate.rs` |
+| Free space kept by evicting builds | 10% | `build_free_percent` | `src/build_store.rs` |
+| Build snapshot retention | 86400s | Fixed | `src/snapshots.rs` |
 | Retained worktrees | 6 | `worktree_keep` | `src/worktree_record.rs` |
 | Git LFS pointer size cutoff | 1024 bytes | Fixed | `src/worktree_lfs.rs` |
 | Git LFS warning path count | 3 | Fixed | `src/worktree_lfs.rs` |

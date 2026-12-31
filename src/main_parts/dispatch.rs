@@ -395,6 +395,7 @@ pub(super) fn run(
             all_features,
             no_default_features,
             commit,
+            to,
         }) => {
             let feat = runnables::BuildArgs {
                 features: features.clone(),
@@ -408,6 +409,7 @@ pub(super) fn run(
                 profile_choice(*debug, *release, profile.as_ref()),
                 &feat,
                 commit.as_deref(),
+                to.as_deref(),
                 detection,
             )
         }

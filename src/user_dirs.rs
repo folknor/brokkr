@@ -87,6 +87,12 @@ pub(crate) fn install_registry() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("install"))
 }
 
+/// The target directories that have a build store, one per line
+/// (`crate::build_store`).
+pub(crate) fn build_stores() -> Option<PathBuf> {
+    brokkr_state_dir().map(|dir| dir.join("build-stores"))
+}
+
 /// Persistent cargo worktrees shared by every project for this user.
 pub(crate) fn worktrees() -> Option<PathBuf> {
     brokkr_state_dir().map(|dir| dir.join("worktrees"))

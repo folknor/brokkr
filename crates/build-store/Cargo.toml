@@ -1,0 +1,29 @@
+# Where brokkr's builds are kept inside a cargo target directory, and what
+# decides how long: attempts, the closures that need each unit's directory,
+# collection and the budget. Reads the plans the cargo front end writes
+# (crates/build-plan).
+[package]
+name = "brokkr-build-store"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+brokkr-build-plan = { path = "../build-plan" }
+brokkr-lock = { path = "../lock" }
+brokkr-paths = { path = "../paths" }
+brokkr-sqlite = { path = "../sqlite" }
+rusqlite = { workspace = true, features = ["bundled"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[dev-dependencies]
+brokkr-test-scratch = { path = "../test-scratch" }
+
+[lints]
+workspace = true

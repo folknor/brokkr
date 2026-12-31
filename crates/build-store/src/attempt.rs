@@ -1,0 +1,355 @@
+//! Attempts: one run of the front end, from before it can leave anything
+//! behind until nothing uses what it made.
+//!
+//! An attempt is a row, and a directory with the request, plan and outcome.
+//! Its owner keeps a lock on a file there, so an attempt whose lock is free
+//! was killed. [`Store::recover`] then settles it as its owner would have.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+
+use brokkr_build_plan::{Action, Outcome, Plan, Request};
+use rusqlite::{Connection, OptionalExtension as _, params};
+
+use crate::closures::{self, Settle};
+use crate::records::write;
+use crate::{ATTEMPTS, Collected, Error, Store, files, mint};
+
+const REQUEST: &str = "request.json";
+const PLAN: &str = "plan.json";
+const OUTCOME: &str = "outcome.json";
+const OWNER: &str = "owner";
+
+/// Whose builds an attempt makes. Together with the request's operation this
+/// names the obligations, and what the request says beyond that is their
+/// definition: a new one retires the closures of the one before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub checkout: PathBuf,
+    pub sweep: Sweep,
+    /// The member of a family of domains, such as the package of a sweep that
+    /// resolves each package alone. Each part has a definition of its own.
+    pub part: Option<String>,
+    /// The variables the build's definition depends on, in any order.
+    pub environment: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sweep {
+    /// Something the config defines. Its closures live until
+    /// [`Store::reconcile`] no longer finds it there.
+    Configured(String),
+    /// A combination from the command line. Its closures live until a later
+    /// command of the same name in the same checkout has planned a build.
+    AdHoc { command: String, name: String },
+}
+
+impl Sweep {
+    /// The command of an ad hoc sweep, or nothing, and the name.
+    pub(crate) fn columns(&self) -> (&str, &str) {
+        match self {
+            Self::Configured(name) => ("", name),
+            Self::AdHoc { command, name } => (command, name),
+        }
+    }
+}
+
+/// What a build left to read.
+#[derive(Debug)]
+pub struct Built {
+    /// `None` if cargo refused the request, or was killed before it had
+    /// resolved it.
+    pub plan: Option<Plan>,
+    /// `None` if the front end was killed.
+    pub outcome: Option<Outcome>,
+}
+
+/// A live attempt. The directories in its plan aren't collected while it
+/// lives. Dropping it lets go of them; [`release`](Self::release) also
+/// collects.
+#[derive(Debug)]
+pub struct Attempt<'s> {
+    store: &'s Store,
+    token: String,
+    dir: PathBuf,
+    settled: bool,
+    /// Locked for as long as the attempt lives.
+    _owner: File,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").field("root", &self.root).finish()
+    }
+}
+
+impl Store {
+    /// Begin the build `request` describes. This fills in where it builds and
+    /// where its plan and outcome go, and writes it to
+    /// [`Attempt::request`] for the front end.
+    pub fn begin(&self, work: &Work, request: &mut Request) -> Result<Attempt<'_>, Error> {
+        let checkout = work.checkout.to_str().ok_or_else(|| {
+            Error::Refused(format!(
+                "{} is not UTF-8, which a build's records need",
+                brokkr_paths::path(&work.checkout)
+            ))
+        })?;
+        let token = mint()?;
+        let dir = self.root.join(ATTEMPTS).join(&token);
+        request.target_dir = self.target();
+        request.plan = dir.join(PLAN);
+        request.outcome = dir.join(OUTCOME);
+        let (adhoc, sweep) = work.sweep.columns();
+        let db = self.db();
+        // The transaction keeps `recover` in another process from seeing the
+        // directory before its lock is taken.
+        let owner = write(&db, |conn| {
+            files::create_dir_all(&dir)?;
+            let owner = own(&dir)?
+                .ok_or_else(|| Error::Refused(format!("{} is in use", brokkr_paths::path(&dir))))?;
+            brokkr_build_plan::write(&dir.join(REQUEST), request)?;
+            conn.execute(
+                "INSERT INTO attempts (token, checkout, adhoc, sweep, part, environment, session)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    token,
+                    checkout,
+                    adhoc,
+                    sweep,
+                    work.part.as_deref().unwrap_or_default(),
+                    closures::environment(&work.environment)?,
+                    self.session,
+                ],
+            )?;
+            Ok(owner)
+        })?;
+        Ok(Attempt {
+            store: self,
+            token,
+            dir,
+            settled: false,
+            _owner: owner,
+        })
+    }
+
+    /// Settle and forget every attempt whose owner is gone.
+    pub(crate) fn recover(&self) -> Result<(), Error> {
+        let db = self.db();
+        write(&db, |conn| {
+            for token in files::directories(&self.root.join(ATTEMPTS))? {
+                let dir = self.root.join(ATTEMPTS).join(&token);
+                let Some(_owner) = own(&dir)? else {
+                    continue;
+                };
+                if let Some(row) = Row::read(conn, &token)?
+                    && !row.settled
+                {
+                    match self.settle(conn, &row, &dir, &read_killed(&dir)) {
+                        // A plan that isn't about this store any more.
+                        Err(Error::Refused(_)) => {}
+                        settled => settled?,
+                    }
+                }
+                forget(conn, &token)?;
+                files::remove_tree(&dir)?;
+            }
+            // Rows whose directory is gone have nothing left to settle.
+            for token in tokens(conn)? {
+                if !files::exists(&self.root.join(ATTEMPTS).join(&token))? {
+                    forget(conn, &token)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn settle(&self, conn: &Connection, row: &Row, dir: &Path, built: &Built) -> Result<(), Error> {
+        let Some(plan) = &built.plan else {
+            return Ok(());
+        };
+        let request: Request = brokkr_build_plan::read(&dir.join(REQUEST))?;
+        if request.action == Action::Plan {
+            return Ok(());
+        }
+        let changed = Settle {
+            target: &self.target(),
+            row,
+            request: &request,
+            plan,
+            outcome: built.outcome.as_ref(),
+        }
+        .apply(conn)?;
+        if changed {
+            self.mark_stale();
+        }
+        Ok(())
+    }
+
+    /// The directories of every live attempt, relative to the cargo target,
+    /// or `None` while one of them may still come up with more.
+    pub(crate) fn attempted(&self, conn: &Connection) -> Result<Option<Vec<String>>, Error> {
+        let target = self.target();
+        let mut out = Vec::new();
+        for token in tokens(conn)? {
+            let dir = self.root.join(ATTEMPTS).join(&token);
+            let settled = Row::read(conn, &token)?.is_some_and(|row| row.settled);
+            let path = dir.join(PLAN);
+            if !files::exists(&path)? {
+                if settled {
+                    continue;
+                }
+                return Ok(None);
+            }
+            let plan: Plan = brokkr_build_plan::read(&path)?;
+            for dir in plan.directories() {
+                out.push(closures::relative(&target, dir)?);
+            }
+        }
+        Ok(Some(out))
+    }
+}
+
+/// What a killed attempt left. A file that can't be read, such as one in the
+/// format of an older brokkr, counts as missing: what it described is then
+/// collected and built again.
+fn read_killed(dir: &Path) -> Built {
+    let readable = brokkr_build_plan::read::<Request>(&dir.join(REQUEST)).is_ok();
+    Built {
+        plan: brokkr_build_plan::read(&dir.join(PLAN))
+            .ok()
+            .filter(|_| readable),
+        outcome: brokkr_build_plan::read(&dir.join(OUTCOME)).ok(),
+    }
+}
+
+fn read_if_there<T: brokkr_build_plan::Document>(path: &Path) -> Result<Option<T>, Error> {
+    if files::exists(path)? {
+        Ok(Some(brokkr_build_plan::read(path)?))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Take the lock of the attempt in `dir`. `None` if its owner is alive.
+fn own(dir: &Path) -> Result<Option<File>, Error> {
+    let path = dir.join(OWNER);
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Error::io("open", &path, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::io("lock", &path, e)),
+    }
+}
+
+fn tokens(conn: &Connection) -> Result<Vec<String>, Error> {
+    let mut statement = conn.prepare_cached("SELECT token FROM attempts ORDER BY rowid")?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+fn forget(conn: &Connection, token: &str) -> Result<(), Error> {
+    conn.execute("DELETE FROM attempts WHERE token = ?1", [token])?;
+    Ok(())
+}
+
+/// An attempt as recorded.
+pub struct Row {
+    pub checkout: String,
+    pub adhoc: String,
+    pub sweep: String,
+    pub part: String,
+    pub environment: String,
+    pub session: String,
+    settled: bool,
+}
+
+impl Row {
+    fn read(conn: &Connection, token: &str) -> Result<Option<Self>, Error> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT checkout, adhoc, sweep, part, environment, session, settled
+                 FROM attempts WHERE token = ?1",
+            )?
+            .query_row([token], |row| {
+                Ok(Self {
+                    checkout: row.get(0)?,
+                    adhoc: row.get(1)?,
+                    sweep: row.get(2)?,
+                    part: row.get(3)?,
+                    environment: row.get(4)?,
+                    session: row.get(5)?,
+                    settled: row.get(6)?,
+                })
+            })
+            .optional()?)
+    }
+}
+
+impl Attempt<'_> {
+    /// The request file, the front end's one argument.
+    pub fn request(&self) -> PathBuf {
+        self.dir.join(REQUEST)
+    }
+
+    /// Record what the build made, once the front end has ended in whatever
+    /// way. The roots in the plan get new closures and no others do, except
+    /// that a new definition retires every closure of the old one. The
+    /// attempt goes on holding what it built.
+    pub fn finish(&mut self) -> Result<Built, Error> {
+        let built = Built {
+            plan: read_if_there(&self.dir.join(PLAN))?,
+            outcome: read_if_there(&self.dir.join(OUTCOME))?,
+        };
+        if self.settled {
+            return Ok(built);
+        }
+        let db = self.store.db();
+        write(&db, |conn| {
+            let row = Row::read(conn, &self.token)?.ok_or_else(|| {
+                Error::Refused("the build's record is gone from the build store".to_owned())
+            })?;
+            self.store.settle(conn, &row, &self.dir, &built)?;
+            conn.execute(
+                "UPDATE attempts SET settled = 1 WHERE token = ?1",
+                [&self.token],
+            )?;
+            Ok(())
+        })?;
+        self.settled = true;
+        Ok(built)
+    }
+
+    /// Let go of what was built and move aside what nothing holds now.
+    pub fn release(mut self) -> Result<Collected, Error> {
+        if !self.settled {
+            self.finish()?;
+        }
+        self.let_go()?;
+        if self.store.stale.load(Ordering::SeqCst) {
+            self.store.collect()
+        } else {
+            Ok(Collected::default())
+        }
+    }
+
+    fn let_go(&self) -> Result<(), Error> {
+        forget(&self.store.db(), &self.token)?;
+        files::remove_tree(&self.dir)
+    }
+}
+
+impl Drop for Attempt<'_> {
+    /// An attempt that wasn't finished is left for `recover`, which settles
+    /// it once this process has let go of its lock.
+    fn drop(&mut self) {
+        if self.settled {
+            self.let_go().ok();
+        }
+    }
+}

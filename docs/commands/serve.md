@@ -58,12 +58,17 @@ For a Cargo target, brokkr snapshots the executables and probes their launch env
 before it starts the serve (see How a program is launched in
 `brokkr man run`). With a peer, brokkr builds the peer first, then the
 server, then probes each in the same order. The generation directory holds
-the executable links and the private launch files. A later build or removal
-of the snapshot store leaves those executable links usable. The saved
-environment doesn't freeze the files it points at: its library search path
-names cargo's build output directories, as under `cargo run`. A server that
-loads a library from there after a later build changed it gets what is
-there then. Under `--commit`, the generation records the worktree slots the
+the executable links, copies of libraries and the private launch files. A later
+build, or a clean, leaves them usable.
+
+Under `cargo run`, the library search path names cargo's build output
+directories. A server may first load a library from there long after another
+build has replaced it. So brokkr copies the shared libraries in those
+directories, with the links to them, into the generation. The saved search path
+names the copies in the same order. A path the program has built in, or
+finds relative to a file outside those directories, isn't covered.
+
+Under `--commit`, the generation records the worktree slots the
 server and peer were built in, and while the generation is outstanding,
 brokkr keeps each one: retention skips it, `brokkr clean --worktrees` keeps
 it with a warning, and a stale replacement of that slot refuses. The refusal
@@ -317,10 +322,10 @@ A serve keeps its state in two places:
   and clean discard intent stages left by interrupted starts.
 - `.brokkr/serve/NAME.TOKEN/` under the state root: the generation
   directory, holding the served executables' links (`program/`, `with/`;
-  a command program has none), private launch files, server logs and supervisor diagnostics. brokkr
+  a command program has none), their libraries (`lib/`), private launch files, server logs and supervisor diagnostics. brokkr
   derives this directory from the recorded root, name and token, and opens
   the directory chain without following links below the root. Retirement
-  removes the links and launch files. The next successful start of the same
+  removes the links, libraries and launch files. The next successful start of the same
   name removes its ended generations. `brokkr clean` removes ended
   generations under the project's state root.
 

@@ -345,6 +345,7 @@ data = "data"
 scratch = "data/scratch"
 target = "target"
 worktree_keep = 6
+build_budget = "300G"
 drives.source = "nvme"
 drives.data = "ssd"
 features = ["linux-direct-io", "linux-io-uring"]
@@ -593,6 +594,48 @@ earlier build used a separate build directory, expect a cold build the first
 time the slot uses this layout. Cargo's build-directory setting interprets
 braces as template syntax and requires UTF-8 paths. When brokkr can't pin
 the intermediate directory through that setting, Cargo chooses it.
+
+## build_budget
+
+The host key `build_budget` limits what brokkr's builds may take on this
+machine, in all projects together. `build_free_percent` sets how much of a
+filesystem brokkr keeps free by evicting builds:
+
+```toml
+[plantasjen]
+build_budget = "300G"
+build_free_percent = 10
+```
+
+`build_budget` is a string: bytes, or a number with `M` or `G` for MiB and GiB.
+Without it there is no limit. `build_free_percent` is a whole number from 0 to
+90. The default is 10, and 0 turns it off.
+
+Both apply to the build stores, `TARGET/.brokkr-build/` in each cargo target
+directory brokkr has built in. brokkr deletes nothing else in a target
+directory for them. The limits are a safety net. A store normally holds what
+the configured builds need, and drops the rest without them.
+
+When a limit is crossed, brokkr evicts what has been unused for longest. The
+unit is a *root*: one library, program or test of one sweep, with what it
+depends on.
+
+1. The root's incremental state goes first. The next build of it takes longer,
+   but compiles only what changed.
+2. If that isn't enough, its builds go too.
+3. brokkr goes on with the next root, and stops when both limits hold.
+
+What a more recently used root needs stays, and so does anything a running
+build or a foreground `brokkr run` holds. A served program has its own copies. If a
+project needs more than the limits allow, brokkr rebuilds what it evicted each
+time, so raise the limit when `evicted ...` appears on ordinary checks.
+
+The limits come from the config of the project whose command runs, and that
+command can evict builds of other projects. Use the same values in every
+project, for example through `include`.
+
+`brokkr env` shows what a target's store holds, with the roots that take the
+most. `brokkr env --builds` lists every root.
 
 ## disable_toolchain
 

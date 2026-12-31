@@ -43,6 +43,9 @@ pub(crate) fn run(
     // Run the explicit lease sweep before a maintenance mutation can reclaim
     // a lease incidentally. Count this output in clean's final summary.
     let leases_reported = clean && crate::reservations::reclaim(console);
+    if let Some(root) = state_root {
+        crate::snapshots::expire(console, &ProjectState::new(root).artifacts_dir());
+    }
     sweep(
         console,
         clean,

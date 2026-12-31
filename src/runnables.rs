@@ -813,6 +813,7 @@ pub(crate) fn snapshot_executable(
     if matching_mode
         && crate::preflight::compute_file_digest(&dest).is_ok_and(|existing| existing == digest)
     {
+        crate::snapshots::hand_out(&dir)?;
         return Ok((dest, digest_name, generation));
     }
     copy.set_permissions(permissions)

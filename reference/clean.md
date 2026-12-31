@@ -133,6 +133,10 @@ is reported beside the block count and never added to it. Cargo prints a count
 without a size when the size is zero. A pass that failed, or printed no summary
 or a size brokkr can't read, marks the figure incomplete.
 
+A build store's units are renamed into its trash under the lock and deleted
+after it (`reference/build-store.md`). Clean credits them when they are
+renamed, by the sizes the store has recorded.
+
 ## Results are not artifacts
 
 A store whose contents cost real time to produce and can't be rebuilt from

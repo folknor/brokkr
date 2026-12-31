@@ -35,6 +35,8 @@ pub struct EnvInfo {
     pub storage: Vec<(&'static str, Option<StorageProbe>)>,
     pub tools: Vec<(String, String)>,
     pub datasets: Vec<(String, DatasetStatus)>,
+    /// Where cargo builds, when that could be resolved.
+    target: Option<PathBuf>,
     /// The user-wide `brokkr.toml` layer: where it is looked for, and what it
     /// contributed. `None` when the layer is switched off (`BROKKR_USER_CONFIG=`)
     /// or no config directory can be determined. Reported because a rule that
@@ -69,6 +71,7 @@ fn collect_host(
         storage: Vec::new(),
         tools: collect_tools(console, project, invocation_dir),
         datasets: Vec::new(),
+        target: None,
         user_config: None,
     }
 }
@@ -214,6 +217,11 @@ pub(crate) fn cmd_env(
         "fstrim:",
         crate::fstrim::env_status(console)
     )?;
+    if let Some(target) = &info.target
+        && let Err(error) = crate::build_store::write_env(&mut report, target, args.builds)
+    {
+        warnings.push(format!("the build store could not be read ({error})"));
+    }
     let pressure = crate::health::write_env(&mut report, state_root)?;
     console.write_stdout_bytes(&report)?;
     for warning in warnings.into_iter().chain(pressure) {
@@ -278,8 +286,11 @@ fn collect_project(
     info.storage = collect_storage(&paths, target_dir.as_deref().ok());
     info.datasets = paths.dataset_status(console, project_root.as_path(), on_miss);
     info.user_config = collect_user_config(&detection.config_sources);
-    if let Err(reason) = target_dir {
-        warnings.push(format!("target storage is unavailable ({reason})"));
+    match target_dir {
+        Ok(target) => info.target = Some(target),
+        Err(reason) => {
+            warnings.push(format!("target storage is unavailable ({reason})"));
+        }
     }
     if let Some(reason) = slot_unknown {
         warnings.push(format!(

@@ -10,7 +10,8 @@
 //! outstanding ([`refuse_measurement`]), every other locked command only
 //! warns ([`warn_if_live`]), and listing and stopping take no lock at all.
 //! The snapshots are linked into the generation directory
-//! `.brokkr/serve/NAME.TOKEN/` under the state root.
+//! `.brokkr/serve/NAME.TOKEN/` under the state root, with copies of the
+//! libraries they may load from the target directory.
 //!
 //! Listings and warnings observe the registry without changing it.
 //! Measurement and clean reconcile released entries. Stop and replacement
@@ -71,6 +72,10 @@ use registry::{Entry, Intent, Phase, State, Status};
 const PROGRAM_SLOT: &str = "program";
 /// The generation directory's slot for the `--with` executable.
 const WITH_SLOT: &str = "with";
+/// The generation directory's slot for copies of shared libraries: one
+/// directory for the program and one per peer, each as `pin_libraries` lays
+/// it out.
+const LIBRARY_SLOT: &str = "lib";
 /// A private file with the complete environment for this generation.
 const LAUNCH_ENV_FILE: &str = "launch.env";
 
@@ -1670,9 +1675,11 @@ fn prepare_generation(
     token: &RunToken,
     req: &mut StartRequest<'_>,
 ) -> Result<Vec<String>, DevError> {
+    let libraries = generation.join(LIBRARY_SLOT);
     let program_env = match &mut req.program {
         Launch::Built(built) => {
             place(&built.program.path, &generation.join(PROGRAM_SLOT))?;
+            pin_libraries(&mut built.program.env, &libraries.join(PROGRAM_SLOT))?;
             &mut built.program.env
         }
         // Run where it is installed: a copy could break an interpreter or a
@@ -1689,6 +1696,7 @@ fn prepare_generation(
         let peer = &mut built.program;
         let slot = generation.join(WITH_SLOT).join((index + 1).to_string());
         peer.path = place(&peer.path, &slot)?;
+        pin_libraries(&mut peer.env, &libraries.join((index + 1).to_string()))?;
         peer.env.detach();
         // The peer plan saves the peer's own assignments beside the base:
         // filtering only the base would let them bring a variable back.
@@ -1735,13 +1743,10 @@ fn prepare_generation(
     for name in &req.env_excluded {
         env.remove(std::ffi::OsStr::new(name));
     }
-    // Freezing the runtime would require a file manifest beyond the
-    // environment probe. Rewriting Cargo's library paths changes loader
-    // behavior, and leasing shared target directories blocks other builds.
-    // Copying the library directories would also miss what a server reads
-    // through a path its build embedded from `CARGO_MANIFEST_DIR`. What is
-    // held instead is deletion: a `--commit` slot recorded in the intent is
-    // not removed while the generation is outstanding (`pinning`).
+    // The libraries are pinned, but not what a server reads through a path
+    // its build embedded, such as one from `CARGO_MANIFEST_DIR`. For those, a
+    // `--commit` slot recorded in the intent is not removed while the
+    // generation is outstanding (`pinning`).
     // `launch.env` stores the composed server environment as a map of unique
     // OS assignments. The supervisor uses it as the entire server environment
     // and the peer plan uses it as its base.
@@ -1764,6 +1769,24 @@ fn place(exe: &Path, slot: &Path) -> Result<PathBuf, DevError> {
         std::fs::copy(exe, &dest).map_err(io("cannot place the served executable"))?;
     }
     Ok(dest)
+}
+
+/// Copy the libraries the loader would find in the target directory into
+/// `dest`, and have `env` name the copies. A later build may overwrite or
+/// delete the originals before the program first loads them.
+fn pin_libraries(env: &mut probed::FrozenEnv, dest: &Path) -> Result<(), DevError> {
+    const SEARCH: &str = "LD_LIBRARY_PATH";
+    let Some(search) = env.get(SEARCH) else {
+        return Ok(());
+    };
+    // The server's working directory may be another.
+    let dest = std::path::absolute(dest)?;
+    let pinned = brokkr_build_store::pin_libraries(search, &dest)
+        .map_err(|error| DevError::Refused(format!("cannot pin its libraries: {error}")))?;
+    if let Some(pinned) = pinned {
+        env.set(SEARCH, pinned);
+    }
+    Ok(())
 }
 
 fn prepare_supervisor(
