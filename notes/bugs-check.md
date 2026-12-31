@@ -16,44 +16,25 @@
 These were found by reading the source while other work was done. The examples
 are cases derived from the code, not observed failures.
 
-## CHK-039 - A failing run log can make the nextest engine thread wait on the console
+## CHK-043 - A panic in the watchdog thread leaves a run without its ceiling
 
-Reported from: work on reporting whole failure messages.
+Reported from: work on reading the fired deadline before the guard drops.
 
-The engine's thread calls `ConsoleSession::error_in_log` and `detail`
-because they take no console lock, as the module doc of
-`src/check_cmd/nextest_lane/report.rs` says. If the log append fails,
-though, `report_log_failure` in `src/output/console.rs` calls
-`render_shutdown_warning`, which tries the renderer lock for about a second
-and then writes to stderr, and that write can block.
+`t.join().ok()` in `src/check_cmd/watchdog.rs` drops a panic of the watchdog
+thread. The run goes on with no time ceiling enforced by that thread, and
+nothing says so.
 
-It takes a run-log write error, such as a full disk, together with a stalled
-terminal or pipe. The engine could then age tests that have already finished.
+It takes a panic in the watchdog's poll or fire code.
 
-## CHK-041 - Grouping two readings of a mount can lose the low-space warning
+## CHK-044 - `check --script NAME` can pass on a half-written file
 
-Reported from: work on rounding byte counts and free shares.
+Reported from: work on textlint selections that meet an interrupted repair.
 
-`group` in `src/health.rs` merges readings that agree within one percent of
-capacity and keeps the one with the fewest available bytes, not the lowest free
-share. With readings of 1000 of 10000 units (10.0%, no warning) and 1001 of
-10100 (9.91%, warning), the first is kept in either order, and `brokkr check`
-and `brokkr env` print no warning, though the function's comment promises that
-drift across the threshold still warns.
+`brokkr check --script NAME` runs no gremlin repair, and the early pass
+(`judge_selection` in `src/check_cmd/preflight.rs`) defers to the locked run
+only when a Cargo config is owed one. A script can then read a file that holds
+neither version of an interrupted repair, and pass. A textlint selection
+refuses such a file since its scan checks for it.
 
-It takes stores on one mount whose probes report different capacities as well
-as different free space, such as a filesystem whose reported size moves or
-nearly equal quotas. Comparing the shares by exact cross multiplication would
-fix it.
-
-## CHK-042 - `brokkr env` can fold away a reading below the build floor
-
-Reported from: work on rounding byte counts and free shares.
-
-`storage_lines` in `src/env.rs` prints `(same mount)` for a row whose reading
-agrees within one percent of capacity with the row printed above. If the first
-row is at 5.2% free and the second at 4.8%, the second folds and its note that
-it is below the 5% build admission floor is not shown.
-
-It takes free space or a quota that differs between two configured trees on one
-mount, across the floor.
+It takes a brokkr that died in the middle of a repair, and then a script
+selection before the next full `brokkr check`.

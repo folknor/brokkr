@@ -16,19 +16,13 @@
 These were found by reading the source while other work was done. The examples
 are cases derived from the code, not observed failures.
 
-## BEN-036 - A run refused before it is sent to a results server fails without its ID
+## BEN-037 - A usage error in a bench-list `--rounds` gets an explanation that doesn't fit
 
-Reported from: work on printing run IDs as short prefixes.
+Reported from: work on refusing too many bench arms while they are bound.
 
-`Outbox::publish` in `src/bench/outbox.rs` validates the document before
-anything else. `RunDocument::validate` answers texts that name no run, such as
-a refused document format or field, and the `From` in `src/bench/evidence.rs`
-turns that into a bare `DevError::Database`. The message then says neither
-which run it was nor that it was not stored, while `docs/commands/bench.md`
-says a run that can't be stored fails the command naming its uuid whole. A
-local store refusal does name it, since it goes through
-`publication::publish`.
+`shared_params` in `src/bench/runner/rounds/mod.rs` adds "a param only some
+take cannot be given" to every usage error that binding returns. That includes
+errors it does not explain, such as a mistyped key or params that fan out to too
+many arms.
 
-It takes a configured results server and a document the runner built that its
-own validation refuses. A failed run has already had its ID printed; a
-completed one has not.
+It takes `--rounds` with a list of benches and any one of those refusals.

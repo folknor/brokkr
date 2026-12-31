@@ -248,17 +248,17 @@ region = "string"
 message = "query the toolchain through crate::cargo::rustc (load_chain, or CargoProbe for the wrapped chain), not a fresh rustc -vV"
 
 # The linked dellingr crate (the Lua VM script benches run on) is reached
-# through one seam, src/bench/lua.rs, by its absolute `::dellingr` path, so a
-# change in its API touches that file alone. Matches a bare or absolute
-# `dellingr::`; a path through `crate::` or `self::` names a brokkr module
-# and passes.
+# through one seam, src/bench/lua.rs and src/bench/lua/, by its absolute
+# `::dellingr` path, so a change in its API touches nothing else. Matches a
+# bare or absolute `dellingr::`; a path through `crate::` or `self::` names a
+# brokkr module and passes.
 [[textlint]]
 name = "dellingr-crate-through-the-seam"
 pattern = '(?:^|[^\w:])(?:::)?dellingr::'
 paths = ["src/**/*.rs"]
-exclude = ["src/bench/lua.rs"]
+exclude = ["src/bench/lua.rs", "src/bench/lua/**/*.rs"]
 region = "code"
-message = "reach the dellingr crate through src/bench/lua.rs"
+message = "reach the dellingr crate through the seam, src/bench/lua.rs"
 
 # The bench store crate is a leaf: brokkr and brokkr-results-server share
 # its document, validation, migration chain, transaction and wire, so its
@@ -355,8 +355,10 @@ paths = [
     "src/boot_clock.rs",
     "src/build.rs",
     "src/cargo/metadata.rs",
+    "src/cargo/metadata/**/*.rs",
     "src/cargo_env.rs",
     "src/check_cmd/accounting/journal.rs",
+    "src/check_cmd/accounting/journal/**/*.rs",
     "src/check_cmd/artifacts.rs",
     "src/check_cmd/cargo_call.rs",
     "src/check_cmd/check_plan.rs",
@@ -398,12 +400,14 @@ paths = [
     "crates/server-policy/src/deploy.rs",
     "crates/server-policy/src/limits.rs",
     "src/bench/lua.rs",
+    "src/bench/lua/**/*.rs",
     "src/bench/publication.rs",
     "src/bench/remote.rs",
     "src/bench/runner/host.rs",
     "src/cargo_env.rs",
     "src/check_cmd/conventions.rs",
     "src/check_cmd/watchdog.rs",
+    "src/check_cmd/watchdog/**/*.rs",
     "src/deps/ccu.rs",
     "src/disk_gate.rs",
     "src/fs_probe.rs",
@@ -422,6 +426,9 @@ paths = [
     "src/process/reap.rs",
     "src/reservations/store.rs",
     "src/serve.rs",
+    "src/serve/report.rs",
+    "src/serve/start.rs",
+    "src/serve/stop.rs",
     "src/sidecar.rs",
     "src/sidecar/namespace.rs",
     "src/test_runner/budget.rs",
@@ -450,7 +457,12 @@ message = "declare Cargo environment capture budgets with its policy catalogue"
 [[textlint]]
 name = "catalogued-capture-budgets-have-one-owner"
 pattern = '\bconst\s+(?:DEFAULT_CAPTURE_BYTES|CARGO_CAPTURE_BYTES|CAPTURE_LIMIT|PLAN_BYTES|JOURNAL_BYTES|JOURNAL_LINE_BYTES)\s*:\s*(?:usize|u64)\s*='
-paths = ["src/output/child.rs", "src/script_check.rs", "src/check_cmd/accounting/journal.rs"]
+paths = [
+    "src/output/child.rs",
+    "src/script_check.rs",
+    "src/check_cmd/accounting/journal.rs",
+    "src/check_cmd/accounting/journal/**/*.rs",
+]
 region = "code"
 test_code = "skip"
 message = "declare capture and journal byte caps with the owning policy catalogue"

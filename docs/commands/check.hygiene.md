@@ -119,9 +119,10 @@ listing couldn't be made.
 brokkr itself isn't killed. The watchdog raises the shutdown flag and keeps
 the subtree dead while the main thread unwinds through its normal exit path.
 That path prints `check stopped by its time ceiling in ...` and exits 124
-(`timeout(1)`'s convention). So the run is recorded in `brokkr history`, the
-run log and status line are closed, and the lock's drop restores a
-`disable_toolchain` pin.
+(`timeout(1)`'s convention). A run stopped while it was still planning, and
+`check --graph`, print no such line and exit 124 all the same. So the run is
+recorded in `brokkr history`, the run log and status line are closed, and the
+lock's drop restores a `disable_toolchain` pin.
 
 The main thread may be blocked somewhere no kill releases, or a diagnostic
 worker may still hold a log or console lock the unwind needs. If the main
@@ -370,7 +371,7 @@ The summary has these parts:
   the longest wait, and the number per project, largest first.
 - **Serves**: the live `brokkr serve` servers by project and name.
 
-brokkr cuts the invocation and the activities to 100 characters, or to the
+brokkr cuts the invocation and the activities to 100 columns, or to the
 window's width if that is less. Problems, such as a holder that doesn't
 answer, are in the summary too.
 
