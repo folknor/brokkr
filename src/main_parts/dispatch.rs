@@ -100,7 +100,6 @@ pub(super) fn run(
         _ => None,
     };
     if let (Command::Check(check), Some(config)) = (&cli.command, &check_config)
-        && !crate::restart::resumed()
         && check_before_lock(console, check, config.inputs())? == Next::Done
     {
         return Ok(());
@@ -141,11 +140,6 @@ pub(super) fn run(
         })
         .and_then(|detection| lockfile::share::SharedRun::capture(console, detection));
     let mut lock = match lock_policy {
-        cli::LockPolicy::None if crate::restart::resumed() => {
-            return Err(DevError::Refused(
-                "lock policy changed while waiting - run the command again".into(),
-            ));
-        }
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking(_) => {
             let Some((project_root, build_root)) = roots else {

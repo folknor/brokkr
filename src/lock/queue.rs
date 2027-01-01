@@ -39,7 +39,6 @@ use brokkr_lock::PrivateDir;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -129,7 +128,7 @@ fn entry_path(dir: &Path, token: &RunToken, ext: &str) -> PathBuf {
 }
 
 /// Owns the waiter record until admission is claimed or the wait ends.
-pub(crate) struct Ticket {
+pub(super) struct Ticket {
     dir: PathBuf,
     directory: PrivateDir,
     console: ConsoleSession,
@@ -142,56 +141,6 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    pub(crate) fn inherit(&self) -> io::Result<(OwnedFd, bool)> {
-        let fd = brokkr_exec_fd::duplicate_for_child(self.file.as_fd())?;
-        brokkr_exec_fd::clear_close_on_exec(fd.as_raw_fd())?;
-        Ok((fd, self.first))
-    }
-
-    pub(crate) fn resume(
-        console: &ConsoleSession,
-        fd: RawFd,
-        id: &AcqId,
-        first: bool,
-    ) -> Option<Self> {
-        if fd < 10 {
-            return None;
-        }
-        let token = RunToken::from(id);
-        let directory = super::queue_dir().ok()??;
-        let dir = directory.fd_path();
-        let meta = fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
-        // A concurrent kill can rename queued to cancel, never back.
-        if ![QUEUED_EXT, CANCEL_EXT].iter().any(|ext| {
-            fs::symlink_metadata(entry_path(&dir, &token, ext))
-                .is_ok_and(|m| m.is_file() && m.dev() == meta.dev() && m.ino() == meta.ino())
-        }) {
-            return None;
-        }
-        let mut pulse = [0; HEARTBEAT_BYTES];
-        // SAFETY: before any threads or children, the descriptor must
-        // have survived exec and still name the advertised record.
-        unsafe {
-            if libc::fcntl(fd, libc::F_GETFD) != 0
-                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) != 0
-            {
-                return None;
-            }
-            let file = File::from_raw_fd(fd);
-            file.read_exact_at(&mut pulse, 0).ok()?;
-            Some(Self {
-                dir,
-                directory,
-                console: console.clone(),
-                token,
-                file,
-                first,
-                pulse: u64::from_le_bytes(pulse),
-                observations: Observations::default(),
-            })
-        }
-    }
-
     pub(super) fn join(
         console: &ConsoleSession,
         dir: &Path,

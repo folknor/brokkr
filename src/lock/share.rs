@@ -4,9 +4,7 @@
 //! everything its result may depend on that was settled before the wait. The
 //! one that takes the lock enlists the waiters with its key before it reads
 //! anything of the tree. Whoever queues later is not enlisted, so nobody gets a
-//! verdict on a tree older than its own arrival. The key excludes the
-//! executable so a waiter can restart after enlistment. Only the same
-//! executable can accept the resulting transcript.
+//! verdict on a tree older than its own arrival.
 //!
 //! The runner's console output goes into a transcript, linked beside each
 //! enlisted waiter's record as `TOKEN.out`. A regular file, since a reader
@@ -248,9 +246,7 @@ impl SharedRun {
     }
 }
 
-// A runner can enlist a waiter before the latter notices an install.
-// Check the build at delivery, when both know which image they used.
-fn image() -> io::Result<String> {
+fn key_of(detection: &crate::project::Detection) -> io::Result<String> {
     let mut parts = Parts::new();
     // One build of brokkr answers for itself alone.
     let exe = fs::metadata("/proc/self/exe")?;
@@ -258,11 +254,6 @@ fn image() -> io::Result<String> {
         parts.add(&number.to_le_bytes());
     }
     parts.add(&exe.mtime().to_le_bytes());
-    Ok(parts.finish())
-}
-
-pub(crate) fn key_of(detection: &crate::project::Detection) -> io::Result<String> {
-    let mut parts = Parts::new();
     parts.add_file_identity(crate::startup::cwd()?)?;
     parts.add_file_identity(detection.project_root.as_path())?;
     parts.add_file_identity(detection.build_root.as_path())?;
@@ -513,7 +504,6 @@ pub(crate) struct Transcript {
 
 impl Transcript {
     fn create(path: &Path, share: &Share, plain: bool) -> io::Result<Self> {
-        let image = image()?;
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -530,7 +520,6 @@ impl Transcript {
             waiters: 0,
         };
         let mut header = vec![u8::from(plain)];
-        header.extend_from_slice(image.as_bytes());
         header.extend_from_slice(share.confinement.as_bytes());
         transcript.frame(HEADER, &header);
         Ok(transcript)
@@ -602,7 +591,6 @@ fn has_end(file: &File) -> io::Result<bool> {
 /// How a run ended, and where it ran.
 #[derive(Debug)]
 struct Ending {
-    image: String,
     confinement: String,
     plain: bool,
     code: i32,
@@ -649,9 +637,7 @@ impl Verdict {
         let (HEADER, header, mut rest) = split_frame(bytes)? else {
             return None;
         };
-        let (plain, rest_header) = header.split_first()?;
-        // The runner's SHA-256 digest in hex, then its confinement.
-        let (image, confinement) = rest_header.split_at_checked(64)?;
+        let (plain, confinement) = header.split_first()?;
         loop {
             let (kind, payload, after) = split_frame(rest)?;
             rest = after;
@@ -659,7 +645,6 @@ impl Verdict {
                 STDOUT | STDERR => {}
                 END if rest.is_empty() => {
                     return Some(Ending {
-                        image: String::from_utf8(image.to_vec()).ok()?,
                         confinement: String::from_utf8(confinement.to_vec()).ok()?,
                         plain: *plain == 1,
                         code: i32::from_le_bytes(payload.get(..4)?.try_into().ok()?),
@@ -774,7 +759,6 @@ impl Inbox {
         // have changed under it.
         let growing = is_written(&file);
         match Verdict::read(&mut file) {
-            Ok(verdict) if image().as_ref().ok() != Some(&verdict.ending.image) => {}
             Ok(verdict) if verdict.ending.accepted_by(&self.share) => return Some(verdict),
             Ok(_) => console.lock_msg(
                 "the identical command failed in a different sandbox, so this one runs for itself",

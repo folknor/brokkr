@@ -45,43 +45,6 @@ pub(crate) fn raw_argv() -> &'static [OsString] {
     &inputs().argv
 }
 
-/// Replace this process using the pinned executable. Keep `argv[0]`,
-/// duplicate environment entries (including PATH) and their order.
-/// Startup has already consumed the private queue key and applied -C.
-pub(crate) fn restart(exe: &std::fs::File, marker: &str) -> Option<()> {
-    use std::ffi::CString;
-    use std::os::fd::AsRawFd as _;
-    let args = raw_argv()
-        .iter()
-        .map(|a| CString::new(a.as_bytes()))
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
-    let mut env = Vec::new();
-    for (mut key, value) in std::env::vars_os() {
-        key.push("=");
-        key.push(value);
-        env.push(CString::new(key.as_bytes()).ok()?);
-    }
-    env.push(CString::new(format!("{}={marker}", brokkr_child_env::QUEUE_FIRST_ENV)).ok()?);
-    let pointers = |strings: &[CString]| {
-        strings
-            .iter()
-            .map(|s| s.as_ptr())
-            .chain([std::ptr::null()])
-            .collect::<Vec<_>>()
-    };
-    // SAFETY: both arrays are null-terminated and all strings and the
-    // descriptor live through the call. A successful exec never returns.
-    unsafe {
-        libc::fexecve(
-            exe.as_raw_fd(),
-            pointers(&args).as_ptr(),
-            pointers(&env).as_ptr(),
-        );
-    }
-    None
-}
-
 /// The public invocation: argv without its leading `-C DIR` options, which
 /// [`enter_directories`] has acted on. The subcommand is always the word after
 /// the program, and what brokkr records reads as if typed in DIR. Public CLI

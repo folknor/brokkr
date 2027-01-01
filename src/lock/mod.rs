@@ -598,7 +598,7 @@ pub(crate) fn total_lock_wait() -> std::time::Duration {
     std::time::Duration::from_millis(LOCK_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-pub(crate) fn add_lock_wait(waited: std::time::Duration) {
+fn add_lock_wait(waited: std::time::Duration) {
     let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
     LOCK_WAIT_MS.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
 }

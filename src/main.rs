@@ -76,7 +76,6 @@ mod project;
 mod removal;
 mod request;
 mod reservations;
-mod restart;
 mod results_cmd;
 mod run_invocation;
 mod run_log;

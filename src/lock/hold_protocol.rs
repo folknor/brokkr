@@ -749,29 +749,20 @@ pub(super) fn wait_for_flock(
     // Before the join: an identical command can run for this one as soon as its
     // place is published. A first-try win still counts as no wait.
     let joined = std::time::Instant::now();
-    let mut watch = crate::restart::watch();
-    let pending = crate::restart::take_ticket();
-    let continuing = pending.is_some();
-    let mut ticket = if let Some((id, ticket)) = pending {
-        flock.resume(id);
-        ticket
-    } else {
-        let ticket = super::queue::Ticket::join(console, queue, flock.id(), waiter, first)
-            .map_err(|source| {
-                if crate::shutdown::should_unwind() {
-                    DevError::Interrupted
-                } else {
-                    DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
-                }
-            })?;
-        flock.queued(waiter);
-        ticket
-    };
+    let mut ticket = super::queue::Ticket::join(console, queue, flock.id(), waiter, first)
+        .map_err(|source| {
+            if crate::shutdown::should_unwind() {
+                DevError::Interrupted
+            } else {
+                DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
+            }
+        })?;
+    flock.queued(waiter);
     let mut inbox = waiter.share.clone().map(|share| ticket.inbox(share));
     // History counts queue contention through admission or cancellation.
     let mut wait_clock = WaitClock {
         joined,
-        waited: continuing,
+        waited: false,
     };
     let waited = &mut wait_clock.waited;
     loop {
@@ -813,19 +804,11 @@ pub(super) fn wait_for_flock(
                 source,
             }))
         })?;
-        // Poll outside both locks. If publication races the last poll,
-        // decline the flock without retiring any places and poll again.
-        if *waited && let Some(watch) = &mut watch {
-            watch.poll(flock.id(), &ticket);
-        }
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
         let admitted = ticket.admit(&mut || {
-            flock.try_take(|| {
-                inbox.as_ref().is_some_and(super::share::Inbox::has_news)
-                    || (*waited && watch.as_ref().is_some_and(crate::restart::Watch::changed))
-            })
+            flock.try_take(|| inbox.as_ref().is_some_and(super::share::Inbox::has_news))
         });
         // Also when the admission failed after the try won.
         flock.record_win(waiter);

@@ -519,20 +519,6 @@ fn drop_orphaned_user_presets(merged: &mut toml::Table, sources: &ConfigSources)
     }
 }
 
-// First startup accepts streams. A restart must never wait for another writer.
-fn open_layer(path: &Path) -> std::io::Result<std::fs::File> {
-    if crate::restart::resumed() {
-        return crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Follow)?
-            .map(|(file, _)| file)
-            .ok_or_else(|| std::io::Error::other("config is no longer a regular file"));
-    }
-    let file = std::fs::File::open(path)?;
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        crate::restart::disable();
-    }
-    Ok(file)
-}
-
 /// One opened config file's text, and the bytes on disk. The two differ only
 /// where a gremlin repair of the file was cut short: its saved original then
 /// stands in for it. Nothing is written, since this runs before any lock and
@@ -700,7 +686,7 @@ impl Walk<'_> {
         // writer waits for one. The read stops at the first byte no TOML
         // document holds, so a link to an endless device such as /dev/zero
         // refuses instead of filling memory; /dev/null still reads as empty.
-        let file = open_layer(&canonical).map_err(|e| named_by(e.to_string()))?;
+        let file = std::fs::File::open(&canonical).map_err(|e| named_by(e.to_string()))?;
         let (text, on_disk) =
             read_layer(&file, path, self.warn).map_err(|e| named_by(e.to_string()))?;
 

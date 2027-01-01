@@ -58,12 +58,6 @@ impl GlobalFlock {
         &self.id
     }
 
-    /// The original process already wrote the queued event before exec.
-    pub(super) fn resume(&mut self, id: AcqId) {
-        self.id = id;
-        self.stage = Stage::Queued;
-    }
-
     /// When the flock was won.
     pub(super) fn acquired_ms(&self) -> Option<i64> {
         match self.stage {

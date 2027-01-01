@@ -1411,7 +1411,6 @@ pub fn cmd_install(
     };
 
     let mut front_dir = None;
-    let mut cli_dir = None;
     for (package, stamp, publication, mut cargo_args, mut env, cwd, bootstrap) in planned {
         if !bootstrap && !unlocked && !has_lock {
             console.run_msg(&format!(
@@ -1453,32 +1452,20 @@ pub fn cmd_install(
             &stdout,
             &mut objcopy,
         )?;
-        if own_front && let Publication::Known { bin, .. } = publication {
-            if package.name == brokkr_build_plan::FRONT_END {
-                front_dir = Some(bin);
-            } else if package.name == "brokkr" && package.package_dir == workspace_root {
-                cli_dir = Some(bin);
-            }
+        if own_front
+            && package.name == brokkr_build_plan::FRONT_END
+            && let Publication::Known { bin, .. } = publication
+        {
+            front_dir = Some(bin);
         }
     }
     plan.execute(console, lock)?;
-    finish_front_install(console, front_dir.as_deref(), cli_dir.as_deref());
-    Ok(())
-}
-
-fn finish_front_install(
-    console: &ConsoleSession,
-    front_dir: Option<&Path>,
-    cli_dir: Option<&Path>,
-) {
-    if let Some(dir) = front_dir {
-        if cli_dir == Some(dir) {
-            crate::restart::publish(console, dir);
-        }
-        if let Err(error) = expire_fronts(dir) {
-            console.warn(&format!("cannot retire old cargo front ends: {error}"));
-        }
+    if let Some(dir) = front_dir
+        && let Err(error) = expire_fronts(&dir)
+    {
+        console.warn(&format!("cannot retire old cargo front ends: {error}"));
     }
+    Ok(())
 }
 
 /// Whether we are installing brokkr's own front end and whether plain

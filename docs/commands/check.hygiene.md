@@ -538,23 +538,6 @@ new place when it resumes.
 lack of disk space need it to run before them. It still waits for the
 holder, and two cleans keep their arrival order.
 
-When you update brokkr, waiting commands can switch to the new build.
-This applies to `check` (except `--audit` and `--graph`), `test`, `clippy`,
-`build` and `run` in a project with a `brokkr.toml`. Other commands keep
-their build, as do commands that read config from a pipe or device.
-
-The waiter restarts at most once, before taking the lock. It keeps its
-process ID, place, wait time and cancellation record. The same heartbeat
-rule applies during startup. You can still use `brokkr kill`. The new
-build prints a `[lock]` line and continues the wait. It refuses to proceed
-if the command no longer needs the lock or its configuration no longer
-matches. A command already running finishes with its original build.
-
-If the waiter can't see the installation or the system refuses to execute
-it, the original build continues. Once the system replaces the program,
-a startup failure ends the command. See `brokkr man run` for how brokkr
-recognizes a finished install.
-
 A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
 and cancel waiters.
@@ -583,10 +566,6 @@ serve left (`brokkr man serve`).
 Identical `check`, `test` and `clippy` commands that wait for the lock together
 run once. The first to get the lock runs, and the others print what it printed
 and exit with its status. This needs a `brokkr.toml`.
-
-A waiter can pick up a result even if the run began while it was
-restarting. It accepts the result only if it now runs the same build
-as the command that produced it.
 
 Only commands that were queued before that run began share it. One queued
 later runs for itself, so its result is never older than its own arrival.
