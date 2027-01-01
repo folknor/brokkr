@@ -52,3 +52,25 @@ declaration caused a feature to turn on.
 The union retains branches from every exposed occurrence. A cut applies
 only when it removes every supplying branch. It assumes fixed resolution
 and says nothing about orphaned producers, replacement targets or time.
+
+## Cached compiler messages
+
+Fanout reads under the command lock without asking Cargo to check
+freshness. The selected unit directory identifies the variant. The
+reader recognizes the linked Cargo's message cache layout opportunistically.
+It inspects at most 64 entries in the private fingerprint directory and
+requires a unique output file matching the target kind, name and harness
+mode. It checks the completion stamp, feature set and declared extern names
+against the fingerprint. A layout change can leave the result unknown.
+
+The reader limits each regular file to 1 MiB and refuses leaf symlinks.
+It accepts one complete `unused_extern` message with the expected lint
+level and names from this unit. A missing, partial or mismatched record
+gives no evidence. An empty list reports no unused externs. No diagnostic
+text enters the report.
+
+Each hint belongs to the direct extern name, even on a path through a
+helper. Group by target kind and name within each consumer group. Report
+disagreements across variants and show sweeps where every exposed output
+reports the extern unused. The cache can be stale even when all checks
+match.

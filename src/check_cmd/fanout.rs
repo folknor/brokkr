@@ -14,6 +14,7 @@ use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 
+mod evidence;
 mod render;
 #[cfg(test)]
 mod tests;

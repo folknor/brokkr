@@ -4,7 +4,7 @@ use super::*;
 use brokkr_build_plan::Plan;
 use std::rc::Rc;
 
-fn unit(index: u64, package: &str, kind: TargetKind, deps: Vec<Dep>) -> Unit {
+pub(super) fn unit(index: u64, package: &str, kind: TargetKind, deps: Vec<Dep>) -> Unit {
     Unit {
         index,
         package_id: format!("path+file:///w/{package}#1.0.0"),
@@ -25,7 +25,7 @@ fn unit(index: u64, package: &str, kind: TargetKind, deps: Vec<Dep>) -> Unit {
     }
 }
 
-fn edge(unit: u64, kinds: &[DepKind]) -> Dep {
+pub(super) fn edge(unit: u64, kinds: &[DepKind]) -> Dep {
     Dep {
         unit,
         name: format!("alias_{unit}"),
@@ -33,7 +33,7 @@ fn edge(unit: u64, kinds: &[DepKind]) -> Dep {
     }
 }
 
-fn build(units: Vec<Unit>) -> Build {
+pub(super) fn build(units: Vec<Unit>) -> Build {
     Build {
         sweep: "all".into(),
         operation: "test".into(),

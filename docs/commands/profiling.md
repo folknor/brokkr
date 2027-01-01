@@ -7,8 +7,10 @@ The examples select a change. The report and refusals explain the results.
 ## Choosing a change
 
 Run without a package to rank both changed packages and consumer groups.
-Each list shows up to 12 entries. Give a workspace package name or a unique
-suffix after a hyphen to see all its groups. An exact name wins.
+Each list shows up to eight entries. Give a workspace package name or a
+unique suffix after a hyphen to include its smaller dev-dependency groups
+too. An exact name wins. The summary shows dev branches and one other
+path per group. Use `--details` for every group and path.
 
 For example, compare a library change with an edit to one integration test.
 
@@ -54,6 +56,21 @@ elapsed time.
 Git counts non-merge commits touching the package's `src/` in the last
 90 days on the current history. It doesn't follow renames. Missing source
 directories, shallow clones and unavailable history give `unknown`.
+
+## Checking who uses a dependency
+
+Each direct dependency has a line of cached compiler hints. Read
+`63/64 unused` as 63 targets whose every exposed variant reported
+that dependency unused. Brokkr names exceptions and marks conflicting
+reports. Use `--details` for the full list and each output's answer.
+
+A compiler report that omits the dependency means `not flagged`. Without
+a matching report the answer is `unknown`, including before the first
+build. A helper's report says nothing about which of its own dependencies
+the caller needs.
+
+The cache can predate your edit. Macros and imports for linking can affect
+the answer. Check the source and test coverage before changing a manifest.
 
 ## Refusals
 
