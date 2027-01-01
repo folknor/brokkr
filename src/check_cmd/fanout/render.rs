@@ -48,27 +48,33 @@ fn rank(text: &mut String, reports: &[Report<'_>], limit: usize) {
     for report in reports {
         let hits = report.outputs.values().filter(|h| cut(h));
         let consumers: BTreeSet<_> = hits.clone().map(|h| &h.unit.package_id).collect();
-        ranking.push((
-            Reverse(hits.count()),
+        let dev = hits.count();
+        let score = dev as u128 * u128::from(report.commits.unwrap_or(1));
+        ranking.push((score, dev, consumers.len(), report));
+    }
+    ranking.sort_by_key(|&(score, dev, _, report)| {
+        (
+            Reverse(score),
+            Reverse(dev),
             Reverse(report.outputs.len()),
             report.source,
-            consumers.len(),
-            report,
-        ));
-    }
-    ranking.sort_by_key(|&(dev, total, name, _, _)| (dev, total, name));
+        )
+    });
     text.push_str("One change per library or bin-only package. Counts overlap across changes.\n");
-    text.push_str(" Dev-only  Consumers  All compiles  Git  Package\n");
-    for &(Reverse(dev), Reverse(total), name, count, report) in ranking.iter().take(limit) {
+    text.push_str(" Dev-only      Git      Score  Consumers  All compiles  Package\n");
+    for &(score, dev, count, report) in ranking.iter().take(limit) {
         text.push_str(&format!(
-            "{dev:9}  {count:9}  {total:12}  {:>3}  {name}{}\n",
+            "{dev:9}  {:>7}  {score:9}  {count:9}  {:12}  {}{}\n",
             commits(report),
+            report.outputs.len(),
+            report.source,
             if report.script { " *" } else { "" }
         ));
     }
-    if ranking.iter().take(limit).any(|row| row.4.script) {
+    if ranking.iter().take(limit).any(|row| row.3.script) {
         text.push_str("* Excludes rebuilds triggered by build script file watches.\n");
     }
+    text.push_str("Score is Dev-only times Git, or Dev-only when Git is unknown.\n");
     text.push_str("Dev-only counts compiles with only dev-dependency paths in the consumer.\n");
 }
 

@@ -797,7 +797,7 @@ pub(crate) enum ProfilingAction {
 
 #[derive(Args, Default)]
 pub(crate) struct FanoutCmd {
-    /// Workspace package or unique suffix after a hyphen. Omit to rank dev-only exposure.
+    /// Workspace package or unique suffix after a hyphen. Omit to rank by dev-only exposure times recent commits.
     pub(crate) package: Option<String>,
     /// Plan this check profile instead of the default.
     #[arg(long)]

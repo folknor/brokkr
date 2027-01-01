@@ -6,11 +6,15 @@ The examples select a change. The report and refusals explain the results.
 
 ## Choosing a change
 
-Run without a package to rank up to eight packages by dev-only exposure.
-For each change, brokkr counts compiles that depend on it only through
-the consumer's dev-dependencies. The next columns count distinct consumers
-of those compiles, all exposed compiles and source commits. Ties go by
-total compiles, then package name.
+Run without a package to see the eight highest scores. Dev-only counts
+compiles that depend on the change only through the consumer's
+dev-dependencies. The score multiplies that count by source commits in
+the last 90 days. With unknown history, the score is the dev-only count.
+Zero commits give a score of zero.
+
+The `Consumers` column counts distinct packages with dev-only exposure.
+`All compiles` includes every exposed compile. Ties go by dev-only count,
+then all compiles, then package name.
 
 Give a workspace package name or a unique suffix after a hyphen. An exact
 name wins. The summary shows every dev cut and up to eight other groups.

@@ -101,8 +101,10 @@ fn joint_cut_and_mixed_edge_have_different_answers() -> Result<(), DevError> {
     let reports = [report];
     let rank = render::reports(&reports, "edit", &FanoutCmd::default());
     assert!(
-        rank.lines()
-            .any(|line| line.split_whitespace().take(3).eq(["1", "1", "4"])),
+        rank.lines().any(|line| line
+            .split_whitespace()
+            .take(5)
+            .eq(["1", "unknown", "1", "1", "4"])),
         "{rank}"
     );
     let summary = render::reports(
@@ -203,5 +205,41 @@ fn harnesses_seed_independently_of_the_ordinary_library() -> Result<(), DevError
         384
     );
     assert_eq!(trace(&plans, |u| u.target == "target1")?.outputs.len(), 6);
+    Ok(())
+}
+
+#[test]
+fn ranking_weights_exposure_and_distinguishes_zero_from_missing_history() -> Result<(), DevError> {
+    let plans = [build(vec![
+        unit(
+            1,
+            "a",
+            TargetKind::Test,
+            vec![edge(3, &[DepKind::Dev]), edge(4, &[DepKind::Dev])],
+        ),
+        unit(2, "b", TargetKind::Test, vec![edge(3, &[DepKind::Dev])]),
+        unit(3, "wide", TargetKind::Lib, vec![]),
+        unit(4, "busy", TargetKind::Lib, vec![]),
+    ])];
+    let mut wide = trace(&plans, |u| u.package == "wide")?;
+    wide.source = "wide";
+    let mut busy = trace(&plans, |u| u.package == "busy")?;
+    busy.source = "busy";
+    let mut reports = [wide, busy];
+    for (wide, busy, first) in [
+        (None, None, "wide"),
+        (Some(2), Some(3), "wide"),
+        (Some(2), Some(5), "busy"),
+        (Some(0), None, "busy"),
+    ] {
+        reports[0].commits = wide;
+        reports[1].commits = busy;
+        let text = render::reports(&reports, "edit", &FanoutCmd::default());
+        let row = text
+            .lines()
+            .find(|line| line.ends_with("wide") || line.ends_with("busy"))
+            .expect("ranking");
+        assert!(row.ends_with(first), "{text}");
+    }
     Ok(())
 }
