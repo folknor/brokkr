@@ -130,7 +130,7 @@ struct Lab {
     home: PathBuf,
     root: PathBuf,
     target: PathBuf,
-    flags: bool,
+    flags: Option<&'static str>,
 }
 
 impl Lab {
@@ -178,7 +178,7 @@ esac
         Self {
             root,
             home,
-            flags: false,
+            flags: None,
             target: dir.join("warm"),
         }
     }
@@ -221,11 +221,11 @@ esac
         command
             .env("BUILD_SEQUENCE_HELPER", std::env::current_exe().unwrap())
             .env("BUILD_SEQUENCE_TARGET", &self.target);
-        if self.flags {
-            command.env("RUSTFLAGS", "-Cdebuginfo=0");
+        if let Some(flags) = self.flags {
+            command.env("RUSTFLAGS", flags);
         }
         eprintln!(
-            "{:?} {:?} flags={} {args:?} {work:?}",
+            "{:?} {:?} flags={:?} {args:?} {work:?}",
             self.root,
             self.target.file_name(),
             self.flags
@@ -235,6 +235,7 @@ esac
             .args(args)
             .env("HOME", &self.home)
             .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
             .env("RUSTC_WRAPPER", self.home.join("cc"))
             .env("RUSTDOC", self.home.join("doc"))
             .output()
@@ -266,6 +267,7 @@ esac
             .count();
         eprintln!("cc={cc} doc={doc}");
         match work {
+            Work::Calls(c, d) => assert_eq!((cc, doc), (c, d), "{log}{calls}"),
             Work::Cold => assert!(cc > 0, "{log}"),
             Work::Warm => assert_eq!((cc, doc), (0, 0), "{log}{calls}"),
             // Known failure: documentation variants still overwrite one another.
@@ -283,13 +285,16 @@ esac
 #[derive(Debug, Clone, Copy)]
 enum Work {
     Cold,
+    /// Compiler calls and documentation calls, excluding probes and doctests.
+    Calls(usize, usize),
     Warm,
     KnownDocRebuild,
     Interrupted,
     Any,
 }
-use Work::{Any, Cold, Warm};
+use Work::{Any, Calls, Cold, Warm};
 
+const FLAGS: &str = "-Cdebuginfo=0";
 const CHECK: &[&str] = &["check"];
 const TEST: &[&str] = &["test", "-p", "app"];
 const LIB: &[&str] = &["test", "-p", "shared", "library"];
@@ -300,10 +305,33 @@ const ONE: &str = "bin-1-false lib-1-false";
 fn build_sequence_shell() {
     let mut lab = Lab::new(1);
     lab.config(PLAIN);
-    lab.flags = true;
-    lab.run(CHECK, ONE, Cold);
+    lab.flags = Some(FLAGS);
+    lab.run(CHECK, ONE, Calls(14, 0));
+    // Select just one test of app. The next check still needs its other targets.
+    lab.run(&["check", "--", "--test", "run"], "bin-1-false", Warm);
+    lab.run(CHECK, ONE, Warm);
     lab.run(&["check", "-p", "shared"], "lib-1-false", Warm);
     lab.run(CHECK, ONE, Warm);
+}
+
+fn alternate_shells(mut lab: Lab, first: Option<&'static str>) {
+    lab.config(PLAIN);
+    for work in [Calls(14, 0), Warm] {
+        for flags in [first, Some(FLAGS)] {
+            lab.flags = flags;
+            lab.run(CHECK, ONE, work);
+        }
+    }
+}
+
+#[test]
+fn build_sequence_configured_and_shell() {
+    alternate_shells(Lab::new(13), None);
+}
+
+#[test]
+fn build_sequence_two_shells() {
+    alternate_shells(Lab::new(14), Some("-Cdebuginfo=1"));
 }
 
 #[test]
@@ -347,15 +375,64 @@ skip_phases=['member_check','clippy']
     // A selected library alone would never exercise the widened roots.
     let calls = fs::read_to_string(lab.home.join("work")).unwrap();
     assert!(calls.contains(" --crate-name app "), "{calls}");
-    lab.expect_exit(&["check", "--profile", "other"], "lib-1-false", Cold, 10);
+    lab.expect_exit(
+        &["check", "--profile", "other"],
+        "lib-1-false",
+        Calls(2, 0),
+        10,
+    );
     lab.run(release, "lib-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_release_selection() {
+    let lab = Lab::new(15);
+    lab.config(&format!("{PLAIN}packages=['shared']\nprofile='release'\n"));
+    // Link-time optimization widens the build. Even without a name
+    // filter only the selected library's tests may run.
+    lab.run(CHECK, "lib-1-false", Calls(15, 0));
+    lab.run(CHECK, "lib-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_clippy() {
+    let lab = Lab::new(16);
+    lab.config(PLAIN);
+    write(
+        &lab.root.join("app/tests/run.rs"),
+        r#"#[test]
+fn empty() {
+    let items = Vec::<u8>::new();
+    assert!(items.len() == 0);
+}
+"#,
+    );
+    for work in [Calls(6, 0), Warm] {
+        let log = lab.expect_exit(CHECK, "", work, 1);
+        assert!(log.contains("clippy::len_zero"), "{log}");
+    }
+}
+
+#[test]
+fn build_sequence_doc_input() {
+    let lab = Lab::new(17);
+    lab.config(&format!("\n[rustdoc]\n{PLAIN}"));
+    lab.run(CHECK, ONE, Calls(14, 2));
+    lab.run(LIB, "lib-1-false", Warm);
+    lab.run(CHECK, ONE, Warm);
+
+    let source = lab.root.join("shared/src/lib.rs");
+    let text = fs::read_to_string(&source).unwrap();
+    replace_at_old_time(&source, &format!("/// See [old_time_probe].\n{text}"));
+    let log = lab.expect_exit(CHECK, "", Any, 1);
+    assert!(log.contains("unresolved link to `old_time_probe`"), "{log}");
 }
 
 #[test]
 fn build_sequence_docs() {
     let lab = Lab::new(4);
     lab.config(&format!("\n[rustdoc]\n{PLAIN}{EXTRA}"));
-    let first = lab.expect_exit(CHECK, "", Cold, 1);
+    let first = lab.expect_exit(CHECK, "", Calls(16, 4), 1);
     let again = lab.expect_exit(CHECK, "", Work::KnownDocRebuild, 1);
     let diagnostics = |log: &str| {
         log.lines()
@@ -377,10 +454,16 @@ fn build_sequence_docs() {
 fn build_sequence_cached_warning() {
     let lab = Lab::new(11);
     lab.config(&format!("\n[rustdoc]\n{EXTRA}"));
-    for work in [Cold, Warm] {
+    for work in [Calls(8, 2), Warm] {
         let log = lab.expect_exit(CHECK, "", work, 1);
         assert!(log.contains("unresolved link to `missing_probe`"), "{log}");
     }
+}
+
+fn replace_at_old_time(path: &Path, content: &str) {
+    let time = path.metadata().unwrap().modified().unwrap();
+    write(path, content);
+    fs::File::open(path).unwrap().set_modified(time).unwrap();
 }
 
 #[test]
@@ -389,21 +472,17 @@ fn build_sequence_inputs() {
     lab.config(PLAIN);
     lab.run(TEST, "bin-1-false", Cold);
     let input = lab.root.join("shared/input");
-    let time = input.metadata().unwrap().modified().unwrap();
-    write(&input, "2");
-    fs::File::open(input).unwrap().set_modified(time).unwrap();
+    replace_at_old_time(&input, "2");
     lab.run(TEST, "bin-2-false", Cold);
     lab.run(TEST, "bin-2-false", Warm);
     lab.config(EXTRA);
     lab.run(TEST, "bin-2-true", Cold);
     lab.run(TEST, "bin-2-true", Warm);
     let source = lab.root.join("app/src/main.rs");
-    let time = source.metadata().unwrap().modified().unwrap();
-    write(
+    replace_at_old_time(
         &source,
         &fs::read_to_string(&source).unwrap().replace("bin", "new"),
     );
-    fs::File::open(source).unwrap().set_modified(time).unwrap();
     lab.run(TEST, "new-2-true", Cold);
     lab.run(TEST, "new-2-true", Warm);
 }
@@ -430,20 +509,40 @@ fn files(target: &Path) -> BTreeSet<PathBuf> {
 
 #[test]
 fn build_sequence_inventory() {
-    let lab = Lab::new(6);
+    // Compare the two feature variants of just the library. The app and
+    // build script would multiply the cost of all four sweep builds.
+    let library = |seed| {
+        let lab = Lab::new(seed);
+        let manifest = lab.root.join("Cargo.toml");
+        write(
+            &manifest,
+            &fs::read_to_string(&manifest).unwrap().replace("'app',", ""),
+        );
+        fs::remove_file(lab.root.join("shared/build.rs")).unwrap();
+        let source = lab.root.join("shared/src/lib.rs");
+        write(
+            &source,
+            &fs::read_to_string(&source)
+                .unwrap()
+                .replace(r#"env!("VALUE")"#, r#""1""#),
+        );
+        lab
+    };
+    let lab = library(6);
+    let extra_config = EXTRA.replace("'app',", "");
     // The cold builds can run alongside the combined one. Each has
     // its own workspace, HOME, lock, target and list of stores.
     let alone = |seed, config: &str, expected: &str| {
-        let cold = Lab::new(seed);
+        let cold = library(seed);
         cold.config(config);
-        cold.run(CHECK, expected, Cold);
+        cold.run(CHECK, expected, Calls(4, 0));
         files(&cold.target)
     };
     let wanted = std::thread::scope(|scope| {
-        let plain = scope.spawn(|| alone(61, PLAIN, ONE));
-        let extra = scope.spawn(|| alone(62, EXTRA, "bin-1-true lib-1-true"));
-        lab.config(&format!("{PLAIN}{EXTRA}"));
-        lab.run(CHECK, BOTH, Cold);
+        let plain = scope.spawn(|| alone(61, PLAIN, "lib-1-false"));
+        let extra = scope.spawn(|| alone(62, &extra_config, "lib-1-true"));
+        lab.config(&format!("{PLAIN}{extra_config}"));
+        lab.run(CHECK, "lib-1-false lib-1-true", Calls(7, 0));
         &plain.join().unwrap() | &extra.join().unwrap()
     });
     let actual = files(&lab.target);
@@ -453,6 +552,13 @@ fn build_sequence_inventory() {
         &wanted - &actual,
         &actual - &wanted
     );
+}
+
+#[test]
+fn build_sequence_sweeps() {
+    let lab = Lab::new(12);
+    lab.config(&format!("{PLAIN}{EXTRA}"));
+    lab.run(CHECK, BOTH, Calls(26, 0));
     lab.run(LIB, "lib-1-false lib-1-true", Warm);
     lab.run(CHECK, BOTH, Warm);
 }
@@ -572,6 +678,34 @@ fn build_sequence_pressure() {
 }
 
 #[test]
+fn build_sequence_other_store() {
+    let first = Lab::new(18);
+    first.config(PLAIN);
+    first.run(TEST, "bin-1-false", Cold);
+    let mut second = first.cold("other");
+    second.root = first.home.with_file_name("two");
+    workspace(&second.root, 2);
+    second.config(PLAIN);
+    let user = first.home.join(".config/brokkr/brokkr.toml");
+    let original = fs::read_to_string(&user).unwrap();
+    write(&user, &format!("{original}build_budget='1'\n"));
+    second.run(TEST, "bin-2-false", Cold);
+    write(&user, &original);
+    first.run(TEST, "bin-1-false", Calls(5, 0));
+}
+
+#[test]
+fn build_sequence_doctest_retention() {
+    let lab = Lab::new(19);
+    lab.config(&format!("{PLAIN}{EXTRA}doc_only=true\n"));
+    let args = &["test", "-p", "shared"];
+    let expected = "lib-1-false doc-1-true";
+    lab.run(args, expected, Cold);
+    lab.run(TEST, "bin-1-false", Cold);
+    lab.run(args, expected, Warm);
+}
+
+#[test]
 fn build_sequence_doctest() {
     let lab = Lab::new(9);
     lab.config(&format!("{PLAIN}doc_only=true\n"));
@@ -621,7 +755,7 @@ fn build_sequence_generated() {
         lab.root.clone_from(&roots[checkout]);
         let extra = bits & 2 != 0;
         lab.config(if extra { EXTRA } else { PLAIN });
-        lab.flags = bits & 4 != 0;
+        lab.flags = (bits & 4 != 0).then_some(FLAGS);
         if bits & 8 != 0 {
             values[checkout] += 10;
             write(

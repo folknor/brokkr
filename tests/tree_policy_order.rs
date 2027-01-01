@@ -672,7 +672,20 @@ fn sandbox_handoff_with_script_only() {
 
 fn helper(fixture: &Compile) -> Process {
     let pid = fs::read_to_string(fixture.project.join("helper")).unwrap();
-    Process::open(pid.trim().parse().unwrap(), "sleep")
+    let pid = pid.trim().parse().unwrap();
+    // The launcher can publish $! and exit before its child execs sleep.
+    let comm = format!("/proc/{pid}/comm");
+    loop {
+        let name = fs::read_to_string(&comm).unwrap();
+        if name.trim() == "sleep" {
+            return Process::open(pid, "sleep");
+        }
+        assert!(
+            Instant::now() < fixture.deadline,
+            "helper {pid} still {name}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]

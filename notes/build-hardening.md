@@ -337,23 +337,36 @@ second two-variant check. Today that run did four documentation calls and
 no compilations. A single variant reused its warning without either call.
 Both cases check the diagnostic. Only the extra variant has the bad link.
 
-The fixed cases include full, narrow, full under inherited `RUSTFLAGS`,
-a release sweep widened by link-time optimization across an unrelated dev
-check, and two copies sharing a target. Both copies exist before either
-builds. Edits with restored modification times cover a script input and
-Rust source. The budget case sets `build_budget` to one byte in the private
-home. Collection runs while the front end is waiting for a compiler, before
-the wrapper kills that front end. No step waits a fixed interval.
+The original shell case narrowed by package. It missed the loss of sibling
+test targets. Under inherited `RUSTFLAGS` the test now runs a full check,
+`check -- --test run`, then a full check again. Both later runs must be
+warm. Separate cases alternate a shell with the configured build and two
+values of the same flag. The plain cold check requires 14 compiler calls
+and the two-sweep check 26. A Clippy warning in an integration test must
+appear on the first check and again without compiling.
 
-Here `brokkr test build_sequence` took 26.3s serially. With the root
-check running cases in parallel the longest took 8.2s. The whole test
-phase took 11.3s. The wrappers and test records decide the verdict,
-never an elapsed time.
+A release sweep widened by link-time optimization stays warm across an
+unrelated dev check. Without a name filter it must still run only the
+selected package's tests. Two checkouts sharing a target both exist before
+either builds. Edits with restored modification times cover a script input,
+Rust source and a documentation link. A test between two documentation
+runs or two doctest runs must leave the second warm.
+
+The budget cases set `build_budget` to one byte in the private home,
+including a run that must evict builds in another store. Collection runs
+while the front end waits for a compiler, before the wrapper kills that
+front end. The interruption case leaves brokkr itself alive.
+
+On bygg the 20 sequence cases took 45.9s serially. In a parallel check
+the inventory case took 3.9s and the longest sequence took 8.7s. The
+test phase took 13.3s. The wrappers and test records decide the verdict.
 
 Deliberate faults tried locally, then removed:
 
 | Fault | What failed |
 |---|---|
+| Retire sibling test targets under a shell flag | One compiler on return to the full check |
+| Skip Clippy and report success | Missing failure for the warning and only 14 of 26 compiler calls in two sweeps |
 | Omit test builds from the census | Six compilers on the return to release |
 | Keep all tests for an explicit test target | Extra bin test files after narrowing the config |
 | Drop the app to shared edge from the plan seen by the probe | The direct dependency assertion |
@@ -361,13 +374,18 @@ Deliberate faults tried locally, then removed:
 | Demand zero documentation calls with shared output | The two-variant warm check |
 | Leave out the extra sweep | Missing records from the program and library |
 
-The file comparison covers the two ordinary sweeps and a change of target
-selection. It checks paths under the store's Cargo target, with incremental
-compilation off. It doesn't compare bytes or model every possible command
-history. Random runs vary the checkout, features, shell flags, input edits,
-clean and the selected test. Death, eviction, documentation and release
-are separate fixed cases. No concurrent edits, real disk exhaustion,
-fixture lints, launch probe, run or install. No new brokkr fault found.
+The file comparison covers two feature sweeps of the library alone and
+a change of target selection in the app. It checks paths under the store's
+Cargo target with incremental compilation off. It doesn't compare bytes.
+The two-package case checks records and compiler counts across a library
+test between full checks.
+
+Generated runs vary the checkout, features, shell flags, input edits,
+clean and the selected test. They require a warm immediate repeat but
+allow any compiler count on the first run in the reused target.
+Interruption, eviction, documentation and release are separate fixed
+cases. No concurrent edits, real disk exhaustion, fixture lints, launch
+probe, run or install. No new brokkr fault found.
 
 ### Landing 5: plain cargo never compiles
 

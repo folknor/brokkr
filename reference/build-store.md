@@ -181,6 +181,11 @@ store. Size advice uses the open store connection when the command has
 one. Closing a separate file descriptor for a copy could release the
 process's SQLite locks.
 
+Listings share a lock on the scratch directory from before creating a
+copy until after removing it. A listing that can take the lock exclusively
+first removes abandoned `.brokkr-list-TOKEN` directories. If another
+listing holds the shared lock, cleanup waits for a later listing.
+
 An exclusive flock on the directory serializes admission through the
 downgrade to shared mode. The first opener can lock the marker exclusively
 and writes the device and inode of its held lock descriptor to `owner`
@@ -369,8 +374,10 @@ They exclude compiler probes and the rustdoc process that runs doctests.
 The tests, doctest and program append their identities, feature state and
 build script value to a file. Each command has an expected exit status and
 list of records. A skipped sweep fails even if a cold run skips it too.
+The full checks also compare compiler counts. An integration test with
+a Clippy warning must fail on both a cold and a warm check.
 
-The inventory case builds each sweep alone in a fresh workspace. It
+The inventory case builds the library alone in each of two fresh workspaces. It
 compares the union of the relative file paths with a check of both sweeps.
 It disables incremental compilation because Cargo chooses new session names.
 The comparison includes fingerprints and links. It checks names, not bytes.

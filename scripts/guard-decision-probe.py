@@ -252,6 +252,7 @@ def real_cargo_stage(guard, plan, home, owner):
             plan["home_env"]: str(home),
             "CARGO_HOME": str(cargo_home),
             "CARGO_TARGET_DIR": str(home / "target"),
+            "CARGO_BUILD_BUILD_DIR": str(home / "target"),
             "CARGO_CACHE_RUSTC_INFO": "0",
             "RUSTC": str(rustc),
             "RUSTC_WRAPPER": str(guard),
