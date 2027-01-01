@@ -52,7 +52,9 @@ can reserve earlier to set its program search path. A checkout that
 overlaps another in the shared directory gets a private directory and
 keeps it even if the first checkout goes away.
 
-Schema version 5 keeps the paths and closures from versions 3 and 4.
+Schema version 6 keeps the paths and closures from versions 3 through 5.
+Old selections gain evidence of which packages the config asked for when
+brokkr next builds them.
 After settling interrupted attempts, brokkr reads the package IDs in each
 closure to recover shared reservations. This includes packages built only
 as dependencies. For old working directories it also checks enclosing
@@ -102,7 +104,8 @@ hours. The rules are these:
 - The roots in the plan get new closures.
 - Changing compiler, flags or features for a selected package leaves
   unselected packages alone. A plan widened for link-time optimization
-  covers the whole domain.
+  covers the whole domain. A later plan for the full configured package
+  and target sets can retire the extra roots even if it no longer widens.
 - A root is gone when no selection of targets has it any more. The store
   records which selections have had a root in their plan. One takes its root
   back when it is planned again for the whole domain, or for the whole package,
@@ -121,8 +124,9 @@ hours. The rules are these:
 
 A configured sweep can have several selections of targets. Within the same
 part, a check can take all tests and `brokkr test` one of them. Targets only
-pick roots, so the selections share a root's closure. A narrow selection
-leaves the other selections' roots alone. There is one
+pick roots, so the selections share a root's closure. The store sorts
+and deduplicates names within each target kind before hashing a selection.
+A narrow selection leaves the other selections' roots alone. There is one
 exception. For everything but tests, cargo lets dev-dependencies take part in
 resolving features only if the selection has a test, example or benchmark. The
 same root then has other units, so it is two obligations, and both are kept.
@@ -134,8 +138,21 @@ names alone would keep the builds of a package that left an `alone` sweep,
 or of an operation a sweep no longer does.
 The census uses the configured package and target sets before command-line
 filters. Removing a member from a workspace sweep or its support list can
-therefore retire its roots while the member still exists. The store also
-drops roots of missing targets and checkouts.
+therefore retire its roots while the member still exists.
+
+The front end can build more than those sets predict. For example, with
+link-time optimization a request for one member can build every member's
+tests. At settlement the store records the configured package set's digest
+beside the target selection for each root in the plan. For target filters
+without an exact match, it records a digest of all the package and target
+sets for that sweep, part and operation. An unchanged selection keeps every
+root the plan needed, even across unrelated checks. A plan-only request
+adds no evidence and replaces no closures.
+
+The store still drops roots of missing targets and checkouts. When it
+collects an idle store, it also drops configured builds whose recorded
+directory no longer has a `brokkr.toml`. This needs no census. An error
+checking the path leaves the builds in place.
 
 Only the workspace that contains the invocation root gets a census, once
 per resolved store path. Without a project config brokkr skips the census.

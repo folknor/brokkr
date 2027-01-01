@@ -629,7 +629,9 @@ including the default profile for named tests.
 You can start brokkr in a workspace member or select it with `-C`.
 Within one store, all members use the workspace's Cargo directory.
 If members have their own `brokkr.toml` files, each config keeps its own
-builds, even when two configs use the same sweep name.
+builds, even when two configs use the same sweep name. If you move or
+remove a config, brokkr drops its builds at the next idle collection.
+Other configs still keep any builds they share with it.
 
 You can also build two copies of a workspace in the same target directory.
 The first keeps its builds. The second gets a private Cargo directory if
@@ -638,9 +640,12 @@ root. This includes path dependencies outside the member list. Both
 directories count toward the same budget. After you remove a checkout,
 brokkr removes its private directory when it next collects the idle store.
 
-Changing flags or compiler for one package leaves unselected packages'
-builds in the store until you plan them again. Without a project config,
-brokkr skips the comparison with configured builds.
+Changing flags or compiler for one package leaves other packages' builds
+alone unless the front end plans them too. With link-time optimization,
+selecting one package can still build the whole workspace. The store keeps
+those extra builds across unrelated checks while the selection stays
+configured. Without a project config, brokkr skips the comparison with
+configured builds.
 
 A forwarded feature, profile, platform, manifest, `--config` or `-Z` option
 makes a sweep a one-off. A package or test filter alone keeps the configured

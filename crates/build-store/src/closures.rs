@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use brokkr_build_plan::{
     Mode, Names, Operation, Outcome, Plan, Request, TargetKind, Targets, Unit,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::attempt::Row;
 use crate::records::{self, Ids, write};
@@ -80,8 +80,19 @@ impl Store {
         })?;
         let db = self.db();
         let gone = write(&db, |conn| {
-            configure(conn, checkout, &census.config, &census.builds)?;
-            let gone = drop_absent(conn, checkout, census)?;
+            let mut configured = HashMap::<_, Vec<_>>::new();
+            for build in &census.builds {
+                configured
+                    .entry((
+                        build.sweep.as_str(),
+                        build.part.as_deref().unwrap_or_default(),
+                        operation(&build.operation),
+                    ))
+                    .or_default()
+                    .push(build);
+            }
+            configure(conn, checkout, &census.config, &configured)?;
+            let gone = drop_absent(conn, checkout, census, &configured)?;
             Ok(gone + drop_checkouts(conn, checkout)?)
         })?;
         if gone > 0 {
@@ -91,46 +102,49 @@ impl Store {
     }
 }
 
+type Builds<'a> = HashMap<(&'a str, &'a str, &'a str), Vec<&'a ConfiguredBuild>>;
+
 /// Replace what the records say the config of `checkout` asks for.
 fn configure(
     conn: &Connection,
     checkout: &str,
     config: &str,
-    builds: &[ConfiguredBuild],
+    builds: &Builds<'_>,
 ) -> Result<(), Error> {
     conn.execute(
         "DELETE FROM configured WHERE checkout = ?1 AND config = ?2",
         params![checkout, config],
     )?;
     let mut insert = conn.prepare_cached(
-        "INSERT INTO configured (checkout, sweep, part, operation, targets, config)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO configured (checkout, sweep, part, operation, targets, config, packages, scope)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    for build in builds {
-        insert.execute(params![
-            checkout,
-            build.sweep,
-            build.part.as_deref().unwrap_or_default(),
-            operation(&build.operation),
-            build.targets.as_ref().map(digest).transpose()?,
-            config,
-        ])?;
+    for (&(sweep, part, operation), group) in builds {
+        let mut selections = BTreeSet::new();
+        for build in group {
+            selections.insert((
+                build.targets.as_ref().map(target_digest).transpose()?,
+                build.packages.as_ref().map(digest).transpose()?,
+            ));
+        }
+        // A narrowing has no exact row. Its evidence lasts while this
+        // operation's set of configured selections stays the same.
+        let scope = digest(&selections)?;
+        for (targets, packages) in selections {
+            insert.execute(params![
+                checkout, sweep, part, operation, targets, config, packages, scope
+            ])?;
+        }
     }
     Ok(())
 }
 
-fn drop_absent(conn: &Connection, checkout: &str, census: &Census) -> Result<usize, Error> {
-    let mut configured = HashMap::<_, Vec<_>>::new();
-    for build in &census.builds {
-        configured
-            .entry((
-                build.sweep.as_str(),
-                build.part.as_deref().unwrap_or_default(),
-                operation(&build.operation),
-            ))
-            .or_default()
-            .push(build);
-    }
+fn drop_absent(
+    conn: &Connection,
+    checkout: &str,
+    census: &Census,
+    configured: &Builds<'_>,
+) -> Result<usize, Error> {
     let known = census.targets.as_ref().map(|targets| {
         targets
             .iter()
@@ -141,12 +155,21 @@ fn drop_absent(conn: &Connection, checkout: &str, census: &Census) -> Result<usi
         "SELECT id, package, kind, target, adhoc, sweep, part, operation FROM obligations
          WHERE checkout = ?1 AND (config = ?2 OR adhoc <> '')",
     )?;
+    // The front end can build roots outside the requested packages. A
+    // selection still in the census proves that it needed those roots.
+    let mut planned = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM selections s JOIN configured c
+         ON (c.targets = s.targets AND c.packages = s.evidence) OR c.scope = s.evidence
+         WHERE s.obligation = ?1 AND c.checkout = ?2 AND c.config = ?3
+         AND c.sweep = ?4 AND c.part = ?5 AND c.operation = ?6)",
+    )?;
     let mut rows = statement.query(params![checkout, census.config])?;
     let mut stale = Vec::new();
     while let Some(row) = rows.next()? {
         let field = |i: usize| row.get_ref(i)?.as_str().map_err(rusqlite::Error::from);
         let key = (field(5)?, field(6)?, field(7)?);
         let target = (field(1)?, field(2)?, field(3)?);
+        let id: i64 = row.get(0)?;
         if known.as_ref().is_some_and(|all| !all.contains(&target))
             || (field(4)?.is_empty()
                 && !configured.get(&key).is_some_and(|builds| {
@@ -160,9 +183,13 @@ fn drop_absent(conn: &Connection, checkout: &str, census: &Census) -> Result<usi
                                 .as_ref()
                                 .is_none_or(|t| crate::validate::selected(t, target.1, target.2))
                     })
-                }))
+                })
+                && !planned.query_row(
+                    params![id, checkout, census.config, key.0, key.1, key.2],
+                    |r| r.get::<_, bool>(0),
+                )?)
         {
-            stale.push(row.get::<_, i64>(0)?);
+            stale.push(id);
         }
     }
     let mut delete = conn.prepare_cached("DELETE FROM obligations WHERE id = ?1")?;
@@ -216,20 +243,22 @@ impl Settle<'_> {
         let abandoned = self.outcome.is_none() && self.mark_unfinished(conn, &ids)?;
         let before = self.held(conn)?;
         let roots = self.roots(&ids);
-        if self.row.adhoc.is_empty() {
-            self.retire_configured(conn)?;
+        let targets = target_digest(&self.request.targets)?;
+        let evidence = if self.row.adhoc.is_empty() {
+            self.retire_configured(conn, &targets)?
         } else {
-            self.retire_adhoc(conn, &roots)?;
-        }
-        let targets = digest(&self.request.targets)?;
+            self.retire_adhoc(conn, &roots, &targets)?;
+            None
+        };
         let now = now();
         for (key, root) in roots {
             let closure = records::closure(conn, &root)?;
             let obligation = self.oblige(conn, &key, closure, now)?;
             conn.prepare_cached(
-                "INSERT OR IGNORE INTO selections (obligation, targets) VALUES (?1, ?2)",
+                "INSERT INTO selections (obligation, targets, evidence) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET evidence = excluded.evidence",
             )?
-            .execute(params![obligation, targets])?;
+            .execute(params![obligation, targets, evidence])?;
         }
         conn.execute(
             "DELETE FROM obligations WHERE id NOT IN (SELECT obligation FROM selections)",
@@ -308,14 +337,18 @@ impl Settle<'_> {
     /// Neither the domain nor the selection need name those packages (a
     /// group can be the whole domain, or cargo can widen a selection).
     /// Keep sibling attempts of this invocation, including other operations.
-    fn retire_adhoc(&self, conn: &Connection, roots: &BTreeMap<RootKey, Ids>) -> Result<(), Error> {
+    fn retire_adhoc(
+        &self,
+        conn: &Connection,
+        roots: &BTreeMap<RootKey, Ids>,
+        targets: &str,
+    ) -> Result<(), Error> {
         let row = self.row;
         let mut retire = conn.prepare_cached(
             "DELETE FROM selections WHERE targets = ?7 AND obligation IN (
              SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
              AND part = ?4 AND package = ?5 AND session <> ?6 AND operation = ?8)",
         )?;
-        let targets = digest(&self.request.targets)?;
         let packages: BTreeSet<_> = roots.keys().map(|[package, ..]| package).collect();
         for package in packages {
             if !self.plan.widened
@@ -343,15 +376,15 @@ impl Settle<'_> {
     }
 
     /// Take back this selection only for the packages it was planned for.
-    fn retire_configured(&self, conn: &Connection) -> Result<(), Error> {
+    fn retire_configured(&self, conn: &Connection, targets: &str) -> Result<Option<String>, Error> {
         let row = self.row;
         let operation = operation(&self.request.operation);
-        let targets = digest(&self.request.targets)?;
         // The config's own selection also ends what only narrower ones have.
-        let configured: bool = conn
+        let selection = conn
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM configured WHERE checkout = ?1 AND sweep = ?2
-                 AND part = ?3 AND operation = ?4 AND targets = ?5 AND config = ?6)",
+                "SELECT targets IS ?5, packages, scope FROM configured
+                 WHERE checkout = ?1 AND sweep = ?2 AND part = ?3 AND operation = ?4
+                 AND config = ?6 ORDER BY targets IS ?5 DESC LIMIT 1",
             )?
             .query_row(
                 params![
@@ -362,8 +395,16 @@ impl Settle<'_> {
                     targets,
                     row.config
                 ],
-                |row| row.get(0),
-            )?;
+                |row| {
+                    Ok((
+                        row.get::<_, bool>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (configured, members, scope) = selection.unwrap_or_default();
         let mut take_back = conn.prepare_cached(
             "DELETE FROM selections WHERE obligation IN (
                  SELECT id FROM obligations WHERE checkout = ?1 AND adhoc = ?2 AND sweep = ?3
@@ -373,17 +414,24 @@ impl Settle<'_> {
                  AND operation = ?5 AND config = ?9
                  AND (configured.targets IS NULL OR configured.targets = selections.targets))))",
         )?;
-        // `None` is every package. The plan has all of the domain's roots then.
-        let whole = self.request.select.is_empty() || self.plan.widened;
+        // A repeat of the full configured request can stop widening.
+        // A partial request cannot speak for the other packages.
+        let selected: BTreeSet<_> = self
+            .request
+            .select
+            .iter()
+            .filter(|select| select.target.is_none())
+            .map(|select| select.package.as_str())
+            .collect();
+        let whole = self.request.select.is_empty()
+            || self.plan.widened
+            || (configured
+                && !selected.is_empty()
+                && members.as_ref() == Some(&digest(&selected)?));
         let packages: Vec<Option<&str>> = if whole {
             vec![None]
         } else {
-            self.request
-                .select
-                .iter()
-                .filter(|select| select.target.is_none())
-                .map(|select| Some(select.package.as_str()))
-                .collect()
+            selected.into_iter().map(Some).collect()
         };
         for package in packages {
             take_back.execute(params![
@@ -398,7 +446,7 @@ impl Settle<'_> {
                 row.config
             ])?;
         }
-        Ok(())
+        Ok(if configured { members } else { scope })
     }
 
     /// The plan's roots with the directories each needs. Roots that an
@@ -572,10 +620,53 @@ pub fn relative(target: &Path, path: &Path) -> Result<String, Error> {
         })
 }
 
+fn target_digest(targets: &Targets) -> Result<String, Error> {
+    let mut value = targets.clone();
+    if let Targets::Only {
+        bins,
+        examples,
+        tests,
+        benches,
+        ..
+    } = &mut value
+    {
+        for names in [bins, examples, tests, benches] {
+            if let Names::Only(names) = names {
+                names.sort_unstable();
+                names.dedup();
+            }
+        }
+    }
+    digest(&value)
+}
+
 fn digest(value: &impl serde::Serialize) -> Result<String, Error> {
     let bytes = serde_json::to_vec(value)
         .map_err(|e| Error::Refused(format!("cannot encode a target selection: {e}")))?;
     Ok(format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&bytes)))
+}
+
+/// A config can move or disappear without another successful census.
+/// Leave an inaccessible path alone. Only absence proves the scope is gone.
+pub(crate) fn drop_missing_configs(conn: &Connection) -> Result<(), Error> {
+    let mut statement = conn.prepare_cached(
+        "SELECT config FROM configured WHERE config <> ''
+         UNION SELECT config FROM obligations WHERE config <> '' AND adhoc = ''",
+    )?;
+    let configs = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    for config in configs {
+        let dir = Path::new(&config);
+        if dir.is_absolute() && matches!(files::exists(&dir.join("brokkr.toml")), Ok(false)) {
+            conn.execute("DELETE FROM configured WHERE config = ?1", [&config])?;
+            conn.execute(
+                "DELETE FROM obligations WHERE config = ?1 AND adhoc = ''",
+                [&config],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// A package nobody builds again has no successor to retire it. Age each

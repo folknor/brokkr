@@ -274,3 +274,102 @@ fn inherited_flags_keep_a_full_test_build_warm() -> Result<(), DevError> {
     }
     Ok(())
 }
+
+#[test]
+fn release_rotation_keeps_widened_roots() -> Result<(), DevError> {
+    release_rotation(true)
+}
+
+#[test]
+fn release_rotation_drops_removed_packages() -> Result<(), DevError> {
+    release_rotation(false)
+}
+
+fn release_rotation(lto: bool) -> Result<(), DevError> {
+    let console = ConsoleSession::new();
+    let root = crate::test_scratch::cargo_fixture(if lto { "wide" } else { "ordinary" });
+    let target = root.join("target");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            "[workspace]\nmembers=['a','b']\nresolver='3'\n[profile.release]\nlto={lto}\nopt-level=0\n"
+        ),
+    )?;
+    for name in ["a", "b"] {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n[lib]\npath='lib.rs'\n"
+            ),
+        )?;
+        fs::write(dir.join("lib.rs"), "")?;
+    }
+    let metadata = super::metadata::load(&console, &root, super::path_query(), &[], None)?;
+    let members = super::WorkspaceMembers::of(&metadata);
+    let packages = super::path_packages(&metadata);
+    let mut extra = None;
+    for i in 0..3 {
+        let both = !lto && i == 0;
+        let group = if both { "'a','b'" } else { "'a'" };
+        fs::write(
+            root.join("brokkr.toml"),
+            format!(
+                "project='probe'\n[[check]]\nname='release'\nresolve='workspace'\nprofile='release'\npackages=[{group}]\n[[check]]\nname='dev'\nresolve='workspace'\npackages=['a']\n"
+            ),
+        )?;
+        let detection = super::Detection::load(&console, root.clone(), root.clone())?;
+        let cfg = super::Configuration::new(Some(&detection), std::iter::empty())?;
+        let census = cfg.census(&metadata).expect("governed");
+        let store = super::Store::open(&target, &root.metadata()?)?;
+        store.reconcile(&root, &census)?;
+        let mut args = vec!["test", "--resolve=workspace", "--tests", "-p", "a"];
+        if both {
+            args.extend(["-p", "b"]);
+        }
+        if i != 1 {
+            args.push("--release");
+        }
+        let owner = Owner::entry(if i == 1 { "dev" } else { "release" });
+        let mut work = owner.work(&root);
+        work.config = census.config;
+        let call = Call::new(&args, &root, &[], owner);
+        let mut request = super::request::parse(&args, &root, &members)?;
+        request.use_checksums();
+        let mut attempt = store.begin(&work, &packages, &mut request)?;
+        let prepared = crate::output::child::prepare_front_end(&console, &call)?;
+        crate::output::child::run_front_end(
+            &console,
+            &super::program()?,
+            &attempt.request(),
+            &call,
+            prepared,
+            true,
+        )?
+        .check_success("test build")?;
+        let finished = attempt.finish()?;
+        let plan = finished.plan.expect("plan");
+        let outcome = finished.outcome.expect("completed");
+        assert_eq!(plan.widened, lto && i != 1);
+        if i == 0 {
+            extra = Some(
+                plan.units
+                    .iter()
+                    .find(|u| u.package == "b")
+                    .expect("b built")
+                    .dir
+                    .clone(),
+            );
+        }
+        if i == 2 {
+            assert!(outcome.compiled.is_empty(), "{:?}", outcome.compiled);
+        }
+        attempt.release()?;
+        store.collect()?;
+        if i == 1 && !lto {
+            assert!(!extra.as_ref().expect("first build").exists());
+        }
+    }
+    Ok(())
+}

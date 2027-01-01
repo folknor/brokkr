@@ -63,6 +63,9 @@ impl Store {
             .map(|dir| (dir.id, dir.path.as_str()))
             .collect();
         let retained = crate::checkouts::retained(conn)?;
+        if retained.is_some() {
+            closures::drop_missing_configs(conn)?;
+        }
         closures::expire_adhoc(conn)?;
         let closures = records::closures(conn)?;
         let mut held: HashSet<&str> = closures

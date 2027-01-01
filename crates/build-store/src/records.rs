@@ -14,7 +14,7 @@ use crate::Error;
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,
-    version: 5,
+    version: 6,
     legacy_version_zero: false,
     legacy: &[],
 };
@@ -135,9 +135,21 @@ ALTER TABLE attempts ADD COLUMN config TEXT NOT NULL DEFAULT '';
 ALTER TABLE configured ADD COLUMN config TEXT NOT NULL DEFAULT '';
 ";
 
+fn migrate(conn: &Connection, version: i64) -> Result<(), Error> {
+    if version < 5 {
+        migrate_to_five(conn, version)?;
+    }
+    conn.execute_batch(
+        "ALTER TABLE configured ADD COLUMN packages TEXT;
+         ALTER TABLE configured ADD COLUMN scope TEXT;
+         ALTER TABLE selections ADD COLUMN evidence TEXT;",
+    )?;
+    Ok(())
+}
+
 /// Keep obligation IDs so selections still name the same roots. SQLite
 /// requires a new table to change the unique key.
-fn migrate(conn: &Connection, version: i64) -> Result<(), Error> {
+fn migrate_to_five(conn: &Connection, version: i64) -> Result<(), Error> {
     if version < 3 {
         // A crash before recovery must leave the reset pending.
         conn.execute_batch("CREATE TABLE IF NOT EXISTS reset_pending (id INTEGER)")?;

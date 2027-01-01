@@ -1390,6 +1390,9 @@ fn legacy(store: &Store, version: i64) {
     let db = store.db();
     db.execute_batch(
         "
+        ALTER TABLE configured DROP COLUMN packages;
+        ALTER TABLE configured DROP COLUMN scope;
+        ALTER TABLE selections DROP COLUMN evidence;
         ALTER TABLE configured DROP COLUMN config;
         ALTER TABLE attempts DROP COLUMN config;
         CREATE TABLE saved AS SELECT * FROM selections;
@@ -1822,4 +1825,103 @@ fn census_drops_packages_and_targets_that_still_exist() {
     assert_eq!(fixture.units(), ["a"]);
     config.builds[0].targets = Some(tests(Names::Only(vec!["deadline".into()])));
     assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 1);
+}
+
+#[test]
+fn collection_forgets_only_the_vanished_config_without_a_census() {
+    let fixture = Fixture::new("missing-config");
+    let store = fixture.open();
+    let member = fixture.checkout.join("member");
+    fs::create_dir(&member).unwrap();
+    for (dir, name) in [(&fixture.checkout, "root"), (&member, "member")] {
+        fs::write(dir.join("brokkr.toml"), "project='probe'").unwrap();
+        let mut config = census(&[("all", None, Operation::Test, Some(Targets::Default))]);
+        config.config = dir.to_str().unwrap().to_owned();
+        store.reconcile(&fixture.checkout, &config).unwrap();
+        let work = Work {
+            config: config.config,
+            ..fixture.work("all")
+        };
+        fixture.build_as(&store, &work, request(), &graph(1, &[(name, &[])]));
+    }
+    assert_eq!(fixture.units(), ["member", "root"]);
+    fs::remove_file(member.join("brokkr.toml")).unwrap();
+    drop(store);
+    let store = fixture.open();
+    store.collect().unwrap();
+    assert_eq!(fixture.units(), ["root"]);
+    let count: i64 = store
+        .db()
+        .query_row("SELECT count(*) FROM configured", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn reordered_names_share_one_ad_hoc_selection() {
+    let fixture = Fixture::new("order");
+    let store = fixture.open();
+    let work = Work {
+        sweep: Sweep::AdHoc {
+            command: "test".into(),
+            name: "probe".into(),
+        },
+        ..fixture.work("")
+    };
+    for order in [["first", "second"], ["second", "first"]] {
+        let mut req = request();
+        req.targets = tests(Names::Only(order.map(str::to_owned).into()));
+        let Targets::Only { lib, .. } = &mut req.targets else {
+            unreachable!()
+        };
+        *lib = true;
+        fixture.build_as(&store, &work, req, &graph(1, &[("lib", &[])]));
+    }
+    let count: i64 = store
+        .db()
+        .query_row("SELECT count(*) FROM selections", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn a_complete_support_request_can_stop_widening() {
+    let fixture = Fixture::new("support");
+    let store = fixture.open();
+    let work = fixture.work("all");
+    let mut config = census(&[("all", None, Operation::Build, Some(Targets::Default))]);
+    config.builds[0].packages = Some(["a".into()].into());
+    store.reconcile(&fixture.checkout, &config).unwrap();
+    let mut req = request();
+    req.operation = Operation::Build;
+    req.select = select(&["a"]);
+    let mut attempt = fixture.start(
+        &store,
+        &work,
+        req.clone(),
+        &graph(2, &[("a", &[]), ("b", &[])]),
+    );
+    let written: Request = brokkr_build_plan::read(&attempt.request()).unwrap();
+    let mut plan: Plan = brokkr_build_plan::read(&written.plan).unwrap();
+    plan.widened = true;
+    brokkr_build_plan::write(&written.plan, &plan).unwrap();
+    attempt.finish().unwrap();
+    attempt.release().unwrap();
+    assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 0);
+    fixture.build_as(&store, &work, req, &graph(1, &[("a", &[])]));
+    assert_eq!(fixture.units(), ["a"]);
+}
+
+#[test]
+fn the_plan_can_cover_more_than_the_census_predicts_without_lto() {
+    let fixture = Fixture::new("selection-evidence");
+    let store = fixture.open();
+    let mut config = census(&[("all", None, Operation::Test, Some(tests(Names::All)))]);
+    config.builds[0].packages = Some(["a".into()].into());
+    store.reconcile(&fixture.checkout, &config).unwrap();
+    // The actual request differs in both packages and target filters.
+    fixture.build(&store, "all", &graph(2, &[("a", &[]), ("b", &[])]));
+    assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 0);
+    config.builds[0].packages = Some(["c".into()].into());
+    assert_eq!(store.reconcile(&fixture.checkout, &config).unwrap(), 2);
 }
