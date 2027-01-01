@@ -111,30 +111,29 @@ impl CheckWatchdog {
         command: &'static str,
         limit: Option<Duration>,
     ) -> Result<Self, DevError> {
+        backstop::install_panic_hook();
         let timing = SystemWatchdogTiming;
         let run = Arc::new(CheckRun::new_at(limit, timing.now()));
         let interrupts = crate::shutdown::SigtermGuard::install(console);
         let worker = Arc::clone(&run);
         let console = console.clone();
         let thread = std::thread::Builder::new()
-            .name("check-watchdog".into())
+            .name(TIMER_THREAD.into())
             .spawn(move || {
-                backstop::supervise(&console, || {
-                    if let Some(deadline) = wait_for_check_deadline(&worker, &timing) {
-                        let why = match deadline.phase {
-                            None => format!(
-                                "{command} exceeded its {} whole-run ceiling",
-                                output::format_duration(deadline.at.duration_since(worker.started)),
-                            ),
-                            Some(phase) => format!(
-                                "{command}'s {} phase exceeded its {} ceiling",
-                                phase.as_str(),
-                                output::format_duration(phase.ceiling()),
-                            ),
-                        };
-                        fire(&console, why, &worker, &timing);
-                    }
-                });
+                if let Some(deadline) = wait_for_check_deadline(&worker, &timing) {
+                    let why = match deadline.phase {
+                        None => format!(
+                            "{command} exceeded its {} whole-run ceiling",
+                            output::format_duration(deadline.at.duration_since(worker.started)),
+                        ),
+                        Some(phase) => format!(
+                            "{command}'s {} phase exceeded its {} ceiling",
+                            phase.as_str(),
+                            output::format_duration(phase.ceiling()),
+                        ),
+                    };
+                    fire(&console, why, &worker, &timing);
+                }
             })
             .map_err(|error| DevError::Spawn {
                 program: format!("{command} time-limit watchdog thread").into(),
@@ -208,7 +207,9 @@ impl Drop for CheckWatchdog {
     }
 }
 
-// Also propagate a failure outside the supervised body, e.g. in cleanup.
+const TIMER_THREAD: &str = "check-watchdog";
+const BACKSTOP_THREAD: &str = "check-watchdog-backstop";
+
 fn join_timer(timer: std::thread::JoinHandle<()>) {
     if let Err(panic) = timer.join() {
         std::panic::resume_unwind(panic);

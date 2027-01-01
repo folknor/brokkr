@@ -30,17 +30,13 @@ pub(super) fn fire(
     // The hold's optional cgroup includes the parent and cannot replace the
     // sweep without also killing brokkr during cleanup.
     let exit_console = console.clone();
-    let backstop = spawn_watchdog_worker("check-watchdog-backstop", move || {
-        super::backstop::supervise(&exit_console, || {
-            // On disconnect the sweep thread unwound and owns panic cleanup.
-            if matches!(
-                backstop_timing
-                    .receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
-                Ok(UnwindResult::Expired) | Err(RecvTimeoutError::Timeout)
-            ) {
-                backstop_exit(&exit_console, &backstop_timing);
-            }
-        });
+    let backstop = spawn_watchdog_worker(super::BACKSTOP_THREAD, move || {
+        if !matches!(
+            backstop_timing.receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
+            Ok(UnwindResult::Complete)
+        ) {
+            backstop_exit(&exit_console, &backstop_timing);
+        }
     });
     let journal_run = Arc::clone(run);
     let journal_console = console.clone();

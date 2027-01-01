@@ -1,4 +1,4 @@
-//! Bounded cleanup and direct exit after a stalled shutdown or a watchdog panic.
+//! The direct exit of a run that did not unwind in time.
 
 use std::time::Duration;
 
@@ -6,40 +6,45 @@ use super::timing::WatchdogTiming;
 use super::{BACKSTOP_CLEANUP_BUDGET, UNWIND_GRACE, WATCHDOG_EXIT_CODE, spawn_watchdog_worker};
 use crate::output::ConsoleSession;
 
+/// A timer panic must end the run even if the foreground never joins it.
+/// Arm a kernel deadline before touching procfs or the usual panic output.
+/// Neither the deadline nor the sweeps depend on starting another thread.
+pub(super) fn install_panic_hook() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let report = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !matches!(
+                std::thread::current().name(),
+                Some(super::TIMER_THREAD | super::BACKSTOP_THREAD)
+            ) {
+                return report(info);
+            }
+            // SAFETY: restore the terminating disposition and unblock the
+            // alarm here even if the caller ignored or masked it. This
+            // process is exiting, so no prior alarm needs restoring.
+            unsafe {
+                libc::signal(libc::SIGALRM, libc::SIG_DFL);
+                let mut set = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGALRM);
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                libc::alarm(5);
+            }
+            crate::shutdown::request_shutdown();
+            // Catch a fork missed by the first census, as on expiry.
+            crate::shutdown::kill_descendants(std::process::id());
+            crate::shutdown::kill_descendants(std::process::id());
+            report(info);
+            // SAFETY: skip exit hooks and flushing on this fatal path.
+            unsafe { libc::_exit(101) }
+        }));
+    });
+}
+
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
 pub(super) fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTiming) -> ! {
-    direct_exit(
-        console,
-        timing,
-        WATCHDOG_EXIT_CODE,
-        format!(
-            "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
-            UNWIND_GRACE.as_secs(),
-        ),
-    );
-}
-
-/// A failed timer cannot rely on the foreground ever reaching its join.
-/// Keep the panic hook's diagnostic and bound even the descendant sweep.
-pub(super) fn supervise(console: &ConsoleSession, work: impl FnOnce()) {
-    if let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-        crate::shutdown::request_shutdown();
-        direct_exit(
-            console,
-            &super::SystemWatchdogTiming,
-            101,
-            "time-limit watchdog panicked; stopping the run".to_owned(),
-        );
-    }
-}
-
-fn direct_exit(
-    console: &ConsoleSession,
-    timing: &impl WatchdogTiming,
-    code: i32,
-    notice: String,
-) -> ! {
     let ended_at = std::time::SystemTime::now();
     let ending = timing.now();
     let cleanup_timing = timing.clone();
@@ -49,11 +54,13 @@ fn direct_exit(
         console,
         BACKSTOP_CLEANUP_BUDGET,
         timing,
-        move || notice_console.error_forced(&notice),
         move || {
-            if code != WATCHDOG_EXIT_CODE {
-                crate::shutdown::kill_descendants(std::process::id());
-            }
+            notice_console.error_forced(&format!(
+                "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
+                UNWIND_GRACE.as_secs(),
+            ));
+        },
+        move || {
             crate::tree_policy::restore_active_hold(&cleanup_console);
             // History timing can block in procfs. Restore the hold first and
             // leave these reads inside the bounded cleanup worker.
@@ -71,14 +78,14 @@ fn direct_exit(
                 raw_args,
                 ended_at,
                 elapsed_ms,
-                code,
+                WATCHDOG_EXIT_CODE,
                 None,
             );
         },
     );
     // SAFETY: _exit takes only the status code. It bypasses exit hooks and
     // stdio flushing, which could wait behind the same blocked writes.
-    unsafe { libc::_exit(code) }
+    unsafe { libc::_exit(WATCHDOG_EXIT_CODE) }
 }
 
 fn run_backstop_cleanup(
@@ -140,9 +147,11 @@ mod tests {
     fn timer_panic_stops_the_process() {
         const CHILD: &str = "BROKKR_TEST_TIMER_PANIC";
         if std::env::var_os(CHILD).is_some() {
-            let timer = std::thread::spawn(|| {
-                supervise(&ConsoleSession::new(), || panic!("timer failure"));
-            });
+            install_panic_hook();
+            let timer = std::thread::Builder::new()
+                .name(super::super::TIMER_THREAD.into())
+                .spawn(|| panic!("timer failure"))
+                .expect("start timer");
             // A lost timer alone would let this test process pass.
             drop(timer.join());
             return;
@@ -164,6 +173,33 @@ mod tests {
             String::from_utf8_lossy(&ran.stderr).contains("timer failure"),
             "{ran:?}"
         );
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn stuck_panic_report_cannot_disable_the_ceiling() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const CHILD: &str = "BROKKR_TEST_STUCK_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            std::panic::set_hook(Box::new(|_| std::thread::sleep(Duration::from_secs(15))));
+            install_panic_hook();
+            let timer = std::thread::Builder::new()
+                .name(super::super::BACKSTOP_THREAD.into())
+                .spawn(|| panic!("backstop failure"))
+                .expect("start backstop");
+            drop(timer.join());
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "check_cmd::watchdog::backstop::tests::stuck_panic_report_cannot_disable_the_ceiling",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .expect("run panicking backstop");
+        assert_eq!(status.signal(), Some(libc::SIGALRM));
     }
 
     #[test]
