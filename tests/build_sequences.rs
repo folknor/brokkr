@@ -565,7 +565,8 @@ fn build_sequence_graph_readers_leave_the_real_sweeps_warm() -> std::io::Result<
     let lock = lab.root.join("Cargo.lock");
     lab.config(PLAIN);
     for args in [graph, fanout] {
-        lab.run(args, "", Warm);
+        let log = lab.expect_exit(args, "", Warm, 1);
+        assert!(log.contains("--locked"), "{log}");
         assert!(!lock.exists());
         assert!(!lab.target.join(".brokkr-build").exists());
     }
@@ -576,17 +577,20 @@ fn build_sequence_graph_readers_leave_the_real_sweeps_warm() -> std::io::Result<
     let records = fs::read(&db)?;
     let built = files(&lab.target);
     lab.config(EXTRA);
-    write(&lock, "version = 4\n");
     for args in [fanout, graph] {
         let log = lab.run(args, "", Warm);
         if args == fanout {
             assert!(log.contains("build script file watches"), "{log}");
         }
+        assert_eq!(fs::read(&lock)?, original);
+        write(&lock, "version = 4\n");
+        let log = lab.expect_exit(args, "", Warm, 1);
+        assert!(log.contains("--locked"), "{log}");
         assert_eq!(fs::read_to_string(&lock)?, "version = 4\n");
+        fs::write(&lock, &original)?;
         assert!(fs::read(&db)? == records);
         assert_eq!(files(&lab.target), built);
     }
-    fs::write(lock, original)?;
     lab.config(PLAIN);
     lab.run(CHECK, ONE, Warm);
     Ok(())

@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use anyhow::bail;
 use brokkr_build_plan::{
-    Action, Domain, Members, Messages, Names, Operation, Request, Select, TargetKind, Targets,
+    Domain, Members, Messages, Names, Operation, Request, Select, TargetKind, Targets,
 };
 use cargo::GlobalContext;
 use cargo::compiler::{BuildConfig, BuildContext, MessageFormat, Unit, UserIntent};
@@ -48,25 +48,6 @@ pub fn workspace<'gctx>(
     request: &Request,
 ) -> CargoResult<Workspace<'gctx>> {
     let mut ws = Workspace::new(&gctx.cwd().join(&request.manifest_path), gctx)?;
-    if request.action == Action::Inspect {
-        // Cargo knows the effective path, including resolver.lockfile-path.
-        // Reuse the private resolution across requests in a graph walk.
-        let original = ws.lock_root().as_path_unlocked().join("Cargo.lock");
-        let dir = request
-            .target_dir
-            .join("locks")
-            .join(cargo::util::hex::short_hash(&original));
-        let copy = dir.join("Cargo.lock");
-        if !copy.try_exists()? {
-            std::fs::create_dir_all(&dir)?;
-            match std::fs::read(&original) {
-                Ok(bytes) => std::fs::write(&copy, bytes)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        ws.set_requested_lockfile_path(Some(copy));
-    }
     // The request says which members are resolved together. A mode from cargo
     // config must not override it.
     ws.set_resolve_feature_unification(FeatureUnification::Selected);

@@ -1,4 +1,4 @@
-//! Plans for graph readers. Cargo can write its layout, probes and lockfile
+//! Plans for graph readers. Cargo can write its layout and probes
 //! in scratch. Only a matching checkout's existing fingerprints are evidence.
 
 use super::{Call, metadata, program, request};
@@ -74,7 +74,10 @@ impl<'a> Inspection<'a> {
             }
         });
         request.target_dir.clone_from(&dest.scratch);
-        request.action = Action::Inspect;
+        request.action = Action::Plan;
+        // A check can update one lockfile across several targets in phase
+        // order. Inspection walks in a different order and must never resolve anew.
+        request.locked = true;
         request.plan = self.root.join("plan");
         request.outcome = self.root.join("outcome");
         let file = self.root.join("request");
@@ -92,7 +95,7 @@ impl<'a> Inspection<'a> {
             let command = output::CommandLine::cargo(call.cwd, &args)
                 .with_environment(call.env.iter().map(|(key, _)| *key), &[]);
             return Err(DevError::Build(format!(
-                "`{command}` could not be planned: {}",
+                "`{command}` could not be planned (graph inspection requires an up-to-date Cargo.lock): {}",
                 String::from_utf8_lossy(&captured.stderr).trim()
             )));
         }

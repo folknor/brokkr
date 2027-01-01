@@ -92,6 +92,7 @@ error, check the package and target names in the selected profile.
 
 | Message | Cause | Fix |
 | --- | --- | --- |
+| `graph inspection requires an up-to-date Cargo.lock` | Cargo needs to create or update the lockfile. | Run a check first. |
 | `unknown workspace package` | No member matches. | Use a workspace member name. |
 | `ambiguous workspace package` | Several names match. | Give the full name. |
 | `no such compiled target in this check` | The profile omits the target or the name differs. | Check the target kind and name in the selected profile. |

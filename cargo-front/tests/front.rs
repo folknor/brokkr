@@ -402,10 +402,10 @@ fn start(launch: &Launch) -> Output {
 fn inspection_leaves_missing_and_stale_lockfiles_alone() -> std::io::Result<()> {
     let project = Project::new("inspect");
     let mut request = project.request(Operation::Build);
-    request.action = Action::Inspect;
+    request.action = Action::Plan;
+    request.locked = true;
     let lock = project.root.join("Cargo.lock");
-    let (_, outcome) = project.run(&request).passed();
-    assert!(outcome.compiled.is_empty());
+    assert!(!project.run(&request).output.status.success());
     assert!(!lock.exists());
     let custom = project.root.join("elsewhere/Cargo.lock");
     fs::create_dir(custom.parent().expect("lock directory"))?;
@@ -413,7 +413,7 @@ fn inspection_leaves_missing_and_stale_lockfiles_alone() -> std::io::Result<()> 
     request
         .config
         .push("resolver.lockfile-path='elsewhere/Cargo.lock'".into());
-    project.run(&request).passed();
+    assert!(!project.run(&request).output.status.success());
     assert_eq!(fs::read_to_string(&custom)?, "version = 4\n");
     assert!(!lock.exists());
     Ok(())

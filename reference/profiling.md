@@ -17,7 +17,7 @@ any widening. Validation plans, extra inventory builds and fixture lints
 aren't part of the walk. Package identity comes from Cargo metadata.
 A package operand selects seeds only, leaving the check scope intact.
 
-Both commands use the front end's inspection action. They skip the build
+Both commands request locked plans from the front end. They skip the build
 store's write path and the resolving metadata query that inventories
 path packages. Each target directory gets a separate scratch directory.
 For hints, a read-only listing maps unit directories to the recorded
