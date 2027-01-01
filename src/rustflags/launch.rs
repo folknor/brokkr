@@ -119,27 +119,29 @@ pub(crate) struct CargoLaunchConfig {
     pub(crate) env: Vec<ConfigEnvEntry>,
 }
 
+/// Scheduling still needs a readable chain and a valid merged `[env]`, even
+/// when the environment alone establishes a shared build directory.
+pub(crate) fn has_build_dir(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+) -> Result<bool, crate::error::DevError> {
+    let files = read_config_files_under(root, env)?;
+    crate::target_platform::check_probe_guards(console, root, env, &files)?;
+    Ok(build_dir_present(env, &files))
+}
+
+fn build_dir_present(env: EffectiveEnv<'_>, files: &[(PathBuf, toml::Table)]) -> bool {
+    env.contains("CARGO_BUILD_BUILD_DIR")
+        || files.iter().any(|(_, doc)| {
+            doc.get("build")
+                .and_then(toml::Value::as_table)
+                .is_some_and(|build| build.contains_key("build-dir"))
+        })
+}
+
 impl CargoLaunchConfig {
-    pub(crate) fn discover(
-        console: &ConsoleSession,
-        root: &Path,
-        env: EffectiveEnv<'_>,
-    ) -> Result<Self, crate::error::DevError> {
-        Self::discover_for(console, root, env, None)
-    }
-
-    /// The launch facts for a sweep that may carry a `target`.
-    pub(crate) fn discover_for(
-        console: &ConsoleSession,
-        root: &Path,
-        env: EffectiveEnv<'_>,
-        target: Option<&crate::target_platform::TargetFacts>,
-    ) -> Result<Self, crate::error::DevError> {
-        let files = read_config_files_under(root, env)?;
-        Self::from_files(console, root, env, target, &files)
-    }
-
-    /// [`Self::discover_for`] over a chain the caller already read.
+    /// Launch facts for a sweep over a chain the caller already read.
     pub(crate) fn from_files(
         console: &ConsoleSession,
         root: &Path,
@@ -178,12 +180,7 @@ impl CargoLaunchConfig {
             .source(RUSTDOC_ENV)
             .or_else(|| env.source("CARGO_BUILD_RUSTDOC"))
             .or_else(|| config_source(files, "build", "rustdoc"));
-        let build_dir = env.contains("CARGO_BUILD_BUILD_DIR")
-            || files.iter().any(|(_, doc)| {
-                doc.get("build")
-                    .and_then(toml::Value::as_table)
-                    .is_some_and(|build| build.contains_key("build-dir"))
-            });
+        let build_dir = build_dir_present(env, files);
         let config_env = merged_config_env(files)?;
 
         Ok(Self {

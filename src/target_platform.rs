@@ -338,6 +338,24 @@ pub(crate) fn check_cargo_guards(
     Ok(())
 }
 
+/// Validate Cargo's environment and keep the advisory guard check when
+/// skipping a compiler observation. As in `CompilerHost::observe`, a chain
+/// selection failure only prevents the probe.
+pub(crate) fn check_probe_guards(
+    console: &ConsoleSession,
+    root: &Path,
+    env: EffectiveEnv<'_>,
+    files: &[(PathBuf, toml::Table)],
+) -> Result<(), DevError> {
+    let config_env = crate::rustflags::merged_config_env(files)?;
+    if let Ok(routes) = routed_wrappers(root, env, files, &config_env)
+        && compiler(root, env, files).is_ok()
+    {
+        check_routed_wrappers(console, root, env, &config_env, &routes);
+    }
+    Ok(())
+}
+
 /// The compiler chain for launch probes: the selected rustc behind the
 /// configured rustc wrapper (outer) and workspace wrapper (inner), with cargo
 /// config `[env]` applied (a forced entry overrides, a plain one fills a

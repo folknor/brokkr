@@ -3358,7 +3358,7 @@ with nothing to place queries no target facts.
 
 The facts feed three consumers:
 
-- **Runner discovery** (`CargoLaunchConfig::discover_for`) adds the triple's
+- **Runner discovery** (`CargoLaunchConfig::from_files`) adds the triple's
   runner: its table, its env spelling, or a `cfg(...)` table not proven false
   for it. The lane refuses it in every lane kind: emulation through a runner is
   unsupported. Kernel

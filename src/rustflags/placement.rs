@@ -483,6 +483,33 @@ pub(crate) fn lint_allow_plumbing<'a>(
     allow_flags: &'a [String],
     chain: Option<&ConfigChain>,
 ) -> Result<LintAllowPlumbing<'a>, crate::error::DevError> {
+    if allow_flags.is_empty() {
+        // No destination is reported or written. Keep the guard warning
+        // where placement would have queried the compiler itself.
+        if target.is_none()
+            && env_sink(sweep_sets_rustflags, &RustflagsEnv::from(cargo_env)).is_none()
+        {
+            let read;
+            let files = match chain {
+                Some(chain) => chain.files().ok(),
+                None => {
+                    read = read_config_files_under(build_root, cargo_env).ok();
+                    read.as_deref()
+                }
+            };
+            if let Some(files) = files {
+                drop(crate::target_platform::check_probe_guards(
+                    console, build_root, cargo_env, files,
+                ));
+            }
+        }
+        return Ok(LintAllowPlumbing {
+            env_flags: &[],
+            config_args: Vec::new(),
+            config_key: None,
+            certain: true,
+        });
+    }
     let plan = PlacementPlan::resolve(
         console,
         FlagKind::Rustc,
@@ -499,7 +526,7 @@ pub(crate) fn lint_allow_plumbing<'a>(
         FlagDestination::Env(_) => (plan.additions, Vec::new(), None),
         FlagDestination::Config(key) => {
             let args = config_args_at(&key, plan.additions);
-            (&[][..], args, (!plan.additions.is_empty()).then_some(key))
+            (&[][..], args, Some(key))
         }
     };
     Ok(LintAllowPlumbing {

@@ -119,8 +119,8 @@ fn build_dir_configured(
     project_root: &Path,
     env: crate::rustflags::EffectiveEnv<'_>,
 ) -> (bool, bool) {
-    match crate::rustflags::CargoLaunchConfig::discover(console, project_root, env) {
-        Ok(config) => (config.build_dir, false),
+    match crate::rustflags::has_build_dir(console, project_root, env) {
+        Ok(configured) => (configured, false),
         // This probe only chooses whether build groups may overlap. An
         // incomplete config view must choose the serial path; the Cargo
         // invocation that follows remains responsible for reporting its own
@@ -532,6 +532,22 @@ mod tests {
     }
 
     /// A serial run is one chain: a stop anywhere ends every later item.
+    #[test]
+    fn a_build_dir_override_does_not_hide_an_unreadable_config() {
+        let root = crate::test_scratch::SCRATCH.dir("concurrency", "build_dir");
+        let pairs = [
+            ("CARGO_HOME", root.to_str().unwrap()),
+            ("CARGO_BUILD_BUILD_DIR", ""),
+        ];
+        let env = crate::rustflags::EffectiveEnv::new(&pairs);
+        let probe = || build_dir_configured(&ConsoleSession::new(), &root, env);
+        assert_eq!(probe(), (true, false));
+        std::fs::write(root.join("config.toml"), "include = ['missing.toml']").unwrap();
+        assert_eq!(probe(), (true, true));
+        std::fs::write(root.join("missing.toml"), "env.BAD.force = true").unwrap();
+        assert_eq!(probe(), (true, true));
+    }
+
     #[test]
     fn serial_builds_make_one_chain() {
         let console = &crate::output::ConsoleSession::new();

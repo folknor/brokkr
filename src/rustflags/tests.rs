@@ -601,3 +601,41 @@ fn no_target_section_at_all() {
     let d = doc("[build]\nrustflags = [\"-Dwarnings\"]\n");
     assert!(!has_matching_target_rustflags(&d, Some("x")));
 }
+
+#[test]
+fn scheduling_and_empty_allows_check_the_guard_without_querying_rustc() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = crate::test_scratch::SCRATCH.dir("rustflags", "guard_only");
+    let guard = root.join("brokkr-rustc-guard");
+    fs::write(&guard, "#!/bin/sh\necho \"$*\" >> calls\n").unwrap();
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+    let pairs = [
+        ("RUSTC_WRAPPER", guard.to_str().unwrap()),
+        ("CARGO_HOME", root.to_str().unwrap()),
+    ];
+    let env = EffectiveEnv::unsetting(
+        &pairs,
+        &[
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_BUILD_DIR",
+        ],
+    );
+    let console = &ConsoleSession::new();
+    fs::write(root.join("config.toml"), "include = ['dirs.toml']").unwrap();
+    fs::write(root.join("dirs.toml"), "build.build-dir = 'shared'").unwrap();
+    assert!(has_build_dir(console, &root, env).unwrap());
+
+    let chain = ConfigChain::read(&root, env);
+    let placement =
+        lint_allow_plumbing(console, &root, false, None, env, &[], Some(&chain)).unwrap();
+    assert!(placement.env_flags.is_empty());
+    assert!(placement.config_args.is_empty());
+    assert_eq!(placement.config_key, None);
+    assert_eq!(
+        fs::read_to_string(root.join("calls")).unwrap(),
+        format!("{}\n", brokkr_lock::protocol::GUARD_INFO_ARG).repeat(2)
+    );
+}

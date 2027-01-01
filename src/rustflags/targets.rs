@@ -9,7 +9,7 @@ pub(crate) const BUILD_TARGET_ENV: &str = "CARGO_BUILD_TARGET";
 /// Raw `build.target` from one layer, including values Cargo may reject.
 ///
 /// This and the other launch-side readers of `build` (the `build-dir` and
-/// `build.rustdoc` lookups in `CargoLaunchConfig::discover_for`,
+/// `build.rustdoc` lookups in `CargoLaunchConfig::from_files`,
 /// `string_destination`, `build_table_flags`) read a non-table `build`
 /// as absent on purpose. Alone, Cargo refuses one only when it decodes
 /// `[build]` (against another file's table, at merge), and some commands
