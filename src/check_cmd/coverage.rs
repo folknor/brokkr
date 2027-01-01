@@ -614,7 +614,8 @@ fn lane_candidates(
 /// A non-certifying run's filter liveness, from each lane's own unfiltered
 /// listings ([`super::prepare::PreparedBinary::existence`]) rather than a policy universe.
 ///
-/// The result fails a green test phase, as a certifying audit's dead filters
+/// An ad-hoc build warns here. Configured filters fail a green test phase,
+/// as a certifying audit's dead filters
 /// do; it is not written to the plan, whose policy universe stays empty.
 /// The rules are the certifying ones (scope union, `skip` against existence,
 /// `only` against what would be evaluated, package-qualified skips scoped),
@@ -659,9 +660,21 @@ pub(super) fn advisory_dead_filters(
             }
         }
     }
-    ledger
-        .dead()
-        .into_iter()
+    let dead = ledger.dead();
+    // Activation replaces the configured sweeps with one ad-hoc sweep.
+    // Its profile can name tests absent from this feature set.
+    if let [sweep] = sweeps
+        && sweep.features.invocation_explicit
+    {
+        for d in dead {
+            console.warn(&format!(
+                "dead filter: inherited {} in {} matches no test in ad-hoc sweep '{}'",
+                d.label, d.origin, sweep.label
+            ));
+        }
+        return Vec::new();
+    }
+    dead.into_iter()
         .map(|dead| DeadFilterRecord {
             sweeps: dead.sweeps.into(),
             origin: dead.origin.into(),
@@ -1135,6 +1148,23 @@ mod coverage_tests {
         );
         assert_eq!(dead.len(), 1, "{dead:?}");
         assert!(dead[0].contains("renamed_away"), "{dead:?}");
+    }
+
+    #[test]
+    fn inherited_dead_filters_are_only_warnings_on_an_ad_hoc_build() {
+        let console = &crate::output::ConsoleSession::new();
+        for explicit in [false, true] {
+            let mut declaration = SweepDecl::default();
+            declaration.features.invocation_explicit = explicit;
+            declaration.filters.filters = vec![
+                filter(FilterKind::Skip, "absent_skip"),
+                filter(FilterKind::Only, "absent_only"),
+            ];
+            let sweep = planned(declaration);
+            let lanes = advisory_lane(&sweep, Some(&["other"]), &[]);
+            let failures = advisory(console, &sweep, &lanes, false);
+            assert_eq!(failures.len(), if explicit { 0 } else { 2 });
+        }
     }
 
     /// Where the evidence is not sound the filters are unknown, never dead:

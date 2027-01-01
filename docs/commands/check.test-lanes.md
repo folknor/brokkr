@@ -1144,8 +1144,7 @@ written in:
 [error]   dead filter: only "read_market_latency" in [test.profiles.timing] - matches no test in any sweep it applies to (timing)
 ```
 
-Any other run judges it from narrower evidence and fails too (see "dead
-filters partial runs").
+Other runs use narrower evidence (see "dead filters partial runs").
 
 A dead `skip` is a name that drifted. Whatever it excluded runs again under a
 name nobody wrote down, or it will start catching an unrelated test that
@@ -1204,7 +1203,10 @@ on), and a parser that has gone blind agrees with every filter list.
 
 The policy audit runs only under `certifies = "complete"`. Every other run
 judges the same filters in `prepare`, by the same rules, and reports each dead
-one once the test phase ends. A dead filter fails a green test phase in the
+one. An ad-hoc sweep warns about an inherited dead `skip` or `only`. The
+features you chose may leave out tests the profile normally builds.
+
+On configured sweeps a dead filter fails a green test phase in the
 `coverage` phase, with the same message:
 
 ```text

@@ -1409,8 +1409,11 @@ still matching something. That is the one dead-filter shape the `coverage`
 phase can't detect. The fix is the substring you meant, and there is no
 opt-in for a broad filter.
 
-A filter that matches no test fails `brokkr check`, under every profile
-where it can be judged. Under a `certifies = "complete"` profile, the
+On configured sweeps a filter that matches no test fails `brokkr check`
+wherever brokkr can judge it. An ad-hoc sweep warns when an inherited
+filter matches nothing.
+
+Under a `certifies = "complete"` profile, the
 `coverage` phase asserts every `skip` and every `only`, profile-level and
 entry-level alike, each individually, against the enumeration. It reports a
 dead one with the block it was written in.
