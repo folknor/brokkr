@@ -357,6 +357,29 @@ listing a store or starting maintenance.
 A private home gives the nested CLI a separate lock. Store admission
 still applies.
 
+### Checking build sequences
+
+Run `brokkr test build_sequence` for the fixed cases in
+`tests/build_sequences.rs`. The root check runs the same cases. For a
+longer run, use `python3 scripts/build-sequences.py`. Pass `--count N` to
+choose how many sequences to run, or `--seed N` to replay a printed seed.
+
+The fixture's compiler wrappers count compilations and documentation runs.
+They exclude compiler probes and the rustdoc process that runs doctests.
+The tests, doctest and program append their identities, feature state and
+build script value to a file. Each command has an expected exit status and
+list of records. A skipped sweep fails even if a cold run skips it too.
+
+The inventory case builds each sweep alone in a fresh workspace. It
+compares the union of the relative file paths with a check of both sweeps.
+It disables incremental compilation because Cargo chooses new session names.
+The comparison includes fingerprints and links. It checks names, not bytes.
+
+The interruption case runs collection from the compiler wrapper while
+the front end waits for that compiler. It checks the dependency edge
+and library on disk, then signals the front end through a process file
+descriptor. This puts the interruption at the same point under load.
+
 ## Pins are copies
 
 A served program outlives the build. `pin_libraries` copies the shared libraries

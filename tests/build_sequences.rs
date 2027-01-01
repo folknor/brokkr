@@ -1,0 +1,646 @@
+//! Drive the CLI, its sibling front end and the store together. Observe work
+//! at the compiler boundary and results inside the programs that actually run.
+
+#![allow(clippy::unwrap_used, reason = "a broken fixture fails the test")]
+#![allow(
+    clippy::print_stderr,
+    reason = "trace the seed and each step on failure"
+)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod support;
+brokkr_test_scratch::declare!(SCRATCH, root = ".");
+
+const BASE: &str = "
+project='probe'
+[test]
+debug=true
+doctests=false
+";
+const PLAIN: &str = "
+[[check]]
+name='plain'
+resolve='workspace'
+";
+const EXTRA: &str = "
+[[check]]
+name='extra'
+resolve='workspace'
+packages=['app','shared']
+features=['shared/extra']
+";
+
+fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+fn workspace(root: &Path, value: u8) {
+    let mut git = Command::new("git");
+    git.env("HOME", root.with_file_name("home"));
+    for key in brokkr_child_env::GIT_REPOSITORY_ENV {
+        git.env_remove(key);
+    }
+    assert!(
+        git.args(["init", "-q", "--template="])
+            .arg(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write(
+        &root.join("Cargo.toml"),
+        "[workspace]
+members=['app','shared']
+resolver='3'
+[profile.dev]
+debug=0
+incremental=false
+[profile.release]
+lto=true
+opt-level=0
+",
+    );
+    for name in ["app", "shared"] {
+        let tail = if name == "app" {
+            "[dependencies]\nshared={path='../shared'}"
+        } else {
+            "[features]\nextra=[]"
+        };
+        write(
+            &root.join(name).join("Cargo.toml"),
+            &format!("[package]\nname='{name}'\nversion='0.1.0'\nedition='2024'\n{tail}\n"),
+        );
+    }
+    write(
+        &root.join("shared/build.rs"),
+        r#"fn main() {
+    println!("cargo::rerun-if-changed=input");
+    println!("cargo::rustc-env=VALUE={}", std::fs::read_to_string("input").unwrap());
+}
+"#,
+    );
+    write(&root.join("shared/input"), &value.to_string());
+    write(
+        &root.join("shared/src/lib.rs"),
+        r#"#[cfg_attr(feature = "extra", doc = "See [missing_probe].")]
+/// ```
+/// shared::record("doc");
+/// ```
+pub fn record(who: &str) {
+    use std::io::Write;
+    let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("ran");
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    let line = format!("{who}-{}-{}\n", env!("VALUE"), cfg!(feature = "extra"));
+    file.write_all(line.as_bytes()).unwrap();
+}
+
+#[test]
+fn library() {
+    record("lib");
+}
+"#,
+    );
+    write(
+        &root.join("app/src/main.rs"),
+        "fn main() {\n    shared::record(\"bin\");\n}\n",
+    );
+    write(
+        &root.join("app/tests/run.rs"),
+        r#"#[test]
+fn starts_program() {
+    assert!(
+        std::process::Command::new(env!("CARGO_BIN_EXE_app"))
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+"#,
+    );
+}
+
+#[derive(Clone)]
+struct Lab {
+    home: PathBuf,
+    root: PathBuf,
+    target: PathBuf,
+    flags: bool,
+}
+
+impl Lab {
+    fn new(seed: u64) -> Self {
+        let dir = SCRATCH
+            .dir("build_sequences", &format!("seed{seed}"))
+            .canonicalize()
+            .unwrap();
+        let home = dir.join("home");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(home.join(".brokkr"))
+            .unwrap();
+        // Only the explicit shell flags should make a build ad hoc.
+        write(
+            &home.join(".config/brokkr/brokkr.toml"),
+            "build_env=['RUSTC_WRAPPER','RUSTDOC']\nbuild_free_percent=0\n",
+        );
+        for (name, exec) in [("cc", "exec \"$@\""), ("doc", "exec rustdoc \"$@\"")] {
+            let path = home.join(name);
+            write(
+                &path,
+                &format!(
+                    r#"#!/bin/sh
+case " $* " in
+    *" --print "*|*" --print="*) ;;
+    *" --crate-name "*)
+        printf '%s\n' "{name} $*" >> "$HOME/work"
+        case " $* " in
+            *" --crate-name app "*)
+                if [ -f "$HOME/interrupt" ]; then
+                    exec "$BUILD_SEQUENCE_HELPER" --exact collect_inside_compiler --nocapture >&2
+                fi ;;
+        esac ;;
+esac
+{exec}
+"#
+                ),
+            );
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let root = dir.join("one");
+        workspace(&root, 1);
+        Self {
+            root,
+            home,
+            flags: false,
+            target: dir.join("warm"),
+        }
+    }
+
+    fn config(&self, config: &str) {
+        write(&self.root.join("brokkr.toml"), &format!("{BASE}{config}"));
+    }
+
+    fn cold(&self, name: &str) -> Self {
+        let target = self.home.with_file_name(name);
+        assert!(!target.exists());
+        Self {
+            target,
+            ..self.clone()
+        }
+    }
+
+    fn run(&self, args: &[&str], expected: &str, work: Work) -> String {
+        self.expect_exit(args, expected, work, 0)
+    }
+
+    fn expect_exit(&self, args: &[&str], expected: &str, work: Work, code: i32) -> String {
+        for name in ["ran", "work"] {
+            write(&self.home.join(name), "");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
+        support::isolate(&mut command);
+        for (k, _) in std::env::vars_os() {
+            let key = k.to_string_lossy();
+            if key.starts_with("CARGO_") || key.starts_with("RUST") && !key.starts_with("RUSTUP") {
+                command.env_remove(k);
+            }
+        }
+        for key in brokkr_child_env::GIT_REPOSITORY_ENV {
+            command.env_remove(key);
+        }
+        if std::env::var_os("RUSTUP_HOME").is_none() {
+            command.env("RUSTUP_HOME", std::env::home_dir().unwrap().join(".rustup"));
+        }
+        command
+            .env("BUILD_SEQUENCE_HELPER", std::env::current_exe().unwrap())
+            .env("BUILD_SEQUENCE_TARGET", &self.target);
+        if self.flags {
+            command.env("RUSTFLAGS", "-Cdebuginfo=0");
+        }
+        eprintln!(
+            "{:?} {:?} flags={} {args:?} {work:?}",
+            self.root,
+            self.target.file_name(),
+            self.flags
+        );
+        let out = command
+            .current_dir(&self.root)
+            .args(args)
+            .env("HOME", &self.home)
+            .env("CARGO_TARGET_DIR", &self.target)
+            .env("RUSTC_WRAPPER", self.home.join("cc"))
+            .env("RUSTDOC", self.home.join("doc"))
+            .output()
+            .unwrap();
+        let log = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ran = fs::read_to_string(self.home.join("ran")).unwrap();
+        let calls = fs::read_to_string(self.home.join("work")).unwrap();
+        let mut actual: Vec<_> = ran.lines().collect();
+        actual.sort_unstable();
+        let mut wanted: Vec<_> = expected.split_whitespace().collect();
+        wanted.sort_unstable();
+        if matches!(work, Work::Interrupted) {
+            assert!(
+                !out.status.success() && self.home.join("collected").exists(),
+                "{log}"
+            );
+            return log;
+        }
+        assert_eq!(out.status.code(), Some(code), "{log}");
+        assert_eq!(actual, wanted, "{log}");
+        let cc = calls.lines().filter(|s| s.starts_with("cc ")).count();
+        let doc = calls
+            .lines()
+            .filter(|s| s.starts_with("doc ") && !s.contains(" --test "))
+            .count();
+        eprintln!("cc={cc} doc={doc}");
+        match work {
+            Work::Cold => assert!(cc > 0, "{log}"),
+            Work::Warm => assert_eq!((cc, doc), (0, 0), "{log}{calls}"),
+            // Known failure: documentation variants still overwrite one another.
+            // Remove this exception when their output is separate.
+            Work::KnownDocRebuild => {
+                assert_eq!(cc, 0, "{log}{calls}");
+                assert!(doc > 0, "remove the known documentation rebuild exception");
+            }
+            Work::Any | Work::Interrupted => {}
+        }
+        log
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Work {
+    Cold,
+    Warm,
+    KnownDocRebuild,
+    Interrupted,
+    Any,
+}
+use Work::{Any, Cold, Warm};
+
+const CHECK: &[&str] = &["check"];
+const TEST: &[&str] = &["test", "-p", "app"];
+const LIB: &[&str] = &["test", "-p", "shared", "library"];
+const BOTH: &str = "bin-1-false lib-1-false bin-1-true lib-1-true";
+const ONE: &str = "bin-1-false lib-1-false";
+
+#[test]
+fn build_sequence_shell() {
+    let mut lab = Lab::new(1);
+    lab.config(PLAIN);
+    lab.flags = true;
+    lab.run(CHECK, ONE, Cold);
+    lab.run(&["check", "-p", "shared"], "lib-1-false", Warm);
+    lab.run(CHECK, ONE, Warm);
+}
+
+#[test]
+fn build_sequence_checkout() {
+    let mut lab = Lab::new(2);
+    let other = lab.home.with_file_name("two");
+    workspace(&other, 2);
+    lab.config(PLAIN);
+    lab.run(TEST, "bin-1-false", Cold);
+    let first = std::mem::replace(&mut lab.root, other);
+    lab.config(PLAIN);
+    lab.run(TEST, "bin-2-false", Cold);
+    lab.run(TEST, "bin-2-false", Warm);
+    lab.root = first;
+    lab.run(TEST, "bin-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_release() {
+    let lab = Lab::new(3);
+    lab.config(
+        "
+[[check]]
+name='release'
+resolve='workspace'
+packages=['shared']
+profile='release'
+[[check]]
+name='dev'
+resolve='workspace'
+packages=['shared']
+profile='dev'
+[test.profiles.other]
+sweeps=['dev']
+certifies='partial'
+skip_phases=['member_check','clippy']
+",
+    );
+    let release = &["test", "-p", "shared", "--sweep", "release", "library"];
+    lab.run(release, "lib-1-false", Cold);
+    // A selected library alone would never exercise the widened roots.
+    let calls = fs::read_to_string(lab.home.join("work")).unwrap();
+    assert!(calls.contains(" --crate-name app "), "{calls}");
+    lab.expect_exit(&["check", "--profile", "other"], "lib-1-false", Cold, 10);
+    lab.run(release, "lib-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_docs() {
+    let lab = Lab::new(4);
+    lab.config(&format!("\n[rustdoc]\n{PLAIN}{EXTRA}"));
+    let first = lab.expect_exit(CHECK, "", Cold, 1);
+    let again = lab.expect_exit(CHECK, "", Work::KnownDocRebuild, 1);
+    let diagnostics = |log: &str| {
+        log.lines()
+            .filter(|line| line.contains("error["))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let messages = diagnostics(&first);
+    assert_eq!(messages.len(), 1, "{first}");
+    assert!(
+        messages[0].contains("[extra] error[rustdoc::broken_intra_doc_links]")
+            && messages[0].contains("unresolved link to `missing_probe`"),
+        "{first}"
+    );
+    assert_eq!(messages, diagnostics(&again), "{again}");
+}
+
+#[test]
+fn build_sequence_cached_warning() {
+    let lab = Lab::new(11);
+    lab.config(&format!("\n[rustdoc]\n{EXTRA}"));
+    for work in [Cold, Warm] {
+        let log = lab.expect_exit(CHECK, "", work, 1);
+        assert!(log.contains("unresolved link to `missing_probe`"), "{log}");
+    }
+}
+
+#[test]
+fn build_sequence_inputs() {
+    let lab = Lab::new(5);
+    lab.config(PLAIN);
+    lab.run(TEST, "bin-1-false", Cold);
+    let input = lab.root.join("shared/input");
+    let time = input.metadata().unwrap().modified().unwrap();
+    write(&input, "2");
+    fs::File::open(input).unwrap().set_modified(time).unwrap();
+    lab.run(TEST, "bin-2-false", Cold);
+    lab.run(TEST, "bin-2-false", Warm);
+    lab.config(EXTRA);
+    lab.run(TEST, "bin-2-true", Cold);
+    lab.run(TEST, "bin-2-true", Warm);
+    let source = lab.root.join("app/src/main.rs");
+    let time = source.metadata().unwrap().modified().unwrap();
+    write(
+        &source,
+        &fs::read_to_string(&source).unwrap().replace("bin", "new"),
+    );
+    fs::File::open(source).unwrap().set_modified(time).unwrap();
+    lab.run(TEST, "new-2-true", Cold);
+    lab.run(TEST, "new-2-true", Warm);
+}
+
+fn files(target: &Path) -> BTreeSet<PathBuf> {
+    fn visit(root: &Path, path: &Path, set: &mut BTreeSet<PathBuf>) {
+        for entry in fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                if path != root.join("tmp") {
+                    visit(root, &path, set);
+                }
+            } else {
+                set.insert(path.strip_prefix(root).unwrap().to_owned());
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let root = target.join(".brokkr-build/target");
+    visit(&root, &root, &mut out);
+    out
+}
+
+#[test]
+fn build_sequence_inventory() {
+    let lab = Lab::new(6);
+    // The cold builds can run alongside the combined one. Each has
+    // its own workspace, HOME, lock, target and list of stores.
+    let alone = |seed, config: &str, expected: &str| {
+        let cold = Lab::new(seed);
+        cold.config(config);
+        cold.run(CHECK, expected, Cold);
+        files(&cold.target)
+    };
+    let wanted = std::thread::scope(|scope| {
+        let plain = scope.spawn(|| alone(61, PLAIN, ONE));
+        let extra = scope.spawn(|| alone(62, EXTRA, "bin-1-true lib-1-true"));
+        lab.config(&format!("{PLAIN}{EXTRA}"));
+        lab.run(CHECK, BOTH, Cold);
+        &plain.join().unwrap() | &extra.join().unwrap()
+    });
+    let actual = files(&lab.target);
+    assert!(
+        wanted == actual,
+        "missing {:?} extra {:?}",
+        &wanted - &actual,
+        &actual - &wanted
+    );
+    lab.run(LIB, "lib-1-false lib-1-true", Warm);
+    lab.run(CHECK, BOTH, Warm);
+}
+
+// The compiler wrapper execs this harness after Cargo has built shared.
+// Reenter the real store while the front end is waiting for this compiler.
+#[test]
+fn collect_inside_compiler() {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    let Some(target) = std::env::var_os("BUILD_SEQUENCE_TARGET") else {
+        return;
+    };
+    let target = PathBuf::from(target);
+    let home = std::env::home_dir().unwrap();
+    assert_eq!(target, home.with_file_name("warm"));
+    let pid = std::os::unix::process::parent_id();
+    // SAFETY: the syscall returns a new owned descriptor on success.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    assert!(fd >= 0);
+    let front = unsafe { fs::File::from_raw_fd(i32::try_from(fd).unwrap()) };
+    assert_eq!(std::os::unix::process::parent_id(), pid);
+    assert_eq!(
+        fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+        PathBuf::from(env!("CARGO_BIN_EXE_brokkr"))
+            .with_file_name("brokkr-cargo")
+            .canonicalize()
+            .unwrap()
+    );
+    fs::remove_file(home.join("interrupt")).unwrap();
+    let dir = target.join(".brokkr-build/attempts");
+    let plan: brokkr_build_plan::Plan = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            brokkr_build_plan::read::<brokkr_build_plan::Plan>(&e.path().join("plan.json")).ok()
+        })
+        .find(|p| {
+            p.units
+                .iter()
+                .any(|u| u.package == "app" && u.mode == brokkr_build_plan::Mode::Build)
+        })
+        .unwrap();
+    let app = plan
+        .units
+        .iter()
+        .find(|u| u.package == "app" && u.mode == brokkr_build_plan::Mode::Build)
+        .unwrap();
+    let lib = plan
+        .units
+        .iter()
+        .find(|u| {
+            u.package == "shared"
+                && u.mode == brokkr_build_plan::Mode::Build
+                && u.target == "shared"
+        })
+        .unwrap();
+    assert!(
+        app.deps.iter().any(|d| d.unit == lib.index),
+        "missing app -> shared"
+    );
+    let rlib = lib
+        .outputs
+        .iter()
+        .find(|o| o.path.extension().is_some_and(|x| x == "rlib"))
+        .unwrap();
+    assert!(rlib.path.is_file());
+    let lock = home.join(".brokkr/brokkr.lock").metadata().unwrap();
+    let store = brokkr_build_store::Store::open(&target, &lock).unwrap();
+    assert!(!store.collect().unwrap().deferred);
+    assert!(rlib.path.is_file(), "collected a live dependency");
+    drop(store);
+    write(&home.join("collected"), "");
+    // SAFETY: only the pinned parent can receive this signal.
+    assert_eq!(
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                front.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        },
+        0
+    );
+}
+
+#[test]
+fn build_sequence_recovery() {
+    let lab = Lab::new(7);
+    lab.config(PLAIN);
+    write(&lab.home.join("interrupt"), "");
+    lab.run(
+        &["test", "-p", "app", "-j", "1", "starts_program"],
+        "",
+        Work::Interrupted,
+    );
+    lab.run(TEST, "bin-1-false", Any);
+    lab.run(TEST, "bin-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_pressure() {
+    let lab = Lab::new(8);
+    lab.config(PLAIN);
+    lab.run(TEST, "bin-1-false", Cold);
+    let user = lab.home.join(".config/brokkr/brokkr.toml");
+    let original = fs::read_to_string(&user).unwrap();
+    write(&user, &format!("{original}build_budget='1'\n"));
+    let log = lab.run(LIB, "lib-1-false", Any);
+    assert!(log.contains("evicted "), "{log}");
+    write(&user, &original);
+    lab.run(TEST, "bin-1-false", Cold);
+    lab.run(&["clean", "--cargo"], "", Warm);
+    lab.run(TEST, "bin-1-false", Cold);
+    lab.run(TEST, "bin-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_doctest() {
+    let lab = Lab::new(9);
+    lab.config(&format!("{PLAIN}doc_only=true\n"));
+    let args = &["test", "-p", "shared"];
+    lab.run(args, "doc-1-false", Cold);
+    lab.run(args, "doc-1-false", Warm);
+}
+
+#[test]
+fn build_sequence_targets() {
+    let lab = Lab::new(10);
+    lab.config(PLAIN);
+    lab.run(TEST, "bin-1-false", Cold);
+    lab.config(&format!("{PLAIN}packages=['app']\ntests=['run']\n"));
+    lab.run(TEST, "bin-1-false", Warm);
+    let cold = lab.cold("only");
+    cold.run(TEST, "bin-1-false", Cold);
+    let wanted = files(&cold.target);
+    let actual = files(&lab.target);
+    assert!(
+        wanted == actual,
+        "missing {:?} extra {:?}",
+        &wanted - &actual,
+        &actual - &wanted
+    );
+}
+
+// Each byte chooses a checkout, a sweep, a command and optional changes.
+// No random choices after decoding, including on replay after a failure.
+#[test]
+fn build_sequence_generated() {
+    let replay = std::env::var("BUILD_SEQUENCE_SEED").ok();
+    let seed = replay
+        .as_ref()
+        .map_or(0x1e00, |s| s.parse::<u32>().unwrap());
+    let mut lab = Lab::new(u64::from(seed) + 100);
+    eprintln!("generated seed {seed}");
+    let roots = [lab.root.clone(), lab.home.with_file_name("two")];
+    workspace(&roots[1], 2);
+    let mut values = [1, 2];
+    // The high nonzero byte ends a sequence. Keep two steps in check.
+    let steps = usize::try_from((32 - seed.leading_zeros()).div_ceil(8))
+        .unwrap()
+        .max(1);
+    for (step, bits) in seed.to_le_bytes().into_iter().take(steps).enumerate() {
+        let checkout = usize::from(bits & 1);
+        lab.root.clone_from(&roots[checkout]);
+        let extra = bits & 2 != 0;
+        lab.config(if extra { EXTRA } else { PLAIN });
+        lab.flags = bits & 4 != 0;
+        if bits & 8 != 0 {
+            values[checkout] += 10;
+            write(
+                &lab.root.join("shared/input"),
+                &values[checkout].to_string(),
+            );
+        }
+        if bits & 32 != 0 {
+            lab.run(&["clean", "--cargo"], "", Warm);
+        }
+        let (args, who) = if bits & 16 != 0 {
+            (LIB, "lib")
+        } else {
+            (TEST, "bin")
+        };
+        let expected = format!("{who}-{}-{extra}", values[checkout]);
+        eprintln!("step {step} input {} expected {expected}", values[checkout]);
+        lab.cold(&format!("cold{step}")).run(args, &expected, Cold);
+        lab.run(args, &expected, Any);
+        lab.run(args, &expected, Warm);
+    }
+}
