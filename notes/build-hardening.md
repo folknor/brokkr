@@ -301,9 +301,11 @@ new fields and `FORMAT` goes up.
 
 - **Reasons.** Cargo has them as data, without reading its text: `LogMessage::UnitFingerprint` has the unit's
   index, which is the plan's, whether it was new, stale or fresh, and the cause. It comes for documentation
-  and build scripts too. `create_bcx` in `cargo-front/src/build.rs` gets no logger today. Give it a
-  `cargo::util::BuildLogger` that is made with a copy of the build config with `timing_report` set. In the real
-  config that would write an HTML report. The type of the cause is private to cargo, but it serializes.
+  and build scripts too. `create_bcx` in `cargo-front/src/build.rs` gets no logger today. **A logger
+  made from a copy of the build config with `timing_report` set doesn't work:** cargo writes its HTML report whenever
+  the logger has messages, and on a check it then fails, since that directory was never locked. It takes a small
+  change to the cargo we link, or there are no reasons. See part 3 of `build-profiling.md`, and decide before
+  starting. The type of the cause is private to cargo, but it serializes. It can hold environment values.
 - The outcome has one entry for each unit that was worked on, with its kind and reason. Map cargo's causes to
   new, source changed, dependency changed, another input with its name, and unknown. Never print the value of an
   environment variable.
