@@ -729,7 +729,59 @@ exec "$@"
     assert!(daemon.alive());
 }
 
+const SANDBOX: [&str; 7] = [
+    "--user",
+    "--map-current-user",
+    "--mount",
+    "--pid",
+    "--fork",
+    "--kill-child",
+    "--mount-proc",
+];
+
+/// Whether this host grants the sandbox. An agent's own sandbox may not.
+/// Only a refusal skips: any other error fails, and so does a skip where
+/// `BROKKR_TEST_REQUIRE_USERNS` is set.
+#[allow(clippy::print_stderr, reason = "a skipped test says so")]
+fn sandbox_granted(name: &str) -> bool {
+    let why = match Command::new("unshare").args(SANDBOX).arg("true").output() {
+        Ok(out) if out.status.success() => return true,
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            let refused = [
+                "unshare failed",
+                "/proc/self/uid_map",
+                "/proc/self/setgroups",
+                "mount /proc failed",
+            ];
+            assert!(
+                stderr.starts_with("unshare: ") && refused.iter().any(|r| stderr.contains(r)),
+                "{name}: unshare: {}\n{stderr}",
+                out.status
+            );
+            format!("the host refused the sandbox: {stderr}")
+        }
+        Err(e) => {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::NotFound,
+                "{name}: cannot run unshare: {e}"
+            );
+            "no unshare on PATH".to_owned()
+        }
+    };
+    assert!(
+        std::env::var_os("BROKKR_TEST_REQUIRE_USERNS").is_none(),
+        "{name}: {why}, and BROKKR_TEST_REQUIRE_USERNS is set"
+    );
+    eprintln!("{name}: skipped, {why}");
+    false
+}
+
 fn sandbox_handoff(name: &str, script_only: bool) {
+    if !sandbox_granted(name) {
+        return;
+    }
     let fixture = Compile::new(name);
     make_peer(&fixture);
     fs::write(fixture.project.join("start-helper"), "").unwrap();
@@ -744,16 +796,7 @@ fn sandbox_handoff(name: &str, script_only: bool) {
         }
     }
     let mut sandbox = Command::new("unshare");
-    sandbox.args([
-        "--user",
-        "--map-current-user",
-        "--mount",
-        "--pid",
-        "--fork",
-        "--kill-child",
-        "--mount-proc",
-        env!("CARGO_BIN_EXE_brokkr"),
-    ]);
+    sandbox.args(SANDBOX).arg(env!("CARGO_BIN_EXE_brokkr"));
     handoff(&fixture, sandbox, Some(&build));
     assert!(daemon.alive());
     fixture.run(&fixture.home, "again", RUN).finish(true);
