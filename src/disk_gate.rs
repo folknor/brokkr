@@ -70,6 +70,19 @@ pub(crate) fn check_cargo(
     args: &[&str],
     env: &FullEnv,
 ) -> Result<(), DevError> {
+    check_build(console, cwd, args, env, None)
+}
+
+/// The front end puts both kinds of output under the store's assigned
+/// directory. Keep protecting the original Cargo destinations too, even
+/// when a nested mount separates them from the store.
+pub(crate) fn check_build(
+    console: &ConsoleSession,
+    cwd: &Path,
+    args: &[&str],
+    env: &FullEnv,
+    assigned: Option<&Path>,
+) -> Result<(), DevError> {
     let Some(build) = cargo_build(args) else {
         return Ok(());
     };
@@ -86,9 +99,18 @@ pub(crate) fn check_cargo(
         return Ok(());
     }
 
-    let query = crate::cargo::metadata::Query::workspace().cargo_args();
-    let mut metadata_args: Vec<_> = query.iter().map(String::as_str).collect();
-    let placement = forward_placement_args(args, &mut metadata_args);
+    let mut forwarded = Vec::new();
+    let placement = forward_placement_args(args, &mut forwarded);
+    let mut paths = Vec::new();
+    if let Some(dir) = assigned {
+        paths.push(("Build store output directory", dir));
+        if build == CargoBuild::Workspace
+            && let Some(target) = pinned_output(cwd, env, &placement, &forwarded)
+        {
+            paths.push(("Cargo target directory", target));
+            return check_paths(console, &paths);
+        }
+    }
     let explicit_target = placement.target_dir.map(|dir| cwd.join(dir));
     if build == CargoBuild::Install {
         let Some(package) = placement.install_path else {
@@ -111,6 +133,9 @@ pub(crate) fn check_cargo(
             };
         }
     }
+    let query = crate::cargo::metadata::Query::workspace().cargo_args();
+    let mut metadata_args: Vec<_> = query.iter().map(String::as_str).collect();
+    metadata_args.extend(forwarded);
     let mut probe_env = None;
     if let Some(target) = &explicit_target {
         let mut env = env.clone();
@@ -130,16 +155,16 @@ pub(crate) fn check_cargo(
                 "could not resolve Cargo write destinations in {} ({reason})",
                 output::path(cwd)
             ));
-            return match explicit_target {
-                Some(path) => check_paths(console, &[("Cargo target directory", &path)]),
-                None => Ok(()),
-            };
+            if let Some(path) = &explicit_target {
+                paths.push(("Cargo target directory", path));
+            }
+            return check_paths(console, &paths);
         }
     };
 
     let reported_target = Path::new(&metadata.target_directory);
     let target = explicit_target.as_deref().unwrap_or(reported_target);
-    let mut paths = vec![("Cargo target directory", target)];
+    paths.push(("Cargo target directory", target));
     if explicit_target.is_some() && target != reported_target {
         console.warn(&format!(
             "could not resolve the Cargo build directory in {} with target directory {}",
@@ -157,6 +182,27 @@ pub(crate) fn check_cargo(
         }
     }
     check_paths(console, &paths)
+}
+
+/// Without command-line overrides, both pins beat file config. Require
+/// a literal build-dir template and leave arbitrary PATH shims to metadata.
+fn pinned_output<'a>(
+    cwd: &Path,
+    env: &'a FullEnv,
+    placement: &PlacementArgs<'_>,
+    forwarded: &[&str],
+) -> Option<&'a Path> {
+    if placement.target_dir.is_some() || !forwarded.is_empty() {
+        return None;
+    }
+    let target = env.get(OsStr::new("CARGO_TARGET_DIR"))?;
+    let build = env.get(OsStr::new("CARGO_BUILD_BUILD_DIR"))?;
+    if target != build || !Path::new(target).is_absolute() || build.to_str()?.contains(['{', '}']) {
+        return None;
+    }
+    let path = env.get(OsStr::new("PATH"))?;
+    let cargo = crate::process::spawn::lookup_executable("cargo", cwd, Some(path)).ok()?;
+    crate::target_platform::is_rustup_proxy(&cargo).then_some(Path::new(target))
 }
 
 /// Resolve destinations using the already prepared Cargo environment.
@@ -438,6 +484,41 @@ mod tests {
         let under_pressure = space(996, 10_000);
         assert_eq!(percent(under_pressure), "9.9%");
         assert!(below(under_pressure, PRESSURE_FREE_PERCENT));
+    }
+
+    #[test]
+    fn only_literal_matching_pins_without_placement_flags_skip_metadata() {
+        use std::os::unix::fs::symlink;
+
+        let root = crate::test_scratch::SCRATCH.dir("disk_gate", "pins");
+        let cargo = root.join("cargo");
+        symlink("/bin/true", &cargo).unwrap();
+        let output = |target: &str, build: &str, args: &[&str]| {
+            let mut env = FullEnv::from([
+                ("PATH".into(), root.as_os_str().to_owned()),
+                ("CARGO_TARGET_DIR".into(), target.into()),
+            ]);
+            if !build.is_empty() {
+                env.insert("CARGO_BUILD_BUILD_DIR".into(), build.into());
+            }
+            let mut forwarded = Vec::new();
+            let placement = forward_placement_args(args, &mut forwarded);
+            pinned_output(&root, &env, &placement, &forwarded).map(Path::to_owned)
+        };
+        let check = &["check"];
+        assert_eq!(output("/out", "/out", check), None);
+        symlink("/bin/true", root.join("rustup")).unwrap();
+        assert_eq!(output("/out", "/out", check), Some(PathBuf::from("/out")));
+        assert_eq!(output("/out", "", check), None);
+        assert_eq!(output("/out", "/other", check), None);
+        assert_eq!(output("out", "out", check), None);
+        assert_eq!(
+            output("/{workspace-root}", "/{workspace-root}", check),
+            None
+        );
+        for arg in ["--target-dir=x", "--config=x", "--manifest-path=x", "-Zfoo"] {
+            assert_eq!(output("/out", "/out", &["check", arg]), None);
+        }
     }
 
     #[test]
