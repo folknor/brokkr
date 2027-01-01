@@ -277,6 +277,8 @@ fn attempted_jobs<T>(
     out
 }
 
+pub(super) const BACKGROUND_JOIN: &str = "background join";
+
 /// The background script checks of one run.
 #[derive(Default)]
 pub(super) struct BackgroundScripts {
@@ -358,7 +360,7 @@ impl BackgroundScripts {
                 let _timer = runtime_budget::measure(
                     runtime_budget::Work::Phase,
                     Phase::ScriptCheck,
-                    "background join",
+                    BACKGROUND_JOIN,
                 );
                 join_background(console, running, ledger).map_err(std::sync::Arc::new)
             }

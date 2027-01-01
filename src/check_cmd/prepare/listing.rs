@@ -253,9 +253,26 @@ fn list_binary(
     digests: Digests<'_>,
 ) -> Result<PreparedBinary, DevError> {
     let args: Vec<&str> = filter_args.iter().map(String::as_str).collect();
+    let start = std::time::Instant::now();
     let listed = binary_list(console, binary, &args, env_refs, runtime)?;
     let ignored_args = ignored_listing_args(&args);
     let ignored = binary_list(console, binary, &ignored_args, env_refs, runtime)?;
+    if binary.selector_kind() == "test"
+        && filter_args.is_empty()
+        && sweep.lane_filters().filters.is_empty()
+        && listed.tests.is_empty()
+        && listed.benchmarks.is_empty()
+        && ignored.tests.is_empty()
+        && ignored.benchmarks.is_empty()
+    {
+        crate::recording::interval("empty_listing", start, start.elapsed(), || {
+            serde_json::json!({
+                "lane": crate::recording::label(&sweep.label),
+                "program": BinaryUnit::of(binary).id(),
+                "executable": crate::recording::identity(&binary.executable)
+            })
+        });
+    }
     let mut selected = Vec::new();
     let filters = sweep.lane_filters();
     for t in listed.tests {

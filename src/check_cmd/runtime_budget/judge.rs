@@ -14,7 +14,7 @@ use crate::check_cmd::Phase;
 /// How many of the latest good runs the baseline is drawn from.
 pub(super) const BASELINE_SAMPLES: i64 = 5;
 /// How many of them must have measured a value before it is compared.
-const MIN_BASELINE_SAMPLES: usize = 3;
+pub(super) const MIN_BASELINE_SAMPLES: usize = 3;
 const ADVISORY_PERCENT: u32 = 15;
 /// The least slack an advisory comparison, or one of shared work, allows.
 const FLOOR_US: u64 = 3_000_000;
@@ -25,6 +25,13 @@ pub(super) struct Sample {
     pub(super) sha: String,
     pub(super) measurements: Measurements,
     pub(super) tests: Vec<TestWall>,
+}
+
+impl Sample {
+    pub(super) fn same_work(&self, other: &Self) -> bool {
+        let now = self.tests.iter().map(TestWall::key).collect();
+        same_work(&self.measurements, &now, other)
+    }
 }
 
 /// Work this run and the baseline both did.

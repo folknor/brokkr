@@ -254,11 +254,54 @@ pub(crate) fn allocate(
             weight.max(1)
         })
         .collect();
+    allocate_costs(inputs, &costs, &weights, budget)
+}
+
+/// Replay the allocator with the measured costs in listing order. Include
+/// time outside the harness tests once per launch, regardless of the grant.
+pub(super) fn replay(
+    inputs: &[AllocInput<'_>],
+    costs: &[Vec<u128>],
+    overhead: &[u128],
+    budget: u32,
+) -> u128 {
+    let weights: Vec<_> = costs
+        .iter()
+        .map(|v| v.iter().sum::<u128>().max(1))
+        .collect();
+    let allocation = allocate_costs(inputs, costs, &weights, budget);
+    let mut jobs: Vec<_> = allocation
+        .ranks
+        .into_iter()
+        .zip(allocation.claims)
+        .collect();
+    jobs.sort_unstable_by_key(|job| job.0);
+    schedule::finish(
+        budget,
+        jobs.into_iter().map(|(_, (i, slots))| {
+            (
+                slots,
+                test_wall(&costs[i], slots).saturating_add(overhead[i]),
+            )
+        }),
+    )
+}
+
+pub(super) fn test_wall(costs: &[u128], slots: u32) -> u128 {
+    schedule::finish(slots, costs.iter().map(|&cost| (1, cost)))
+}
+
+fn allocate_costs(
+    inputs: &[AllocInput<'_>],
+    costs: &[Vec<u128>],
+    weights: &[u128],
+    budget: u32,
+) -> Allocation {
     let total_weight = weights.iter().copied().fold(0_u128, u128::saturating_add);
 
     let mut result: Vec<(usize, u32)> = inputs
         .iter()
-        .zip(&weights)
+        .zip(weights)
         .enumerate()
         .map(|(index, (input, weight))| {
             let share = u128::from(budget)
@@ -282,7 +325,7 @@ pub(crate) fn allocate(
     });
     let ranks = schedule::schedule(
         &mut result,
-        &costs,
+        costs,
         budget,
         total_weight / u128::from(budget),
     );

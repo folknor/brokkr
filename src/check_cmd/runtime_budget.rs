@@ -2,6 +2,8 @@
 //! events, and phase and sweep scopes supply wall time. `judge` compares, and
 //! `store` keeps the timeline.
 
+mod opportunities;
+pub(super) use opportunities::shorter;
 mod judge;
 #[cfg(test)]
 mod judge_tests;

@@ -36,14 +36,15 @@ mod reconcile;
 mod report_json;
 
 pub(crate) use continuation::{ContinuationReport, build_continuation, render_continuation};
+#[cfg(test)]
+pub(crate) use journal::read_journal;
 pub(crate) use journal::{
     ACCOUNTING_BYTES_KEPT, ACCOUNTING_RUNS_KEPT, AccountingPaths, ChargedTo, ExecutionEnd,
     JOURNAL_BYTES, JOURNAL_POLICIES, JournalRecord, LaneTap, PLAN_BYTES, RunJournal, StreamOrigin,
     Termination, TerminationCause, TerminationScope, accounting_open, journal_append, new_run_id,
     record_run_stop, stop_cause,
 };
-#[cfg(test)]
-pub(crate) use journal::{accounting_base, is_run_id, read_journal};
+pub(crate) use journal::{accounting_base, is_run_id};
 pub(crate) use plan::*;
 pub(crate) use reconcile::*;
 pub(crate) use report_json::*;

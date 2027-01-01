@@ -1,6 +1,7 @@
 # Build profiling in brokkr
 
-Rows A to C are built. See `docs/commands/profiling.md` for `fanout` and `show`.
+Rows A to C and E are built. See `docs/commands/profiling.md` for the
+shorter checks report, `fanout` and `show`.
 The rest is not. It replaces what we use `buildprof` for, and adds a measure of something
 `buildprof` can't show: how much a small change in one package makes the rest of the workspace rebuild.
 
@@ -10,7 +11,7 @@ Questions, for a person or an agent, answered as text:
 2. Why did that command take so long? What held it up?
 3. Why was this compiled at all, and why twice?
 
-The first needs no recording and comes first. One agent did the research, another reviewed this plan against the
+The first needs no recording. One agent did the research, another reviewed this plan against the
 source of cargo, rustc and brokkr, and against ten of our workspaces. Their reports are on bygg in
 `.brokkr/profiling/`, which git ignores: `report.md`, `warm-check.md` and `plan-review.md`. The review has the
 details that whoever builds this needs, with the places in the source.
@@ -212,6 +213,83 @@ Only once part 3 delivers events.
 
 ## Part 5: what to do about it
 
+### Built for row E
+
+Bare `brokkr profiling` ranks estimated savings and observed waits in
+seconds per check, then prints the shorter source scan. The sample is
+three to five good warm checks on this host and profile, limited by
+retention of the runtime samples, recordings and execution plans. The
+command matches the current lane labels, kinds and build shapes. It
+checks the recorded work, test identities, groups, scripts and inventory
+against the latest matching run. It cannot see every change of input.
+
+The replay uses the real allocator and admission order, with measured
+test times in listing order. It keeps the time beyond the predicted
+test wall at the recorded grant. Only the execution groups count.
+Doctests keep their cost. Joining groups can require moving a doctest
+and changing failure order. Shared test and support paths are evidence
+to check, never proof of safety. The script estimate overlaps slow
+foreground entries with each other and the clippy and rustdoc phases.
+An existing background job can limit that gain or erase it. The report
+names a script that consistently keeps the check waiting at the join.
+It can't see dependencies on a cold build or predict contention.
+
+The last program's wait starts after the other programs in the whole
+group finish or at its own start, whichever comes later. It is an
+observation. Brokkr gives no advice to hand-order sweeps or override its
+slot grants. No reminder runs after a check.
+
+An empty unfiltered integration listing has its own interval. The
+report can price listing that program, not compiling or linking it.
+`--details` gives lane walls, repetitions by program and test name,
+and the longest timed tests. No recommendation to drop coverage.
+
+The list below includes work beyond E. The compiler facts for repeated
+builds and changing inputs need D. Seconds per dependency belong to F.
+The cost of a benchmark hidden inside an ordinary test cannot be
+identified from a test name. Cargo call time includes planning.
+
+### Trials on bygg, 2027-01-02
+
+Three full warm checks per configuration in private copies. Seconds
+inside check, excluding the lock queue. The estimates used the three
+original runs. The last straumr edit adds to the preceding one.
+
+| Revision and change | Estimated saving | Full checks | Median tests | Median check saving |
+|---|---:|---|---:|---:|
+| straumr b1aa7c96 | | 86.71, 82.20, 83.93 | 48.43 | |
+| Overlap 14 at 32, move doctests | 22.6 | 60.26, 59.84, 59.74 | 25.55 | 24.09 |
+| Also move five scripts | 3.9 | 57.20, 57.14, 57.48 | 25.31 | 2.64 |
+| bifrost eb43b88c, edit profile | | 29.49, 30.11, 28.10 | 10.64 | |
+| Overlap 12 at 16 | 3.8 | 23.45, 24.02, 23.96 | 6.13 | 5.54 |
+
+Leave `all` first in straumr. Change the six parallel entries and
+eight narrow entries, keeping `bench-allocations` separate. The five
+scripts were script-tests, features, workspace, autobahn-harness and
+ci-required-tests. Keep writes enabled for script-tests. Foreground
+script time fell by 3.86s while prepare rose by 1.05s. The changes
+saved 26.73s together. The journals matched by lane, resolution,
+package, target and test across each project's trials. Straumr had
+9,025 tests and 661 doctests, bifrost 36,847 and 32. These trials
+check coverage and timings on this host. They can't prove isolation.
+
+Straumr fb9572c0 already had overlap and background scripts. Three
+warm checks took 58.62, 58.28 and 58.34s with 9,712 passes. Brokkr
+found no consistent large opportunity. It measured 7 ms to list
+straumr-server::features with no tests in all.
+
+Three further checks of the original bifrost config with listing times
+gave a 3.7s overlap estimate. The unfiltered programs public_surface
+and test_support_seam were empty in two lanes each. Individual listing
+medians were 5 to 14 ms. Nothing here prices their builds.
+
+The smaller controls were protohoggr 806cb58 (2.38s, no lead) and
+kvakk 76d3cf9 (19.55s). In kvakk linux-reporter already ran in the
+background and held up listing by 10.8s alone. Moving the foreground
+scripts would just start that wait sooner.
+
+### Original questions
+
 Seen when straumr resolved straumr#218: 130 fewer rebuilt artifacts saved 4 s, while one test program held up every
 check by 14 s, and nobody saw it. It was in `check-history --details` all along. So `brokkr profiling` without
 arguments becomes a short list, ranked by **seconds per check in this project**, from the recordings:
@@ -225,7 +303,7 @@ where the last 20 checks could be shorter
 What it can look for, all from what brokkr knows or will record:
 
 - **A lane that waits for one program,** with what would help: more threads, or a test that is too long by itself.
-- **Empty test programs:** built in a sweep where they have no tests. The fix is `required-features` in `Cargo.toml`.
+- **Empty test programs:** built in a sweep where they have no tests. Check whether `required-features` in `Cargo.toml` is safe.
   Straumr had 47 files like that and wrote its own text rule against it. Brokkr lists the tests of every program, so it
   can say this for every project.
 - **Dependencies that make changes expensive,** from `fanout`, in seconds and weighted by how often they change.
@@ -236,8 +314,8 @@ piners, `reference/performance.md` in mogwai). What they found belongs in the li
 
 - **A value that changes with every commit** and is read at compile time low in the graph, such as a commit id from a
   build script, rebuilds everything above it. The list names the value's variable, never what is in it. Needs part 3.
-- **What each sweep costs,** with its tests that also run in another sweep. Sweeps run one after another, so each
-  adds its slowest program to the check. Running a test twice can be on purpose, so this shows the price and no advice.
+- **What each sweep costs,** with its tests that also run in another sweep. Sweeps outside overlap groups run one after another.
+  The cost of a group counts once. Running a test twice can be on purpose, so this shows the price and no advice.
 - **Scripts that hold up the rest:** a `[[script_check]]` that builds nothing and takes seconds before clippy could
   say `stage = "background"`. Not when it is there to fail early and cheaply.
 - **The few longest tests,** and measurements that run as tests in every check.
@@ -265,7 +343,7 @@ Rules:
 | B | `fanout`: who uses it | A |
 | C | Recording commands, `show` (built) | nothing |
 | D | The change to cargo, landing 3, `why` | a decision, and landing 2 on every host that installs it |
-| E | The list of part 5: waiting lanes and empty test programs first | C |
+| E | Shorter checks, overlap, scripts, program waits and empty listings (built) | C |
 | F | Seconds in `fanout` and in the list | C |
 | G | `path` | C and D |
 

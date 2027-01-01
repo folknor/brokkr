@@ -197,7 +197,13 @@ pub(super) fn profiling(
         },
         ..Default::default()
     };
-    check_cmd::profiling(console, &plan_inputs(&check, inputs), inputs.config, query)
+    check_cmd::profiling(
+        console,
+        inputs.project_root.as_path(),
+        &plan_inputs(&check, inputs),
+        inputs.config,
+        query,
+    )
 }
 
 pub(super) fn graph(

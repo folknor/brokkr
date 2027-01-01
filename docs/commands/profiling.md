@@ -1,10 +1,101 @@
 # Build profiling
 
-Run `brokkr profiling show` to see where a command spent its time.
-Run `brokkr profiling` to find gated integration tests and test helpers
-that depend on the library under test. Use `brokkr profiling fanout` to
-see which targets a change exposes. These last two commands plan a full Rust check
-without compiling. The examples show how to select a profile or change.
+Run `brokkr profiling` to see where checks could be shorter, then the
+planned integration tests and test helpers. Use `show` for one command
+and `fanout` for the cost of a change. Both the default report and
+`fanout` plan a full Rust check without compiling.
+
+## Shorter checks
+
+Run `brokkr check` on a clean tree. Repeat until at least three full
+checks pass without rebuilding. The first run can build the project
+and teach brokkr how long the tests take. Use the same checkout, host
+and profile each time. To investigate a named profile, pass
+`--profile NAME` to both commands.
+
+Brokkr looks at the last five clean, successful warm checks for this
+host and profile. Each needs a complete command recording, the test
+plan and the runtime sample. These expire separately. Brokkr matches
+the current lanes and build shapes, then compares checks with the same
+recorded phases, script policies, test inventory and groups as the
+latest match. Changes to scripts or external services can still affect
+times. Check that the inputs still apply before editing `brokkr.toml`.
+
+The summary includes the largest program wait and up to five leads.
+Estimates must reach 500 ms in every run. A program must run alone
+for at least 2s in every run. Use `--details` for all qualifying waits.
+
+Read the first row as the largest lead in seconds per check. The times
+are medians. The range gives the smallest and largest estimates across
+the sample. A wait measures time you spent. You might recover only part
+of it. Estimates can cover the same time. Try one edit at a time, repeat
+the checks under similar load and compare the tests that ran.
+
+The test phase includes doctests. Cargo build calls include planning
+even when every output stays fresh. Those rows can overlap. Use
+`brokkr profiling show` on a rebuild to compare the cost of compiling
+with the time you spend running tests.
+
+### Overlapping lanes
+
+Brokkr replays groups of test programs with one shared slot budget.
+It uses individual test times in listing order, the same grants and
+launch priorities as a check, and the remaining program time at the
+old grant. It counts each group's elapsed time once. The estimate
+holds test times fixed. Contention, startup costs and different
+thread counts can change them.
+
+Set `overlap = true` inside each named entry's `parallel` table only
+after checking independence. For a serial entry the report can suggest
+a new table too. That allows tests in the same process to run together.
+Check every profile that uses the entry. Keep the lanes adjacent with
+the same budget. A doctest between them runs alone. Move it after
+them only if the new order and the change in which failures stop
+later work are acceptable.
+
+A shared path warns you that two lanes launch the same test or support
+program. Different paths can still access the same files. Check ports,
+service accounts, cleanup and scratch paths, including fixed names
+under `CARGO_TARGET_TMPDIR`. See `brokkr man sweeps parallel-overlap`
+for the isolation requirements and failure rules.
+
+Raising the budget can use more processor time for diminishing returns.
+Nextest starts a process for every test. That gives isolation but can
+cost more than running short tests together in one program. Measure
+before changing either setting.
+
+### Background scripts
+
+For a slow independent `[[script_check]]`, try `stage = "background"`.
+Brokkr considers pre-clippy and pre-test scripts with a median of
+at least 150 ms. It estimates the time hidden if the scripts start together. It
+allows the time in clippy and rustdoc for them to finish and charges
+any remaining wait once. If background scripts already run, savings
+stop when you would have to wait for them. Brokkr names the last
+background script if it consistently holds up the check by at least
+1s alone. Other work can hide more. Competition for resources and
+refreshing metadata can cost time.
+
+Keep a cheap early refusal in front. Check that the script can run
+before a cold build and beside other scripts. A read-only script can
+still need a file the build creates. Keep writes in private scratch
+and retain `writes = true` where needed. Background failures can change
+which error you see first.
+
+### Long and empty programs
+
+Brokkr measures how long the last program ran alone after its peers
+finished, across the entire group. Check the named test first if it
+accounts for at least half the program time in each run. More threads
+can't divide a single test. Use `--details` for the longest timed tests,
+lane times and counts of matching program and test names across lanes.
+Different features can make those repetitions intentional.
+
+An empty integration test needs a successful unfiltered listing with
+no tests or benchmarks. The time covers listing the program, including
+the ignored tests. Use `--details` to see more than three listings.
+Check the program's feature gates before considering
+`required-features`. See Test costs for the risks.
 
 ## Where the time went
 
@@ -70,13 +161,14 @@ checkout directories. Files outside the scan can remain over budget.
 
 ## Test costs
 
-The report counts distinct compiler outputs for the default check profile.
+The source scan counts distinct compiler outputs for the default check
+profile. The summary shows up to three entries per section.
 Use `brokkr profiling --profile NAME` to select another profile. Add
 `--details` to see features, platform, Cargo hash and every sweep and
 operation that requests each output.
 
-Read the first section as a source scan. It lists programs with no items
-and variants whose gates would exclude the crate or every top-level item
+The scan lists programs with no items and variants whose gates would
+exclude the crate or every top-level item
 with Cargo's feature flags alone. A file with no items can be an intentional
 placeholder. A zero count doesn't establish that every program runs tests.
 
@@ -106,7 +198,7 @@ assumptions while a platform condition leaves another variant unknown.
 Brokkr doesn't expand macros or look inside modules. Even an ungated
 import can hide a file where every test has an item gate. A check listing
 tells you which tests exist for a build. Filters can select none of them.
-Profiling neither runs programs nor reads past selections.
+The source scan works without recordings.
 
 Each helper row starts at a library test target. Follow the dev edge and
 then normal dependencies back to each ordinary library variant. Compare

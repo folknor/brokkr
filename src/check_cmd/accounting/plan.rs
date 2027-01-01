@@ -416,7 +416,6 @@ impl Inventory {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn artifacts(&self) -> &[PlannedArtifact] {
         match self {
             Self::Prepared { artifacts, .. } => artifacts,

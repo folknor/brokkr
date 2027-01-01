@@ -136,13 +136,20 @@ pub(super) fn report(
         "Full check ({}) | distinct planned compiler outputs\n",
         profile.unwrap_or("unprofiled")
     );
+    if !details {
+        text.push_str("Integration tests | Cargo features only. Up to three per section. Use --details for all targets and requests.\n");
+    }
     render_gates(&mut text, roots, details);
     if !unknown.is_empty() {
         render_tests(&mut text, "Unknown", unknown.into_iter().collect(), details);
     }
-    text.push_str("Only crate gates or gates on every top-level item. Mixed files and nested tests can be missed.\nNo macro expansion or test inventory. Filters can select none.\n");
+    if details {
+        text.push_str("Only crate gates or gates on every top-level item. Mixed files and nested tests can be missed.\nNo macro expansion or test inventory. Filters can select none.\n");
+    }
     render_helpers(&mut text, pairs, details);
-    text.push_str("Outputs can be shared. Per-output seconds and savings unknown. No compilation or test execution.\n");
+    if details {
+        text.push_str("Outputs can be shared. Per-output seconds and savings unknown. No compilation or test execution.\n");
+    }
     Ok(text)
 }
 
@@ -183,7 +190,11 @@ fn render_gates(
             other.push((target, features, label));
         }
     }
-    text.push_str("Integration tests | Cargo features only.\nFlags and build scripts can add cfgs, so no manifest edits are suggested.\n");
+    if details {
+        text.push_str("Integration tests | Cargo features only.\nFlags and build scripts can add cfgs, so no manifest edits are suggested.\n");
+    } else if !rows.is_empty() {
+        text.push_str("Check flags and build scripts before changing feature requirements.\n");
+    }
     render_tests(
         text,
         "Possible exclusions or no source items",
@@ -195,6 +206,9 @@ fn render_gates(
             "Other feature gates: {}\n",
             count(other.len(), "target")
         ));
+        if !details {
+            other.truncate(3);
+        }
         for ((package, target), features, label) in other {
             let mut terms = features.into_iter().collect::<Vec<_>>();
             if !label.is_empty() {
@@ -224,6 +238,9 @@ fn render_tests(
         count(outputs, "output"),
         count(requests, "request")
     ));
+    if !details {
+        rows.truncate(3);
+    }
     let mut previous = String::new();
     for ((package, target), row) in rows {
         if !details {
@@ -297,9 +314,12 @@ fn render_helpers(text: &mut String, pairs: Pairs<'_>, details: bool) {
     if !pairs.is_empty() {
         text.push_str("Separate builds can have separate types and statics.\n");
     }
+    if !details {
+        pairs.truncate(3);
+    }
     for pair in pairs {
         let paths: BTreeSet<_> = pair.libraries.values().map(|hit| &hit.extra.path).collect();
-        for witness in &paths {
+        for witness in paths.iter().take(if details { paths.len() } else { 1 }) {
             text.push_str(&format!("  {witness}\n"));
         }
         text.push_str(&format!(
@@ -319,8 +339,6 @@ fn render_helpers(text: &mut String, pairs: Pairs<'_>, details: bool) {
                     if paths.len() > 1 { &hit.extra.path } else { "" },
                 );
             }
-        } else {
-            text.push_str(&format!("    {}\n", sweeps(&pair.tests)));
         }
     }
 }

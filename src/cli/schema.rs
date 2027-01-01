@@ -152,7 +152,7 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
-    /// Explain command times, test costs and rebuilds.
+    /// Find shorter checks and explain command times and rebuilds.
     Profiling(ProfilingCmd),
     /// Show this project's check runtime history by host.
     CheckHistory(CheckHistoryCmd),
@@ -789,7 +789,7 @@ pub(crate) struct ProfilingCmd {
     /// Plan this check profile instead of the default.
     #[arg(long)]
     pub(crate) profile: Option<String>,
-    /// Show the sweeps and compiler outputs behind each count.
+    /// Show lane times, longest tests and all planned test outputs.
     #[arg(long)]
     pub(crate) details: bool,
     #[command(subcommand)]

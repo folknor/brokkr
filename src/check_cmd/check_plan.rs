@@ -2372,10 +2372,12 @@ packages = ["b"]
             };
             crate::check_cmd::graph_cmd::builds(&console, &i, &cfg, false).unwrap()
         };
-        let edit = builds(None);
+        let (edit, lanes) = builds(None);
+        assert_eq!(lanes[0].entry_name, "first");
         assert!(edit.iter().all(|b| b.sweep == "first"));
         assert!(edit.iter().any(|b| b.operation == "clippy"));
-        let other = builds(Some("other"));
+        let (other, lanes) = builds(Some("other"));
+        assert_eq!(lanes[0].entry_name, "second");
         assert!(
             other
                 .iter()

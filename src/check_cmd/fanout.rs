@@ -21,6 +21,7 @@ mod render;
 mod tests;
 
 pub(crate) struct Snapshot {
+    shorter: String,
     workspace: std::sync::Arc<metadata::CargoMetadata>,
     builds: Vec<Build>,
     profile: Option<String>,
@@ -29,6 +30,7 @@ pub(crate) struct Snapshot {
 
 pub(crate) fn profiling(
     console: &ConsoleSession,
+    root: &Path,
     inputs: &PlanInputs<'_>,
     cfg: &DevConfig,
     query: &ProfilingCmd,
@@ -49,13 +51,25 @@ pub(crate) fn profiling(
     } else {
         false
     };
-    let builds = graph_cmd::builds(console, inputs, cfg, evidence)?;
+    let (builds, sweeps) = graph_cmd::builds(console, inputs, cfg, evidence)?;
+    let shorter = if query.action.is_none() {
+        super::runtime_budget::shorter(
+            root,
+            profile.as_deref(),
+            &sweeps,
+            inputs.script_checks,
+            query.details,
+        )
+    } else {
+        String::new()
+    };
     let hints = if evidence {
         evidence::snapshot(&builds)
     } else {
         evidence::Cache::new()
     };
     Ok(Snapshot {
+        shorter,
         workspace,
         builds,
         profile,
@@ -83,6 +97,7 @@ impl Snapshot {
         let graphs: Vec<_> = builds.iter().map(Graph::new).collect::<Result<_, _>>()?;
         let Some(ProfilingAction::Fanout(query)) = &query.action else {
             let text = costs::report(&graphs, &members, self.profile.as_deref(), query.details)?;
+            console.write_stdout(&self.shorter)?;
             return console.write_stdout(&text).map_err(DevError::from);
         };
         let sources = sources(&members, query.package.as_deref())?;

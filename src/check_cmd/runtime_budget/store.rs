@@ -522,24 +522,51 @@ fn tail_line(label: &str, tail: &super::Tail) -> String {
     )
 }
 
+pub(super) fn recent(root: &Path, profile: &str) -> Result<Vec<Sample>, DevError> {
+    let Some(conn) = open_history(root)? else {
+        return Ok(Vec::new());
+    };
+    Series {
+        host: &crate::config::hostname()?,
+        profile,
+        cache: Cache::Warm,
+    }
+    .samples(&conn)
+}
+
 pub(crate) fn history(
     console: &ConsoleSession,
     root: &Path,
     query: &CheckHistoryCmd,
 ) -> Result<(), DevError> {
+    let Some(conn) = open_history(root)? else {
+        return Ok(console.try_data_stdout("No check runtime history.")?);
+    };
+    print_history(console, query, &conn)
+}
+
+fn open_history(root: &Path) -> Result<Option<Connection>, DevError> {
     let state = ProjectState::new(root);
     if !state.existing_store_dir(state.root())? {
-        return Ok(console.try_data_stdout("No check runtime history.")?);
+        return Ok(None);
     }
     let path = state.check_runtime_db();
     check_database_files(&path)?;
     let Some(conn) = read_existing(&path)? else {
-        return Ok(console.try_data_stdout("No check runtime history.")?);
+        return Ok(None);
     };
     crate::sqlite_store::pin(&conn)?;
     if SCHEMA.inspect(&conn)?.version == 0 {
-        return Ok(console.try_data_stdout("No check runtime history.")?);
+        return Ok(None);
     }
+    Ok(Some(conn))
+}
+
+fn print_history(
+    console: &ConsoleSession,
+    query: &CheckHistoryCmd,
+    conn: &Connection,
+) -> Result<(), DevError> {
     let mut stmt = conn.prepare(
         "SELECT host, started, profile, cache, scope, sha, clean, phase_passed, wall_us,
                 measurements, assessment, id

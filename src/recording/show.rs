@@ -204,6 +204,30 @@ fn time(us: u64) -> String {
     format_duration(Duration::from_micros(us))
 }
 
+/// Accept only the runner's complete, successful timeline for this sample.
+pub(crate) fn check(root: &Path, id: &str, run: &str) -> Option<(Vec<Interval>, u64)> {
+    let r = Report::parse(&super::store::read(root, Some(id)).ok()?)?;
+    (r.id == id
+        && r.command == "check"
+        && r.exit == 0
+        && r.lost == 0
+        && !r.summary.shared
+        && r.spans.iter().any(|s| {
+            s.kind == "check"
+                && s.detail["whole"] == true
+                && s.detail["scope"] == "full"
+                && s.detail["accounting_run"] == run
+        }))
+    .then_some((
+        r.spans,
+        r.summary
+            .totals_us
+            .get("cargo")
+            .copied()
+            .unwrap_or_default(),
+    ))
+}
+
 pub(crate) fn show(
     console: &ConsoleSession,
     root: &Path,

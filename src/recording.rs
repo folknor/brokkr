@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-pub(crate) use show::show;
+pub(crate) use show::{check, show};
 
 pub(crate) const VERSION: u32 = 2;
 const LIMIT: usize = 8 * 1024 * 1024;
@@ -98,11 +98,11 @@ pub(crate) fn identity(value: &str) -> String {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Interval {
-    kind: String,
-    start_us: u64,
-    end_us: u64,
-    detail: Value,
+pub(crate) struct Interval {
+    pub(crate) kind: String,
+    pub(crate) start_us: u64,
+    pub(crate) end_us: u64,
+    pub(crate) detail: Value,
 }
 
 // Once a row doesn't fit, count omissions without constructing their details.

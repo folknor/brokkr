@@ -667,7 +667,8 @@ journal within accounting retention. When the row includes a
 `brokkr profiling show` command, run it in the same checkout for lock
 waits and the activities within phases. The recording can expire before
 the runtime row or be missing if the command died or the save failed.
-See `brokkr man profiling`.
+Run `brokkr profiling` to look for shorter checks across repeated warm
+runs. See `brokkr man profiling`.
 
 The query reads `.brokkr/check-runtime.db` under the config directory. Each
 row shows the code checkout's starting HEAD and whether brokkr could

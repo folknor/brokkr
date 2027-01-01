@@ -63,10 +63,10 @@ pub(super) fn builds(
     inputs: &PlanInputs<'_>,
     cfg: &crate::config::DevConfig,
     evidence: bool,
-) -> Result<Vec<Build>, DevError> {
+) -> Result<(Vec<Build>, Vec<PlannedSweep>), DevError> {
     let mut result = Vec::new();
     let defaults = LintsConfig::default();
-    walk(
+    let graph = walk(
         console,
         inputs,
         cfg.rustdoc.as_ref(),
@@ -74,7 +74,8 @@ pub(super) fn builds(
         Some(&mut result),
         evidence,
     )?;
-    Ok(result)
+    let sweeps = graph.sweeps;
+    Ok((result, sweeps))
 }
 
 fn walk<'a, 'b>(
@@ -91,6 +92,7 @@ fn walk<'a, 'b>(
         console,
         root: inputs.project_root,
         blocks: Vec::new(),
+        sweeps: Vec::new(),
         #[cfg(not(test))]
         inspection: crate::front::Inspection::new(console, evidence)?,
         builds,
@@ -127,6 +129,9 @@ fn walk<'a, 'b>(
             let operation = format!("check -p {member}");
             graph.visit(profile, "[member_check]", &operation, &args, &plan, |_| {});
         }
+        if graph.builds.is_some() {
+            graph.sweeps = plan.tests.sweeps;
+        }
     }
     Ok(graph)
 }
@@ -161,6 +166,7 @@ struct Graph<'a, 'b> {
     console: &'a ConsoleSession,
     root: &'a Path,
     blocks: Vec<Block>,
+    sweeps: Vec<PlannedSweep>,
     #[cfg(not(test))]
     inspection: crate::front::Inspection<'a>,
     /// Profiles share most builds, and each is planned once.

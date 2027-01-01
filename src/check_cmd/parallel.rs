@@ -87,8 +87,8 @@ use std::time::{Duration, Instant};
 use super::report::{failing_command, report_uncaptured_stderr};
 use super::selection::{Attempt, ReproLine, ResolutionRun};
 use super::{
-    AllocInput, DirectRuntime, JournalRecord, LaneTap, Observed, PreparedBinary, PreparedLane,
-    StreamOrigin, TerminationCause, TerminationScope, TestBinary, TestTiming, allocate,
+    AllocInput, BinaryUnit, DirectRuntime, JournalRecord, LaneTap, Observed, PreparedBinary,
+    PreparedLane, StreamOrigin, TerminationCause, TerminationScope, TestTiming, allocate,
     announce_sweep, describe_sweep, note_empty_unit, note_parallel_slowest, note_tests,
     runtime_budget, stop_cause, timings_load, timings_record_now,
 };
@@ -151,12 +151,13 @@ pub(super) enum Verdict {
 /// on every source edit and would cold-start every run of a dev tree. This is
 /// a lookup key only: scheduling identifies a run by its plan index, so two
 /// runs sharing a key both still launch.
-fn binary_timing_key(resolution: &Option<String>, binary: &TestBinary) -> String {
+pub(super) fn binary_timing_key(resolution: Option<&str>, unit: &BinaryUnit) -> String {
     format!(
-        "{} {} {}",
-        resolution.as_deref().unwrap_or("-"),
-        binary.package_id(),
-        binary.label()
+        "{} {} {}:{}",
+        resolution.unwrap_or("-"),
+        unit.package_id,
+        unit.kind,
+        unit.target
     )
 }
 
@@ -365,7 +366,7 @@ fn run_one_binary(
     };
     Ok(BinaryRun {
         label: format!("{}/{}", binary.package, binary.target),
-        timing_key: binary_timing_key(run.resolution, binary),
+        timing_key: binary_timing_key(run.resolution.as_deref(), &run.planned.unit),
         // Keep the effective environment out of the console and run log.
         // A sweep and its build scripts can supply credentials under any
         // name, so a diagnostic cannot safely serialize the launch envelope.
@@ -615,7 +616,7 @@ impl Plan<'_> {
     fn inputs(&self) -> impl Iterator<Item = AllocInput<'_>> {
         self.planned.iter().map(|run| AllocInput {
             entry: &self.sweep.entry_name,
-            key: binary_timing_key(run.resolution, &run.planned.binary),
+            key: binary_timing_key(run.resolution.as_deref(), &run.planned.unit),
             names: run
                 .planned
                 .executed(self.prepared.include_ignored)

@@ -15,7 +15,7 @@ struct Job {
 
 /// A multi-slot job reserves all its slots until it exits. Allocate heap
 /// entries only for actual jobs, even if the configured budget is enormous.
-fn finish(budget: u32, jobs: impl Iterator<Item = (u32, u128)>) -> u128 {
+pub(super) fn finish(budget: u32, jobs: impl Iterator<Item = (u32, u128)>) -> u128 {
     let mut busy = BinaryHeap::new();
     let mut free = budget;
     let mut now = 0_u128;
