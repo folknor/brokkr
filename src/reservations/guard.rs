@@ -52,41 +52,13 @@ pub(crate) struct Mutation {
     _local: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
-static LOCAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl Mutation {
-    /// Exclude overlapping launches for a rename without waiting for
-    /// admission or doing any recursive reclamation.
-    pub(crate) fn try_rename_guard(
-        console: &ConsoleSession,
-        path: &Path,
-        pinned: &Path,
-    ) -> io::Result<impl Sized + use<>> {
-        let inventory = super::store()
-            .map(|store| store.try_inventory(console))
-            .transpose()?;
-        let local = if inventory.is_none() {
-            Some(
-                LOCAL
-                    .try_lock()
-                    .map_err(|_| busy("another mutation is active".into()))?,
-            )
-        } else {
-            None
-        };
-        let operand = Operand::open(path, &std::env::current_dir()?)?;
-        same_entry(operand.entry_meta(), std::fs::symlink_metadata(pinned))?;
-        if let Some((_, scan)) = &inventory {
-            refuse_spelled(scan, [&operand.spelled])?;
-        }
-        Ok((inventory, local))
-    }
-
     pub(crate) fn claim(
         console: &ConsoleSession,
         paths: &[&Path],
         trees: &[&Path],
     ) -> io::Result<Self> {
+        static LOCAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let cwd = paths
             .iter()
             .chain(trees)

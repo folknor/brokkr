@@ -4,7 +4,7 @@
 //! `brokkr_build_store` keeps one target directory's builds. The budget is the
 //! host's, so every store that is opened is listed in the per-user state
 //! directory, one path to a line. Only holders of the brokkr lock write that
-//! list, collect or evict. A missing store drops out.
+//! list, collect or evict. A store whose directory is gone drops out of it.
 //!
 //! Deleting takes no lock. A command queues what it has moved aside, and
 //! [`dispose`] deletes it after the command has let go of the lock and said
@@ -114,7 +114,6 @@ enum Waiting {
     Store(PathBuf),
     /// A directory of brokkr's own that was moved aside.
     Tree(PathBuf),
-    Isolated(PathBuf, (u64, u64)),
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
@@ -129,10 +128,6 @@ fn wait(one: Waiting) {
 /// Delete `tree` after the lock is released.
 pub(crate) fn delete_later(tree: PathBuf) {
     wait(Waiting::Tree(tree));
-}
-
-pub(crate) fn retire_isolated(path: PathBuf, identity: (u64, u64)) {
-    wait(Waiting::Isolated(path, identity));
 }
 
 /// Delete everything queued. What fails stays where it is, and the next
@@ -153,11 +148,6 @@ pub(crate) fn dispose(console: &ConsoleSession) {
                     console.warn(&error.to_string());
                 }
             }
-            Waiting::Isolated(path, identity) => {
-                if let Err(error) = crate::isolated_target::dispose(&path, identity) {
-                    console.warn(&format!("cannot remove {}: {error}", output::path(&path)));
-                }
-            }
             Waiting::Tree(tree) => match std::fs::remove_dir_all(&tree) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => console.warn(&format!(
                     "could not remove {}: {error}",
@@ -167,16 +157,6 @@ pub(crate) fn dispose(console: &ConsoleSession) {
             },
         }
     }
-}
-
-/// Admit a package discard without opening for store-wide collection.
-pub(crate) fn for_discard(hold: &LockGuard, target: &Path) -> Result<Option<Store>, DevError> {
-    check_target(target)?;
-    let store = Store::for_budget(target, &hold.lock_metadata()?)?;
-    if let Some(store) = &store {
-        wait(Waiting::Store(target_of(store).to_owned()));
-    }
-    Ok(store)
 }
 
 /// Open the store in `target`, and list it.
@@ -201,7 +181,7 @@ fn enlist(list: &Path, target: &Path) -> io::Result<()> {
     if known.contains(target) {
         return Ok(());
     }
-    known.retain(|path| path.join(CONTAINER).is_dir());
+    known.retain(|target| target.join(CONTAINER).is_dir());
     known.insert(target.to_owned());
     if let Some(parent) = list.parent() {
         std::fs::create_dir_all(parent)?;
@@ -259,49 +239,6 @@ pub(crate) enum When<'a> {
     After,
 }
 
-/// A bench sweeps before taking its shared container lock. Unlike a
-/// build in the main store, it needs separate admission to that store.
-pub(crate) fn sweep_abandoned(console: &ConsoleSession, base: &Path, lock: &std::fs::Metadata) {
-    if !base.join(crate::isolated_target::CONTAINER).is_dir() {
-        return;
-    }
-    let access =
-        check_target(base).and_then(|()| Ok(brokkr_build_store::reserve_existing(base, lock)?));
-    let _access = match access {
-        Ok(access) => access,
-        Err(error) => {
-            console.warn(&format!(
-                "skipping isolated targets in {}: {error}",
-                output::path(base)
-            ));
-            return;
-        }
-    };
-    sweep_local(console, base);
-}
-
-fn sweep_local(console: &ConsoleSession, base: &Path) {
-    use crate::isolated_target::{self, Scope, Selection};
-    let swept = isolated_target::sweep(
-        console,
-        base,
-        Scope {
-            selection: Selection::Abandoned,
-            preview: false,
-        },
-    );
-    for failure in swept.failures {
-        console.warn(&failure);
-    }
-    if swept.removed > 0 {
-        console.run_msg(&format!(
-            "retired {} in {}",
-            output::count(swept.removed, "abandoned isolated target"),
-            output::path(base)
-        ));
-    }
-}
-
 /// Apply the budget to every store of this host, `store` among them.
 pub(crate) fn fit(
     console: &ConsoleSession,
@@ -311,11 +248,6 @@ pub(crate) fn fit(
     when: &When<'_>,
 ) -> Result<(), DevError> {
     let lock = hold.lock_metadata()?;
-    if matches!(when, When::Before(_)) {
-        // The current store is already admitted. A bench also swept its
-        // parent before claiming the recipe.
-        sweep_local(console, target_of(store));
-    }
     let mut others = Vec::new();
     if let Some(list) = crate::user_dirs::build_stores() {
         let known = listed(&list)

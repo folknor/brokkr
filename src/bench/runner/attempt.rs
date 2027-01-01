@@ -483,7 +483,6 @@ impl Attempt<'_> {
             Some(recipe) => {
                 let injection = crate::build::RustflagsInjection::place(
                     console,
-                    self.hold,
                     build_root,
                     &recipe.additions,
                 )?;

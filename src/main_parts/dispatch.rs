@@ -732,7 +732,6 @@ fn run_project(
             sidecar_cmd::cmd_sidecar(console, dev_config, project.name(), &query)
         }
         Command::Clean(cli::CleanCmd {
-            all_projects,
             worktrees,
             cargo,
             all,
@@ -777,7 +776,6 @@ fn run_project(
                     cargo_swept,
                     maintenance,
                     worktrees: worktrees || all,
-                    all_projects,
                     dry_run,
                 },
             );
@@ -1254,7 +1252,6 @@ with = ["helper"]
     #[test]
     fn clean_preview_skips_the_lock_and_log_and_retired_flags_are_refused() {
         let preview = cli::CleanCmd {
-            all_projects: true,
             worktrees: true,
             cargo: Some(None),
             archives: false,

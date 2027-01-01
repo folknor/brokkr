@@ -869,12 +869,10 @@ or build table. When the config chain holds a target table brokkr can't
 judge, the build fails rather than risk flags that never reach rustc.
 
 A bench that sets `rustflags` builds with `CARGO_TARGET_DIR` at
-`BASE/.brokkr-targets/.rustflags-v1-bench-HASH-OWNER`, and
-`CARGO_BUILD_BUILD_DIR` at the same path
+`BASE/.brokkr-targets/.rustflags-v1-bench-HASH`, and `CARGO_BUILD_BUILD_DIR` at the same path
 when Cargo can represent it (see `brokkr man config worktree_keep` for the
 path limits). `BASE` is the worktree's target dir under `--commit` and
-cargo's target dir otherwise. `HASH` identifies the resolved tokens and
-`OWNER` hashes the canonical build root.
+cargo's target dir otherwise, and the hash is keyed by the resolved tokens.
 Each recipe, the empty one too, keeps its own cache. `--hotpath` and
 `--alloc` builds take the same recipe.
 

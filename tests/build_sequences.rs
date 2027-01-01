@@ -348,13 +348,7 @@ fn build_sequence_checkout() {
     lab.config(PLAIN);
     lab.run(TEST, "bin-2-false", Cold);
     lab.run(TEST, "bin-2-false", Warm);
-    // The other checkout's config can be absent during clean. Store-wide
-    // collection would expire it, and a name-only discard would hit both.
-    fs::remove_file(first.join("brokkr.toml")).unwrap();
-    lab.run(&["clean"], "", Warm);
-    lab.run(&["clean", "--cargo", "app"], "", Warm);
     lab.root = first;
-    lab.config(PLAIN);
     lab.run(TEST, "bin-1-false", Warm);
 }
 

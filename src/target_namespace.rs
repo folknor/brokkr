@@ -21,6 +21,7 @@
 //! today into a refusal. Add one only with the user's approval.
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 
 /// Isolated rustflags caches, of bench recipes and of an older brokkr's sweeps:
 /// `.rustflags-<key>`.
@@ -49,33 +50,19 @@ const FIXTURE_HASHED_LEAF: &str = ".fixture.";
 
 /// Whether `name` is one brokkr gives, or gave, an isolated cache.
 pub(crate) fn is_isolated_leaf(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    let digest = |s: &str| brokkr_lock::RunToken::parse(s).is_some();
-    let sweep = |s: &str| s.strip_prefix("v1-sweep-").is_some_and(digest);
-    if let Some(key) = name.strip_prefix(RUSTFLAGS_LEAF) {
-        return sweep(key)
-            || key.strip_prefix("v1-bench-").is_some_and(|key| {
-                key.split_once('-').map_or_else(
-                    || digest(key),
-                    |(recipe, owner)| digest(recipe) && digest(owner),
-                )
-            });
-    }
-    if let Some(key) = name.strip_prefix(UNIFY_LEAF) {
-        let (mode, flags) = key
-            .split_once('-')
-            .map_or((key, None), |(m, f)| (m, Some(f)));
-        return matches!(mode, "package" | "selected" | "workspace") && flags.is_none_or(sweep);
-    }
-    name.strip_prefix(FIXTURE_HASHED_LEAF).is_some_and(digest)
-        || name.strip_prefix(FIXTURE_LEAF).is_some_and(|key| {
-            !key.is_empty()
-                && key.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
-                })
-        })
+    let bytes = name.as_bytes();
+    [
+        RUSTFLAGS_LEAF,
+        UNIFY_LEAF,
+        FIXTURE_LEAF,
+        FIXTURE_HASHED_LEAF,
+    ]
+    .iter()
+    .any(|p| {
+        bytes
+            .strip_prefix(p.as_bytes())
+            .is_some_and(|rest| !rest.is_empty())
+    })
 }
 
 /// The flat names older brokkrs gave isolated caches at the target root.
@@ -141,22 +128,13 @@ mod tests {
     fn isolated_names_are_known_and_others_are_not() {
         for leaf in [
             ".fixture-lint",
-            ".fixture.0123456789abcdef0123456789abcdef",
+            ".fixture.0123",
             ".unify-package",
-            ".rustflags-v1-sweep-0123456789abcdef0123456789abcdef",
+            ".rustflags-v1-sweep-0",
         ] {
             assert!(is_isolated_leaf(OsStr::new(leaf)), "{leaf}");
         }
-        for name in [
-            ".fixture-",
-            ".fixture.0123",
-            ".rustflags-recipe",
-            ".unify-bogus",
-            ".unify-",
-            "unify-package",
-            "debug",
-            ".claim-x",
-        ] {
+        for name in [".fixture-", ".unify-", "unify-package", "debug", ".claim-x"] {
             assert!(!is_isolated_leaf(OsStr::new(name)), "{name}");
         }
     }

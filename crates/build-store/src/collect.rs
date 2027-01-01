@@ -9,8 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
-use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -225,8 +224,6 @@ impl Store {
     /// with what they left outside their directories. The next build that
     /// needs them makes them again. Refused while an attempt is live.
     pub fn discard(&self, gone: impl Fn(&str) -> bool) -> Result<Collected, Error> {
-        // Settle dead writers without collecting unrelated checkouts.
-        self.recover()?;
         let db = self.db();
         write(&db, |conn| {
             if self
@@ -420,40 +417,6 @@ fn empty(target: &Path, wait: bool) -> Disposed {
     out
 }
 
-/// Dispose of a retired isolated target as a batch in its own container.
-/// Keep its proof of ownership until only that file remains.
-pub fn dispose_marked(batch: &Path, dir: &File) -> Result<(), Error> {
-    use crate::ISOLATED_MARKER;
-    if !lock_batch(batch, dir, false)? {
-        return Ok(());
-    }
-    let pinned = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let fail = |e| Error::io("remove", batch, e);
-    let meta = dir.metadata().map_err(fail)?;
-    let current = batch.symlink_metadata().map_err(fail)?;
-    if (current.dev(), current.ino()) != (meta.dev(), meta.ino())
-        || !files::exists(&pinned.join(ISOLATED_MARKER))?
-    {
-        return Ok(());
-    }
-    if meta.mode() & 0o700 != 0o700 {
-        dir.set_permissions(std::fs::Permissions::from_mode(0o700))
-            .map_err(fail)?;
-    }
-    for entry in files::list(&pinned)? {
-        if entry.file_name() == ISOLATED_MARKER {
-            continue;
-        }
-        if entry.file_type().map_err(fail)?.is_dir() {
-            files::remove_tree(&entry.path())?;
-        } else {
-            files::remove_file(&entry.path())?;
-        }
-    }
-    files::remove_file(&pinned.join(ISOLATED_MARKER))?;
-    std::fs::remove_dir(batch).map_err(fail)
-}
-
 /// `false` if somebody else is deleting the batch, or has.
 fn delete(batch: &Path, wait: bool) -> Result<bool, Error> {
     // The lock is on the directory itself, so it goes with it.
@@ -462,14 +425,6 @@ fn delete(batch: &Path, wait: bool) -> Result<bool, Error> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(Error::io("open", batch, error)),
     };
-    if !lock_batch(batch, &dir, wait)? {
-        return Ok(false);
-    }
-    files::remove_tree(batch)?;
-    Ok(true)
-}
-
-fn lock_batch(batch: &Path, dir: &File, wait: bool) -> Result<bool, Error> {
     let locked = if wait {
         dir.lock().map(|()| true)
     } else {
@@ -480,5 +435,9 @@ fn lock_batch(batch: &Path, dir: &File, wait: bool) -> Result<bool, Error> {
         }
     }
     .map_err(|e| Error::io("lock", batch, e))?;
-    Ok(locked && files::exists(batch)?)
+    if !locked || !files::exists(batch)? {
+        return Ok(false);
+    }
+    files::remove_tree(batch)?;
+    Ok(true)
 }

@@ -488,7 +488,7 @@ impl Store {
     /// name no scan parses as a lease. Waits at most [`SERIAL_WAIT`] for
     /// a competing transaction. Each open has an independent flock, so the
     /// same wait limit applies between threads.
-    fn serial_lock(&self, wait: bool) -> io::Result<File> {
+    fn serial_lock(&self) -> io::Result<File> {
         let root = match self.pin_root() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 self.ensure_root()?;
@@ -511,9 +511,6 @@ impl Store {
                     ));
                 }
                 return Ok(file);
-            }
-            if !wait {
-                return Err(super::guard::busy("launch lease store is busy".into()));
             }
             if Instant::now() >= deadline {
                 return Err(io::Error::other(format!(
@@ -567,26 +564,10 @@ impl Store {
         Ok(())
     }
 
-    /// A short rename can stay under the serial lock. Count even free
-    /// records as reserved instead of reclaiming and reacquiring it.
-    pub(super) fn try_inventory(&self, console: &ConsoleSession) -> io::Result<(File, Scan)> {
-        let serial = self.serial_lock(false)?;
-        let mut scan = Scan::default();
-        let inventory = self.classify(console, &descriptor_path(self.pin_root()?), &mut scan);
-        for free in inventory.free {
-            scan.reservations.push(Reservation {
-                id: free.id,
-                resources: free.recorded.resources,
-                retained: Some("awaiting reclamation".into()),
-            });
-        }
-        Ok((serial, scan))
-    }
-
     pub(super) fn transaction(&self) -> io::Result<Transaction<'_>> {
         Ok(Transaction {
             store: self,
-            _serial: self.serial_lock(true)?,
+            _serial: self.serial_lock()?,
         })
     }
 }

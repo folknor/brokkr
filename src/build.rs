@@ -6,7 +6,7 @@
 //! `rustflags`: [`RustflagsInjection::place`] puts them through
 //! [`crate::rustflags::place`], refuses an uncertain placement, and builds
 //! with target and build dir both in a per-recipe
-//! `.brokkr-targets/.rustflags-v1-bench-HASH-OWNER` under the checkout's target
+//! `.brokkr-targets/.rustflags-v1-bench-HASH` under the checkout's target
 //! base, claimed through `crate::isolated_target`. `project_info` reads the shared metadata
 //! snapshot ([`crate::cargo::metadata`]). Build and launch probe entry
 //! points borrow the command hold for admission and child registration.
@@ -339,7 +339,7 @@ fn with_cargo_hold<T>(
 pub struct RustflagsInjection {
     _cache: std::fs::File,
     pub placement: Injected,
-    /// `<base>/.brokkr-targets/.rustflags-v1-bench-<hash>-<owner>`, under the worktree's isolated target
+    /// `<base>/.brokkr-targets/.rustflags-v1-bench-<hash>`, under the worktree's isolated target
     /// for a `--commit` build, or under Cargo's target directory otherwise.
     pub target_dir: PathBuf,
 }
@@ -362,7 +362,6 @@ impl RustflagsInjection {
     /// worse than no run.
     pub fn place(
         console: &ConsoleSession,
-        hold: &LockGuard,
         build_root: &Path,
         additions: &[String],
     ) -> Result<Self, DevError> {
@@ -400,24 +399,18 @@ impl RustflagsInjection {
         // Cargo fingerprints the compiler and effective flags for each unit
         // inside this cache. The placement probe identifies an injection layer
         // and can succeed with several configured compilation targets.
-        let owner = build_root.canonicalize()?;
         let key = crate::target_namespace::rustflags_key(additions);
-        let checkout = xxhash_rust::xxh3::xxh3_128(owner.as_os_str().as_encoded_bytes());
         let target_dir = crate::isolated_target::path(
             &base,
-            &format!(
-                "{}{key}-{checkout:032x}",
-                crate::target_namespace::RUSTFLAGS_LEAF
-            ),
+            &format!("{}{key}", crate::target_namespace::RUSTFLAGS_LEAF),
         );
         // Only an executing bench places a recipe, and it builds there next.
         // Claim stages the cache in its parent before Cargo's own gate runs.
-        crate::build_store::sweep_abandoned(console, &base, &hold.lock_metadata()?);
         let cache_parent = base.join(crate::isolated_target::CONTAINER);
         output::with_absolute_paths(|| {
             crate::disk_gate::check_paths(console, &[("bench build cache staging", &cache_parent)])
         })?;
-        let cache = crate::isolated_target::claim(console, &target_dir, &owner)?;
+        let cache = crate::isolated_target::claim(console, &target_dir)?;
         Ok(Self {
             _cache: cache,
             placement,

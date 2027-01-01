@@ -4,12 +4,12 @@
 accumulates. Run it from a project with `brokkr.toml`. What it finds depends
 on the project. This page states the ownership rule, how the freed space is
 reported, what clean never removes, what it leaves alone, what a routine clean
-removes, and how to preview or widen the sweep.
+removes, and the `--cargo`, `--worktrees`, `--all` and `--dry-run` flags.
 
 The command takes these flags:
 
 ```text
-brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--all-projects] [--dry-run]
+brokkr clean [--worktrees] [--cargo [PKG]] [--all] [--dry-run]
 ```
 
 A clean takes the brokkr lock, and waits ahead of the other queued commands
@@ -95,9 +95,8 @@ for what they remove.
 
 ## Space freed
 
-Clean reports the space it freed, even if some steps failed. It leaves
-out isolated targets because brokkr deletes their contents after reporting
-the result. If only those targets went, clean reports their count alone.
+A clean that removed something ends by saying how much space that freed, a
+clean with failures included:
 
 ```text
 [run]     freed about 6.7G
@@ -231,19 +230,30 @@ Nothing sweeps these, and they can accumulate:
 ## Routine clean
 
 Bare `brokkr clean` removes the following paths after store maintenance.
-The first two need Cargo's resolved target directory; when Cargo can't
+The first three need Cargo's resolved target directory; when Cargo can't
 resolve it, for example under a broken manifest, clean says so, skips
-those two and still runs the rest:
+those three and still runs the rest:
 
 - **Verify output**: `TARGET/verify`, the output a pbfhogg verify of an older
   brokkr left, under the current cargo-resolved target root, where it wrote.
   A host `target` plays no part.
-- **Isolated targets**: clean removes this checkout's marked caches under
-  `TARGET/.brokkr-targets/`. The owner is the canonical build root, even
-  when two projects use the same rustflags or project name. Clean also
-  removes abandoned caches as described under [all-projects](#all-projects).
-  It names and keeps other checkouts' remaining caches. A `--commit` bench's cache
-  sits under its worktree target, which `--worktrees` can purge.
+- **Isolated targets**: the caches of script benches with rustflags, and those
+  older versions kept for sweeps, member-check and fixture-lint, in
+  `TARGET/.brokkr-targets/` under Cargo's resolved target directory. They are
+  removed under the global lock. If another lock protects the main build
+  store, clean leaves all these caches alone. Clean also checks for a bench
+  building there and skips any cache whose own store is in use. Clean removes a
+  cache only when brokkr's ownership marker in it shows brokkr allocated it,
+  and names anything else it finds there. A reservation overlapping this
+  container keeps the caches for a later clean. A `--commit` bench's cache sits
+  under its worktree target directory, which `--worktrees` can purge. Flat
+  `TARGET/rustflags-*`, `unify-*` and `fixture-*` Cargo target dirs, where
+  older versions kept these caches, are named as possible leftovers and
+  never removed; delete them by hand if they are brokkr's.
+- **Build store**: what no build holds any more in `TARGET/.brokkr-build/`
+  (`brokkr man config build_budget`). Clean moves it aside, and deletes it
+  after it has released the lock. The figure for the freed space includes it.
+  Then clean applies the build budget.
 - **Leases**: in every project, first. Clean reclaims free leases in the
   launch lease store with the private resources their records establish and
   reports how many it reclaimed. A held borrow keeps its script-bench
@@ -353,12 +363,9 @@ cleans just that package. A workspace with no members skips the sweep.
 Selecting members needs Cargo 1.77 or newer, whose metadata reports package
 ID specs; older IDs are refused.
 
-In the build store, brokkr matches a bare package name only against
-workspace members. A full package ID selects that ID. Brokkr removes their
-units in every profile and for every target, with their programs and
-documentation. It settles interrupted builds before selecting units and
-refuses while a build is using them. If the store refuses or fails, brokkr
-skips every Cargo pass and continues the routine clean.
+In the build store, brokkr removes the same packages' units itself, in every
+profile and for every target, with their programs and documentation. It refuses
+while a build is using them.
 
 Cargo cleans one profile layout per invocation, so brokkr runs one pass per
 profile and target, all in Cargo's resolved target and build directories.
@@ -453,38 +460,7 @@ dir: about 1.3 GB apiece on the nautilus workload.
 ## all
 
 `--all` is `--worktrees` plus `--cargo`: every workspace member, or just
-`PKG` when `--cargo PKG` is also given. It doesn't imply `--all-projects`.
-
-## all-projects
-
-Use `brokkr clean --all-projects` to remove all marked isolated caches
-under the current Cargo target directory. Preview the scope first with
-`brokkr clean --all-projects --dry-run`.
-
-Ordinary builds and plain clean sweep abandoned caches only in the
-current target directory. A bench sweeps there before claiming its recipe.
-Brokkr finishes interrupted removals, clears abandoned stages and removes
-older marked caches without an owner. It also removes caches whose checkout
-has disappeared or that no recipe has claimed for seven days. Reusing a
-cache renews those seven days even when Cargo has nothing to compile.
-
-A sweep checks launch reservations and active builds. It leaves busy
-caches for a later command without waiting. Brokkr moves each cache aside
-under the lock and deletes its contents after releasing the lock. If that
-fails, brokkr warns and retries in place on a later sweep.
-
-If another lock protects the main store, clean leaves all isolated caches
-alone. Brokkr only takes names it generates. Clean keeps links and
-nonempty directories without a valid marker. Inspect them before deleting
-them by hand. The same applies to flat
-`TARGET/rustflags-*`, `unify-*` and `fixture-*` directories with a Cargo
-cache tag. A tag alone doesn't establish ownership.
-
-Only `--all-projects` collects unused builds across checkouts in
-`TARGET/.brokkr-build/`. Brokkr counts the space when it moves them aside
-and deletes them after releasing the lock. Builds still enforce the
-host-wide build budget (`brokkr man config build_budget`). Clean never
-evicts builds to meet that budget.
+`PKG` when `--cargo PKG` is also given.
 
 ## dry-run
 
@@ -495,16 +471,7 @@ maintenance sweep. Those entries can still have live writers. The preview
 also counts obsolete helper digests and includes only retired serve
 generations.
 
-The preview lists each isolated target it would remove and its allocated
-size. Hard links count once per target. An incomplete walk shows
-`size unknown`. Like an actual clean, the preview asks `cargo metadata`
-for the target directory, including workspace and Cargo config settings.
-It disables automatic toolchain installation and leaves the checkout
-unchanged. If Cargo can't resolve the target, the preview still lists
-other candidates. It ends with an incomplete preview error and exits
-nonzero.
-
-An actual clean checks for abandoned sidecar FIFOs and decides which
-maintenance entries have no writers.
+An actual clean resolves Cargo's target directory, checks for abandoned
+sidecar FIFOs, and decides which maintenance entries have no writers.
 It also reclaims free leases and applies reservation and backup guards.
 Previewed paths can change or be kept when you run clean.

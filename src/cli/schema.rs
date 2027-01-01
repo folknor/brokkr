@@ -1661,10 +1661,6 @@ mod sidecar_args_tests {
 // `brokkr clean`'s arguments; see `Command::Clean`.
 #[derive(Args)]
 pub(crate) struct CleanCmd {
-    /// Remove every project's marked isolated targets and collect the shared build store.
-    #[arg(long)]
-    pub(crate) all_projects: bool,
-
     /// Also remove this project's persistent worktrees and their isolated
     /// build artifacts.
     #[arg(long)]
@@ -1688,7 +1684,7 @@ pub(crate) struct CleanCmd {
     #[arg(long, hide = true)]
     pub(crate) keep: Option<usize>,
 
-    /// This project: --worktrees + --cargo (every workspace member unless --cargo names a PKG).
+    /// Everything: --worktrees + --cargo (every workspace member unless --cargo names a PKG).
     #[arg(long)]
     pub(crate) all: bool,
 

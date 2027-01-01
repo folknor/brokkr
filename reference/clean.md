@@ -22,48 +22,31 @@ profile names a direct child, and a custom target spec reached through
 them in `TARGET/.brokkr-targets/`, one dot-led leaf each, and every writer
 claims its leaf before Cargo builds there. A claim publishes an absent leaf
 complete with its marker and `CACHEDIR.TAG` by a no-replace rename from a
-private `.claim-*` staging dir, accepts a matching marker, and refuses anything
+private `.claim-*` staging dir, accepts a marked leaf, and refuses anything
 else, an empty unmarked directory included, rather than adopting it.
 
-The v2 marker stores the canonical build root as native path bytes after
-`brokkr isolated target v2` and a newline. A final NUL distinguishes a
-complete path from a partial write. The leaf name includes a 128-bit hash
-of that root so equal recipes in different checkouts get separate caches.
-A claim checks the full path. Clean makes the same comparison on the
-pinned leaf. Only `--all-projects` selects another checkout's active
-recipes.
+Clean removes only marked leaves. It pins the leaf, renames it to a private
+`.retire-*` name, checks that the renamed directory is the one it inspected,
+deletes the payload, and removes the marker last, so an interrupted removal
+keeps its marker and the next clean resumes it. Empty `.claim-*` and
+`.retire-*` directories go by `rmdir`, which removes no data; anything
+unmarked, a link, or a name brokkr does not allocate is kept and named. The
+marker proves who allocated a leaf, not who wrote into it later: a build
+pointed inside a marked leaf goes with it. The guarantee covers process
+interruption, not power loss; a lost marker leaves a named directory, never
+a wrong deletion. An outside writer in a retired leaf can leave it nonempty
+without its marker, which later cleans keep and name.
 
-Every sweep selects abandoned leaves. The exact v1 marker proves allocation
-but no current recipe accepts it. A v2 leaf expires when its owner path
-is missing or the marker's modification time is at least seven days old.
-A lookup error alone doesn't establish absence. Claim renews the pinned
-marker under the shared container lock. Private staging and retirement
-names need no owner match or age check.
-
-Before enforcing the budget, a build sweeps only the target it builds in.
-The stray reap covers that target. The host list grants no permission to
-sweep other containers. A bench reserves its base store if present and
-sweeps before sharing the container lock through the recipe build.
-
-The sweep takes the container lock exclusively. It tries the launch
-lease serial lock once and treats even free records as reservations.
-It holds that lock through the renames. For each candidate it also tries
-the directory lock and the leaf store's admission gate, marker and
-attempt locks. A front end can outlive its caller or still be starting
-when the caller dies. Contention leaves the cache for a later command.
-
-Only generated leaf names qualify. Private names take a 32-digit
-lowercase hex token. Empty private directories go by `rmdir`. The sweep
-pins a marked leaf and checks its identity after renaming it to
-`.retire-TOKEN`. It queues an existing retirement under the same name.
-The marker proves allocation. Files written there by hand go too.
-
-After unlock, brokkr checks the directory identity and marker again
-and checks the mount table for nested mounts. It hands the batch to
-the build store's deleter. The batch lock excludes a second deleter.
-Removing the marker last allows a later sweep to finish after process
-interruption. A marker lost to power failure leaves a nonempty directory
-for inspection.
+Before sweeping, clean reserves the main store if it exists, even when
+it has no records yet. A bench holds a shared flock on the cache container
+from before publication through the build. Clean takes that flock
+exclusively for the sweep. This covers the interval before a leaf has a
+store. For each marked leaf, clean also takes the store admission gate
+through retirement and deletion. It checks that the marker is free and
+locks each attempt directory exclusively through removal. A front end
+can outlive its caller or still be starting when the caller dies.
+These checks work across distinct global locks, where launch reservations
+alone cannot exclude a writer.
 
 Flat `rustflags-*`, `unify-*` and `fixture-*` directories at the target
 root, where older brokkrs put these caches, carry no record. Clean names the
@@ -132,7 +115,7 @@ estimate of attributable allocation:
   a figure to report.
 
 `remove_tree` is the one recursive remover of the reservation gate, lease
-reclamation and serve retirement. Its contract:
+reclamation, the isolated target sweep and serve retirement. Its contract:
 
 - `NotFound` means a missing operand and nothing else. Clean, maintenance and
   serve retirement read it as already gone, and retirement then drops the
@@ -161,23 +144,7 @@ or a size brokkr can't read, marks the figure incomplete.
 
 A build store's units are renamed into its trash under the lock and deleted
 after it (`reference/build-store.md`). Clean credits them when they are
-renamed, by the sizes the store has recorded. Isolated caches have no
-recorded total. Clean reports the count and omits them from the tally.
-
-## Shared build store
-
-Routine clean reserves the main store but leaves its records alone.
-Opening it for recovery also collects expired ad hoc builds and missing
-configs across checkouts. Only `--all-projects` does that. Even then
-clean skips host budget enforcement, which can evict live builds in
-unrelated target directories.
-
-For `--cargo`, `Store::for_budget` admits an existing store without
-collection. `Store::discard` recovers dead attempts before checking for
-live ones. The discard queues trash for disposal and matches a bare
-name against the workspace's full package IDs. A failed discard stops
-the Cargo sweep before its first pass. Cargo's own passes can
-still remove artifacts with matching names outside the store.
+renamed, by the sizes the store has recorded.
 
 ## Results are not artifacts
 
@@ -294,14 +261,10 @@ paths.
 
 ## Preview boundaries
 
-Both modes use the workspace metadata query to resolve the target.
-Preview uses the audit environment to disable rustup auto-installation.
-It leaves toolchain pins and Cargo config in place. If the query fails,
-preview continues with candidates outside the target and returns an
-incomplete preview error.
-The isolated sweep shares its marker and owner checks with removal. It
-skips the reservation, lock and rename steps and uses the removal walk
-to count each inode's blocks once per selected leaf.
+The clean handler inventories filesystem candidates without invoking Cargo.
+Cargo resolves the effective target directory using workspace and config
+rules. Invoking its launcher can install the pinned toolchain, and only a
+real clean has the hold that can move the pin aside.
 
 The reservation gate reclaims free leases even when the caller's mutation
 is a no-op. The preview defers that gate, including its backup checks.
@@ -310,7 +273,8 @@ a non-blocking write to detect a reader.
 
 A real clean reports lease reclamation before maintenance checks its own
 candidates. Clean's named removals and maintenance's leftovers take a write
-claim for each candidate. `--cargo` resolves the
+claim for each candidate. The isolated target sweep claims the container
+through the renames to retired names and deletion. `--cargo` resolves the
 target and build directories, and with no package named the workspace
 members, with metadata under the prepared environment, then claims both
 roots and lends the one claim to every Cargo pass, one per profile and
@@ -320,8 +284,8 @@ nominates profiles, the custom `[profile]` table names of the manifest and
 config chain; Cargo merges and validates them, so a nominated profile Cargo
 rejects fails its pass rather than being judged by brokkr. Explicit targets
 run one per invocation, because Cargo probes every requested target and
-opens every layout before removing anything. A preview describes the package
-scope without running Cargo clean.
+opens every layout before removing anything. A preview runs no Cargo, so it
+names the workspace scope without listing it.
 
 ## Worktree purge
 
