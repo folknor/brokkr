@@ -1058,6 +1058,11 @@ the window independently of the `/proc` sweep, so a stalled sweep can't hold
 the backstop off. If that worker can't start, the watchdog checks the
 deadline between sweeps.
 
+If the timer or its backstop panics, the panicking thread requests
+shutdown immediately. It can't wait for the foreground to join it because
+the foreground may be stuck. It uses the same bounded cleanup window,
+including a descendant sweep, and exits with status 101.
+
 At expiry, the backstop sends its final notice on a worker and gives tree
 restoration and history recording a shared 5s cleanup window. The procfs
 reads that estimate process age for the history row run on that cleanup

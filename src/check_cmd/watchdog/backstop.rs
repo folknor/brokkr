@@ -1,4 +1,4 @@
-//! The direct exit of a run that did not unwind in time.
+//! Bounded cleanup and direct exit after a stalled shutdown or a watchdog panic.
 
 use std::time::Duration;
 
@@ -9,6 +9,37 @@ use crate::output::ConsoleSession;
 /// Exit directly after a best-effort cleanup. The kernel releases the flock,
 /// and lockfile readers fail closed on the stale record.
 pub(super) fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTiming) -> ! {
+    direct_exit(
+        console,
+        timing,
+        WATCHDOG_EXIT_CODE,
+        format!(
+            "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
+            UNWIND_GRACE.as_secs(),
+        ),
+    );
+}
+
+/// A failed timer cannot rely on the foreground ever reaching its join.
+/// Keep the panic hook's diagnostic and bound even the descendant sweep.
+pub(super) fn supervise(console: &ConsoleSession, work: impl FnOnce()) {
+    if let Err(_panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+        crate::shutdown::request_shutdown();
+        direct_exit(
+            console,
+            &super::SystemWatchdogTiming,
+            101,
+            "time-limit watchdog panicked; stopping the run".to_owned(),
+        );
+    }
+}
+
+fn direct_exit(
+    console: &ConsoleSession,
+    timing: &impl WatchdogTiming,
+    code: i32,
+    notice: String,
+) -> ! {
     let ended_at = std::time::SystemTime::now();
     let ending = timing.now();
     let cleanup_timing = timing.clone();
@@ -18,13 +49,11 @@ pub(super) fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTimi
         console,
         BACKSTOP_CLEANUP_BUDGET,
         timing,
+        move || notice_console.error_forced(&notice),
         move || {
-            notice_console.error_forced(&format!(
-                "watchdog shutdown did not finish within {}s; exiting {WATCHDOG_EXIT_CODE} directly",
-                UNWIND_GRACE.as_secs(),
-            ));
-        },
-        move || {
+            if code != WATCHDOG_EXIT_CODE {
+                crate::shutdown::kill_descendants(std::process::id());
+            }
             crate::tree_policy::restore_active_hold(&cleanup_console);
             // History timing can block in procfs. Restore the hold first and
             // leave these reads inside the bounded cleanup worker.
@@ -42,14 +71,14 @@ pub(super) fn backstop_exit(console: &ConsoleSession, timing: &impl WatchdogTimi
                 raw_args,
                 ended_at,
                 elapsed_ms,
-                WATCHDOG_EXIT_CODE,
+                code,
                 None,
             );
         },
     );
     // SAFETY: _exit takes only the status code. It bypasses exit hooks and
     // stdio flushing, which could wait behind the same blocked writes.
-    unsafe { libc::_exit(WATCHDOG_EXIT_CODE) }
+    unsafe { libc::_exit(code) }
 }
 
 fn run_backstop_cleanup(
@@ -105,6 +134,37 @@ mod tests {
     use super::super::test_support::{TEST_WAIT, blocked_watchdog_task};
     use super::super::timing::manual::ManualTiming;
     use super::*;
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn timer_panic_stops_the_process() {
+        const CHILD: &str = "BROKKR_TEST_TIMER_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            let timer = std::thread::spawn(|| {
+                supervise(&ConsoleSession::new(), || panic!("timer failure"));
+            });
+            // A lost timer alone would let this test process pass.
+            drop(timer.join());
+            return;
+        }
+        let root = crate::test_scratch::SCRATCH.dir("watchdog", "timer_panic");
+        let ran = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "check_cmd::watchdog::backstop::tests::timer_panic_stops_the_process",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .output()
+            .expect("run panicking timer");
+        assert_eq!(ran.status.code(), Some(101), "{ran:?}");
+        assert!(
+            String::from_utf8_lossy(&ran.stderr).contains("timer failure"),
+            "{ran:?}"
+        );
+    }
 
     #[test]
     fn blocked_backstop_notice_and_cleanup_leave_exit_runnable() {

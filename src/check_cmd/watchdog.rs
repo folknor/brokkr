@@ -119,20 +119,22 @@ impl CheckWatchdog {
         let thread = std::thread::Builder::new()
             .name("check-watchdog".into())
             .spawn(move || {
-                if let Some(deadline) = wait_for_check_deadline(&worker, &timing) {
-                    let why = match deadline.phase {
-                        None => format!(
-                            "{command} exceeded its {} whole-run ceiling",
-                            output::format_duration(deadline.at.duration_since(worker.started)),
-                        ),
-                        Some(phase) => format!(
-                            "{command}'s {} phase exceeded its {} ceiling",
-                            phase.as_str(),
-                            output::format_duration(phase.ceiling()),
-                        ),
-                    };
-                    fire(&console, why, &worker, &timing);
-                }
+                backstop::supervise(&console, || {
+                    if let Some(deadline) = wait_for_check_deadline(&worker, &timing) {
+                        let why = match deadline.phase {
+                            None => format!(
+                                "{command} exceeded its {} whole-run ceiling",
+                                output::format_duration(deadline.at.duration_since(worker.started)),
+                            ),
+                            Some(phase) => format!(
+                                "{command}'s {} phase exceeded its {} ceiling",
+                                phase.as_str(),
+                                output::format_duration(phase.ceiling()),
+                            ),
+                        };
+                        fire(&console, why, &worker, &timing);
+                    }
+                });
             })
             .map_err(|error| DevError::Spawn {
                 program: format!("{command} time-limit watchdog thread").into(),
@@ -186,7 +188,7 @@ impl CheckWatchdog {
         self.run.disarm.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             t.thread().unpark();
-            t.join().ok();
+            join_timer(t);
         }
     }
 }
@@ -203,6 +205,13 @@ impl Drop for CheckWatchdog {
         if std::ptr::eq(active.as_ptr(), Arc::as_ptr(&self.run)) {
             *active = Weak::new();
         }
+    }
+}
+
+// Also propagate a failure outside the supervised body, e.g. in cleanup.
+fn join_timer(timer: std::thread::JoinHandle<()>) {
+    if let Err(panic) = timer.join() {
+        std::panic::resume_unwind(panic);
     }
 }
 

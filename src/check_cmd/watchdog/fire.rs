@@ -31,12 +31,16 @@ pub(super) fn fire(
     // sweep without also killing brokkr during cleanup.
     let exit_console = console.clone();
     let backstop = spawn_watchdog_worker("check-watchdog-backstop", move || {
-        if !matches!(
-            backstop_timing.receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
-            Ok(UnwindResult::Complete)
-        ) {
-            backstop_exit(&exit_console, &backstop_timing);
-        }
+        super::backstop::supervise(&exit_console, || {
+            // On disconnect the sweep thread unwound and owns panic cleanup.
+            if matches!(
+                backstop_timing
+                    .receive(&finished, backstop_timing.remaining(started, UNWIND_GRACE)),
+                Ok(UnwindResult::Expired) | Err(RecvTimeoutError::Timeout)
+            ) {
+                backstop_exit(&exit_console, &backstop_timing);
+            }
+        });
     });
     let journal_run = Arc::clone(run);
     let journal_console = console.clone();
@@ -69,7 +73,7 @@ pub(super) fn fire(
         ) {
             unwind.send(UnwindResult::Complete).ok();
         }
-        backstop.join().ok();
+        super::join_timer(backstop);
     } else {
         // Fall back to the timer on this thread if a worker cannot start.
         fire_with(&run.disarm, UNWIND_GRACE, &diagnostics, &effects);
