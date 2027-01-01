@@ -1059,10 +1059,8 @@ the window independently of the `/proc` sweep, so a stalled sweep can't hold
 the backstop off. If that worker can't start, the watchdog checks the
 deadline between sweeps.
 
-If the timer or its backstop panics, the panic hook arms a five-second
-kernel alarm, requests shutdown and sweeps descendants twice before
-reporting the panic. It exits directly with status 101. If procfs or
-stderr stalls, SIGALRM ends the process. The next locked command
+If the timer or its backstop panics, brokkr attempts one nonblocking
+write to stderr and exits with status 101. The next locked command
 recovers any outstanding tree edit.
 
 At expiry, the backstop sends its final notice on a worker and gives tree

@@ -7,8 +7,7 @@ use super::{BACKSTOP_CLEANUP_BUDGET, UNWIND_GRACE, WATCHDOG_EXIT_CODE, spawn_wat
 use crate::output::ConsoleSession;
 
 /// A timer panic must end the run even if the foreground never joins it.
-/// Arm a kernel deadline before touching procfs or the usual panic output.
-/// Neither the deadline nor the sweeps depend on starting another thread.
+/// Rust's default hook can block on stderr before catch_unwind runs.
 pub(super) fn install_panic_hook() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
@@ -20,22 +19,16 @@ pub(super) fn install_panic_hook() {
             ) {
                 return report(info);
             }
-            // SAFETY: restore the terminating disposition and unblock the
-            // alarm here even if the caller ignored or masked it. This
-            // process is exiting, so no prior alarm needs restoring.
-            unsafe {
-                libc::signal(libc::SIGALRM, libc::SIG_DFL);
-                let mut set = std::mem::zeroed();
-                libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGALRM);
-                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-                libc::alarm(5);
+            // Reopen so O_NONBLOCK does not change the caller's stderr.
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if let Ok(mut err) = std::fs::OpenOptions::new()
+                .append(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open("/proc/self/fd/2")
+            {
+                err.write_all(b"brokkr: watchdog panicked, exiting\n").ok();
             }
-            crate::shutdown::request_shutdown();
-            // Catch a fork missed by the first census, as on expiry.
-            crate::shutdown::kill_descendants(std::process::id());
-            crate::shutdown::kill_descendants(std::process::id());
-            report(info);
             // SAFETY: skip exit hooks and flushing on this fatal path.
             unsafe { libc::_exit(101) }
         }));
@@ -170,36 +163,9 @@ mod tests {
             .expect("run panicking timer");
         assert_eq!(ran.status.code(), Some(101), "{ran:?}");
         assert!(
-            String::from_utf8_lossy(&ran.stderr).contains("timer failure"),
+            String::from_utf8_lossy(&ran.stderr).contains("watchdog panicked"),
             "{ran:?}"
         );
-    }
-
-    #[test]
-    #[allow(clippy::panic)]
-    fn stuck_panic_report_cannot_disable_the_ceiling() {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        const CHILD: &str = "BROKKR_TEST_STUCK_PANIC";
-        if std::env::var_os(CHILD).is_some() {
-            std::panic::set_hook(Box::new(|_| std::thread::sleep(Duration::from_secs(15))));
-            install_panic_hook();
-            let timer = std::thread::Builder::new()
-                .name(super::super::BACKSTOP_THREAD.into())
-                .spawn(|| panic!("backstop failure"))
-                .expect("start backstop");
-            drop(timer.join());
-            return;
-        }
-        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "check_cmd::watchdog::backstop::tests::stuck_panic_report_cannot_disable_the_ceiling",
-            ])
-            .env(CHILD, "1")
-            .status()
-            .expect("run panicking backstop");
-        assert_eq!(status.signal(), Some(libc::SIGALRM));
     }
 
     #[test]
