@@ -1143,7 +1143,7 @@ fn rustup_behind(cargo: &Path) -> Option<PathBuf> {
 /// Whether `cargo` is rustup's proxy: the same file (device and inode, through
 /// any symlink) as the `rustup` in its directory. rustup installs its proxies
 /// as hard links to itself.
-pub(crate) fn is_rustup_proxy(cargo: &Path) -> bool {
+fn is_rustup_proxy(cargo: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Some(rustup) = cargo.parent().map(|d| d.join("rustup")) else {
         return false;

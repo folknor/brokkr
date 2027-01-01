@@ -24,13 +24,15 @@ Brokkr checks capacity before writes with planned destinations. It
 refuses when a checked filesystem has less than 5% of its byte capacity
 available to the caller or reports zero available inodes.
 
-Before compilation, brokkr asks Cargo where the prepared command writes
-its target files and intermediates. The probe uses the command's Cargo
-config and environment. This covers validation lanes, benchmark builds
-and isolated `--commit` builds. When `install` uses a package directory
-other than Cargo's working directory, brokkr checks a target directory
-set by `CARGO_TARGET_DIR` and warns that Cargo's full build layout is
-unknown.
+Before each compilation through its front end, brokkr checks the
+directory it assigned in the build store. The front end writes both
+target files and intermediates there. For plain Cargo builds, brokkr
+asks Cargo for both destinations using the command's config and
+environment.
+
+When `install` uses a package directory other than Cargo's working
+directory, brokkr checks a target directory set by `CARGO_TARGET_DIR`
+and warns that Cargo's full build layout is unknown.
 
 Worktree cuts check the slot parent and Git's registration directory.
 Slot setup checks space before creating the isolated target directory or

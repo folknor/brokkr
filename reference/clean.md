@@ -167,14 +167,13 @@ spellings differ. Separate bind mounts have their own IDs. Storage and
 bench host sampling both resolve backing block devices from `st_dev` and
 use the parent of a partition.
 
-Cargo build runners probe after `cargo_env` evaluation and caller
-removals. For a front-end build the gate checks the store's assigned
-directory and the destinations plain Cargo would use. It skips metadata
-when the rustup proxy runs Cargo with both `CARGO_TARGET_DIR` and
-`CARGO_BUILD_BUILD_DIR` set to the same absolute, literal path and no
-placement arguments. It reads capacity again at every admission.
+For workspace builds, both runners check routed rustc guards after
+`cargo_env` evaluation and caller removals. The front end uses the
+directory the store assigns for both final files and intermediates.
+The gate reads capacity there directly before each compilation.
 
-The metadata query uses the launch cwd and Cargo config arguments.
+For plain Cargo the gate asks for destinations through metadata.
+The query uses the launch cwd and Cargo config arguments.
 For an install from a member in another directory, Cargo
 retains its cwd and reloads config from the package path. A metadata
 query has one cwd for both. The launch checks an explicit `--target-dir`

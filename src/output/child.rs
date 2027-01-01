@@ -1470,7 +1470,8 @@ pub(crate) fn prepare_front_end(
 }
 
 /// Start brokkr's cargo front end on `request`, which is `call` in its own
-/// terms. `[cargo_env]` and the disk gate judge the call's cargo arguments.
+/// terms. `[cargo_env]` uses the call's cargo arguments. Only compilation
+/// has a destination to check.
 pub(crate) fn run_front_end(
     console: &ConsoleSession,
     program: &Path,
@@ -1483,7 +1484,7 @@ pub(crate) fn run_front_end(
 
     if let Some(env) = call.prepared {
         if let Some(dir) = destination {
-            crate::disk_gate::check_build(console, call.cwd, call.args, env, Some(dir))?;
+            crate::disk_gate::check_front_end(console, call.cwd, env, dir)?;
         }
         let request = crate::utf8_path::path_str(request)?;
         let isolation = ChildIsolation::Inherit;
@@ -1500,9 +1501,9 @@ pub(crate) fn run_front_end(
     };
     let prepared =
         prepared.ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
-    if destination.is_some() {
+    if let Some(dir) = destination {
         let env = spawn::FullEnv::from_snapshot_command(&prepared);
-        crate::disk_gate::check_build(console, call.cwd, call.args, &env, destination)?;
+        crate::disk_gate::check_front_end(console, call.cwd, &env, dir)?;
     }
     let mut command = prepared.redirected(program, request, isolation);
     let start = Instant::now();
