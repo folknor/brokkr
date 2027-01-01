@@ -30,9 +30,22 @@ The v2 marker stores the canonical build root as native path bytes after
 complete path from a partial write. The leaf name includes a 128-bit hash
 of that root so equal recipes in different checkouts get separate caches.
 A claim checks the full path. Clean makes the same comparison on the
-pinned leaf, including after an interrupted retirement. Only
-`--all-projects` accepts another root or the exact v1 marker, which
-proves allocation but identifies no checkout.
+pinned leaf. Only `--all-projects` selects another checkout's active
+recipes.
+
+Every sweep selects abandoned leaves. The exact v1 marker proves allocation
+but no current recipe accepts it. A v2 leaf expires when its owner path
+is missing or the marker's modification time is at least seven days old.
+A lookup error alone doesn't establish absence. Claim renews the pinned
+marker under the shared container lock. Private staging and retirement
+names need no owner match or age check.
+
+Before budget enforcement opens other stores, brokkr groups listed
+isolated stores by their target base and sweeps each base once per pass.
+When pruning missing stores, brokkr keeps one path per nonempty isolated
+container so an interrupted rename cannot hide the last leaf.
+A bench sweeps its own base before claiming the container for a recipe.
+These passes leave busy caches for a later build.
 
 Clean removes only marked leaves. It pins the leaf, renames it to a private
 `.retire-*` name, checks that the renamed directory is the one it inspected,
@@ -164,7 +177,8 @@ clean skips host budget enforcement, which can evict live builds in
 unrelated target directories.
 
 For `--cargo`, `Store::for_budget` admits an existing store without
-collection. The discard queues trash for disposal and matches a bare
+collection. `Store::discard` recovers dead attempts before checking for
+live ones. The discard queues trash for disposal and matches a bare
 name against the workspace's full package IDs. Cargo's own passes can
 still remove artifacts with matching names outside the store.
 
@@ -283,15 +297,13 @@ paths.
 
 ## Preview boundaries
 
-The clean handler inventories filesystem candidates without invoking Cargo.
-It takes the target from `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`,
-falling back to a labelled guess of `target/` under the build root.
+Both modes use the workspace metadata query to resolve the target.
+Preview uses the audit environment to disable rustup auto-installation.
+It leaves toolchain pins and Cargo config in place. If the query fails,
+preview warns and continues with candidates outside the target.
 The isolated sweep shares its marker and owner checks with removal. It
 skips the reservation, lock and rename steps and uses the removal walk
 to count each inode's blocks once per selected leaf.
-Cargo resolves the effective target directory using workspace and config
-rules. Invoking its launcher can install the pinned toolchain, and only a
-real clean has the hold that can move the pin aside.
 
 The reservation gate reclaims free leases even when the caller's mutation
 is a no-op. The preview defers that gate, including its backup checks.
@@ -311,8 +323,8 @@ nominates profiles, the custom `[profile]` table names of the manifest and
 config chain; Cargo merges and validates them, so a nominated profile Cargo
 rejects fails its pass rather than being judged by brokkr. Explicit targets
 run one per invocation, because Cargo probes every requested target and
-opens every layout before removing anything. A preview runs no Cargo, so it
-names the workspace scope without listing it.
+opens every layout before removing anything. A preview describes the package
+scope without running Cargo clean.
 
 ## Worktree purge
 

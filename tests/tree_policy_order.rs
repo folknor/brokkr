@@ -463,6 +463,131 @@ fn main() {
 }
 
 #[test]
+fn ordinary_build_and_plain_clean_recover_abandoned_targets() {
+    let fixture = Compile::new("abandoned");
+    let container = fixture.target.join(".brokkr-targets");
+    // Only the old recipe was listed, and retirement renamed it before
+    // the first build in this checkout could enlist its own store.
+    let retired = fixture
+        .home
+        .with_file_name("old-target")
+        .join(".brokkr-targets/.retire-one");
+    fs::create_dir_all(&retired).unwrap();
+    fs::write(
+        retired.join(".brokkr-isolated-target"),
+        format!("brokkr isolated target v2\n{}\0", fixture.other.display()),
+    )
+    .unwrap();
+    fs::write(
+        fixture.home.join(".brokkr/build-stores"),
+        format!(
+            "{}\n",
+            retired.with_file_name(".rustflags-before").display()
+        ),
+    )
+    .unwrap();
+    for (name, args) in [("normal", RUN), ("plain", &["clean"][..])] {
+        let gone = fixture.project.join("vanished");
+        fs::create_dir(&gone).unwrap();
+        for (leaf, owner) in [
+            (".rustflags-gone", &gone),
+            (".rustflags-old", &fixture.other),
+            (".retire-interrupted", &fixture.other),
+            (".fixture-legacy", &fixture.other),
+        ] {
+            let path = container.join(leaf);
+            fs::create_dir_all(path.join("debug")).unwrap();
+            let marker = path.join(".brokkr-isolated-target");
+            let record = if leaf == ".fixture-legacy" {
+                "brokkr isolated target v1\n".to_owned()
+            } else {
+                format!("brokkr isolated target v2\n{}\0", owner.display())
+            };
+            fs::write(&marker, record).unwrap();
+            if leaf == ".rustflags-old" {
+                fs::File::open(marker)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH)
+                    .unwrap();
+            }
+        }
+        fs::remove_dir(gone).unwrap();
+        fixture.run(&fixture.home, name, args).finish(true);
+        assert_eq!(fs::read_dir(&container).unwrap().count(), 0);
+        assert!(!retired.exists());
+    }
+}
+
+#[test]
+fn package_clean_settles_a_killed_build() {
+    let fixture = Compile::new("killed_clean");
+    let mut build = fixture.start();
+    build.orphan();
+    fixture.recovered(
+        &build,
+        fixture.run(&fixture.home, "retry", &["clean", "--cargo", "sample"]),
+    );
+    assert_eq!(
+        fs::read_dir(fixture.target.join(".brokkr-build/attempts"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn preview_resolves_a_members_workspace_and_configured_target() {
+    let (home, project) = checkout("member_preview");
+    let root = project.parent().unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = ['checkout']\nresolver = '3'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = 'sample'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    fs::write(project.join("brokkr.toml"), "project = 'sample'\n").unwrap();
+    for dir in ["target", "configured"] {
+        if dir == "configured" {
+            fs::write(
+                project.join(".cargo/config.toml"),
+                "[build]\ntarget-dir = '../configured'\n",
+            )
+            .unwrap();
+        }
+        let leaf = root.join(dir).join(".brokkr-targets/.fixture-member");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(
+            leaf.join(".brokkr-isolated-target"),
+            format!("brokkr isolated target v2\n{}\0", project.display()),
+        )
+        .unwrap();
+        let preview = brokkr(&home, &project, &["clean", "--dry-run"])
+            .output()
+            .unwrap();
+        let output = format!(
+            "{}{}",
+            stderr(&preview),
+            String::from_utf8_lossy(&preview.stdout)
+        );
+        assert!(
+            preview.status.success() && output.contains(".fixture-member"),
+            "{output}"
+        );
+        assert!(leaf.is_dir());
+        let clean = brokkr(&home, &project, &["clean"]).output().unwrap();
+        assert!(
+            clean.status.success() && !leaf.exists(),
+            "{}",
+            stderr(&clean)
+        );
+    }
+}
+
+#[test]
 fn preview_and_clean_select_the_same_checkout_in_a_shared_target() {
     let fixture = Compile::new("shared_preview");
     let container = fixture.target.join(".brokkr-targets");
@@ -494,21 +619,20 @@ fn preview_and_clean_select_the_same_checkout_in_a_shared_target() {
         "would remove isolated target",
         ".rustflags-mine (2",
         ".rustflags-other for checkout",
-        ".fixture-old with unknown owner",
-        "--all-projects",
+        ".fixture-old (",
     ] {
         assert!(preview.contains(expected), "{preview}");
     }
     assert!(mine.is_dir() && other.is_dir() && legacy.is_dir());
     run("plain", &["clean"]);
-    assert!(!mine.exists() && other.is_dir() && legacy.is_dir());
+    assert!(!mine.exists() && other.is_dir() && !legacy.exists());
     let wide = run("preview-wide", &["clean", "--dry-run", "--all-projects"]);
     assert_eq!(
         wide.matches("would remove isolated target").count(),
-        2,
+        1,
         "{wide}"
     );
-    assert!(other.is_dir() && legacy.is_dir());
+    assert!(other.is_dir());
     run("wide", &["clean", "--all-projects"]);
     assert!(!other.exists() && !legacy.exists());
 }
@@ -536,10 +660,6 @@ fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
     build.holder.finish(true);
     fixture
         .run(&fixture.other, "retry", &["clean"])
-        .finish(true);
-    assert!(marker.is_file());
-    fixture
-        .run(&fixture.other, "wide", &["clean", "--all-projects"])
         .finish(true);
     assert!(!leaf.exists());
 }

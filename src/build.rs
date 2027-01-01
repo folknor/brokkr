@@ -362,6 +362,7 @@ impl RustflagsInjection {
     /// worse than no run.
     pub fn place(
         console: &ConsoleSession,
+        hold: &LockGuard,
         build_root: &Path,
         additions: &[String],
     ) -> Result<Self, DevError> {
@@ -411,6 +412,7 @@ impl RustflagsInjection {
         );
         // Only an executing bench places a recipe, and it builds there next.
         // Claim stages the cache in its parent before Cargo's own gate runs.
+        crate::build_store::sweep_abandoned(console, &base, &hold.lock_metadata()?);
         let cache_parent = base.join(crate::isolated_target::CONTAINER);
         output::with_absolute_paths(|| {
             crate::disk_gate::check_paths(console, &[("bench build cache staging", &cache_parent)])

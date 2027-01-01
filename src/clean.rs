@@ -338,41 +338,28 @@ pub(crate) fn cmd_clean(
     result
 }
 
-/// Preview avoids Cargo's launcher, which can install a pinned toolchain.
+/// Ask Cargo in both modes, disabling toolchain installation for preview.
 fn clean_target_dir(
     console: &ConsoleSession,
     build_root: &crate::project::BuildRoot,
     c: &Cleaner,
 ) -> Result<Option<std::path::PathBuf>, DevError> {
-    if c.dry_run {
-        #[cfg(test)]
-        if let Some(target) = crate::test_scratch::cargo_fixture_target(build_root.as_path()) {
-            return Ok(Some(target));
+    match bootstrap(console, build_root) {
+        Ok(info) => Ok(Some(info.target_dir)),
+        Err(DevError::Interrupted) => Err(DevError::Interrupted),
+        Err(error) => {
+            let message = format!(
+                "cannot resolve Cargo's target directory, so the verify output and isolated \
+                 targets were not checked: {error}"
+            );
+            if c.dry_run {
+                console.warn(&message);
+                c.partial.set(true);
+                Ok(None)
+            } else {
+                c.absorb(console, Err(DevError::Config(message)))
+            }
         }
-        let target = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-            .into_iter()
-            .filter_map(crate::startup::var_os)
-            .find(|dir| !dir.is_empty())
-            .map(|dir| build_root.as_path().join(dir))
-            .unwrap_or_else(|| {
-                console.dry_run_msg(
-                    "assuming target/ under the build root. Set CARGO_TARGET_DIR to \
-                         preview a workspace or configured target elsewhere",
-                );
-                build_root.as_path().join("target")
-            });
-        Ok(Some(target))
-    } else {
-        c.absorb(
-            console,
-            bootstrap(console, build_root).map(|ctx| ctx.target_dir).map_err(|e| match e {
-                DevError::Interrupted => e,
-                e => DevError::Config(format!(
-                    "cannot resolve Cargo's target directory, so the verify output and isolated \
-                     targets were not checked: {e}"
-                )),
-            }),
-        )
     }
 }
 
@@ -421,7 +408,7 @@ fn clean_steps(
         console.dry_run_msg(
             "listing cleanup candidates (launch leases and removal guards are checked during removal)",
         );
-        console.dry_run_msg("Cargo target resolution and sidecar FIFOs are checked during removal");
+        console.dry_run_msg("Sidecar FIFOs are checked during removal");
         crate::maintenance::preview(console, project_root);
     }
     if let Some(target_dir) = target_dir.as_deref() {
@@ -566,8 +553,7 @@ impl CargoCleanScope {
         pkg.map_or(Self::Workspace, Self::Package)
     }
 
-    /// The preview line: a preview never runs Cargo, so the workspace scope
-    /// is described rather than listed.
+    /// Describe the package scope without running Cargo clean.
     pub(crate) fn preview(&self) -> String {
         match self {
             Self::Workspace => "would run cargo clean -p for every workspace member, \
@@ -1036,7 +1022,10 @@ fn clean_isolated_targets(
         console,
         target_dir,
         crate::isolated_target::Scope {
-            owner,
+            selection: owner.map_or(
+                crate::isolated_target::Selection::All,
+                crate::isolated_target::Selection::Checkout,
+            ),
             preview: c.dry_run,
         },
     );
@@ -1052,13 +1041,6 @@ fn clean_isolated_targets(
             "keeping isolated target {} for checkout {}",
             output::path(&path),
             output::path(&owner)
-        ));
-    }
-    for path in swept.unknown {
-        console.warn(&format!(
-            "keeping isolated target {} with unknown owner. Use `brokkr clean --all-projects` \
-             to remove all marked caches",
-            output::path(&path)
         ));
     }
     if let Some(reason) = swept.blocked {

@@ -23,10 +23,8 @@
 //! store before retirement, including across global lock boundaries. The
 //! pathname handed to Cargo assumes its ancestors stay put while Cargo runs.
 //!
-//! A leaf whose sweep or fixture entry is gone stays until a clean, like
-//! every regenerable cache: retention is a policy across caches, not a
-//! per-writer sweep, and a writer cannot tell a removed entry from one
-//! another checkout sharing the target root still uses.
+//! Builds sweep abandoned leaves. Each claim renews the marker even on a
+//! warm build, when nothing else in the leaf need change.
 //! Cleanup also claims the container against launch reservations. The claim
 //! covers the original and retired names used by a single removal.
 
@@ -38,6 +36,7 @@ use std::os::fd::{AsRawFd as _, FromRawFd as _};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::error::DevError;
 use crate::removal::{self, Tally};
@@ -90,10 +89,11 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path, owner: &Path) -> Resul
     for _ in 0..2 {
         match open_dir_at(&container, leaf) {
             Ok(existing) => {
-                return if marker(&existing)
-                    .map_err(|e| io_err("cannot read the marker of", dir, &e))?
-                    == Some(Marker::Owned(owner.to_owned()))
+                return if let Some((Marker::Owned(root), file)) =
+                    marker(&existing).map_err(|e| io_err("cannot read the marker of", dir, &e))?
+                    && root == owner
                 {
+                    file.set_modified(SystemTime::now())?;
                     Ok(container)
                 } else {
                     Err(DevError::Refused(format!(
@@ -160,7 +160,6 @@ pub(crate) struct Swept {
     pub(crate) removed: usize,
     pub(crate) preview: Vec<(PathBuf, Option<u64>)>,
     pub(crate) other: Vec<(PathBuf, PathBuf)>,
-    pub(crate) unknown: Vec<PathBuf>,
     pub(crate) blocked: Option<String>,
     /// Entries left in place, each with why.
     pub(crate) kept: Vec<(PathBuf, &'static str)>,
@@ -169,10 +168,27 @@ pub(crate) struct Swept {
     pub(crate) failures: Vec<String>,
 }
 
-/// Select one canonical checkout, or every marked leaf with `--all-projects`.
+/// Abandoned leaves go in every scope.
+#[derive(Clone, Copy)]
+pub(crate) enum Selection<'a> {
+    Abandoned,
+    Checkout(&'a Path),
+    All,
+}
+
+impl Selection<'_> {
+    fn includes(self, owner: &Path) -> bool {
+        match self {
+            Self::Abandoned => false,
+            Self::Checkout(root) => owner == root,
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'a> {
-    pub(crate) owner: Option<&'a Path>,
+    pub(crate) selection: Selection<'a>,
     pub(crate) preview: bool,
 }
 
@@ -301,7 +317,6 @@ fn sweep_container(
             Ok(Action::Removed) => out.removed += 1,
             Ok(Action::Preview(size)) => out.preview.push((shown, size)),
             Ok(Action::Other(owner)) => out.other.push((shown, owner)),
-            Ok(Action::Unknown) => out.unknown.push(shown),
             Ok(Action::Keep(why)) => out.kept.push((shown, why)),
             Err(e) => out.failures.push(format!(
                 "cannot process {}: {e}",
@@ -316,7 +331,6 @@ enum Action {
     Removed,
     Preview(Option<u64>),
     Other(PathBuf),
-    Unknown,
     Keep(&'static str),
 }
 
@@ -339,10 +353,21 @@ fn visit(
             && private_name(name)
             && std::fs::read_dir(fd_path(&child))?.next().is_none() => {}
         None => return Ok(Action::Keep("no ownership marker")),
-        Some(Marker::Legacy) if scope.owner.is_some() => return Ok(Action::Unknown),
-        Some(Marker::Owned(owner)) if scope.owner.is_some_and(|root| root != owner) => {
-            return Ok(Action::Other(owner));
+        Some((Marker::Owned(owner), file))
+            if !private_name(name) && !scope.selection.includes(&owner) =>
+        {
+            const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+            let expired = file
+                .metadata()?
+                .modified()?
+                .elapsed()
+                .is_ok_and(|age| age >= WEEK);
+            if !expired && !matches!(owner.try_exists(), Ok(false)) {
+                return Ok(Action::Other(owner));
+            }
         }
+        // Private stages cannot be in use under the exclusive container
+        // lock. No recipe can claim an ownerless v1 leaf.
         Some(_) => {}
     }
     if scope.preview {
@@ -400,7 +425,7 @@ enum Marker {
 }
 
 /// A trailing NUL distinguishes a complete native path from an interrupted write.
-fn marker(leaf: &File) -> io::Result<Option<Marker>> {
+fn marker(leaf: &File) -> io::Result<Option<(Marker, File)>> {
     let marker = fd_path(leaf).join(MARKER);
     let Some((file, _)) =
         (match crate::fs_probe::open_regular(&marker, crate::fs_probe::LeafSymlinks::Reject) {
@@ -412,15 +437,15 @@ fn marker(leaf: &File) -> io::Result<Option<Marker>> {
     };
     let limit = OWNER_PREFIX.len() + libc::PATH_MAX as usize;
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    (&file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
     if bytes == LEGACY_MARKER {
-        return Ok(Some(Marker::Legacy));
+        return Ok(Some((Marker::Legacy, file)));
     }
     let owner = bytes
         .strip_prefix(OWNER_PREFIX)
         .and_then(|path| path.strip_suffix(&[0]))
         .filter(|path| bytes.len() <= limit && path.starts_with(b"/") && !path.contains(&0));
-    Ok(owner.map(|path| Marker::Owned(PathBuf::from(OsStr::from_bytes(path)))))
+    Ok(owner.map(|path| (Marker::Owned(PathBuf::from(OsStr::from_bytes(path))), file)))
 }
 
 fn split(dir: &Path) -> Result<(&Path, &OsStr), DevError> {
@@ -557,7 +582,7 @@ mod tests {
     use super::*;
 
     const ALL: Scope<'static> = Scope {
-        owner: None,
+        selection: Selection::All,
         preview: false,
     };
 
@@ -577,7 +602,9 @@ mod tests {
             Err(DevError::Refused(_))
         ));
         assert_eq!(
-            marker(&File::open(&dir).unwrap()).unwrap(),
+            marker(&File::open(&dir).unwrap())
+                .unwrap()
+                .map(|(marker, _)| marker),
             Some(Marker::Owned(base.clone()))
         );
         assert!(dir.join("CACHEDIR.TAG").is_file());
@@ -587,6 +614,28 @@ mod tests {
         assert_eq!(swept.removed, 1);
         assert!(swept.kept.is_empty() && swept.failures.is_empty());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn reusing_a_recipe_renews_its_marker() {
+        let console = &ConsoleSession::new();
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "renew");
+        let dir = leaf(&base, ".rustflags-recipe");
+        claim(console, &dir, &base).unwrap();
+        File::open(dir.join(MARKER))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        claim(console, &dir, &base).unwrap();
+        let swept = sweep(
+            console,
+            &base,
+            Scope {
+                selection: Selection::Abandoned,
+                preview: false,
+            },
+        );
+        assert_eq!(swept.other, [(dir, base)]);
     }
 
     #[test]
@@ -605,6 +654,23 @@ mod tests {
         assert!(store.root().is_dir());
         drop(store);
         assert_eq!(sweep(console, &base, ALL).removed, 1);
+    }
+
+    #[test]
+    fn automatic_cleanup_respects_another_lock_on_either_store() {
+        let console = &ConsoleSession::new();
+        let base = crate::test_scratch::SCRATCH.dir("isolated_target", "foreign_lock");
+        let dir = leaf(&base, ".rustflags-busy");
+        claim(console, &dir, &base.join("gone")).unwrap();
+        let ours = base.metadata().unwrap();
+        let theirs = dir.metadata().unwrap();
+        for target in [&base, &dir] {
+            let store = brokkr_build_store::Store::open(target, &theirs).unwrap();
+            crate::build_store::sweep_abandoned(console, &base, &ours);
+            assert!(store.root().is_dir() && dir.is_dir());
+        }
+        crate::build_store::sweep_abandoned(console, &base, &ours);
+        assert!(!dir.exists());
     }
 
     #[test]

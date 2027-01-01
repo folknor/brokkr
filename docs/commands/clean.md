@@ -239,9 +239,9 @@ those two and still runs the rest:
   A host `target` plays no part.
 - **Isolated targets**: clean removes this checkout's marked caches under
   `TARGET/.brokkr-targets/`. The owner is the canonical build root, even
-  when two projects use the same rustflags or project name. Clean names
-  other checkouts' caches and keeps them. See [all-projects](#all-projects)
-  for older caches and the shared build store. A `--commit` bench's cache
+  when two projects use the same rustflags or project name. Clean also
+  removes abandoned caches as described under [all-projects](#all-projects).
+  It names and keeps other checkouts' remaining caches. A `--commit` bench's cache
   sits under its worktree target, which `--worktrees` can purge.
 - **Leases**: in every project, first. Clean reclaims free leases in the
   launch lease store with the private resources their records establish and
@@ -355,7 +355,8 @@ ID specs; older IDs are refused.
 In the build store, brokkr matches a bare package name only against
 workspace members. A full package ID selects that ID. Brokkr removes their
 units in every profile and for every target, with their programs and
-documentation. It refuses while a build is using them.
+documentation. It settles interrupted builds before selecting units and
+refuses while a build is using them.
 
 Cargo cleans one profile layout per invocation, so brokkr runs one pass per
 profile and target, all in Cargo's resolved target and build directories.
@@ -456,11 +457,16 @@ dir: about 1.3 GB apiece on the nautilus workload.
 
 Use `brokkr clean --all-projects` to remove all marked isolated caches
 under the current Cargo target directory. Preview the scope first with
-`brokkr clean --all-projects --dry-run`. This includes older bench, sweep,
-member-check and fixture caches whose markers identify no checkout.
-Plain clean names each of these and tells you how to remove it.
+`brokkr clean --all-projects --dry-run`.
 
-Both scopes respect reservations on the container and check for active
+Ordinary builds already remove abandoned caches in known target directories.
+Plain clean does the same in the current target directory. Brokkr finishes
+interrupted removals, clears abandoned staging directories and removes
+older marked caches without an owner. It also removes caches whose checkout
+has disappeared or that no recipe has claimed for seven days. Reusing a
+cache renews those seven days even when Cargo has nothing to compile.
+
+Every sweep respects reservations on the container and checks for active
 builds. If another lock protects the main store, clean leaves all isolated
 caches alone. Clean keeps links and entries without a valid marker. Inspect
 them before deleting them by hand. The same applies to flat
@@ -484,12 +490,13 @@ generations.
 
 The preview lists each isolated target it would remove and its allocated
 size. Hard links count once per target. An incomplete walk shows
-`size unknown`. The preview uses `CARGO_TARGET_DIR`, then
-`CARGO_BUILD_TARGET_DIR`, relative to the build root. Without either it
-assumes `target/` there and says so. Set `CARGO_TARGET_DIR` explicitly
-to preview a different workspace or Cargo config destination.
+`size unknown`. Like an actual clean, the preview asks `cargo metadata`
+for the target directory, including workspace and Cargo config settings.
+It disables automatic toolchain installation and leaves the checkout
+unchanged. If Cargo can't resolve the target, the preview warns and skips
+that part of the listing.
 
-An actual clean resolves Cargo's target directory, checks for abandoned
-sidecar FIFOs, and decides which maintenance entries have no writers.
+An actual clean checks for abandoned sidecar FIFOs and decides which
+maintenance entries have no writers.
 It also reclaims free leases and applies reservation and backup guards.
 Previewed paths can change or be kept when you run clean.

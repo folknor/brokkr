@@ -269,6 +269,10 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         return;
     }
     let audit = match &cli.command {
+        Command::Clean(cli::CleanCmd { dry_run: true, .. }) => {
+            startup::prepare_audit_environment();
+            None
+        }
         Command::Check(check) if check.audit => {
             startup::prepare_audit_environment();
             Some(check)

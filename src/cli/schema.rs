@@ -1661,8 +1661,7 @@ mod sidecar_args_tests {
 // `brokkr clean`'s arguments; see `Command::Clean`.
 #[derive(Args)]
 pub(crate) struct CleanCmd {
-    /// Remove every project's marked isolated targets, including older
-    /// caches without an owner, and collect the shared build store.
+    /// Remove every project's marked isolated targets and collect the shared build store.
     #[arg(long)]
     pub(crate) all_projects: bool,
 

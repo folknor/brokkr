@@ -224,6 +224,8 @@ impl Store {
     /// with what they left outside their directories. The next build that
     /// needs them makes them again. Refused while an attempt is live.
     pub fn discard(&self, gone: impl Fn(&str) -> bool) -> Result<Collected, Error> {
+        // Settle dead writers without collecting unrelated checkouts.
+        self.recover()?;
         let db = self.db();
         write(&db, |conn| {
             if self
