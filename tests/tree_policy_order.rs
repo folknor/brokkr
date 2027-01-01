@@ -463,6 +463,57 @@ fn main() {
 }
 
 #[test]
+fn preview_and_clean_select_the_same_checkout_in_a_shared_target() {
+    let fixture = Compile::new("shared_preview");
+    let container = fixture.target.join(".brokkr-targets");
+    let mine = container.join(".rustflags-mine");
+    let other = container.join(".rustflags-other");
+    let legacy = container.join(".fixture-old");
+    for (path, owner) in [(&mine, &fixture.project), (&other, &fixture.other)] {
+        fs::create_dir_all(path).unwrap();
+        fs::write(
+            path.join(".brokkr-isolated-target"),
+            format!("brokkr isolated target v2\n{}\0", owner.display()),
+        )
+        .unwrap();
+    }
+    fs::write(mine.join("payload"), vec![1; 2 << 20]).unwrap();
+    fs::create_dir(&legacy).unwrap();
+    fs::write(
+        legacy.join(".brokkr-isolated-target"),
+        "brokkr isolated target v1\n",
+    )
+    .unwrap();
+    let run = |name, args: &[&str]| {
+        let mut run = fixture.run(&fixture.home, name, args);
+        run.finish(true);
+        run.output()
+    };
+    let preview = run("preview", &["clean", "--dry-run"]);
+    for expected in [
+        "would remove isolated target",
+        ".rustflags-mine (2",
+        ".rustflags-other for checkout",
+        ".fixture-old with unknown owner",
+        "--all-projects",
+    ] {
+        assert!(preview.contains(expected), "{preview}");
+    }
+    assert!(mine.is_dir() && other.is_dir() && legacy.is_dir());
+    run("plain", &["clean"]);
+    assert!(!mine.exists() && other.is_dir() && legacy.is_dir());
+    let wide = run("preview-wide", &["clean", "--dry-run", "--all-projects"]);
+    assert_eq!(
+        wide.matches("would remove isolated target").count(),
+        2,
+        "{wide}"
+    );
+    assert!(other.is_dir() && legacy.is_dir());
+    run("wide", &["clean", "--all-projects"]);
+    assert!(!other.exists() && !legacy.exists());
+}
+
+#[test]
 fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
     let fixture = Compile::new("shared_store");
     let mut build = fixture.start();
@@ -485,6 +536,10 @@ fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
     build.holder.finish(true);
     fixture
         .run(&fixture.other, "retry", &["clean"])
+        .finish(true);
+    assert!(marker.is_file());
+    fixture
+        .run(&fixture.other, "wide", &["clean", "--all-projects"])
         .finish(true);
     assert!(!leaf.exists());
 }

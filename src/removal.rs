@@ -185,6 +185,17 @@ impl Seen {
 }
 
 impl Inventory {
+    /// Allocated bytes, counting hard links once within this tree.
+    pub(crate) fn size(root: &Path) -> Option<u64> {
+        let inventory = Self::of(root);
+        inventory.complete.then(|| {
+            inventory
+                .inodes
+                .values()
+                .fold(0u64, |sum, seen| sum.saturating_add(seen.bytes))
+        })
+    }
+
     fn of(root: &Path) -> Self {
         let mut out = Self {
             inodes: HashMap::new(),

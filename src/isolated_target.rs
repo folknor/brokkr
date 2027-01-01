@@ -47,7 +47,8 @@ pub(crate) const CONTAINER: &str = ".brokkr-targets";
 
 /// The ownership record inside each leaf.
 const MARKER: &str = ".brokkr-isolated-target";
-const MARKER_LINE: &[u8] = b"brokkr isolated target v1\n";
+const OWNER_PREFIX: &[u8] = b"brokkr isolated target v2\n";
+const LEGACY_MARKER: &[u8] = b"brokkr isolated target v1\n";
 
 /// Brokkr's private names in the container: a leaf being published, and a
 /// leaf being removed. Neither is ever handed to Cargo.
@@ -67,11 +68,11 @@ pub(crate) fn path(base: &Path, leaf: &str) -> PathBuf {
 }
 
 /// Make `dir` (built by [`path`]) a brokkr-owned cache Cargo may build in:
-/// an existing marked leaf is accepted, an absent one is published with its
+/// a leaf marked for this checkout is accepted, an absent one is published with its
 /// marker, and anything else at that name is refused. Keep the returned
 /// container lock through the build so clean cannot retire the new leaf
 /// before it has a store.
-pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<File, DevError> {
+pub(crate) fn claim(console: &ConsoleSession, dir: &Path, owner: &Path) -> Result<File, DevError> {
     let (base, leaf) = split(dir)?;
     std::fs::create_dir_all(base).map_err(|e| io_err("cannot create", base, &e))?;
     let base_fd = open_followed(base).map_err(|e| io_err("cannot open", base, &e))?;
@@ -89,14 +90,15 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<File, DevErr
     for _ in 0..2 {
         match open_dir_at(&container, leaf) {
             Ok(existing) => {
-                return if marked(&existing)
+                return if marker(&existing)
                     .map_err(|e| io_err("cannot read the marker of", dir, &e))?
+                    == Some(Marker::Owned(owner.to_owned()))
                 {
                     Ok(container)
                 } else {
                     Err(DevError::Refused(format!(
-                        "{} exists without brokkr's ownership marker, so brokkr will not build in \
-                         it or remove it; move it away if nothing else uses it",
+                        "{} lacks a matching checkout marker. Inspect it and move it away \
+                         if nothing else uses it",
                         crate::output::path(dir)
                     )))
                 };
@@ -104,7 +106,9 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<File, DevErr
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(not_ownable(dir, &e)),
         }
-        if publish(console, &container, leaf).map_err(|e| io_err("cannot publish", dir, &e))? {
+        if publish(console, &container, leaf, owner)
+            .map_err(|e| io_err("cannot publish", dir, &e))?
+        {
             return Ok(container);
         }
     }
@@ -116,7 +120,12 @@ pub(crate) fn claim(console: &ConsoleSession, dir: &Path) -> Result<File, DevErr
 
 /// Stage a marked, tagged leaf and rename it in without replacing anything.
 /// `Ok(false)` when something took the name first.
-fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Result<bool> {
+fn publish(
+    console: &ConsoleSession,
+    container: &File,
+    leaf: &OsStr,
+    owner: &Path,
+) -> io::Result<bool> {
     let token = brokkr_lock::RunToken::try_mint()?;
     let staging = OsString::from(format!("{STAGING}{}", token.as_str()));
     mkdirat(container, &staging)?;
@@ -124,7 +133,8 @@ fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Resu
         let dir = open_dir_at(container, &staging)?;
         // Establish ownership before adding payload so clean can recover
         // even a stage interrupted during the tag write.
-        create_file_at(&dir, OsStr::new(MARKER), MARKER_LINE)?;
+        let record = [OWNER_PREFIX, owner.as_os_str().as_bytes(), b"\0"].concat();
+        create_file_at(&dir, OsStr::new(MARKER), &record)?;
         create_file_at(&dir, OsStr::new("CACHEDIR.TAG"), CACHEDIR_TAG)?;
         renameat2(container, &staging, container, leaf, libc::RENAME_NOREPLACE)
     })();
@@ -148,6 +158,9 @@ fn publish(console: &ConsoleSession, container: &File, leaf: &OsStr) -> io::Resu
 #[derive(Default)]
 pub(crate) struct Swept {
     pub(crate) removed: usize,
+    pub(crate) preview: Vec<(PathBuf, Option<u64>)>,
+    pub(crate) other: Vec<(PathBuf, PathBuf)>,
+    pub(crate) unknown: Vec<PathBuf>,
     pub(crate) blocked: Option<String>,
     /// Entries left in place, each with why.
     pub(crate) kept: Vec<(PathBuf, &'static str)>,
@@ -156,9 +169,14 @@ pub(crate) struct Swept {
     pub(crate) failures: Vec<String>,
 }
 
-/// Remove every marked leaf under `base`'s container, and brokkr's empty or
-/// marked staging leftovers. Unmarked entries and links are kept and named.
-pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
+/// Select one canonical checkout, or every marked leaf with `--all-projects`.
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    pub(crate) owner: Option<&'a Path>,
+    pub(crate) preview: bool,
+}
+
+pub(crate) fn sweep(console: &ConsoleSession, base: &Path, scope: Scope<'_>) -> Swept {
     let mut out = Swept::default();
     let container_path = base.join(CONTAINER);
     let base_fd = match open_followed(base) {
@@ -185,6 +203,9 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
             return out;
         }
     };
+    if scope.preview {
+        return sweep_container(console.reclaimed(), &container, &container_path, scope);
+    }
     let claim =
         crate::reservations::Mutation::claim(console, &[&container_path], &[]).and_then(|claim| {
             claim.check_entry_at(&container_path, &fd_path(&container).join("."))?;
@@ -211,10 +232,16 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path) -> Swept {
         ));
         return out;
     }
-    sweep_claimed(console.reclaimed(), &container, &container_path, out)
+    sweep_container(console.reclaimed(), &container, &container_path, scope)
 }
 
-fn sweep_claimed(tally: &Tally, container: &File, container_path: &Path, mut out: Swept) -> Swept {
+fn sweep_container(
+    tally: &Tally,
+    container: &File,
+    container_path: &Path,
+    scope: Scope<'_>,
+) -> Swept {
+    let mut out = Swept::default();
     let entries = match std::fs::read_dir(fd_path(container)) {
         Ok(entries) => entries,
         Err(e) => {
@@ -247,7 +274,7 @@ fn sweep_claimed(tally: &Tally, container: &File, container_path: &Path, mut out
             out.kept.push((shown, "not a name brokkr allocates"));
             continue;
         }
-        if private {
+        if private && !scope.preview {
             // An empty staging or retired directory holds no data and is
             // never a destination anything is handed, so it simply goes.
             match removal::remove_at(tally, container, &name, libc::AT_REMOVEDIR) {
@@ -270,11 +297,14 @@ fn sweep_claimed(tally: &Tally, container: &File, container_path: &Path, mut out
                 }
             }
         }
-        match remove_marked(tally, container, &name, &shown) {
-            Ok(None) => out.removed += 1,
-            Ok(Some(why)) => out.kept.push((shown, why)),
+        match visit(tally, container, &name, &shown, scope) {
+            Ok(Action::Removed) => out.removed += 1,
+            Ok(Action::Preview(size)) => out.preview.push((shown, size)),
+            Ok(Action::Other(owner)) => out.other.push((shown, owner)),
+            Ok(Action::Unknown) => out.unknown.push(shown),
+            Ok(Action::Keep(why)) => out.kept.push((shown, why)),
             Err(e) => out.failures.push(format!(
-                "cannot remove {}: {e}",
+                "cannot process {}: {e}",
                 crate::output::path(&shown)
             )),
         }
@@ -282,22 +312,43 @@ fn sweep_claimed(tally: &Tally, container: &File, container_path: &Path, mut out
     out
 }
 
-/// Retire a marked leaf to a private name, then remove its payload, its
-/// marker and itself. `Ok(Some(why))` when it is not brokkr's to remove.
-fn remove_marked(
+enum Action {
+    Removed,
+    Preview(Option<u64>),
+    Other(PathBuf),
+    Unknown,
+    Keep(&'static str),
+}
+
+/// Decide on the pinned directory before retiring it or measuring it.
+fn visit(
     tally: &Tally,
     container: &File,
     name: &OsStr,
     shown: &Path,
-) -> io::Result<Option<&'static str>> {
+    scope: Scope<'_>,
+) -> io::Result<Action> {
     let child = match open_dir_at(container, name) {
         Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some("gone meanwhile")),
-        Err(e) if is_not_dir(&e) => return Ok(Some("not a real directory")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Action::Keep("gone meanwhile")),
+        Err(e) if is_not_dir(&e) => return Ok(Action::Keep("not a real directory")),
         Err(e) => return Err(e),
     };
-    if !marked(&child)? {
-        return Ok(Some("no ownership marker"));
+    match marker(&child)? {
+        None if scope.preview
+            && private_name(name)
+            && std::fs::read_dir(fd_path(&child))?.next().is_none() => {}
+        None => return Ok(Action::Keep("no ownership marker")),
+        Some(Marker::Legacy) if scope.owner.is_some() => return Ok(Action::Unknown),
+        Some(Marker::Owned(owner)) if scope.owner.is_some_and(|root| root != owner) => {
+            return Ok(Action::Other(owner));
+        }
+        Some(_) => {}
+    }
+    if scope.preview {
+        return Ok(Action::Preview(removal::Inventory::size(
+            &fd_path(container).join(name),
+        )));
     }
     let _gate =
         brokkr_build_store::idle_store(&fd_path(&child).join(brokkr_build_store::CONTAINER))?;
@@ -325,12 +376,12 @@ fn remove_marked(
                 },
             )?;
         }
-        return Ok(Some("replaced during clean"));
+        return Ok(Action::Keep("replaced during clean"));
     }
     removal::clear_dir(tally, &leaf, OsStr::new(MARKER), shown)?;
     removal::remove_at(tally, &leaf, OsStr::new(MARKER), 0)?;
     removal::remove_at(tally, container, &retired, libc::AT_REMOVEDIR)?;
-    Ok(None)
+    Ok(Action::Removed)
 }
 
 fn private_name(name: &OsStr) -> bool {
@@ -342,25 +393,34 @@ fn private_name(name: &OsStr) -> bool {
     })
 }
 
-/// Whether the pinned leaf holds a regular marker with the exact record.
-fn marked(leaf: &File) -> io::Result<bool> {
+#[derive(Debug, PartialEq)]
+enum Marker {
+    Legacy,
+    Owned(PathBuf),
+}
+
+/// A trailing NUL distinguishes a complete native path from an interrupted write.
+fn marker(leaf: &File) -> io::Result<Option<Marker>> {
     let marker = fd_path(leaf).join(MARKER);
-    let Some((mut file, meta)) =
+    let Some((file, _)) =
         (match crate::fs_probe::open_regular(&marker, crate::fs_probe::LeafSymlinks::Reject) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             other => other?,
         })
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    if meta.len() != MARKER_LINE.len() as u64 {
-        return Ok(false);
+    let limit = OWNER_PREFIX.len() + libc::PATH_MAX as usize;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes == LEGACY_MARKER {
+        return Ok(Some(Marker::Legacy));
     }
-    let mut bytes = Vec::with_capacity(MARKER_LINE.len());
-    io::Read::by_ref(&mut file)
-        .take(MARKER_LINE.len() as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes == MARKER_LINE)
+    let owner = bytes
+        .strip_prefix(OWNER_PREFIX)
+        .and_then(|path| path.strip_suffix(&[0]))
+        .filter(|path| bytes.len() <= limit && path.starts_with(b"/") && !path.contains(&0));
+    Ok(owner.map(|path| Marker::Owned(PathBuf::from(OsStr::from_bytes(path)))))
 }
 
 fn split(dir: &Path) -> Result<(&Path, &OsStr), DevError> {
@@ -496,6 +556,11 @@ fn renameat2(
 mod tests {
     use super::*;
 
+    const ALL: Scope<'static> = Scope {
+        owner: None,
+        preview: false,
+    };
+
     fn leaf(base: &Path, name: &str) -> PathBuf {
         path(base, name)
     }
@@ -505,13 +570,20 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "claim");
         let dir = leaf(&base, ".unify-package");
-        claim(console, &dir).unwrap();
-        claim(console, &dir).unwrap();
-        assert_eq!(std::fs::read(dir.join(MARKER)).unwrap(), MARKER_LINE);
+        claim(console, &dir, &base).unwrap();
+        claim(console, &dir, &base).unwrap();
+        assert!(matches!(
+            claim(console, &dir, &base.join("other")),
+            Err(DevError::Refused(_))
+        ));
+        assert_eq!(
+            marker(&File::open(&dir).unwrap()).unwrap(),
+            Some(Marker::Owned(base.clone()))
+        );
         assert!(dir.join("CACHEDIR.TAG").is_file());
         std::fs::create_dir_all(dir.join("debug/deps")).unwrap();
         std::fs::write(dir.join("debug/deps/x"), b"x").unwrap();
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 1);
         assert!(swept.kept.is_empty() && swept.failures.is_empty());
         assert!(!dir.exists());
@@ -522,17 +594,17 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "busy");
         let dir = leaf(&base, ".unify-package");
-        let claim = claim(console, &dir).unwrap();
-        assert_eq!(sweep(console, &base).failures.len(), 1);
+        let claim = claim(console, &dir, &base).unwrap();
+        assert_eq!(sweep(console, &base, ALL).failures.len(), 1);
         assert!(dir.is_dir());
         let store = brokkr_build_store::Store::open(&dir, &base.metadata().unwrap()).unwrap();
         drop(claim);
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 0);
         assert!(swept.failures[0].contains("build store is in use"));
         assert!(store.root().is_dir());
         drop(store);
-        assert_eq!(sweep(console, &base).removed, 1);
+        assert_eq!(sweep(console, &base, ALL).removed, 1);
     }
 
     #[test]
@@ -540,14 +612,14 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "leased");
         let dir = leaf(&base, ".unify-package");
-        claim(console, &dir).unwrap();
+        claim(console, &dir, &base).unwrap();
         let iteration = crate::reservations::Iteration::admit(console, &dir, &[]).unwrap();
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 0);
         assert!(swept.blocked.is_some());
         assert!(iteration.dir().is_dir());
         iteration.release(console).unwrap();
-        assert_eq!(sweep(console, &base).removed, 1);
+        assert_eq!(sweep(console, &base, ALL).removed, 1);
     }
 
     #[test]
@@ -556,12 +628,18 @@ mod tests {
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "unmarked");
         let dir = leaf(&base, ".fixture-a");
         std::fs::create_dir_all(dir.join("debug")).unwrap();
-        assert!(matches!(claim(console, &dir), Err(DevError::Refused(_))));
+        assert!(matches!(
+            claim(console, &dir, &base),
+            Err(DevError::Refused(_))
+        ));
         // An empty unmarked leaf is not adopted either.
         let empty = leaf(&base, ".rustflags-v1-sweep-0");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(matches!(claim(console, &empty), Err(DevError::Refused(_))));
-        let swept = sweep(console, &base);
+        assert!(matches!(
+            claim(console, &empty, &base),
+            Err(DevError::Refused(_))
+        ));
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 0);
         assert_eq!(swept.kept.len(), 2);
         assert!(dir.join("debug").is_dir() && empty.is_dir());
@@ -572,7 +650,7 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "links");
         let elsewhere = base.join("elsewhere");
-        claim(console, &leaf(&elsewhere, ".unify-package")).unwrap();
+        claim(console, &leaf(&elsewhere, ".unify-package"), &base).unwrap();
         let container = base.join(CONTAINER);
         std::fs::create_dir_all(container.join("debug")).unwrap();
         std::os::unix::fs::symlink(
@@ -581,10 +659,10 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            claim(console, &container.join(".unify-workspace")),
+            claim(console, &container.join(".unify-workspace"), &base),
             Err(DevError::Refused(_))
         ));
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 0);
         assert_eq!(swept.kept.len(), 2);
         assert!(
@@ -605,11 +683,11 @@ mod tests {
         let foreign = container.join(".claim-tag");
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::create_dir(&foreign).unwrap();
-        std::fs::write(owned.join(MARKER), MARKER_LINE).unwrap();
+        std::fs::write(owned.join(MARKER), LEGACY_MARKER).unwrap();
         let tag = foreign.join("CACHEDIR.TAG");
         std::fs::write(&tag, CACHEDIR_TAG).unwrap();
 
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 1);
         assert_eq!(swept.kept.len(), 1);
         assert!(!owned.exists());
@@ -624,11 +702,11 @@ mod tests {
         std::fs::create_dir_all(container.join(".claim-empty")).unwrap();
         let retired = container.join(".retire-half");
         std::fs::create_dir_all(retired.join("debug")).unwrap();
-        std::fs::write(retired.join(MARKER), MARKER_LINE).unwrap();
+        std::fs::write(retired.join(MARKER), LEGACY_MARKER).unwrap();
         let partial = container.join(".claim-partial");
         std::fs::create_dir_all(&partial).unwrap();
         std::fs::write(partial.join(MARKER), b"brokkr").unwrap();
-        let swept = sweep(console, &base);
+        let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 2);
         assert_eq!(swept.kept.len(), 1);
         assert!(partial.is_dir() && !retired.exists());
@@ -639,11 +717,11 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "outside");
         assert!(matches!(
-            claim(console, &base.join("unify-package")),
+            claim(console, &base.join("unify-package"), &base),
             Err(DevError::Internal(_))
         ));
         assert!(matches!(
-            claim(console, &base.join(CONTAINER).join("debug")),
+            claim(console, &base.join(CONTAINER).join("debug"), &base),
             Err(DevError::Internal(_))
         ));
     }

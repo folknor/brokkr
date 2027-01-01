@@ -159,6 +159,16 @@ pub(crate) fn dispose(console: &ConsoleSession) {
     }
 }
 
+/// Admit a package discard without opening for store-wide collection.
+pub(crate) fn for_discard(hold: &LockGuard, target: &Path) -> Result<Option<Store>, DevError> {
+    check_target(target)?;
+    let store = Store::for_budget(target, &hold.lock_metadata()?)?;
+    if let Some(store) = &store {
+        wait(Waiting::Store(target_of(store).to_owned()));
+    }
+    Ok(store)
+}
+
 /// Open the store in `target`, and list it.
 pub(crate) fn open(hold: &LockGuard, target: &Path) -> Result<Store, DevError> {
     check_target(target)?;

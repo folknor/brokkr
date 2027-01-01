@@ -22,8 +22,17 @@ profile names a direct child, and a custom target spec reached through
 them in `TARGET/.brokkr-targets/`, one dot-led leaf each, and every writer
 claims its leaf before Cargo builds there. A claim publishes an absent leaf
 complete with its marker and `CACHEDIR.TAG` by a no-replace rename from a
-private `.claim-*` staging dir, accepts a marked leaf, and refuses anything
+private `.claim-*` staging dir, accepts a matching marker, and refuses anything
 else, an empty unmarked directory included, rather than adopting it.
+
+The v2 marker stores the canonical build root as native path bytes after
+`brokkr isolated target v2` and a newline. A final NUL distinguishes a
+complete path from a partial write. The leaf name includes a 128-bit hash
+of that root so equal recipes in different checkouts get separate caches.
+A claim checks the full path. Clean makes the same comparison on the
+pinned leaf, including after an interrupted retirement. Only
+`--all-projects` accepts another root or the exact v1 marker, which
+proves allocation but identifies no checkout.
 
 Clean removes only marked leaves. It pins the leaf, renames it to a private
 `.retire-*` name, checks that the renamed directory is the one it inspected,
@@ -146,6 +155,19 @@ A build store's units are renamed into its trash under the lock and deleted
 after it (`reference/build-store.md`). Clean credits them when they are
 renamed, by the sizes the store has recorded.
 
+## Shared build store
+
+Routine clean reserves the main store but leaves its records alone.
+Opening it for recovery also collects expired ad hoc builds and missing
+configs across checkouts. Only `--all-projects` does that. Even then
+clean skips host budget enforcement, which can evict live builds in
+unrelated target directories.
+
+For `--cargo`, `Store::for_budget` admits an existing store without
+collection. The discard queues trash for disposal and matches a bare
+name against the workspace's full package IDs. Cargo's own passes can
+still remove artifacts with matching names outside the store.
+
 ## Results are not artifacts
 
 A store whose contents cost real time to produce and can't be rebuilt from
@@ -262,6 +284,11 @@ paths.
 ## Preview boundaries
 
 The clean handler inventories filesystem candidates without invoking Cargo.
+It takes the target from `CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`,
+falling back to a labelled guess of `target/` under the build root.
+The isolated sweep shares its marker and owner checks with removal. It
+skips the reservation, lock and rename steps and uses the removal walk
+to count each inode's blocks once per selected leaf.
 Cargo resolves the effective target directory using workspace and config
 rules. Invoking its launcher can install the pinned toolchain, and only a
 real clean has the hold that can move the pin aside.

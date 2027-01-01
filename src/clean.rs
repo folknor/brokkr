@@ -27,6 +27,7 @@ pub(crate) struct CleanOpts<'g> {
     /// What the fresh-hold maintenance pass reported and failed to remove.
     pub(crate) maintenance: crate::maintenance::Outcome,
     pub(crate) worktrees: bool,
+    pub(crate) all_projects: bool,
     pub(crate) dry_run: bool,
 }
 
@@ -337,6 +338,44 @@ pub(crate) fn cmd_clean(
     result
 }
 
+/// Preview avoids Cargo's launcher, which can install a pinned toolchain.
+fn clean_target_dir(
+    console: &ConsoleSession,
+    build_root: &crate::project::BuildRoot,
+    c: &Cleaner,
+) -> Result<Option<std::path::PathBuf>, DevError> {
+    if c.dry_run {
+        #[cfg(test)]
+        if let Some(target) = crate::test_scratch::cargo_fixture_target(build_root.as_path()) {
+            return Ok(Some(target));
+        }
+        let target = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+            .into_iter()
+            .filter_map(crate::startup::var_os)
+            .find(|dir| !dir.is_empty())
+            .map(|dir| build_root.as_path().join(dir))
+            .unwrap_or_else(|| {
+                console.dry_run_msg(
+                    "assuming target/ under the build root. Set CARGO_TARGET_DIR to \
+                         preview a workspace or configured target elsewhere",
+                );
+                build_root.as_path().join("target")
+            });
+        Ok(Some(target))
+    } else {
+        c.absorb(
+            console,
+            bootstrap(console, build_root).map(|ctx| ctx.target_dir).map_err(|e| match e {
+                DevError::Interrupted => e,
+                e => DevError::Config(format!(
+                    "cannot resolve Cargo's target directory, so the verify output and isolated \
+                     targets were not checked: {e}"
+                )),
+            }),
+        )
+    }
+}
+
 fn clean_steps(
     console: &ConsoleSession,
     dev_config: &config::DevConfig,
@@ -349,6 +388,7 @@ fn clean_steps(
         hold,
         cargo_swept,
         maintenance,
+        all_projects,
         worktrees,
         dry_run,
     } = opts;
@@ -366,28 +406,11 @@ fn clean_steps(
     // holds the real one. Two roots that must agree should be threaded, not
     // independently recomputed and hoped to match.
     let worktree_root = build_root.as_path();
-    // Cargo's launcher can install a pinned toolchain or update its state.
-    // Resolving the effective target also depends on Cargo's workspace and
-    // config rules. Leave that part of the inventory to a real clean. A
-    // tree whose metadata Cargo cannot read loses only the steps under the
-    // target root; the rest of the clean is independent of it.
     let paths = bootstrap_config(dev_config, project_root)?;
     let project_root = project_root.as_path();
     let c = Cleaner::new(dry_run, inputs::Inputs::of(console, &paths, project_root));
     c.failures.set(maintenance.failures);
-    let target_dir =
-        if dry_run {
-            None
-        } else {
-            c.absorb(console, bootstrap(console, build_root).map_err(|e| match e {
-            DevError::Interrupted => e,
-            e => DevError::Config(format!(
-                "cannot resolve Cargo's target directory, so the verify output and isolated \
-                 targets were not checked: {e}"
-            )),
-        }))?
-        .map(|ctx| ctx.target_dir)
-        };
+    let target_dir = clean_target_dir(console, build_root, &c)?;
     let state = layout::ProjectState::new(project_root);
 
     // Dispatch runs real-clean lease reclamation as part of maintenance.
@@ -398,8 +421,7 @@ fn clean_steps(
         console.dry_run_msg(
             "listing cleanup candidates (launch leases and removal guards are checked during removal)",
         );
-        console
-            .dry_run_msg("Cargo target directories and sidecar FIFOs are checked during removal");
+        console.dry_run_msg("Cargo target resolution and sidecar FIFOs are checked during removal");
         crate::maintenance::preview(console, project_root);
     }
     if let Some(target_dir) = target_dir.as_deref() {
@@ -419,9 +441,10 @@ fn clean_steps(
             }
         }
         crate::shutdown::check_stop()?;
-        if let Some(hold) = hold {
-            c.absorb(console, clean_targets(console, hold, target_dir, &c))?;
-        }
+        c.absorb(
+            console,
+            clean_targets(console, hold, target_dir, worktree_root, all_projects, &c),
+        )?;
     }
 
     crate::shutdown::check_stop()?;
@@ -1003,12 +1026,41 @@ fn clean_scratch(
     Ok(())
 }
 
-/// The isolated rustflags, unification, member-check and fixture-lint caches
-/// under Cargo's resolved target root: only the leaves brokkr's ownership
-/// marker proves it allocated (`crate::isolated_target`). A real clean only;
-/// the preview never resolves the target root.
-fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Cleaner) {
-    let swept = crate::isolated_target::sweep(console, target_dir);
+fn clean_isolated_targets(
+    console: &ConsoleSession,
+    target_dir: &Path,
+    owner: Option<&Path>,
+    c: &Cleaner,
+) {
+    let swept = crate::isolated_target::sweep(
+        console,
+        target_dir,
+        crate::isolated_target::Scope {
+            owner,
+            preview: c.dry_run,
+        },
+    );
+    for (path, size) in swept.preview {
+        let size = size.map_or_else(|| "size unknown".to_owned(), output::format_bytes);
+        console.dry_run_msg(&format!(
+            "would remove isolated target {} ({size})",
+            output::path(&path)
+        ));
+    }
+    for (path, owner) in swept.other {
+        console.run_msg(&format!(
+            "keeping isolated target {} for checkout {}",
+            output::path(&path),
+            output::path(&owner)
+        ));
+    }
+    for path in swept.unknown {
+        console.warn(&format!(
+            "keeping isolated target {} with unknown owner. Use `brokkr clean --all-projects` \
+             to remove all marked caches",
+            output::path(&path)
+        ));
+    }
     if let Some(reason) = swept.blocked {
         console.warn(&reason);
         c.partial.set(true);
@@ -1022,12 +1074,10 @@ fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Clean
             output::path(&target_dir.join(crate::isolated_target::CONTAINER))
         ));
     }
-    if let Some((first, why)) = swept.kept.first() {
+    for (path, why) in swept.kept {
         console.warn(&format!(
-            "kept {} in {} that brokkr cannot prove it allocated; first: {} ({why})",
-            output::count(swept.kept.len(), "entry"),
-            crate::isolated_target::CONTAINER,
-            output::path(first)
+            "keeping {} ({why}). Inspect it and remove it by hand if unused",
+            output::path(&path)
         ));
     }
     // A sweep failure is a listing or a removal that went wrong: either way
@@ -1038,20 +1088,44 @@ fn clean_isolated_targets(console: &ConsoleSession, target_dir: &Path, c: &Clean
     report_legacy_isolated_targets(console, target_dir, &mut c.scans.borrow_mut());
 }
 
-/// Reserve the main store before removing isolated caches. Then collect
-/// the store, queue outstanding trash and apply the budget.
+/// Opening a store for recovery also collects expired builds of every checkout.
 fn clean_targets(
     console: &ConsoleSession,
-    hold: &crate::lockfile::LockGuard,
+    hold: Option<&crate::lockfile::LockGuard>,
     target_dir: &Path,
+    build_root: &Path,
+    all_projects: bool,
     c: &Cleaner,
 ) -> Result<(), DevError> {
-    let _access = brokkr_build_store::reserve_existing(target_dir, &hold.lock_metadata()?)?;
-    clean_isolated_targets(console, target_dir, c);
+    let owner = (!all_projects)
+        .then(|| build_root.canonicalize())
+        .transpose()?;
+    let _access = if let Some(hold) = hold {
+        brokkr_build_store::reserve_existing(target_dir, &hold.lock_metadata()?)?
+    } else {
+        None
+    };
+    clean_isolated_targets(console, target_dir, owner.as_deref(), c);
     crate::shutdown::check_stop()?;
-    let Some(store) = existing_store(hold, target_dir)? else {
+    if !brokkr_build_store::Store::has_records(target_dir)? {
+        return Ok(());
+    }
+    let root = target_dir.join(brokkr_build_store::CONTAINER);
+    if !all_projects {
+        console.run_msg(&format!(
+            "skipping shared collection in {}. Use `brokkr clean --all-projects` to collect it",
+            output::path(&root)
+        ));
+        return Ok(());
+    }
+    let Some(hold) = hold else {
+        console.dry_run_msg(&format!(
+            "would collect unused builds in {}",
+            output::path(&root)
+        ));
         return Ok(());
     };
+    let store = crate::build_store::open(hold, target_dir)?;
     let waiting = brokkr_build_store::trash_bytes(target_dir)?;
     let dead = store.collect()?;
     let bytes = waiting + dead.bytes;
@@ -1064,27 +1138,7 @@ fn clean_targets(
             output::path(store.root())
         ));
     }
-    let budget = crate::build_store::budget(console)?;
-    crate::build_store::fit(
-        console,
-        hold,
-        &store,
-        budget,
-        &crate::build_store::When::After,
-    )
-}
-
-/// The build store in `target_dir`, opened for a change, if there is one.
-fn existing_store(
-    hold: &crate::lockfile::LockGuard,
-    target_dir: &Path,
-) -> Result<Option<brokkr_build_store::Store>, DevError> {
-    crate::build_store::check_target(target_dir)?;
-    if brokkr_build_store::Store::has_records(target_dir)? {
-        crate::build_store::open(hold, target_dir).map(Some)
-    } else {
-        Ok(None)
-    }
+    Ok(())
 }
 
 /// `clean --cargo`'s part in the build store: the units of the workspace's
@@ -1096,12 +1150,15 @@ fn discard_builds(
     members: &[String],
 ) -> Result<(), DevError> {
     let hold = crate::context::reenter_command_lock(console)?;
-    let Some(store) = existing_store(&hold, target_dir)? else {
+    let Some(store) = crate::build_store::for_discard(&hold, target_dir)? else {
         return Ok(());
     };
     let gone = store.discard(|id| match scope {
         CargoCleanScope::Workspace => members.iter().any(|member| member == id),
-        CargoCleanScope::Package(package) => package == id || package_name(id) == package,
+        CargoCleanScope::Package(package) => {
+            package == id
+                || (package_name(id) == package && members.iter().any(|member| member == id))
+        }
     })?;
     if gone.directories > 0 {
         console.reclaimed().removed(gone.bytes);
@@ -1148,13 +1205,10 @@ fn report_legacy_isolated_targets(
                 && std::fs::symlink_metadata(path.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file())
         })
         .collect();
-    if let Some(first) = legacy.first() {
+    for path in legacy {
         console.warn(&format!(
-            "{} at the target root may be isolated caches an older brokkr left; brokkr no \
-             longer removes them, since a name proves nothing there. Delete them by hand if \
-             they are brokkr's; first: {}",
-            output::count(legacy.len(), "Cargo target dir"),
-            output::path(first)
+            "{} may be an older isolated cache. Delete it by hand if it belongs to brokkr",
+            output::path(&path)
         ));
     }
 }
@@ -1315,7 +1369,7 @@ mod tests {
     #[test]
     fn preview_works_without_cargo_and_leaves_project_state_alone() {
         let console = &crate::output::ConsoleSession::new();
-        let root = crate::test_scratch::SCRATCH.dir("clean", "lockless_preview");
+        let root = crate::test_scratch::cargo_fixture("lockless_preview");
         std::fs::write(root.join("brokkr.toml"), "project = \"preview\"\n").unwrap();
         std::fs::write(root.join("Cargo.toml"), "[invalid toml\n").unwrap();
         let detected =
@@ -1336,6 +1390,7 @@ mod tests {
                 cargo_swept: false,
                 maintenance: crate::maintenance::Outcome::default(),
                 worktrees: false,
+                all_projects: false,
                 dry_run: true,
             },
         )
@@ -1376,6 +1431,7 @@ mod tests {
                 cargo_swept: false,
                 maintenance: crate::maintenance::Outcome::default(),
                 worktrees: false,
+                all_projects: false,
                 dry_run: false,
             },
         );
