@@ -283,7 +283,7 @@ pub(super) fn raw_args_error(label: &str, args: &[String]) -> DevError {
         "sweep '{label}' runs under the nextest engine, which takes no raw libtest args. \
          Drop the trailing `-- {}`. For a test name, use `brokkr test -p PKG NAME`, \
          which includes ignored tests. Omit -p PKG for the default package. To run other phases too, \
-         use `brokkr check -p PKG -- NAME` with a name that runs in at least one selected sweep.",
+         use `brokkr check -p PKG -- NAME` only if every selected sweep has a match.",
         args.join(" ")
     ))
 }
@@ -691,7 +691,6 @@ pub(super) fn assemble_nextest_lane(
     }
     match inventory.work() {
         LaneWork::Runnable | LaneWork::Empty => {}
-        LaneWork::FilteredOut if test_name.is_some() => {}
         LaneWork::FilteredOut => {
             return Err(DevError::Config(format!(
                 "test {label}: nextest selected no tests to run ({} listed, 0 selected) - the \
@@ -852,7 +851,7 @@ pub(super) fn run_nextest_sweep(
                 None => return Ok(false),
             }
         }
-        // A forwarded TESTNAME can filter out this entire sweep.
+        // Assembly refused the other two.
         LaneWork::Empty | LaneWork::FilteredOut | LaneWork::NoBinaries => 0,
     };
     close_passing_unit(

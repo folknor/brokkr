@@ -207,6 +207,8 @@ pub(crate) struct PreparedLane {
     pub(crate) include_ignored: bool,
     /// Names a package-qualified skip removed, for the lane's report.
     pub(crate) pkg_skipped: usize,
+    /// A configured test would have run without the lone forwarded --ignored.
+    pub(crate) filtered_by_ignored: bool,
     pub(crate) resolutions: Vec<PreparedResolution>,
     /// Target selectors the binaries were narrowed with after the prebuild.
     pub(crate) target_filters: Vec<CargoTargetSelector>,
@@ -336,11 +338,13 @@ impl PreparedLane {
     fn record_listing(&mut self, listed: listing::Listed) {
         let listing::Listed {
             enumerated,
+            filtered_by_ignored,
             pkg_skipped,
             resolutions,
             target_exclusions,
         } = listed;
         self.enumerated = enumerated;
+        self.filtered_by_ignored = filtered_by_ignored;
         self.pkg_skipped = pkg_skipped;
         self.resolutions = resolutions;
         self.target_exclusions = target_exclusions;
@@ -350,6 +354,7 @@ impl PreparedLane {
         Self {
             env,
             include_ignored: false,
+            filtered_by_ignored: false,
             pkg_skipped: 0,
             resolutions: Vec::new(),
             target_filters: Vec::new(),

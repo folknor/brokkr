@@ -732,7 +732,7 @@ fn empty_sweeps_need_a_test_elsewhere() {
     assert!(log.contains("no tests ran in shared"), "{log}");
     let log = lab.expect_exit(&["check", "--", "missing"], "", Warm, 1);
     assert!(
-        log.contains("zero tests ran") && log.contains("shared, app"),
+        log.contains("zero tests ran") && log.contains("sweep: shared"),
         "{log}"
     );
     lab.run(ignored, "optional-1-false", Warm);
@@ -762,6 +762,97 @@ fn empty_sweeps_need_a_test_elsewhere() {
     let log = lab.expect_exit(ignored, "", Any, 1);
     assert!(
         log.contains("no tests ran in shared") && log.contains("broken"),
+        "{log}"
+    );
+}
+
+#[test]
+fn forwarded_sweeps_serial() {
+    forwarded_sweeps(21, "", "");
+}
+
+#[test]
+fn forwarded_sweeps_parallel() {
+    forwarded_sweeps(22, "parallel={budget=2}", "");
+}
+
+#[test]
+fn forwarded_sweeps_isolated() {
+    forwarded_sweeps(23, "", "isolation='process'");
+}
+
+#[test]
+fn forwarded_sweeps_nextest() {
+    forwarded_sweeps(24, "harness='nextest'", "");
+}
+
+fn forwarded_sweeps(seed: u64, lane: &str, isolation: &str) {
+    let lab = Lab::new(seed);
+    let sweep =
+        |name| format!("[[check]]\nname='{name}'\nresolve='group'\npackages=['{name}']\n{lane}\n");
+    let app = sweep("app");
+    let shared = sweep("shared");
+    let profile = |order| format!("[test.profiles.probe]\nsweeps=[{order}]\n{isolation}\n");
+    let first = profile("'shared','app'");
+    let last = profile("'app','shared'");
+    let typo = &["check", "--profile", "probe", "--", "read_merket_latency"];
+    let ignored = &["check", "--profile", "probe", "--", "--", "--ignored"];
+    let empty = |log: &str| {
+        assert!(
+            log.contains("zero tests ran")
+                || log.contains("zero runnable tests")
+                || log.contains("nextest selected no tests"),
+            "{log}"
+        );
+    };
+
+    // The configured name runs even though the forwarded one matches nowhere.
+    lab.config(&format!("{shared}only=['library']\n{app}{first}"));
+    empty(&lab.expect_exit(typo, "lib-1-false", Any, 1));
+
+    if lane.contains("nextest") {
+        let log = lab.expect_exit(ignored, "", Any, 1);
+        assert!(log.contains("takes no raw libtest args"), "{log}");
+    } else {
+        write(
+            &lab.root.join("app/tests/run.rs"),
+            "#[test]\n#[ignore]\nfn optional() { shared::record(\"optional\"); }\n",
+        );
+        lab.config(&format!("{app}{shared}only=['library']\n{last}"));
+        let log = lab.run(ignored, "optional-1-false", Any);
+        assert!(
+            log.contains("no tests ran in") && log.contains("shared"),
+            "{log}"
+        );
+        lab.config(&format!("{app}{shared}only=['removed_test']\n{last}"));
+        empty(&lab.expect_exit(ignored, "optional-1-false", Any, 1));
+        lab.config(&format!("{shared}{}", profile("'shared'")));
+        let log = lab.expect_exit(ignored, "", Any, 1);
+        assert!(log.contains("zero tests ran across"), "{log}");
+    }
+
+    // Keep a passing sibling, but remove every harness in shared.
+    let manifest = lab.root.join("shared/Cargo.toml");
+    write(
+        &manifest,
+        &format!(
+            "{}\n[lib]\ntest=false\n",
+            fs::read_to_string(&manifest).unwrap()
+        ),
+    );
+    lab.config(&format!("{app}{shared}{last}"));
+    let log = if lane.contains("nextest") {
+        lab.expect_exit(
+            &["check", "--profile", "probe", "--", "starts_program"],
+            "bin-1-false",
+            Any,
+            1,
+        )
+    } else {
+        lab.expect_exit(ignored, "optional-1-false", Any, 1)
+    };
+    assert!(
+        log.contains("no test binaries") || log.contains("zero runnable tests"),
         "{log}"
     );
 }

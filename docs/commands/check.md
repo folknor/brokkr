@@ -65,20 +65,24 @@ option to enable its JSON event stream. See
 isolated lane applies name filters.
 
 When you forward a test name, `--ignored`, `--skip` or `--exact`, at least one
-selected sweep must run a test. Other sweeps can match nothing. The same
-rule applies in two cases even without a forwarded filter:
+test must pass across the selected sweeps. Choose a name that matches in
+every sweep. Both libtest and nextest accept a match on either the forwarded
+name or a configured `only`, so a pass alone can't confirm the name.
+
+A sweep whose filters leave no work fails. The exception is
+`brokkr check -- -- --ignored`. With just that flag, a libtest sweep can run
+nothing if its own selection would run an ordinary test and another sweep
+runs an ignored test. A missing test binary or invalid target still fails.
+
+Without a forwarded filter, another sweep must run tests in two cases:
 
 - A process-isolated sweep selects only ignored tests and leaves them out.
 - In a serial `resolve = "alone"` sweep, `-p` leaves only packages with none
   of the sweep's configured targets.
 
-brokkr names empty sweeps as `no tests ran in SWEEP`. A failed test or build
-still fails the check. A missing test binary or invalid target still fails
-even with a forwarded name.
-
-Otherwise, a sweep fails if its filters remove all work. Parallel and
-process-isolated sweeps also fail on an empty suite. Serial and nextest
-sweeps can pass with an empty suite or only ignored tests. On an explicit
+Parallel and process-isolated sweeps fail on an empty suite. Serial and
+nextest sweeps can pass with an empty suite or only ignored tests.
+brokkr names empty sweeps as `no tests ran in SWEEP`. On an explicit
 `-p PKG` spot-check, brokkr also warns when a unit reports neither a pass nor
 an ignored test.
 

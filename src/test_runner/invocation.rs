@@ -176,7 +176,7 @@ impl LibtestArgs {
         libtest_args(args).any(LibtestArg::ignored_mode)
     }
 
-    /// A forwarded selection can legitimately miss individual sweeps.
+    /// Whether the caller narrowed the test selection, even without a name.
     pub(crate) fn has_filter(args: &[String]) -> bool {
         libtest_args(args.iter().map(String::as_str)).any(|arg| {
             matches!(arg, LibtestArg::Filter(_))

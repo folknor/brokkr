@@ -470,7 +470,10 @@ pub(super) fn run_parallel_sweep(
             request,
         }));
     }
-    if prepared.resolutions.is_empty() && matches!(fan, Fan::OneByOne(_)) {
+    if prepared.resolutions.is_empty()
+        && matches!(fan, Fan::OneByOne(_))
+        && !test_runner::LibtestArgs::has_filter(&prepared.libtest_extra)
+    {
         super::report::defer_empty_unit(
             console,
             format!("{} (no matching package targets)", sweep.label),
@@ -536,7 +539,7 @@ pub(super) fn run_parallel_sweep(
         let empty = matches!(fan, Fan::OneByOne(_))
             && sweep.lane_filters().filters.is_empty()
             && prepared.libtest_extra.is_empty();
-        if empty || test_runner::LibtestArgs::has_filter(&prepared.libtest_extra) {
+        if empty || prepared.filtered_by_ignored {
             note_tests(console, 0, 0, 0);
             note_empty_unit(console, sweep.label.clone());
             return Ok(true);

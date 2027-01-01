@@ -341,7 +341,10 @@ fn nextest_refuses_libtest_args_before_queueing() {
         assert!(status.is_some_and(|code| code != 0), "{stdout}");
         assert!(!stdout.contains(WAITING), "{stdout}");
         assert!(stdout.contains("brokkr test -p PKG NAME"), "{stdout}");
-        assert!(stdout.contains("at least one selected sweep"), "{stdout}");
+        assert!(
+            stdout.contains("every selected sweep has a match"),
+            "{stdout}"
+        );
     }
 }
 

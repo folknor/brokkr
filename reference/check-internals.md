@@ -2960,7 +2960,8 @@ These differ:
 - **An empty lane**: binaries that hold no tests at all pass, as long as no
   filter took any away. A selection that matches no binary fails. When `-p`
   leaves no resolution with a configured target, the serial lane builds
-  nothing and defers the verdict to the test phase.
+  nothing. It fails with a forwarded test filter and otherwise defers the
+  verdict to the test phase.
 - **`exclude_tests`** is refused when the sweep resolves.
 
 The test phase checks the total passed count after all lanes succeed when
@@ -4273,9 +4274,17 @@ lists ignored tests only, and they are expected to run. Resolving from the
 sweep's args alone would read "exclude" and drop every one of them from the
 inventory.
 
-The ignored-only listing replaces the lane's ignore mode with `--ignored`. A
-flag-shaped operand stays with its option, so `--skip --ignored` keeps
-skipping the name `--ignored` rather than losing its operand.
+With `--ignored` as the sole forwarded harness argument, the selection
+already lists ignored tests. Instead of repeating it, brokkr lists the
+sweep's configured selection. A test outside the ignored set that survives
+package-qualified skips proves the flag removed runnable work. Only then
+can a libtest lane defer an empty plan to the phase total. Forwarded names
+share a union with `only` in both engines, so another sweep's pass can't
+justify an empty plan under a name.
+
+Otherwise the ignored-only listing replaces the lane's ignore mode with
+`--ignored`. A flag-shaped operand stays with its option, so
+`--skip --ignored` keeps skipping the name `--ignored`.
 
 When the test phase ends, brokkr closes each journal that opened
 successfully. A journal without its closing record remains incomplete.

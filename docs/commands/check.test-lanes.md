@@ -196,9 +196,8 @@ unskipped one in another binary. The lane:
   point
 - stops when a budget is blown
 - fails if a launched test doesn't report `ok` for its name
-- refuses an empty selection unless a forwarded filter or ignored tests
-  leave the sweep empty and another sweep runs tests (see `brokkr man check
-  usage`)
+- refuses an empty selection except for the ignored test cases in
+  `brokkr man check usage`
 - marks its shape lines `process-isolated`
 
 This lane keeps a roll-call: the pre-run plan line, one
@@ -484,8 +483,6 @@ them. The grouped test line names it as `no tests ran in SWEEP`, with the
 ignored count when there is one. A lane with nothing to run fails instead
 when its filters removed a test that would have run, when they admit nothing,
 when `exclude_tests` left out a whole binary, or when it built no test binary.
-With a forwarded test name, a sweep that built binaries but matched nothing
-can pass if another selected sweep runs tests.
 
 ### Refusals
 
@@ -494,8 +491,8 @@ The lane refuses:
 - arguments after a second `--`, since the engine takes no raw libtest
   arguments. Use `brokkr test -p PKG NAME` for a name filter, including
   ignored tests. Omit `-p PKG` for the default package. To run other phases
-  too, use `brokkr check -p PKG -- NAME` with a name that runs in at least one
-  selected sweep. When the config and command line select the lane unambiguously,
+  too, use `brokkr check -p PKG -- NAME` only if every selected sweep has a
+  match. When the config and command line select the lane unambiguously,
   brokkr refuses these arguments before queueing for the lock.
 - the forwarded cargo args the parallel lane rejects
 - a `--format`-style libtest arg smuggled in through a profile
@@ -987,6 +984,7 @@ A lane that resolves its packages alone differs from any other in these ways:
   selectors then narrow to nothing. A serial lane skips it, and so does any lane
   when you forward a target selector the package lacks. If `-p` leaves a serial
   lane with no matching package, another selected sweep must run tests.
+  With a forwarded test filter, the empty lane fails.
 
 `resolve` is part of the build shape, and of what `brokkr test` dedupes on. Two
 lanes that resolve differently never dedupe into each other, in clippy, in
