@@ -1081,32 +1081,6 @@ fn usage_says_what_each_root_has_to_itself() {
 }
 
 #[test]
-fn listing_removes_only_abandoned_copies() {
-    let fixture = Fixture::new("listing_scratch");
-    let store = fixture.open();
-    let scratch = &fixture.checkout;
-    let live = fs::File::open(scratch).unwrap();
-    live.lock_shared().unwrap();
-    let copy = scratch.join(format!(".brokkr-list-{}", mint().unwrap()));
-    let other = scratch.join(".brokkr-list-other");
-    fs::create_dir(&copy).unwrap();
-    fs::write(copy.join(RECORDS), "partial").unwrap();
-    fs::create_dir(&other).unwrap();
-    let list = || {
-        let reader = Store::existing_in(&fixture.target, scratch)
-            .unwrap()
-            .unwrap();
-        assert_eq!(reader.usage().unwrap(), store.usage().unwrap());
-    };
-    list();
-    assert!(copy.join(RECORDS).is_file());
-    drop(live);
-    list();
-    assert!(!copy.exists());
-    assert!(other.is_dir());
-}
-
-#[test]
 fn listing_preserves_idle_and_live_records_and_sidecars() {
     let fixture = Fixture::new("listing");
     let store = fixture.open();

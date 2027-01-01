@@ -205,29 +205,6 @@ pub fn existing(path: &Path) -> Result<Option<Connection>, Error> {
     Writable::existing(path)?.map(prepare).transpose()
 }
 
-const LIST_PREFIX: &str = ".brokkr-list-";
-
-/// Every copy holds a shared lock from before creation through removal.
-/// Only a listing that finds no others can discard interrupted copies.
-fn listing_scratch(scratch: &Path) -> Result<std::fs::File, Error> {
-    let guard = std::fs::File::open(scratch).map_err(|e| Error::io("open", scratch, e))?;
-    if guard.try_lock().is_ok() {
-        for name in crate::files::directories(scratch)? {
-            if name
-                .strip_prefix(LIST_PREFIX)
-                .and_then(brokkr_lock::RunToken::parse)
-                .is_some()
-            {
-                crate::files::remove_tree(&scratch.join(name))?;
-            }
-        }
-    }
-    guard
-        .lock_shared()
-        .map_err(|e| Error::io("lock", scratch, e))?;
-    Ok(guard)
-}
-
 /// Read only current records. A normal SQLite read-only open can still
 /// create or modify the WAL index. Keep that work on a private copy.
 pub fn listing(path: &Path, scratch: &Path) -> Result<Option<Connection>, Error> {
@@ -250,8 +227,7 @@ pub fn listing(path: &Path, scratch: &Path) -> Result<Option<Connection>, Error>
     if before.0.is_none() || before.2.is_some() {
         return Ok(None);
     }
-    let _guard = listing_scratch(scratch)?;
-    let dir = scratch.join(format!("{LIST_PREFIX}{}", crate::mint()?));
+    let dir = scratch.join(format!(".brokkr-list-{}", crate::mint()?));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)

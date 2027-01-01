@@ -159,7 +159,10 @@ impl Lab {
 case " $* " in
     *" --print "*|*" --print="*) ;;
     *" --crate-name "*)
-        printf '%s\n' "{name} $*" >> "$HOME/work"
+        # A long argument list can span several writes.
+        {{
+            flock 9 && printf '%s\n' "{name} $*" >&9
+        }} 9>> "$HOME/work" || exit 1
         case " $* " in
             *" --crate-name app "*)
                 if [ -f "$HOME/interrupt" ]; then

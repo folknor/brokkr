@@ -181,11 +181,6 @@ store. Size advice uses the open store connection when the command has
 one. Closing a separate file descriptor for a copy could release the
 process's SQLite locks.
 
-Listings share a lock on the scratch directory from before creating a
-copy until after removing it. A listing that can take the lock exclusively
-first removes abandoned `.brokkr-list-TOKEN` directories. If another
-listing holds the shared lock, cleanup waits for a later listing.
-
 An exclusive flock on the directory serializes admission through the
 downgrade to shared mode. The first opener can lock the marker exclusively
 and writes the device and inode of its held lock descriptor to `owner`
