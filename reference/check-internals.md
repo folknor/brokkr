@@ -2921,6 +2921,8 @@ stderr, and reports each failed one by itself (`report_runs` in
 `src/check_cmd/parallel.rs`). A binary that fails, or dies with its suite open,
 doesn't stop the ones after it. Only a timeout does. So a red lane names the
 failures of every binary, and a crash is never charged to another binary's test.
+Lanes that overlap are the exception: a failure closes their shared queue, and
+binaries still waiting in any of them never start. The journal names each one.
 
 A short failure list is worse than none, because a fixer who clears every listed
 failure concludes the run is understood. A short list once led two agents in
@@ -2929,7 +2931,8 @@ roster" and "Failure count" close the holes that remain within one binary.
 
 A failing sweep ends the run before the later `[[check]]` sweeps test at all,
 so their results are absent from a red run. That follows from phase ordering,
-not from any reporting limit.
+not from any reporting limit. In an overlapping group a later sweep may have
+started already, and an earlier one may not have.
 
 ### The serial lane
 
