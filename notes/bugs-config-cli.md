@@ -16,21 +16,6 @@
 These were found by reading the source while other work was done. The examples
 are cases derived from the code, not observed failures.
 
-## CFG-019 - `brokkr env` in a worktree asks the live checkout under the live pin
-
-Reported from: work on listing workspace metadata and package files from deps.
-
-Run inside a worktree slot, `collect_project` in `src/env.rs` finds the target
-root of the checkout the slot was cut from with its own bounded
-`cargo metadata` there. That checkout's toolchain pin is in place, since the
-tree policy edits only the slot. Every other such query goes through
-`worktree::origin_target_root`, which names the toolchain rustup selects
-without the pin.
-
-With `disable_toolchain = true` and a pin that is not installed, the query
-fails and `env` reports target storage as unavailable, or rustup installs the
-toolchain, depending on its version and auto-install setting.
-
 ## CFG-022 - Several tables still size their columns by characters
 
 Reported from: work on table widths in `src/output/table.rs`.

@@ -257,13 +257,14 @@ fn collect_project(
     // host target, which a build in the slot never uses either.
     // The origin's target root comes from the same bounded probe.
     let slot = crate::worktree::isolated_target_dir_with(build_root.as_path(), |origin| {
-        cargo_directories(console, origin)
+        let toolchain = crate::worktree::origin_toolchain(console, origin)?;
+        cargo_directories(console, origin, toolchain.as_deref())
             .map(|(target, _)| target)
             .map_err(DevError::Config)
     });
     let mut workspace = None;
     let mut probe = || {
-        let (target, root) = cargo_directories(console, build_root.as_path())?;
+        let (target, root) = cargo_directories(console, build_root.as_path(), None)?;
         workspace = Some(root);
         Ok(target)
     };
@@ -351,6 +352,7 @@ fn resolve_target_dir(
 fn cargo_directories(
     console: &ConsoleSession,
     build_root: &Path,
+    toolchain: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
     use crate::cargo::metadata::Query;
 
@@ -367,12 +369,13 @@ fn cargo_directories(
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     // Keep the shared query, Cargo policy and decoder. The workspace loader
     // has no wall limit, and this diagnostic only needs the two paths.
+    let env = toolchain.map(|name| (crate::toolchain::TOOLCHAIN_ENV, name));
     let result = run_probe(
         console,
         "cargo",
         &args,
         build_root,
-        &[],
+        env.as_slice(),
         output::SpawnProfile::Cargo { phase: None },
         Duration::from_secs(5),
         CaptureCap::CARGO,

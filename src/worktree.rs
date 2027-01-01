@@ -292,7 +292,10 @@ pub(crate) fn origin_target_root(
 /// Asked once per checkout and command. Asking moves the pin aside for a
 /// moment, and a run asks for its target root many times. A command without
 /// the lock may not move it and gets `None`.
-fn origin_toolchain(console: &ConsoleSession, origin: &Path) -> Result<Option<String>, DevError> {
+pub(crate) fn origin_toolchain(
+    console: &ConsoleSession,
+    origin: &Path,
+) -> Result<Option<String>, DevError> {
     static ASKED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<String>>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
     let pinned = || {
