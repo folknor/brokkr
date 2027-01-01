@@ -2691,9 +2691,10 @@ warns once per sweep.
 ### Doc unit freshness
 
 Each sweep submits its documentation request even when no inputs changed.
-The front end restores the selected units' fingerprints and messages
-before Cargo checks freshness. Cargo replays cached warnings through the
-same diagnostic stream, so the phase still attributes and rejects them.
+For lint-only units the front end restores the selected fingerprints,
+dependency information and messages before Cargo checks freshness.
+Cargo replays cached warnings through the same diagnostic stream, so the
+phase still attributes and rejects them.
 
 The front end knows each unit's effective rustdoc flags and output path.
 It creates a missing index only for a unit with `--check`. See

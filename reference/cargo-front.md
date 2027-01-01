@@ -157,7 +157,7 @@ The integration tests in `cargo-front/tests/` hold it to these:
 Two kinds of unit don't have a directory to themselves. Cargo names the
 directory of documentation and doctest units by package only, and the plan
 marks them as shared. The HTML goes to `doc/` for all of them.
-A documentation check also has a private directory per unit.
+A lint-only documentation check also has a private directory per unit.
 
 ## Freshness
 
@@ -173,8 +173,8 @@ That includes files a macro reports there. Cargo treats registry sources
 as immutable. Other compiler channels keep Cargo's timestamp checks, so
 restoring an older timestamp can hide an edit there.
 
-For documentation and build script runs of local packages, the front end
-also keeps a BLAKE3 digest beside Cargo's fingerprint. Documentation and
+For site requests and build script runs of local packages, the front end
+also keeps a BLAKE3 digest beside Cargo's fingerprint. Site requests and
 scripts without explicit inputs use Cargo's package file list. For explicit
 inputs the front end reads the previous fingerprint's `RerunIfChanged`
 paths and descends into directories. Cargo checks environment variables.
@@ -199,27 +199,35 @@ edit or a clock error during initial adoption can defeat that assumption.
 
 ## Documentation checks
 
-For a diagnostic request the front end keeps each documentation unit's
-records in a sibling of Cargo's package directory. The directory name
-hashes Cargo's unit ID and the effective rustdoc flags. Cargo omits the
-flags from that ID when any flag remaps paths. A request for a site uses
-Cargo's ordinary layout.
+On nightly, brokkr adds `-Zrustdoc-depinfo` to documentation checks.
+Cargo checks the contents of files rustdoc reports, including files
+outside the package, and the values of environment variables it reports.
+Without dependency information the front end forces another run.
+It removes the raw `.d` before Cargo runs and checks that the translated
+record has the unit's invocation time. Otherwise Cargo could reuse a
+previous run's inputs when rustdoc writes none.
 
-Before compilation the front end checks the private input digest and
-moves the selected records into Cargo's paths. Each target has its own
-fingerprint, JSON, timestamp, optional dependency information and cached
-messages. Moving a set withdraws the hash first and publishes it last.
-A killed transfer can cost another run. After success the front end moves
-the records back before saving the digest, since renaming a fingerprint
-changes its status change time.
+Only a diagnostic unit whose effective flags include `--check` gets a
+private directory beside Cargo's package directory. The name hashes
+Cargo's unit ID and the effective rustdoc flags. Cargo omits the flags
+from that ID when any flag remaps paths. Checks that render pages use
+Cargo's shared records, so the fingerprint changes with the site.
+
+Before compilation the front end moves the selected records into Cargo's
+paths. Each target has its own fingerprint, JSON, timestamp, dependency
+information and cached messages. Moving a set withdraws the hash first
+and publishes it last. A killed transfer can cost another run. After
+success the front end moves the records back.
 
 Cargo checks that `doc/CRATE/index.html` exists. It compares dependency
 times with the unit's `.timestamp` file. Lint-only rustdoc writes no page,
 so the front end creates a placeholder only where the index is missing.
-It never replaces or retimes a rendered page. During a lint it sets aside
-an existing render's records and restores them afterwards. A missing
-index or a placeholder invalidates a render. Only Cargo decides whether
-a restored unit needs work and replays its cached messages.
+A fresh lint leaves a rendered page alone. Cargo removes the crate's
+pages before running rustdoc on a stale unit. During a lint the front end
+sets aside an existing render's records and restores them afterwards.
+It drops the shared hash before creating a placeholder for a missing page.
+Cargo decides whether a restored unit needs work and replays its cached
+messages.
 
 ## Where it differs from cargo
 
@@ -263,6 +271,10 @@ lock until it exits, including the gap between Cargo's locks for the
 plan and the build. Store recovery can then detect a surviving front end
 if the caller dies. The descriptor closes on exec so helpers can outlive
 the build.
+
+Live attempts under one hold can overlap. Documentation builds take an
+exclusive flock on the target directory before planning and keep it
+through saving the records, after Cargo releases its build locks.
 
 ## Moving the pinned cargo
 

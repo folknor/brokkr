@@ -28,15 +28,8 @@ fn directories(base: &Path, plan: &Plan, operation: &Operation) -> Result<(), Er
     }
     let mut dirs: HashSet<_> = plan.units.iter().map(|unit| unit.dir.as_path()).collect();
     for unit in &plan.units {
-        let diagnostic = unit.mode == Mode::Doc
-            && matches!(
-                operation,
-                Operation::Doc {
-                    diagnostics: true,
-                    ..
-                }
-            );
-        if diagnostic != unit.doc_variant.is_some() {
+        let diagnostic = unit.mode == Mode::Doc && operation.is_doc_check();
+        if !diagnostic && unit.doc_variant.is_some() {
             return Err(invalid("wrong documentation storage"));
         }
         if let Some(variant) = &unit.doc_variant

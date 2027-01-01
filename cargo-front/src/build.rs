@@ -58,6 +58,18 @@ fn remove(path: &Path) -> anyhow::Result<()> {
 /// Cargo's own cleanup goes by that record, and this directory is brokkr's to
 /// clean.
 fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> CargoResult<()> {
+    // Live attempts under one hold can overlap. Serialize documentation
+    // through save, including the gap between Cargo's two directory locks.
+    let _docs_lock = if request.action == Action::Compile
+        && matches!(request.operation, brokkr_build_plan::Operation::Doc { .. })
+    {
+        std::fs::create_dir_all(&request.target_dir)?;
+        let dir = std::fs::File::open(&request.target_dir)?;
+        dir.lock()?;
+        Some(dir)
+    } else {
+        None
+    };
     let ws = domain::workspace(gctx, request)?;
     let options = domain::options(gctx, request)?;
     let manifests = cargo::diagnostics::passes::emit_parse_diagnostics(
@@ -74,8 +86,8 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     }
     let mut cache = crate::freshness::Cache::new();
     let mut docs = crate::docs::Variants::new(&runner, &plan)?;
-    let inputs = crate::freshness::Inputs::check(&runner, &docs, &mut cache)?;
     docs.restore(&request.target_dir)?;
+    let inputs = crate::freshness::Inputs::check(&runner, &request.operation, &mut cache)?;
     drop(runner);
     let watch = Arc::new(Watch::new(&plan));
     let executor: Arc<dyn Executor> = Arc::<Watch>::clone(&watch);

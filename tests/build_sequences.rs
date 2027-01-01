@@ -465,7 +465,7 @@ fn build_sequence_docs() {
                 path.file_name()
                     .unwrap()
                     .as_encoded_bytes()
-                    .starts_with(b"brokkr-inputs-doc-")
+                    .starts_with(b"dep-doc-")
             })
             .collect::<BTreeSet<_>>()
     };

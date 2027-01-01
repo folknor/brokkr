@@ -1616,8 +1616,11 @@ If the first rustdoc capability probe finds `--check`, brokkr requests
 lint-only mode with `-Zunstable-options --check`. The reported lints are the
 same. A lint-only check can leave a placeholder in the doc directory.
 Run Cargo's doc command to render the site. Each sweep still runs on an
-unchanged check. Cargo reuses each variant's diagnostics, so a warning
-still fails the check under the same sweep.
+unchanged check. On nightly, Cargo checks files and environment variables
+that rustdoc reports and replays each fresh lint variant's diagnostics.
+A warning still fails the check under the same sweep. Without dependency
+information brokkr runs rustdoc again. Checks that render pages share
+Cargo's records across sweeps.
 
 Output goes through clippy's formatter: one
 `error[LINT] FILE:LINE:COL MESSAGE` line per diagnostic, merged across

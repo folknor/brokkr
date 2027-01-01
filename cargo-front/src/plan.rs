@@ -83,13 +83,8 @@ fn planned(
         shared_dir: files.metadata(unit).pkg_dir().is_none(),
         incremental: (compiled && unit.profile.incremental).then(|| dir.join(INCREMENTAL)),
         doc_variant: (unit.mode == CompileMode::Doc
-            && matches!(
-                operation,
-                Operation::Doc {
-                    diagnostics: true,
-                    ..
-                }
-            ))
+            && unit.rustdocflags.iter().any(|arg| arg == "--check")
+            && operation.is_doc_check())
         .then(|| {
             // Cargo omits the entire rustdocflags list from the unit ID
             // when a path remap is present. Keep --check distinct even then.

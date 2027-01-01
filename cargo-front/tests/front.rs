@@ -552,7 +552,10 @@ fn a_killed_build_leaves_only_what_was_planned() {
     let project = Project::new("killed");
     let hold = project.root.join("low/hold");
     fs::write(&hold, "").unwrap();
-    let request = project.request(Operation::Test);
+    let request = project.request(Operation::Doc {
+        diagnostics: true,
+        private_items: false,
+    });
     let child = project
         .front(&request)
         .stdout(Stdio::null())
@@ -565,6 +568,11 @@ fn a_killed_build_leaves_only_what_was_planned() {
         assert!(Instant::now() < deadline, "the build script never ran");
         std::thread::sleep(Duration::from_millis(10));
     }
+    let target = fs::File::open(&project.target).unwrap();
+    assert!(matches!(
+        target.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
     let group = i32::try_from(child.id()).unwrap();
     // SAFETY: the unreaped child leads the group named after its PID.
     assert_eq!(unsafe { libc::kill(-group, libc::SIGKILL) }, 0);
@@ -574,6 +582,8 @@ fn a_killed_build_leaves_only_what_was_planned() {
     assert!(!project.unit_dirs().is_empty());
     project.only_planned(&plan);
 
+    target.try_lock().unwrap();
+    drop(target);
     fs::remove_file(hold).unwrap();
     let (again, _) = project.run(&request).passed();
     assert_eq!(again, plan);
@@ -1124,16 +1134,85 @@ fn lint_variants_and_rendered_docs_keep_their_own_records() {
     assert_eq!(fs::metadata(&page).unwrap().modified().unwrap(), time);
     assert_eq!(fs::read_to_string(&page).unwrap(), html);
     all_fresh("render after lint", &project.cargo(&args));
+
+    // Even an unchanged package must run again without rustdoc dep-info.
+    lint.unstable.clear();
+    lint.config.remove(0);
+    project.run(&lint).passed();
+    let run = project.run(&lint);
+    assert!(String::from_utf8_lossy(&run.output.stdout).contains(r#""fresh":false"#));
+    run.passed();
 }
 
 #[test]
-fn rendered_checks_reuse_variants_with_a_path_remap() {
+fn lint_variants_track_rustdoc_inputs() {
+    let project = Project::new("lint_inputs");
+    let guide = project.root.join("guide.md");
+    fs::write(
+        project.root.join("mid/src/lib.rs"),
+        r#"
+        #![doc = include_str!("../../guide.md")]
+        #![doc = env!("GUIDE_NOTE")]
+    "#,
+    )
+    .unwrap();
+    let variants = ["first", "second"].map(|flag| {
+        let mut request = project.request(Operation::Doc {
+            diagnostics: true,
+            private_items: false,
+        });
+        request.domain.members = only(&["mid"]);
+        request.messages = Messages::Json;
+        request.config.push(format!(
+            r#"build.rustdocflags=["-Zunstable-options","--check","--cfg","{flag}"]"#
+        ));
+        request
+    });
+    let check = |note: &str, expected: &str, warm: bool| {
+        for request in &variants {
+            let output = project
+                .front(request)
+                .env("GUIDE_NOTE", note)
+                .output()
+                .unwrap();
+            let messages = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                output.status.success(),
+                guide.exists(),
+                "{messages} {}",
+                stderr(&output)
+            );
+            if warm {
+                all_fresh("lint inputs", &output);
+            }
+            if expected.is_empty() {
+                assert!(!messages.contains("unresolved link"), "{messages}");
+            } else {
+                assert!(messages.contains(expected), "{messages}");
+            }
+        }
+    };
+    fs::write(&guide, "See the guide.").unwrap();
+    check("Note.", "", false);
+    check("Note.", "", true);
+    fs::write(&guide, "See [outside_a].").unwrap();
+    check("Note.", "unresolved link to `outside_a`", false);
+    backdated(&guide, "See [outside_b].");
+    check("Note.", "unresolved link to `outside_b`", false);
+    check("See [variable].", "unresolved link to `variable`", false);
+    fs::remove_file(&guide).unwrap();
+    check("See [variable].", "guide.md", false);
+}
+
+#[test]
+fn rendered_checks_share_cargos_records_with_a_path_remap() {
     let project = Project::new("doc_render_variants");
     let variant = |flag: &str| {
         let mut request = project.request(Operation::Doc {
             diagnostics: true,
             private_items: false,
         });
+        request.domain.members = only(&["mid"]);
         request.messages = Messages::Json;
         request.config.push(format!(
             r#"build.rustdocflags=["--remap-path-prefix=unused=other","--cfg","{flag}"]"#
@@ -1142,12 +1221,18 @@ fn rendered_checks_reuse_variants_with_a_path_remap() {
     };
     let a = variant("first");
     let b = variant("second");
-    for request in [&a, &b] {
-        project.run(request).passed();
-    }
-    for request in [&a, &b] {
-        let run = project.run(request);
-        all_fresh("rendered variant", &run.output);
-        run.passed();
+    let page = project.target.join("doc/mid/index.html");
+    fs::write(
+        project.root.join("mid/src/lib.rs"),
+        r#"
+        #[cfg(first)] pub struct First;
+        #[cfg(second)] pub struct Second;
+    "#,
+    )
+    .unwrap();
+    for (request, item) in [(&a, "First"), (&b, "Second"), (&a, "First")] {
+        let (plan, _) = project.run(request).passed();
+        assert!(plan.units.iter().all(|unit| unit.doc_variant.is_none()));
+        assert!(fs::read_to_string(&page).unwrap().contains(item));
     }
 }

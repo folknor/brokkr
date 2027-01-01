@@ -2,7 +2,6 @@
 //! Lend it just the selected targets' records for one diagnostic build.
 //! Cargo still judges freshness and replays the diagnostics itself.
 
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::os::fd::AsRawFd as _;
@@ -13,20 +12,19 @@ use anyhow::{Context as _, Result, ensure};
 use brokkr_build_plan::Plan;
 use cargo::compiler::BuildRunner;
 
-pub struct Variants(HashMap<u64, Variant>);
+pub struct Variants(Vec<Variant>);
 
 struct Variant {
     saved: PathBuf,
     fingerprint: PathBuf,
     records: Vec<PathBuf>,
     page: PathBuf,
-    lint: bool,
     parked: bool,
 }
 
 impl Variants {
     pub fn new(runner: &BuildRunner<'_, '_>, plan: &Plan) -> Result<Self> {
-        let mut variants = HashMap::new();
+        let mut variants = Vec::new();
         let files = runner.files();
         for unit in runner
             .bcx
@@ -51,42 +49,31 @@ impl Variants {
                 files.message_cache_path(unit),
                 files.fingerprint_file_path(unit, "dep-"),
             ];
-            variants.insert(
-                index,
-                Variant {
-                    saved: dir.join("fingerprint"),
-                    fingerprint,
-                    records,
-                    page: planned
-                        .outputs
-                        .first()
-                        .context("missing rustdoc output")?
-                        .path
-                        .clone(),
-                    lint: unit.rustdocflags.iter().any(|arg| arg == "--check"),
-                    parked: false,
-                },
-            );
+            variants.push(Variant {
+                saved: dir.join("fingerprint"),
+                fingerprint,
+                records,
+                page: planned
+                    .outputs
+                    .first()
+                    .context("missing rustdoc output")?
+                    .path
+                    .clone(),
+                parked: false,
+            });
         }
         Ok(Self(variants))
     }
 
-    pub fn saved(&self, index: u64, path: PathBuf) -> Result<PathBuf> {
-        match self.0.get(&index) {
-            Some(variant) => variant.path(&path),
-            None => Ok(path),
-        }
-    }
-
     pub fn restore(&mut self, target: &Path) -> Result<()> {
-        for variant in self.0.values_mut() {
+        for variant in &mut self.0 {
             variant.restore(target)?;
         }
         Ok(())
     }
 
     pub fn save(&self, success: bool) -> Result<()> {
-        for variant in self.0.values() {
+        for variant in &self.0 {
             variant.save(success)?;
         }
         Ok(())
@@ -94,12 +81,6 @@ impl Variants {
 }
 
 impl Variant {
-    fn path(&self, path: &Path) -> Result<PathBuf> {
-        Ok(self
-            .saved
-            .join(path.file_name().context("missing fingerprint name")?))
-    }
-
     fn restore(&mut self, target: &Path) -> Result<()> {
         let shared = self
             .fingerprint
@@ -110,18 +91,14 @@ impl Variant {
         // Never associate a normal render's hash with a missing page that
         // we are about to replace. Keep an intact site fresh across a lint.
         let rendered = rendered(&self.page)?;
-        if self.lint && rendered && self.fingerprint.try_exists()? {
+        if rendered && self.fingerprint.try_exists()? {
             let parked = self.saved.join("render");
             fs::create_dir_all(&parked)?;
             self.transfer(shared, &parked)?;
             self.parked = true;
         }
         remove(&self.fingerprint)?;
-        if self.lint {
-            ensure_page(target, &self.page)?;
-        } else if !rendered {
-            remove(&self.path(&self.fingerprint)?)?;
-        }
+        ensure_page(target, &self.page)?;
         self.transfer(&self.saved, shared)
     }
 

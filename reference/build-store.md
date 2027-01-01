@@ -295,15 +295,17 @@ no living unit uses the name, or if the file there is the dead unit's. The link
 would keep the space otherwise, and cargo makes a missing one again. `discard`,
 which `clean --cargo` uses, follows the same rule.
 
-A documentation check holds both Cargo's shared directory and a private
+A lint-only documentation check holds both Cargo's shared directory and a private
 sibling for each variant. The plan names both before compilation. Each
 closure owns the variants it uses, so removing a sweep can free its
 records even when another sweep still documents the same package.
 The store measures both directories at settlement.
 
 The store charges `doc/CRATE/` and `doc/src/CRATE/` to each variant that
-uses them, including a lint-only placeholder. It collects these paths
-with their last owner.
+uses them, including a lint-only placeholder. When recording a private
+variant it removes the same paths from the shared directory's records.
+It still counts any other targets there. It collects each path with its
+last owner.
 
 Not collected are the files all units share: cargo's `tmp/`, where tests write
 what they like, and the common files in `doc/`. The budget doesn't count them.

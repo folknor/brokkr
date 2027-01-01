@@ -1010,9 +1010,6 @@ fn documentation_counts_and_goes_with_its_unit() {
     unit.mode = Mode::Doc;
     unit.shared_dir = true;
     let variant = unit.dir.with_file_name("abcd0123456789ab");
-    unit.doc_variant = Some(variant.clone());
-    fs::create_dir_all(&variant).unwrap();
-    fs::write(variant.join("messages"), vec![1; 200_000]).unwrap();
     unit.incremental = None;
     unit.outputs = vec![Output {
         path: target.join("doc/one/index.html"),
@@ -1023,11 +1020,30 @@ fn documentation_counts_and_goes_with_its_unit() {
         fs::create_dir_all(target.join(dir)).unwrap();
         fs::write(target.join(dir).join("index.html"), vec![1; 100_000]).unwrap();
     }
+    // Settle the shared layout first, as a store before private checks did.
+    brokkr_build_plan::write(&request.plan, &plan).unwrap();
+    attempt.finish().unwrap();
+    attempt.release().unwrap();
+    let mut attempt = store
+        .begin(&fixture.work("a"), &crate::Members::new(), &mut request)
+        .unwrap();
+    fs::create_dir_all(&variant).unwrap();
+    fs::write(variant.join("messages"), vec![1; 200_000]).unwrap();
+    plan.units[0].doc_variant = Some(variant.clone());
     brokkr_build_plan::write(&request.plan, &plan).unwrap();
     attempt.finish().unwrap();
     attempt.release().unwrap();
     store.collect().unwrap();
     assert!(variant.exists());
+    let owners: i64 = store
+        .db()
+        .query_row(
+            "SELECT count(*) FROM outside WHERE source IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owners, 2);
     assert!(store.usage().unwrap().bytes > 400_000);
     store.discard(|_| true).unwrap();
     assert!(!variant.exists());

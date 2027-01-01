@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of every file here. Raise it with any change to their shape or
 /// meaning.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 /// The front end's executable name.
 pub const FRONT_END: &str = "brokkr-cargo";
@@ -87,6 +87,9 @@ pub const CONTENT_FINGERPRINT: &str = r#"build.fingerprint="content""#;
 impl Request {
     pub fn use_checksums(&mut self) {
         self.unstable.push(CHECKSUM_FRESHNESS.into());
+        if self.operation.is_doc_check() {
+            self.unstable.push("rustdoc-depinfo".into());
+        }
         self.config.push(CONTENT_FINGERPRINT.into());
     }
 }
@@ -133,11 +136,23 @@ pub enum Operation {
     /// Documents the domain's packages, without their dependencies.
     Doc {
         private_items: bool,
-        /// Keep diagnostics per variant. The caller does not consume a site.
+        /// Keep lint-only diagnostics per variant. The caller does not consume a site.
         diagnostics: bool,
     },
     /// Builds what the doctests need. The front end doesn't run them.
     Doctest,
+}
+
+impl Operation {
+    pub fn is_doc_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Doc {
+                diagnostics: true,
+                ..
+            }
+        )
+    }
 }
 
 /// Cargo's target selection flags.
@@ -249,7 +264,7 @@ pub struct Unit {
     /// Cargo named `dir` by package only, so other variants of the package may
     /// use it too.
     pub shared_dir: bool,
-    /// Private sibling of Cargo's shared directory for a documentation check.
+    /// Private sibling of Cargo's shared directory for a lint-only check.
     pub doc_variant: Option<PathBuf>,
     /// Where rustc keeps the unit's incremental state, below `dir`.
     pub incremental: Option<PathBuf>,

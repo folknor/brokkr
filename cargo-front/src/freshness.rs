@@ -1,5 +1,5 @@
 //! Inputs outside rustc's dep-info. Use Cargo's package file list for
-//! documentation and legacy build scripts, and the previous run's recorded
+//! regular sites and legacy build scripts, and the previous run's recorded
 //! rerun-if-changed paths for scripts with explicit inputs.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use brokkr_build_plan::Operation;
 use cargo::compiler::{BuildRunner, CompileMode, Unit};
 use cargo::sources::path::list_files;
 
@@ -29,7 +30,7 @@ fn changed(meta: &fs::Metadata) -> (i64, i64) {
 impl Inputs {
     pub fn check(
         runner: &BuildRunner<'_, '_>,
-        docs: &crate::docs::Variants,
+        operation: &Operation,
         cache: &mut Cache,
     ) -> Result<Vec<Self>> {
         let mut inputs = Vec::new();
@@ -42,12 +43,31 @@ impl Inputs {
             {
                 continue;
             }
-            let path = |prefix| {
-                let path = runner.files().fingerprint_file_path(unit, prefix);
-                docs.saved(runner.bcx.unit_to_index[unit].0, path)
-            };
-            let fingerprint = path("")?;
-            let stamp = path("brokkr-inputs-")?;
+            let fingerprint = runner.files().fingerprint_file_path(unit, "");
+            if unit.mode.is_doc() && operation.is_doc_check() {
+                // Cargo checks rustdoc's dep-info. Without it the package
+                // list misses includes outside the crate and env! inputs.
+                // Cargo translates any .d it finds after a run. Never let
+                // it translate a previous run's file if rustdoc emits none.
+                let raw = fingerprint.with_extension("d");
+                if raw.try_exists()? {
+                    fs::remove_file(raw)?;
+                }
+                let dep = runner.files().fingerprint_file_path(unit, "dep-");
+                let timestamp = runner.files().timestamp_file(unit);
+                // Cargo sets the translated file's mtime to the invocation
+                // time. An older translation belongs to a different run.
+                if fingerprint.try_exists()?
+                    && (!runner.bcx.gctx.cli_unstable().rustdoc_depinfo
+                        || !dep.try_exists()?
+                        || !timestamp.try_exists()?
+                        || dep.metadata()?.modified()? != timestamp.metadata()?.modified()?)
+                {
+                    fs::remove_file(fingerprint)?;
+                }
+                continue;
+            }
+            let stamp = runner.files().fingerprint_file_path(unit, "brokkr-inputs-");
             let mut input = Self {
                 unit: unit.clone(),
                 fingerprint,

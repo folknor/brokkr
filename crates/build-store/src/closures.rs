@@ -304,9 +304,15 @@ impl Settle<'_> {
                     Some(&(id, _)) => id,
                     None => insert(conn, unit, &path)?,
                 };
-                records::measured(conn, variant, self.measure(unit, &path)?)?;
                 self.record_outside(conn, unit, variant)?;
-                records::measured(conn, id, files::measure(&unit.dir))?;
+                // Transfer only this target's HTML from the shared directory.
+                // Older plans charged both trees there.
+                conn.prepare_cached(
+                    "DELETE FROM outside WHERE directory = ?1 AND source IS NULL
+                     AND path IN (SELECT path FROM outside WHERE directory = ?2 AND source IS NULL)",
+                )?.execute(params![id, variant])?;
+                self.measure(conn, variant, dir, true)?;
+                self.measure(conn, id, &unit.dir, true)?;
                 ids.push(UnitDirs {
                     cargo: id,
                     variant: Some(variant),
@@ -325,7 +331,7 @@ impl Settle<'_> {
                     .as_ref()
                     .is_some_and(|compiled| !compiled.contains(&unit.index));
             if !(measured && fresh) {
-                records::measured(conn, id, self.measure(unit, path)?)?;
+                self.measure(conn, id, &unit.dir, unit.shared_dir)?;
             }
         }
         Ok(ids)
@@ -333,17 +339,18 @@ impl Settle<'_> {
 
     /// The size of a unit, with the documentation it wrote elsewhere. What
     /// several variants of a crate write to one place counts for each.
-    fn measure(&self, unit: &Unit, path: &str) -> Result<Option<files::Size>, Error> {
-        let mut size = files::measure(&self.target.join(path));
-        for (path, source) in outside(self.target, unit)? {
-            if source.is_none()
-                && let Some(size) = &mut size
-                && let Some(written) = files::measure(&self.target.join(path))
-            {
-                size.total += written.total;
+    fn measure(&self, conn: &Connection, id: i64, dir: &Path, docs: bool) -> Result<(), Error> {
+        let mut size = files::measure(dir);
+        if docs {
+            for path in records::documentation(conn, id)? {
+                if let Some(size) = &mut size
+                    && let Some(written) = files::measure(&self.target.join(path))
+                {
+                    size.total += written.total;
+                }
             }
         }
-        Ok(size)
+        records::measured(conn, id, size)
     }
 
     fn record_outside(&self, conn: &Connection, unit: &Unit, id: i64) -> Result<(), Error> {
