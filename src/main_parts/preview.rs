@@ -1,9 +1,8 @@
 //! Compare this installation with an unbuilt checkout. Only declarations
 //! are evidence here. The upgrade test measures actual compiler work.
 
-use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use brokkr_build_store::{Compatibility, Generation};
@@ -82,8 +81,6 @@ struct Preview {
     builds_kept: Option<bool>,
     install_while_busy: Option<bool>,
     reasons: Vec<String>,
-    // Keep the JSON shape without opening project histories.
-    cold_check_us: BTreeMap<PathBuf, Option<u64>>,
 }
 
 impl Preview {

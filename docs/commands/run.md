@@ -1074,9 +1074,8 @@ commands whenever coexistence is unknown. This includes the first
 upgrade from an installation without a coexistence declaration.
 
 `--json` prints one object. Both `builds_kept` and `install_while_busy`
-are booleans or `null` for unknown. `reasons` lists explanations.
-Brokkr skips check history and leaves `cold_check_us` empty. All forecasts
-exit 0.
+are booleans or `null` for unknown. `reasons` lists explanations. All
+forecasts exit 0.
 
 ### --names
 
