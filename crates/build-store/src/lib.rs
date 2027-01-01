@@ -122,30 +122,47 @@ impl Store {
         Ok(store)
     }
 
-    /// The store in `target` if there is one. It recovers nothing.
+    /// Check for records without opening SQLite. Maintenance must admit the
+    /// store even when its schema is too old for a listing.
+    pub fn has_records(target: &Path) -> Result<bool, Error> {
+        let root = target.join(CONTAINER);
+        if !files::exists(&root)? {
+            return Ok(false);
+        }
+        if !marked(&root)? {
+            return Err(foreign(&root));
+        }
+        files::exists(&root.join(RECORDS))
+    }
+
+    /// A read-only listing if the records already have the current schema.
     pub fn existing(target: &Path) -> Result<Option<Listing>, Error> {
-        Ok(Self::lookup(target, None)?.map(Listing))
+        Self::existing_in(target, target)
+    }
+
+    /// As [`Self::existing`], with scratch space outside the target directory.
+    pub fn existing_in(target: &Path, scratch: &Path) -> Result<Option<Listing>, Error> {
+        if !Self::has_records(target)? {
+            return Ok(None);
+        }
+        let root = canonical(target)?.join(CONTAINER);
+        let Some(db) = records::listing(&root.join(RECORDS), scratch)? else {
+            return Ok(None);
+        };
+        Ok(Some(Listing(Self::with_records(root, db, None)?)))
     }
 
     /// Open for budget enforcement without creating a missing store.
     pub fn for_budget(target: &Path, lock: &Metadata) -> Result<Option<Self>, Error> {
-        Self::lookup(target, Some(lock))
-    }
-
-    fn lookup(target: &Path, lock: Option<&Metadata>) -> Result<Option<Self>, Error> {
-        let root = target.join(CONTAINER);
-        if !files::exists(&root)? {
+        if !Self::has_records(target)? {
             return Ok(None);
         }
         let root = canonical(target)?.join(CONTAINER);
-        if !marked(&root)? {
-            return Err(foreign(&root));
-        }
-        let access = lock.map(|lock| admit(&root, lock)).transpose()?;
-        match records::existing(&root.join(RECORDS))? {
-            Some(db) => Self::with_records(root, db, access).map(Some),
-            None => Ok(None),
-        }
+        let access = admit(&root, lock)?;
+        let Some(db) = records::existing(&root.join(RECORDS))? else {
+            return Ok(None);
+        };
+        Self::with_records(root, db, Some(access)).map(Some)
     }
 
     fn with_records(root: PathBuf, db: Connection, access: Option<File>) -> Result<Self, Error> {

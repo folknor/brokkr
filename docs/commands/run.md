@@ -841,11 +841,16 @@ Without a matching front end it uses plain Cargo for that package, with
 `[bin] bootstrap_cargo_front = true` always uses that bootstrap.
 
 The final step adds a hard link to the stamped front end under a name
-with a compatibility ID. Queued commands keep using their matching
-front ends. A later install with an empty queue removes retired links
-after 30 days. Cargo tracks only the plain name. If you set Cargo's
+with a compatibility ID. Each successful install can remove retired
+links after 30 days, even while commands wait in the queue. If a matching
+link has expired, brokkr tries the plain name and checks the plan format.
+Cargo tracks only the plain name. If you set Cargo's
 `install.root`, set `CARGO_INSTALL_ROOT` to the same directory so the
 step can locate the new program.
+
+Both the front end bootstrap and the self-install below use fresh Cargo
+output directories under the package's `.brokkr/`. Allow space for a
+cold release build. An interruption can leave a `bootstrap-*` directory.
 
 If the installed brokkr rejects a new config key, run `brokkr install` in
 brokkr's checkout root as usual. Brokkr checks the project name and both

@@ -7,10 +7,18 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 ## Install
 
-```
+For the first install, give plain Cargo a fresh directory for both final and intermediate output. Otherwise it can reuse a release build from another checkout.
+
+```sh
 cd ~/Programs/brokkr
-cargo install --locked --path .
-brokkr install
+(
+    set -e
+    mkdir -p .brokkr
+    dir=$(mktemp -d .brokkr/bootstrap-XXXXXXXX)
+    trap 'rm -rf -- "$dir"' EXIT
+    CARGO_TARGET_DIR="$dir" CARGO_BUILD_BUILD_DIR="$dir" \
+        cargo install --locked --path .
+) && brokkr install
 ```
 
 The second program, `brokkr-cargo`, does brokkr's builds. It needs a C compiler, `make` and `perl`. In brokkr's checkout, `brokkr install` installs and stamps it before building brokkr itself. The last step links it under its compatibility name for queued commands. Run `brokkr version` to see the selected pair.

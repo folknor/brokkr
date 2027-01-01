@@ -74,6 +74,40 @@ pub(crate) fn check_path(path: &Path) -> Result<(), crate::error::DevError> {
     Err(refused())
 }
 
+pub(crate) fn check_target(target: &Path) -> Result<(), DevError> {
+    #[cfg(not(test))]
+    if test_root().is_none() {
+        return Ok(());
+    }
+    check_path(target)?;
+    let root = target.join(CONTAINER);
+    check_path(&root)?;
+    for name in [
+        ".brokkr-build-store",
+        "owner",
+        "records.db",
+        "records.db-wal",
+        "records.db-shm",
+        "records.db-journal",
+        "trash",
+        "target",
+        "attempts",
+    ] {
+        check_path(&root.join(name))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn listing(target: &Path) -> Result<Option<brokkr_build_store::Listing>, DevError> {
+    check_target(target)?;
+    if let Some(scratch) = crate::user_dirs::brokkr_state_dir().filter(|path| path.is_dir()) {
+        check_path(&scratch)?;
+        Ok(Store::existing_in(target, &scratch)?)
+    } else {
+        Ok(Store::existing(target)?)
+    }
+}
+
 /// What waits until the lock is free.
 enum Waiting {
     /// The trash of the store in this target directory.
@@ -106,6 +140,10 @@ pub(crate) fn dispose(console: &ConsoleSession) {
         }
         match one {
             Waiting::Store(target) => {
+                if let Err(error) = check_target(&target) {
+                    console.warn(&error.to_string());
+                    continue;
+                }
                 for error in brokkr_build_store::dispose(&target).failures {
                     console.warn(&error.to_string());
                 }
@@ -123,7 +161,7 @@ pub(crate) fn dispose(console: &ConsoleSession) {
 
 /// Open the store in `target`, and list it.
 pub(crate) fn open(hold: &LockGuard, target: &Path) -> Result<Store, DevError> {
-    check_path(target)?;
+    check_target(target)?;
     let store = Store::open(target, &hold.lock_metadata()?)?;
     let target = target_of(&store);
     wait(Waiting::Store(target.to_owned()));
@@ -218,6 +256,7 @@ pub(crate) fn fit(
             if target == target_of(store) {
                 continue;
             }
+            check_target(&target)?;
             match Store::for_budget(&target, &lock) {
                 Ok(Some(other)) => others.push(other),
                 Ok(None) => {}
@@ -396,7 +435,7 @@ pub(crate) fn write_env(
     all: bool,
 ) -> Result<(), DevError> {
     const SHOWN: usize = 10;
-    let Some(store) = Store::existing(target)? else {
+    let Some(store) = listing(target)? else {
         return Ok(());
     };
     let usage = store.usage()?;

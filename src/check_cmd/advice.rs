@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use brokkr_build_plan::Plan;
-use brokkr_build_store::{Store, TestSpending};
+use brokkr_build_store::TestSpending;
 
 use super::accounting::{AccountingPlan, Inventory};
 use crate::build_store::{crowded, crowded_line};
@@ -132,13 +132,14 @@ pub(super) fn warn_of_sizes(
         &[],
         None,
     )?;
-    let Some(store) = Store::existing(Path::new(&metadata.target_directory))? else {
+    let Some(spending) = crate::front::test_spending(
+        Path::new(&metadata.target_directory),
+        Path::new(&metadata.workspace_root),
+    )?
+    else {
         return Ok(());
     };
-    let found = findings(
-        &store.test_spending(Path::new(&metadata.workspace_root))?,
-        &selected_tests(plan, sweeps),
-    );
+    let found = findings(&spending, &selected_tests(plan, sweeps));
     let file = ProjectState::new(state_root).build_advice_file();
     let said = read(&file)?;
     let (lines, now) = news(found, &said);

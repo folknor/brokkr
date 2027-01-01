@@ -884,3 +884,60 @@ fn nested_build_refuses_an_ambient_store() {
     assert!(!ran.status.success());
     assert!(stderr(&ran).contains("outside scratch"), "{}", stderr(&ran));
 }
+
+#[test]
+fn listing_store_never_migrates_even_inside_scratch() {
+    let (home, project) = checkout("listing");
+    fs::write(project.join("brokkr.toml"), "project='brokkr'\n").unwrap();
+    let target = SCRATCH.dir("tree_policy_order", "listing-canary");
+    let lock = project.metadata().unwrap();
+    let store = brokkr_build_store::Store::open(&target, &lock).unwrap();
+    let path = store.root().join("records.db");
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "ALTER TABLE configured DROP COLUMN packages;
+        ALTER TABLE configured DROP COLUMN scope;
+        ALTER TABLE selections DROP COLUMN evidence;
+        PRAGMA user_version=5;",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::read(&path).unwrap();
+    for outside in [true, false] {
+        let mut command = brokkr(&home, &project, &["env"]);
+        if outside {
+            command.env(brokkr_child_env::TEST_SCRATCH_ENV, home.parent().unwrap());
+        }
+        let ran = command.env("CARGO_TARGET_DIR", &target).output().unwrap();
+        let after = fs::read(&path).unwrap();
+        assert_eq!(&after[60..64], &5_i32.to_be_bytes(), "SQLite user_version");
+        assert!(before == after);
+        assert!(ran.status.success(), "{}", stderr(&ran));
+        assert_eq!(
+            stderr(&ran).contains("outside scratch"),
+            outside,
+            "{}",
+            stderr(&ran)
+        );
+    }
+
+    let owner = path.with_file_name("owner");
+    let identity = fs::read(&owner).unwrap();
+    let clean = brokkr(&home, &project, &["clean"])
+        .env(brokkr_child_env::TEST_SCRATCH_ENV, home.parent().unwrap())
+        .env("CARGO_TARGET_DIR", &target)
+        .output()
+        .unwrap();
+    let message = format!(
+        "{}{}",
+        stderr(&clean),
+        String::from_utf8_lossy(&clean.stdout)
+    );
+    assert!(
+        !clean.status.success() && message.contains("outside scratch"),
+        "{message}"
+    );
+    assert_eq!(identity, fs::read(owner).unwrap());
+    assert!(before == fs::read(path).unwrap());
+}

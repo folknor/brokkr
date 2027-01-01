@@ -1420,7 +1420,9 @@ pub fn cmd_install(
             ));
         }
         // Plain cargo install must work without any usable front end.
-        if !bootstrap {
+        let _scratch = if bootstrap {
+            Some(crate::front::bootstrap(console, &cwd, &mut env)?)
+        } else {
             let pins = build_for_install(
                 console,
                 lock,
@@ -1431,7 +1433,8 @@ pub fn cmd_install(
                 build_root,
             )?;
             env.extend(prebuild_pins(pins, &mut cargo_args)?);
-        }
+            None
+        };
         let (stdout, _) = crate::build::cargo_captured(
             console,
             lock,
@@ -1485,17 +1488,10 @@ fn front_install(
 }
 
 /// Replacing the plain name drops a hard link and advances ctime. Even a
-/// years-old installation therefore gets the entire grace period. Skip
-/// collection altogether while another brokkr waits in this lock queue.
+/// years-old installation therefore gets the entire grace period.
 fn expire_fronts(dir: &Path) -> Result<(), DevError> {
-    use crate::lockfile;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    if let Some(queue) = lockfile::queue_dir()?
-        && !lockfile::queue::list(&queue.fd_path())?.is_empty()
-    {
-        return Ok(());
-    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -1531,7 +1527,7 @@ pub(crate) fn install_self(
     lock: &LockGuard,
     dir: &Path,
 ) -> Result<PathBuf, DevError> {
-    let (args, env, publication) =
+    let (args, mut env, publication) =
         install_args(dir, dir, &crate::build_purpose::Profile::Release, true)?;
     let bin = match &publication {
         Publication::Known { bin, .. } => bin,
@@ -1542,6 +1538,7 @@ pub(crate) fn install_self(
         }
     };
     check_install_publication(console, std::iter::once(&publication))?;
+    let _scratch = crate::front::bootstrap(console, dir, &mut env)?;
     crate::build::cargo_captured(
         console,
         lock,

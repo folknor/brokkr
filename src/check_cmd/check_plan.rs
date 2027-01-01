@@ -2294,7 +2294,7 @@ mod replan_tests {
     fn graph_and_store_agree_before_planning() {
         let console = ConsoleSession::new();
         let ws = Workspace::new("graph-census", &[("a", true), ("b", true)]);
-        let compare = |text: &str, extra: &[(&str, Option<&str>)]| {
+        let compare = |text: &str, extra: &[(&str, Option<&str>, &[&str])]| {
             let text = format!("project='fixture'\n[test]\ndebug=true\n{text}");
             let cfg =
                 crate::config::parse_table_for_tests(&toml::from_str(&text).unwrap()).unwrap();
@@ -2311,22 +2311,26 @@ mod replan_tests {
             let requests = crate::check_cmd::graph_cmd::requests(&console, &i, &cfg).unwrap();
             crate::front::compare_graph(&console, &ws.0, &cfg, requests, extra).unwrap();
         };
-        compare("", &[("[default]", None)]);
+        compare("", &[("[default]", None, &["a", "b"])]);
+        compare(
+            "[[check]]\nname='wide'\nresolve='workspace'\npackages=['a']\nbuild_packages=['b']",
+            &[("wide", None, &["a"])],
+        );
         compare(
             "[[check]]\nname='docs'\nresolve='workspace'\ndoc_only=true",
             &[],
         );
         compare(
             "[rustdoc]\n[member_check]\n[[check]]\nname='all'\nresolve='workspace'\nbuild_packages=['b']\nharness='nextest'",
-            &[("all", None)],
+            &[("all", None, &["a", "b"])],
         );
         compare(
             "[[check]]\nname='each'\nresolve='alone'\npackages=['a','b']\nlib_tests=true",
-            &[("each", Some("a")), ("each", Some("b"))],
+            &[("each", Some("a"), &["a"]), ("each", Some("b"), &["b"])],
         );
         compare(
             "[[check]]\nname='pair'\nresolve='group'\npackages=['a']\nbuild_packages=['b']\n[[lint_sweep]]\nname='lint'\nresolve='alone'\npackages=['b']",
-            &[("pair", None)],
+            &[("pair", None, &["a"])],
         );
     }
 

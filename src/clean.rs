@@ -403,6 +403,7 @@ fn clean_steps(
         crate::maintenance::preview(console, project_root);
     }
     if let Some(target_dir) = target_dir.as_deref() {
+        crate::build_store::check_target(target_dir)?;
         crate::shutdown::check_stop()?;
         // Keep reclaiming the retired verify harness's output at its exact
         // path under Cargo's resolved target. The host `target` key gives
@@ -815,6 +816,10 @@ pub(crate) fn cargo_clean_package(
     };
     let target = Path::new(&metadata.target_directory);
     let build = metadata.build_directory.as_deref().map(Path::new);
+    crate::build_store::check_target(target)?;
+    if let Some(build) = build {
+        crate::build_store::check_path(build)?;
+    }
     let destinations = clean_destinations(target, build)?;
 
     let mut failures = 0_usize;
@@ -1074,9 +1079,11 @@ fn existing_store(
     hold: &crate::lockfile::LockGuard,
     target_dir: &Path,
 ) -> Result<Option<brokkr_build_store::Store>, DevError> {
-    match brokkr_build_store::Store::existing(target_dir)? {
-        Some(_) => crate::build_store::open(hold, target_dir).map(Some),
-        None => Ok(None),
+    crate::build_store::check_target(target_dir)?;
+    if brokkr_build_store::Store::has_records(target_dir)? {
+        crate::build_store::open(hold, target_dir).map(Some)
+    } else {
+        Ok(None)
     }
 }
 

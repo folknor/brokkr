@@ -28,17 +28,24 @@ The root install selection names the front end first. An installer with
 its own matching front end uses that for both builds, even after Cargo
 replaces the plain name. Without a match, plain Cargo installs the front
 end from its directory with `--locked` in release mode. That lets a
-manual installation of brokkr alone bootstrap the pair.
+manual installation of brokkr alone bootstrap the pair. This build and the
+CLI's own plain Cargo self-install each use a fresh directory under the
+package's project state for both Cargo output paths. Cargo cannot reuse
+another checkout's release files there. Normal exit removes the directory.
+A killed bootstrap can leave it behind.
 
 The post-install step runs the newly stamped front end. It publishes a
 hard link under its own ID by rename. This also works on the first upgrade
 from an installer that only knows the plain name. The link shares the
-stamp. Only the plain name belongs to Cargo's install ledger.
+stamp. Only the plain name belongs to Cargo's install ledger. Under the
+install lock the publisher removes abandoned stages before linking a new
+one. Stage names include the compatibility ID, process ID and time in
+nanoseconds. Cleanup also recognizes stages without the time.
 
 Replacing the plain name drops a link, so inode change time measures
 retirement even after a long interval between installs. After a successful
-install, brokkr skips cleanup if the lock queue has waiters. Otherwise
-it removes single-link generations older than 30 days, sparing its own ID.
+install, brokkr removes single-link generations older than 30 days,
+sparing its own ID. Waiters don't postpone retirement.
 An interrupted install can leave the new pair with only the plain name.
 Run `brokkr install` again to publish the link.
 
@@ -138,7 +145,9 @@ The integration tests in `cargo-front/tests/` hold it to these:
   `-Zshared-object-storage`, which keeps build output in cargo's home.
 - The request alone decides which members are resolved together. The front end
   ignores `resolver.feature-unification`.
-- The toolchain's cargo finds its work fresh, and the reverse.
+- The toolchain's cargo finds its work fresh, and the reverse. The
+  comparison pins both the target and build directories to the fixture's
+  target, even when Cargo config sets a separate build directory.
 
 Two kinds of unit don't have a directory to themselves. Cargo names the
 directory of documentation and doctest units by package only, and the plan

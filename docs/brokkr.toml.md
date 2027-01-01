@@ -695,6 +695,9 @@ choose a separate target directory. When applying the budget to
 other stores, it warns and skips that store. You can switch homes between
 runs. Changing Cargo's home can make Cargo rebuild registry dependencies.
 
+`brokkr env` leaves the build store unchanged. It skips stores that need
+a schema upgrade until a build or maintenance command upgrades them.
+
 `brokkr env` groups roots that need exactly the same units and lists their
 sweeps together. It shows the ten largest groups in each column across the
 store and the ten largest by `own` for this checkout, each group once.

@@ -205,6 +205,56 @@ pub fn existing(path: &Path) -> Result<Option<Connection>, Error> {
     Writable::existing(path)?.map(prepare).transpose()
 }
 
+/// Read only current records. A normal SQLite read-only open can still
+/// create or modify the WAL index. Keep that work on a private copy.
+pub fn listing(path: &Path, scratch: &Path) -> Result<Option<Connection>, Error> {
+    use std::fs;
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    let wal = path.with_extension("db-wal");
+    let journal = path.with_extension("db-journal");
+    let stamp = |file: &Path| match fs::metadata(file) {
+        Ok(m) if m.is_file() => Ok(Some((m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))),
+        Ok(_) => Err(Error::Refused(format!(
+            "expected a regular file at {}",
+            brokkr_paths::path(file)
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect", file, e)),
+    };
+    let state = || Ok::<_, Error>((stamp(path)?, stamp(&wal)?, stamp(&journal)?));
+    let before = state()?;
+    if before.0.is_none() || before.2.is_some() {
+        return Ok(None);
+    }
+    let dir = scratch.join(format!(".brokkr-list-{}", crate::mint()?));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| Error::io("create", &dir, e))?;
+    let snapshot = || {
+        let copy = dir.join(crate::RECORDS);
+        fs::copy(path, &copy).map_err(|e| Error::io("copy", path, e))?;
+        if before.1.is_some() {
+            fs::copy(&wal, copy.with_extension("db-wal"))
+                .map_err(|e| Error::io("copy", &wal, e))?;
+        }
+        if state()? != before {
+            return Err(Error::Refused(
+                "build records changed during listing".into(),
+            ));
+        }
+        let Some(conn) = brokkr_sqlite::read_existing(&copy)? else {
+            return Ok(None);
+        };
+        conn.execute_batch("BEGIN")?;
+        Ok((SCHEMA.inspect(&conn)?.version == SCHEMA.version).then_some(conn))
+    };
+    let result = snapshot();
+    crate::files::remove_tree(&dir)?;
+    result
+}
+
 fn prepare(db: Writable) -> Result<Connection, Error> {
     db.prepare(SCHEMA, "wal")?;
     db.migrate::<Error>(SCHEMA, migrate)?;

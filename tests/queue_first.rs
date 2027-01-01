@@ -186,6 +186,10 @@ set -eu
 [ "$1" = install ] || exit 1
 echo "$@" >> attempts
 test -n "$BROKKR_HOLD_NONCE"
+test "$CARGO_TARGET_DIR" = "$CARGO_BUILD_BUILD_DIR"
+test -d "$CARGO_TARGET_DIR"
+test ! -e "$CARGO_TARGET_DIR/release"
+echo "$CARGO_TARGET_DIR" > bootstrap-dir
 test -z "${BROKKR_CARGO-}"
 if flock -n "$HOME/.brokkr/brokkr.lock" true; then exit 2; fi
 if [ -z "${REPLACEMENT-}" ]; then
@@ -231,12 +235,20 @@ echo "$@" > restarted
     .unwrap();
     fs::set_permissions(&replacement, fs::Permissions::from_mode(0o755)).unwrap();
     let mut command = install(&host, &["install", "--debug", "--unlocked"]);
+    let shared = host.project.join("shared");
+    fs::create_dir_all(shared.join("release")).unwrap();
+    command
+        .env("CARGO_TARGET_DIR", &shared)
+        .env("CARGO_BUILD_BUILD_DIR", &shared);
     command.env("REPLACEMENT", replacement);
     let mut waiter = host.enqueue(command);
     let attempts = host.project.join("attempts");
     assert!(!attempts.exists());
     host.held.unlock().unwrap();
     waiter.finishes();
+    let scratch = fs::read_to_string(host.project.join("bootstrap-dir")).unwrap();
+    assert!(!host.project.join(scratch.trim()).exists());
+    assert!(shared.join("release").exists());
     let args = fs::read_to_string(attempts).unwrap();
     assert!(
         args.split_whitespace().any(|arg| arg == "--locked"),

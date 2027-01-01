@@ -1081,6 +1081,37 @@ fn usage_says_what_each_root_has_to_itself() {
 }
 
 #[test]
+fn listing_preserves_idle_and_live_records_and_sidecars() {
+    let fixture = Fixture::new("listing");
+    let store = fixture.open();
+    fixture.build(&store, "a", &graph(1, &[("one", &[])]));
+    let expected = store.usage().unwrap();
+    let root = store.root().to_owned();
+    let files = || {
+        [RECORDS, "records.db-wal", "records.db-shm", "owner"].map(|name| {
+            let path = root.join(name);
+            path.exists().then(|| {
+                (
+                    path.metadata().unwrap().modified().unwrap(),
+                    fs::read(path).unwrap(),
+                )
+            })
+        })
+    };
+    let check = || {
+        let before = files();
+        let reader = Store::existing(&fixture.target).unwrap().unwrap();
+        assert!(reader.0.db().is_readonly("main").unwrap());
+        assert_eq!(reader.usage().unwrap(), expected);
+        drop(reader);
+        assert!(before == files());
+    };
+    check();
+    drop(store);
+    check();
+}
+
+#[test]
 fn test_executables_are_counted_once_and_for_the_sweep_that_alone_needs_them() {
     let fixture = Fixture::new("spending");
     let store = fixture.open();

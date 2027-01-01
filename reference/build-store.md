@@ -168,7 +168,18 @@ new ones are. That is one closure for each root, and not one for each edit.
 Before recovery, collection or a build, `Store::open` takes a shared flock
 on the store marker for the life of the store handle. `Store::for_budget`
 does the same for other stores before eviction. Observers such as `env`
-use `Store::existing` without reserving the store.
+use `Store::existing` without reserving the store. They skip older schemas.
+Only an admitted writer may upgrade the records. Clean checks for records
+before opening the store for maintenance, so it can upgrade an old store.
+
+Even a read-only SQLite connection can create or change a shared memory
+file. Listings open a private copy of the database and its write-ahead
+log. They check both files for changes during the copy and pin the read
+transaction before removing the copy's directory. The CLI puts the copy
+in its per-user state directory when available, otherwise beside the
+store. Size advice uses the open store connection when the command has
+one. Closing a separate file descriptor for a copy could release the
+process's SQLite locks.
 
 An exclusive flock on the directory serializes admission through the
 downgrade to shared mode. The first opener can lock the marker exclusively
@@ -341,7 +352,8 @@ Unit tests open their own stores in the scratch allocator's run directory.
 They bypass the host list and budget. A nested CLI gets a scratch root
 from the integration harness through `BROKKR_TEST_SCRATCH`. Its home,
 checkout, target, store list and listed stores must stay under that root.
-The check resolves existing ancestors before creating a directory.
+The check resolves existing ancestors before creating a directory,
+listing a store or starting maintenance.
 A private home gives the nested CLI a separate lock. Store admission
 still applies.
 

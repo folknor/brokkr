@@ -201,6 +201,26 @@ pub(crate) fn active(checkout: &Path, sweeps: impl IntoIterator<Item = Sweep>) {
 static STORES: Mutex<BTreeMap<PathBuf, OpenStore>> = Mutex::new(BTreeMap::new());
 static ATTEMPTS: Mutex<Vec<Attempt<'static>>> = Mutex::new(Vec::new());
 
+/// Use the existing connection for advice. Opening and closing a second
+/// file descriptor for a raw copy could drop this process's SQLite locks.
+pub(crate) fn test_spending(
+    target: &Path,
+    checkout: &Path,
+) -> Result<Option<brokkr_build_store::TestSpending>, DevError> {
+    build_store::check_target(target)?;
+    if let Ok(path) = target.canonicalize()
+        && let Some(opened) = STORES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&path)
+    {
+        return Ok(Some(opened.store.test_spending(checkout)?));
+    }
+    Ok(build_store::listing(target)?
+        .map(|s| s.test_spending(checkout))
+        .transpose()?)
+}
+
 /// Take what `config` says about builds, before the command makes any.
 pub(crate) fn configure(detection: Option<&Detection>) -> Result<(), DevError> {
     let inherited = crate::startup::environment()
@@ -673,6 +693,47 @@ pub(crate) fn pins_beside(artifact: &Path) -> Result<Vec<(String, String)>, DevE
     pins(dir)
 }
 
+/// Plain Cargo has no checkout reservations. Give each bootstrap a fresh
+/// directory for both final and intermediate output, including on retry.
+pub(crate) struct Bootstrap<'a> {
+    dir: PathBuf,
+    console: &'a ConsoleSession,
+}
+
+impl Drop for Bootstrap<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+            self.console.warn(&format!(
+                "cannot remove {}: {error}",
+                output::path(&self.dir)
+            ));
+        }
+    }
+}
+
+pub(crate) fn bootstrap<'a>(
+    console: &'a ConsoleSession,
+    cwd: &Path,
+    env: &mut Vec<(String, String)>,
+) -> Result<Bootstrap<'a>, DevError> {
+    let state = crate::clean::layout::ProjectState::new(cwd);
+    build_store::check_path(state.root())?;
+    state.ensure_self_ignored()?;
+    let token = brokkr_lock::RunToken::try_mint()?;
+    let dir = state.root().join(format!("bootstrap-{}", token.as_str()));
+    // Cargo expands braces in build-dir. Only give it the relative suffix.
+    let relative = dir
+        .strip_prefix(cwd)
+        .map_err(|e| DevError::Internal(e.to_string()))?;
+    let path = crate::utf8_path::path_string(relative)?;
+    std::fs::create_dir(&dir)?;
+    env.extend([
+        ("CARGO_TARGET_DIR".into(), path.clone()),
+        ("CARGO_BUILD_BUILD_DIR".into(), path),
+    ]);
+    Ok(Bootstrap { dir, console })
+}
+
 pub(crate) fn pins(dir: &Path) -> Result<Vec<(String, String)>, DevError> {
     let dir = crate::utf8_path::path_str(dir)?;
     Ok(
@@ -732,7 +793,7 @@ fn store(
             own.as_ref()
         }
     };
-    build_store::check_path(target)?;
+    build_store::check_target(target)?;
     build_store::check_path(checkout)?;
     std::fs::create_dir_all(target)?;
     let opened = match stores.entry(target.canonicalize()?) {
@@ -920,11 +981,15 @@ pub(crate) fn compare_graph(
     root: &Path,
     config: &crate::config::DevConfig,
     requests: Vec<(Owner, Vec<String>)>,
-    extra_docs: &[(&str, Option<&str>)],
+    extra_docs: &[(&str, Option<&str>, &[&str])],
 ) -> Result<(), DevError> {
     let metadata = metadata::load(console, root, Query::workspace(), &[], None)?;
     let members = WorkspaceMembers::of(&metadata);
-    let key = |name: &str, part: Option<&str>, op: &Operation, targets: &Targets| {
+    let key = |name: &str,
+               part: Option<&str>,
+               op: &Operation,
+               targets: &Targets,
+               packages: BTreeSet<String>| {
         let operation = match op {
             Operation::Build => "build",
             Operation::Test => "test",
@@ -933,7 +998,7 @@ pub(crate) fn compare_graph(
             Operation::Doc { .. } => "doc",
             Operation::Doctest => "doctest",
         };
-        format!("{name} {part:?} {operation} {targets:?}")
+        format!("{name} {part:?} {operation} {targets:?} {packages:?}")
     };
     let mut graph = BTreeSet::new();
     for (owner, args) in requests {
@@ -942,15 +1007,34 @@ pub(crate) fn compare_graph(
         let Sweep::Configured(name) = owner.sweep else {
             return Err(DevError::Internal(format!("unexpected one-off {args:?}")));
         };
+        let packages = if request.select.is_empty() {
+            match request.domain.members {
+                brokkr_build_plan::Members::Workspace => metadata
+                    .workspace_members
+                    .iter()
+                    .map(|id| metadata.name(id).expect("member").to_owned())
+                    .collect(),
+                brokkr_build_plan::Members::Only(names) => names.into_iter().collect(),
+            }
+        } else {
+            request.select.into_iter().map(|s| s.package).collect()
+        };
         graph.insert(key(
             &name,
             owner.part.as_deref(),
             &request.operation,
             &request.targets,
+            packages,
         ));
     }
-    for &(name, part) in extra_docs {
-        assert!(graph.insert(key(name, part, &Operation::Doctest, &Targets::Default)));
+    for &(name, part, packages) in extra_docs {
+        assert!(graph.insert(key(
+            name,
+            part,
+            &Operation::Doctest,
+            &Targets::Default,
+            packages.iter().map(|p| (*p).to_owned()).collect()
+        )));
     }
     let mut kept = BTreeSet::new();
     for build in ConfiguredBuilds::of(config)?.census(&metadata)? {
@@ -959,6 +1043,7 @@ pub(crate) fn compare_graph(
             build.part.as_deref(),
             &build.operation,
             &build.targets.expect("fixture has specific targets"),
+            build.packages.expect("fixture selects packages"),
         ));
     }
     assert_eq!(graph, kept);

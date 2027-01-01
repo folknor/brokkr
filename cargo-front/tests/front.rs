@@ -291,6 +291,7 @@ impl Project {
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let output = self
             .command(cargo)
+            .env("CARGO_BUILD_BUILD_DIR", "target")
             .args(args)
             .args([
                 "-Zchecksum-freshness",
@@ -302,6 +303,10 @@ impl Project {
             .arg(&self.target)
             .output()
             .unwrap();
+        assert!(
+            !self.root.join("canary").exists(),
+            "Cargo used inherited build-dir"
+        );
         assert!(output.status.success(), "{args:?}: {}", stderr(&output));
         output
     }
@@ -961,6 +966,12 @@ fn we_find_cargos_work_fresh() {
 #[test]
 fn both_cargos_agree_about_link_time_optimization() {
     let project = Project::new("cargos_lto");
+    fs::create_dir(project.root.join(".cargo")).unwrap();
+    fs::write(
+        project.root.join(".cargo/config.toml"),
+        "[build]\nbuild-dir = 'canary'\n",
+    )
+    .unwrap();
     project.cargo(&["build", "--profile", "slim"]);
     let cargos = project.unit_dirs();
     let mut request = project.request(Operation::Build);
