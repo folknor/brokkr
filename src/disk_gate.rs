@@ -77,10 +77,27 @@ pub(crate) fn check_front_end(
     console: &ConsoleSession,
     cwd: &Path,
     env: &FullEnv,
+    store: &Path,
     assigned: &Path,
+    request: &Path,
 ) -> Result<(), DevError> {
     check_guards(console, cwd, env);
-    check_paths(console, &[("Build store output directory", assigned)])
+    check_paths(console, &front_paths(store, assigned, request)?)
+}
+
+fn front_paths<'a>(
+    store: &'a Path,
+    assigned: &'a Path,
+    request: &'a Path,
+) -> Result<[(&'static str, &'a Path); 3], DevError> {
+    let attempt = request
+        .parent()
+        .ok_or_else(|| DevError::Internal("missing attempt directory".into()))?;
+    Ok([
+        ("Build store output directory", assigned),
+        ("Build store root", store),
+        ("Build attempt directory", attempt),
+    ])
 }
 
 /// Check routed guards and query build destinations before the launch.
@@ -418,8 +435,63 @@ mod tests {
         assert_eq!(std::fs::read(&handshake).unwrap(), b"clippy");
         std::fs::remove_file(&handshake).unwrap();
 
-        check_front_end(console, &root, &env, &root.join("assigned")).unwrap();
+        check_front_end(
+            console,
+            &root,
+            &env,
+            &root,
+            &root.join("assigned"),
+            &root.join("attempt/request"),
+        )
+        .unwrap();
         assert_eq!(std::fs::read(&handshake).unwrap(), b"clippy");
+    }
+
+    #[test]
+    fn front_checks_each_store_mount_and_ignores_plain_cargo_placement() {
+        use crate::host::storage::{MountId, StorageInfo};
+        let paths = front_paths(
+            Path::new("/store"),
+            Path::new("/compiler"),
+            Path::new("/attempt/request"),
+        )
+        .unwrap();
+        for low in ["/store", "/attempt", "/compiler", "/plain"] {
+            let result = check_with_probe(&ConsoleSession::new(), &paths, |destinations| {
+                assert_eq!(
+                    destinations,
+                    &[
+                        Path::new("/compiler"),
+                        Path::new("/store"),
+                        Path::new("/attempt")
+                    ]
+                );
+                destinations
+                    .iter()
+                    .map(|&path| {
+                        Ok(StorageInfo {
+                            mount_id: MountId(u64::from(path == Path::new(low))),
+                            mount_point: path.to_owned(),
+                            device: String::new(),
+                            fstype: String::new(),
+                            options: String::new(),
+                            model: None,
+                            rotational: None,
+                            space: Ok(Space {
+                                available: if path == Path::new(low) { 4 } else { 100 },
+                                total: std::num::NonZeroU64::new(100).unwrap(),
+                            }),
+                            available_inodes: Some(1),
+                        })
+                    })
+                    .collect()
+            });
+            if low == "/plain" {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(DevError::Preflight(_))));
+            }
+        }
     }
 
     #[test]

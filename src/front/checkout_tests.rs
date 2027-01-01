@@ -266,7 +266,7 @@ fn inherited_flags_keep_a_full_test_build_warm() -> Result<(), DevError> {
             &attempt.request(),
             &call,
             prepared,
-            Some(&request.target_dir),
+            Some((store.root(), &request.target_dir)),
         )?
         .check_success("test build")?;
         let outcome = attempt.finish()?.outcome.expect("completed");
@@ -349,7 +349,7 @@ fn release_rotation(lto: bool) -> Result<(), DevError> {
             &attempt.request(),
             &call,
             prepared,
-            Some(&request.target_dir),
+            Some((store.root(), &request.target_dir)),
         )?
         .check_success("test build")?;
         let finished = attempt.finish()?;

@@ -1478,13 +1478,13 @@ pub(crate) fn run_front_end(
     request: &Path,
     call: &crate::front::Call<'_>,
     prepared: Option<crate::process::spawn::PreparedCommand>,
-    destination: Option<&Path>,
+    destination: Option<(&Path, &Path)>,
 ) -> Result<CapturedOutput, DevError> {
     use crate::process::spawn::{self, ChildPolicy};
 
     if let Some(env) = call.prepared {
-        if let Some(dir) = destination {
-            crate::disk_gate::check_front_end(console, call.cwd, env, dir)?;
+        if let Some((store, dir)) = destination {
+            crate::disk_gate::check_front_end(console, call.cwd, env, store, dir, request)?;
         }
         let request = crate::utf8_path::path_str(request)?;
         let isolation = ChildIsolation::Inherit;
@@ -1501,9 +1501,9 @@ pub(crate) fn run_front_end(
     };
     let prepared =
         prepared.ok_or_else(|| DevError::Internal("missing cargo environment".into()))?;
-    if let Some(dir) = destination {
+    if let Some((store, dir)) = destination {
         let env = spawn::FullEnv::from_snapshot_command(&prepared);
-        crate::disk_gate::check_front_end(console, call.cwd, &env, dir)?;
+        crate::disk_gate::check_front_end(console, call.cwd, &env, store, dir, request)?;
     }
     let mut command = prepared.redirected(program, request, isolation);
     let start = Instant::now();

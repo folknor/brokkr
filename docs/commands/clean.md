@@ -25,8 +25,8 @@ refuses when a checked filesystem has less than 5% of its byte capacity
 available to the caller or reports zero available inodes.
 
 Before each compilation through its front end, brokkr checks the
-directory it assigned in the build store. The front end writes both
-target files and intermediates there. For plain Cargo builds, brokkr
+build store root, the attempt directory and the directory it assigned
+for target files and intermediates. For plain Cargo builds, brokkr
 asks Cargo for both destinations using the command's config and
 environment.
 

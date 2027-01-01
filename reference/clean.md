@@ -170,7 +170,9 @@ use the parent of a partition.
 For workspace builds, both runners check routed rustc guards after
 `cargo_env` evaluation and caller removals. The front end uses the
 directory the store assigns for both final files and intermediates.
-The gate reads capacity there directly before each compilation.
+Before each compilation the gate probes that directory, the store root
+and the request file's parent (the attempt directory) in one batch.
+It skips plain Cargo's destinations.
 
 For plain Cargo the gate asks for destinations through metadata.
 The query uses the launch cwd and Cargo config arguments.

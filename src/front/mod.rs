@@ -409,7 +409,7 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         &attempt.request(),
         call,
         prepared,
-        (action == Action::Compile).then_some(&request.target_dir),
+        (action == Action::Compile).then_some((store.root(), &request.target_dir)),
     );
     // Also when it was stopped: what it finished is then kept.
     let settled = attempt.finish();
