@@ -166,11 +166,13 @@ pub(crate) fn open_lock(path: &Path) -> Result<Option<File>, DevError> {
 
 /// Whether the commit checked out at `checkout` tracks its root lock.
 fn tracked(console: &ConsoleSession, checkout: &Path) -> Result<bool, DevError> {
-    let stdout = crate::git::run(
+    let stdout = crate::git::run_read(
         console,
         checkout,
         "ls-tree",
         ["ls-tree", "--name-only", "HEAD", "--", ROOT_LOCKFILE],
+        crate::git::DEFAULT_PATHSPECS,
+        crate::git::ReadDeadline::Standard,
     )?;
     Ok(!stdout.is_empty())
 }
