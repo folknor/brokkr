@@ -453,6 +453,10 @@ fn selected_scripts_can_run_without_a_complete_inventory() {
     check();
     fs::rename(fixture.project.join(".git"), fixture.home.join("git")).unwrap();
     check();
+    fs::write(fixture.home.join(".brokkr/repairs"), "not a directory").unwrap();
+    let (stdout, status) = fixture.check(&["--script", "gate"]);
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains("cannot verify script inputs"), "{stdout}");
 }
 
 #[test]

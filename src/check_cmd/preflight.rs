@@ -263,6 +263,7 @@ fn judge_selection(
     }
     if !checks.is_empty() {
         tree.observe_all()?;
+        crate::scope::check_script_inputs(root)?;
         require_unedited(console, root, policy)?;
         let ledger = ScriptLedger::default();
         for check in checks {

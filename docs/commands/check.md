@@ -815,8 +815,9 @@ clippy before reaching it each time. It is never a gate:
 - It repairs no gremlins, since it runs no gremlins phase. A `--textlint` rule
   that matches a file whose repair was interrupted therefore fails as
   incomplete. A script can read any file, so brokkr refuses to start scripts
-  if any file Git lists still holds a partial repair. The next full check
-  that repairs the file recovers it.
+  if the recovery store is unreadable or a saved path in this project still
+  holds a partial repair. The next full check that repairs the file recovers
+  it.
 - A name that matches no entry is an error listing the known names, so a typo
   can't print a green run. It fails before the lock wait.
 - A failing selection exits 1 with no closing `[error]` echo of the phases'

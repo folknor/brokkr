@@ -32,6 +32,43 @@ fn store() -> io::Result<(PathBuf, PathBuf)> {
     }
 }
 
+/// Scripts can read files outside Git's inventory. Start at the saved
+/// names instead, then let recovery check the current inode and contents.
+pub(crate) fn check_script_inputs(root: &Path) -> Result<(), DevError> {
+    script_inputs(root).map_err(|e| DevError::io_at("cannot verify script inputs", root, e))
+}
+
+fn script_inputs(root: &Path) -> io::Result<()> {
+    let (_, dir) = store()?;
+    let entries = match fs::read_dir(&dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let root = root.canonicalize()?;
+    for entry in entries {
+        let backup = entry?.path();
+        if backup.extension().is_some_and(|ext| ext == "stage") {
+            continue;
+        }
+        let data = match fs_probe::read_regular(&backup, LeafSymlinks::Reject, u64::MAX) {
+            // A concurrent repair can finish after read_dir.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            result => result?
+                .ok_or_else(|| pending(&backup, &io::Error::other("expected a regular file")))?,
+        };
+        let (name, _, _) = parse(&data)
+            .ok_or_else(|| pending(&backup, &io::Error::other("unreadable repair backup")))?;
+        let path = Path::new(std::ffi::OsStr::from_bytes(name));
+        if path.starts_with(&root)
+            && let Some(stamp) = regular_stamp(path)?
+            && let Some(why) = unfinished(path, stamp)?
+        {
+            return Err(io::Error::other(format!("{}: {why}", output::path(path))));
+        }
+    }
+    Ok(())
+}
+
 fn journal(stamp: Stamp) -> io::Result<PathBuf> {
     let (_, dir) = store()?;
     // Creation survives writes, renames and hard links. A path or ctime
@@ -267,20 +304,9 @@ fn pending(path: &Path, error: &io::Error) -> io::Error {
 /// Finish or undo an interrupted repair of the file `path` names now. `Ok`
 /// also when there is nothing to recover. An error names the backup.
 pub(crate) fn recover(path: &Path) -> io::Result<()> {
-    let meta = match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => meta,
-        Ok(_) => return Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(());
-        }
-        Err(e) => return Err(e),
+    let Some(stamp) = regular_stamp(path)? else {
+        return Ok(());
     };
-    let stamp = Stamp::from(&meta);
     let Some(backup) = find_backup(stamp)? else {
         return Ok(());
     };
@@ -303,20 +329,27 @@ pub(crate) fn recover(path: &Path) -> io::Result<()> {
 /// Reads only: a run without the lock asks this to learn that the bytes on
 /// disk may not be the project's.
 pub(super) fn owes_recovery(path: &Path) -> io::Result<bool> {
+    let Some(stamp) = regular_stamp(path)? else {
+        return Ok(false);
+    };
+    Ok(find_backup(stamp)?.is_some())
+}
+
+fn regular_stamp(path: &Path) -> io::Result<Option<Stamp>> {
     let stamp = match fs::metadata(path) {
         Ok(meta) if meta.is_file() => Stamp::from(&meta),
-        Ok(_) => return Ok(false),
+        Ok(_) => return Ok(None),
         Err(e)
             if matches!(
                 e.kind(),
                 io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
             ) =>
         {
-            return Ok(false);
+            return Ok(None);
         }
         Err(e) => return Err(e),
     };
-    Ok(find_backup(stamp)?.is_some())
+    Ok(Some(stamp))
 }
 
 /// Why the regular file at `path`, observed under `stamp`, holds neither
@@ -646,6 +679,23 @@ mod tests {
             recover(&path).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         }
+    }
+
+    #[test]
+    fn scripts_only_refuse_torn_inputs_in_their_checkout() {
+        let root = crate::test_scratch::SCRATCH.dir("scope", "script_inputs");
+        let path = root.join("input.md");
+        fs::write(&path, "original").unwrap();
+        let backup = leave_unfinished(&path, b"fixed", 1);
+        let error = script_inputs(&root).unwrap_err().to_string();
+        assert!(
+            error.contains("input.md") && error.contains("cut short"),
+            "{error}"
+        );
+        script_inputs(&crate::test_scratch::SCRATCH.dir("scope", "other_checkout")).unwrap();
+        fs::write(&path, "fixed").unwrap();
+        script_inputs(&root).unwrap();
+        discard(&backup).unwrap();
     }
 
     #[test]

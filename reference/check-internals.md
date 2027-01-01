@@ -96,12 +96,11 @@ therefore asks the same judgement as recovery about each file it selects
 version. It doesn't judge the saved original instead, because the findings would
 name lines that aren't on disk.
 
-Before a script selection runs, both the worker and the locked command
-check every file in the inventory for an unfinished repair. Scripts can
-read any of them. The worker defers on a torn file and the locked command
-refuses to run the scripts if the file still needs recovery. Only the
-worker needs a complete inventory. Under the lock a missing inventory
-or an unresolved path leaves the scripts free to run.
+Before a script selection runs, the worker and the locked command check
+the recovery store. The worker defers and the locked command refuses if
+the store is unreadable or a saved path under the project root holds a
+partial repair. This covers ignored files too. A rename or a hard link
+from another checkout can put a torn file outside this path check.
 
 A torn config would stop `check` before the locked run that recovers it.
 Config composition therefore reads through an unfinished repair

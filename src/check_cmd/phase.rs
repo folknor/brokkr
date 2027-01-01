@@ -454,10 +454,9 @@ fn run_selected_entries(
     announce_selection(console);
     let started = std::time::Instant::now();
     let ledger = ScriptLedger::default();
-    let tree = LazyTree::new(project_root);
     let textlint = {
         let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::Textlint, "");
-        run_textlint(console, &tree, &rules)
+        run_textlint(console, &LazyTree::new(project_root), &rules)
     };
     // Every stage in one pass: the selection names entries, and an entry's stage
     // only orders it around phases this run does not execute.
@@ -469,13 +468,7 @@ fn run_selected_entries(
         for c in &mut checks {
             c.stage = Stage::PreClippy;
         }
-        // Scripts need no Git inventory. Refuse only a known partial repair.
-        let inputs = match tree.get(console) {
-            Ok(tree) => tree.check_script_inputs(false),
-            Err(DevError::Interrupted) => Err(DevError::Interrupted),
-            Err(_) => Ok(()),
-        };
-        inputs.and_then(|()| {
+        crate::scope::check_script_inputs(project_root).and_then(|()| {
             run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
         })
     };

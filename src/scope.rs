@@ -9,7 +9,7 @@ use crate::error::DevError;
 mod tree;
 #[cfg(test)]
 pub(crate) use tree::leave_unfinished;
-pub(crate) use tree::{TreeSnapshot, read_repairable_text, recover_repair};
+pub(crate) use tree::{TreeSnapshot, check_script_inputs, read_repairable_text, recover_repair};
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::panic)]
