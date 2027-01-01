@@ -176,6 +176,14 @@ impl LibtestArgs {
         libtest_args(args).any(LibtestArg::ignored_mode)
     }
 
+    /// A forwarded selection can legitimately miss individual sweeps.
+    pub(crate) fn has_filter(args: &[String]) -> bool {
+        libtest_args(args.iter().map(String::as_str)).any(|arg| {
+            matches!(arg, LibtestArg::Filter(_))
+                || matches!(arg.option(), Some(("--skip" | "--ignored" | "--exact", _)))
+        })
+    }
+
     /// Whether libtest given `args` would run a test called `name`, as far as
     /// the arguments alone say: the positional filters union, a `--skip` wins
     /// over them, and `--exact` makes both whole-name. An `#[ignore]`
@@ -385,6 +393,19 @@ mod tests {
             assert!(LibtestArgs::validate_passthrough(&[flag.into()]).is_err());
         }
     }
+    #[test]
+    fn forwarded_filters_exclude_output_flags_and_option_operands() {
+        let filtered = |args: &[&str]| {
+            LibtestArgs::has_filter(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+        };
+        assert!(filtered(&["name"]));
+        assert!(filtered(&["--ignored"]));
+        assert!(filtered(&["--skip=name"]));
+        assert!(filtered(&["--", "--nocapture"]));
+        assert!(!filtered(&["--nocapture", "-Z", "unstable-options"]));
+        assert!(!filtered(&["--include-ignored"]));
+    }
+
     #[test]
     fn admission_follows_libtest_over_the_arguments_alone() {
         let admits = |args: &[&str]| {

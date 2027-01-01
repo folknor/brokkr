@@ -750,6 +750,13 @@ fn advisory_candidates<'a>(
         return Err(FilterEvidenceGap::ForwardedLibtest);
     }
 
+    // A serial -p selection with no matching targets built nothing.
+    // There is no listing against which to judge the configured filters.
+    if prepared.resolutions.is_empty() {
+        return Err(FilterEvidenceGap::NotAttempted(Some(
+            "no matching package targets".into(),
+        )));
+    }
     let mut binaries = Vec::new();
     let mut missing = Vec::new();
     for resolution in &prepared.resolutions {

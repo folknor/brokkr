@@ -47,8 +47,7 @@ them on a second literal `--`:
 
 For a test name, use `brokkr test -p PKG NAME`. Omit `-p PKG` if the project
 has a default package. To run other phases too, use
-`brokkr check -p PKG -- NAME`. Choose a name that matches in every selected
-sweep. Several sweeps can test the same package.
+`brokkr check -p PKG -- NAME`. Several sweeps can test the same package.
 
 With no second separator, every token is cargo-level. The leading `--` is
 required: `check` doesn't collect trailing arguments, so an unrecognised
@@ -65,17 +64,23 @@ option to enable its JSON event stream. See
 [Process isolation](check.test-lanes.md#process-isolation) for how the
 isolated lane applies name filters.
 
-The test phase fails when a lane ran zero tests because no test binary was
-built or its filters excluded everything, so a too-narrow profile and filter
-combination can't green-light a check. On the serial and nextest lanes a unit
-that legitimately ran zero tests, with nothing filtered out, still passes. An
-all-doctest crate is one, since doctests are left out by default, and so is a
-crate whose every test is `#[ignore]`d. The parallel and process-isolated
-lanes refuse a selection with nothing to run. The test line names such a unit
-as `no tests ran in SWEEP` rather than folding it into the total. On an
-explicit `-p PKG` spot-check, brokkr also warns when the unit ran no tests and
-reported no ignored tests. The warning names the sweep and package. Only a
-hand-typed `-p` gets that warning.
+When you forward a test name, `--ignored`, `--skip` or `--exact`, at least one
+selected sweep must run a test. Other sweeps can match nothing. The same
+rule applies in two cases even without a forwarded filter:
+
+- A process-isolated sweep selects only ignored tests and leaves them out.
+- In a serial `resolve = "alone"` sweep, `-p` leaves only packages with none
+  of the sweep's configured targets.
+
+brokkr names empty sweeps as `no tests ran in SWEEP`. A failed test or build
+still fails the check. A missing test binary or invalid target still fails
+even with a forwarded name.
+
+Otherwise, a sweep fails if its filters remove all work. Parallel and
+process-isolated sweeps also fail on an empty suite. Serial and nextest
+sweeps can pass with an empty suite or only ignored tests. On an explicit
+`-p PKG` spot-check, brokkr also warns when a unit reports neither a pass nor
+an ignored test.
 
 ## Lock wait
 

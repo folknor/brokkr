@@ -85,7 +85,7 @@ use super::phase_type::Phase;
 use super::runtime_budget;
 use super::selection::{
     Attempt, CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection,
-    Resolution, ResolutionRun, ShapeId, cargo_selection_args, lane_kind,
+    Provenance, Resolution, ResolutionRun, Selection, ShapeId, cargo_selection_args, lane_kind,
     lane_selects_only_doctests, reject_direct_execution_args, reject_forwarded_package_selectors,
     serial_target_args,
 };
@@ -528,9 +528,17 @@ fn project_selections(
         args.extend_from_slice(defaults);
         selections.push(Some(args));
     }
-    // A `-p` can leave only packages the sweep's selectors do not reach. A
-    // lane that skipped everything must not read as one that passed.
-    if !selections.is_empty() && selections.iter().all(Option::is_none) {
+    // A serial -p selection can miss every configured target. Keep its
+    // empty resolution list so execution can judge it across sweeps.
+    let narrowed = untargeted == Untargeted::Skip
+        && matches!(
+            attempt.selection(),
+            Selection::Override {
+                provenance: Provenance::Cli,
+                ..
+            }
+        );
+    if !narrowed && !selections.is_empty() && selections.iter().all(Option::is_none) {
         return Err(DevError::Config(format!(
             "sweep '{}': zero tests ran - none of the packages selected for this run has a \
              target the sweep selects",
@@ -2722,7 +2730,7 @@ mod package_prebuild_tests {
         assert_eq!(narrowed[1], None);
 
         assert!(project(&["b"], &[], Untargeted::Build).is_ok());
-        assert!(project(&["b"], &[], Untargeted::Skip).is_err());
+        assert_eq!(project(&["b"], &[], Untargeted::Skip).unwrap(), [None]);
         assert!(project(&[], &["--test", "gone"], Untargeted::Build).is_err());
     }
 

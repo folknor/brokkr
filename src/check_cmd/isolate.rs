@@ -75,6 +75,21 @@ pub(super) fn run_isolated_sweep(
     }
     let pkg_skipped = prepared.pkg_skipped;
     let ignored = plan.ignored;
+    if plan.cases.is_empty()
+        && (ignored > 0 || test_runner::LibtestArgs::has_filter(&prepared.libtest_extra))
+    {
+        note_tests(console, 0, ignored, 0);
+        note_pkg_skipped(console, pkg_skipped);
+        super::report::defer_empty_unit(
+            console,
+            if ignored > 0 {
+                format!("{} (all {ignored} ignored)", sweep.label)
+            } else {
+                sweep.label.clone()
+            },
+        );
+        return Ok(true);
+    }
     let Some(runnable) = plan_runnable(console, plan, pkg_skipped, &sweep.label) else {
         return Ok(false);
     };

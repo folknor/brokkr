@@ -195,8 +195,10 @@ unskipped one in another binary. The lane:
 - runs every test even after failures, since the per-test failure list is the
   point
 - stops when a budget is blown
-- fails the sweep if no runnable tests remain after filters, skips and
-  ignore handling, or if any launched test fails to report `ok` for its name
+- fails if a launched test doesn't report `ok` for its name
+- refuses an empty selection unless a forwarded filter or ignored tests
+  leave the sweep empty and another sweep runs tests (see `brokkr man check
+  usage`)
 - marks its shape lines `process-isolated`
 
 This lane keeps a roll-call: the pre-run plan line, one
@@ -482,6 +484,8 @@ them. The grouped test line names it as `no tests ran in SWEEP`, with the
 ignored count when there is one. A lane with nothing to run fails instead
 when its filters removed a test that would have run, when they admit nothing,
 when `exclude_tests` left out a whole binary, or when it built no test binary.
+With a forwarded test name, a sweep that built binaries but matched nothing
+can pass if another selected sweep runs tests.
 
 ### Refusals
 
@@ -490,8 +494,8 @@ The lane refuses:
 - arguments after a second `--`, since the engine takes no raw libtest
   arguments. Use `brokkr test -p PKG NAME` for a name filter, including
   ignored tests. Omit `-p PKG` for the default package. To run other phases
-  too, use `brokkr check -p PKG -- NAME` only if every selected sweep has a
-  match. When the config and command line select the lane unambiguously,
+  too, use `brokkr check -p PKG -- NAME` with a name that runs in at least one
+  selected sweep. When the config and command line select the lane unambiguously,
   brokkr refuses these arguments before queueing for the lock.
 - the forwarded cargo args the parallel lane rejects
 - a `--format`-style libtest arg smuggled in through a profile
@@ -981,8 +985,8 @@ A lane that resolves its packages alone differs from any other in these ways:
 - **A package with none of the configured targets runs no tests.** A parallel
   or process-isolated lane still builds its default test set, which the
   selectors then narrow to nothing. A serial lane skips it, and so does any lane
-  when you forward a target selector the package lacks. A serial lane left with
-  no package to test fails.
+  when you forward a target selector the package lacks. If `-p` leaves a serial
+  lane with no matching package, another selected sweep must run tests.
 
 `resolve` is part of the build shape, and of what `brokkr test` dedupes on. Two
 lanes that resolve differently never dedupe into each other, in clippy, in
@@ -1236,21 +1240,11 @@ is unjudged:
 
 ### Run-time guard
 
-A second guard covers the other direction. When a sweep runs and its filters
-collect no work, the test phase refuses:
-
-```text
-cargo test: zero tests ran (sweep: timing) (1 suite, 99 filtered out)
-  - a profile/filter combo collected no work; treat as a wrong-run.
-```
-
-So the run-time guard catches an `only` that leaves its sweep no work in any
-sweep that runs, though a live sibling `only` hides a dead one from it. The
-alive-check covers the case that's enumerated but not run: a curated entry
-referenced by a complete profile, whose lane the audit enumerates. Between
-them the only gap is a sweep neither enumerated under a complete profile nor
-ever run. That's a lane nobody evaluates, a larger and different defect that
-no filter check can fix.
+A sweep whose configured filters together select no work fails at run time.
+A live sibling `only` can hide a dead one from this guard. The liveness
+check above judges each filter separately. For forwarded filters and other
+cases where brokkr checks the total across sweeps, see `brokkr man check
+usage`.
 
 The minimum length (see "dead filters minimum length") applies everywhere,
 under every profile, because brokkr enforces it at config load rather than in

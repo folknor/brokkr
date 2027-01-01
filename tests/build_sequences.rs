@@ -718,6 +718,55 @@ fn build_sequence_doctest() {
 }
 
 #[test]
+fn empty_sweeps_need_a_test_elsewhere() {
+    let lab = Lab::new(20);
+    let app = "[[check]]\nname='app'\nresolve='group'\npackages=['app']\n";
+    let shared = "[[check]]\nname='shared'\nresolve='group'\npackages=['shared']\n";
+    write(
+        &lab.root.join("app/tests/run.rs"),
+        "#[test]\n#[ignore]\nfn optional() { shared::record(\"optional\"); }\n",
+    );
+    lab.config(&format!("{shared}{app}"));
+    let ignored = &["check", "--", "--", "--ignored"];
+    let log = lab.run(ignored, "optional-1-false", Cold);
+    assert!(log.contains("no tests ran in shared"), "{log}");
+    let log = lab.expect_exit(&["check", "--", "missing"], "", Warm, 1);
+    assert!(
+        log.contains("zero tests ran") && log.contains("shared, app"),
+        "{log}"
+    );
+    lab.run(ignored, "optional-1-false", Warm);
+
+    let isolated = "[test.profiles.iso]\nisolation='process'\nsweeps=['app','shared']\n";
+    lab.config(&format!("{shared}{app}{isolated}"));
+    let log = lab.run(&["check", "--profile", "iso"], "lib-1-false", Any);
+    assert!(log.contains("no tests ran in app"), "{log}");
+
+    let log = lab.expect_exit(&["check", "--profile", "iso", "-p", "app"], "", Any, 1);
+    assert!(log.contains("zero tests ran"), "{log}");
+
+    let targets = "[[check]]\nname='targeted'\nresolve='alone'\npackages=['app','shared']\ntests=['run']\nskip=['optional']\n";
+    lab.config(&format!("{targets}{shared}"));
+    let narrowed = &["check", "-p", "shared"];
+    let log = lab.run(narrowed, "lib-1-false", Any);
+    assert!(log.contains("no tests ran in targeted"), "{log}");
+    lab.config(targets);
+    let log = lab.expect_exit(narrowed, "", Any, 1);
+    assert!(log.contains("zero tests ran"), "{log}");
+
+    lab.config(&format!("{shared}{app}"));
+    write(
+        &lab.root.join("app/tests/run.rs"),
+        "#[test]\n#[ignore]\nfn broken() { panic!(\"failed probe\"); }\n",
+    );
+    let log = lab.expect_exit(ignored, "", Any, 1);
+    assert!(
+        log.contains("no tests ran in shared") && log.contains("broken"),
+        "{log}"
+    );
+}
+
+#[test]
 fn build_sequence_targets() {
     let lab = Lab::new(10);
     lab.config(PLAIN);

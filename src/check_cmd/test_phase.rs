@@ -13,7 +13,7 @@ use super::prepare::{
     LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedLane, TestAllowPlacement, drift_error,
     lane_drift_of, lane_env, prepare_lane, refuse_target_sweep_args, snapshot_drift,
 };
-use super::report::{describes_briefly, flush_warnings, note_failure, print_test_line};
+use super::report::{describes_briefly, finish_tests, flush_warnings, note_failure};
 use super::reporter::{describe_sweep, describe_sweep_briefly};
 use super::selection::{
     Attempt, ForwardedArgs, LaneEntry, PhaseSelection, ReachLedger, lane_kind,
@@ -304,10 +304,18 @@ pub(super) fn run_test_phase(
     // Held warnings print either way: a warning from a sweep that passed
     // before a later one failed is still a warning.
     flush_warnings(console, sweeps_run);
+    let forwarded = ForwardedArgs::parse(extra_args);
+    let filtered = forwarded.positional_test_name().is_some()
+        || crate::test_runner::LibtestArgs::has_filter(forwarded.libtest());
+    let total = finish_tests(
+        console,
+        sweeps_run,
+        phase_elapsed(),
+        filtered,
+        outcome.is_err(),
+    );
     outcome?;
-
-    print_test_line(console, sweeps_run, phase_elapsed());
-    Ok(())
+    total.map_err(Into::into)
 }
 
 /// Record why the test phase stopped at lane `failed`, and return the

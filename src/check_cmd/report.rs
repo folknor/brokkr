@@ -56,6 +56,7 @@ struct TestTally {
     /// a package-mode sweep runs once per package and one of them can be
     /// empty while its siblings are not - that passed having run nothing.
     empty_units: Vec<String>,
+    needs_other_sweep: bool,
     /// (sweep, binary, wall): the slowest binary of any parallel lane.
     slowest_parallel: Option<(String, String, std::time::Duration)>,
 }
@@ -270,6 +271,20 @@ pub(super) fn note_pkg_skipped(console: &ConsoleSession, n: usize) {
 
 pub(super) fn note_empty_unit(console: &ConsoleSession, label: String) {
     with_report(console, |r| r.test.empty_units.push(label));
+}
+
+/// This empty selection is acceptable only if another sweep ran tests.
+pub(super) fn defer_empty_unit(console: &ConsoleSession, label: String) {
+    with_report(console, |r| {
+        r.test.needs_other_sweep = true;
+        r.test.empty_units.push(label);
+    });
+}
+
+impl TestTally {
+    fn no_work(&self, filtered: bool) -> bool {
+        self.passed == 0 && (filtered || self.needs_other_sweep)
+    }
 }
 
 /// Hold a failed test for the run's closing report. A failure that comes back
@@ -493,15 +508,28 @@ pub(super) fn flush_warnings(console: &ConsoleSession, sweeps_run: usize) {
     }
 }
 
-/// The test phase's grouped green line.
-pub(super) fn print_test_line(
+/// Check the shared minimum before printing the grouped green line.
+/// Even on failure, name the empty units that would have appeared there.
+pub(super) fn finish_tests(
     console: &ConsoleSession,
     sweeps_run: usize,
     elapsed: std::time::Duration,
-) {
-    let Some(t) = with_report(console, |r| std::mem::take(&mut r.test)) else {
-        return;
-    };
+    filtered: bool,
+    failed: bool,
+) -> Result<(), DevError> {
+    let t = with_report(console, |r| std::mem::take(&mut r.test))
+        .ok_or_else(|| DevError::Internal("missing test tally".into()))?;
+    if failed || t.no_work(filtered) {
+        if !t.empty_units.is_empty() {
+            console.warn(&format!("no tests ran in {}", t.empty_units.join(", ")));
+        }
+        if failed {
+            return Ok(());
+        }
+        return Err(DevError::Config(
+            "zero tests ran across the selected sweeps".into(),
+        ));
+    }
     let mut extra = String::new();
     if t.ignored > 0 {
         extra.push_str(&format!(", {} ignored", t.ignored));
@@ -530,6 +558,7 @@ pub(super) fn print_test_line(
         detail.join("; "),
         fmt_wall(elapsed)
     ));
+    Ok(())
 }
 
 /// Log a sweep's shape and full cargo argv, and show it as the status. Under
@@ -593,6 +622,21 @@ impl Drop for RunScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pass_counts_toward_the_shared_minimum() {
+        let mut tally = TestTally {
+            ignored: 2,
+            ..Default::default()
+        };
+        assert!(!tally.no_work(false));
+        assert!(tally.no_work(true));
+        tally.needs_other_sweep = true;
+        assert!(tally.no_work(false));
+        tally.passed = 1;
+        assert!(!tally.no_work(true));
+        assert!(!tally.no_work(false));
+    }
 
     fn failed(name: &str, output: &str) -> FailedTest {
         FailedTest {

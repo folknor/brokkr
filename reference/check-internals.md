@@ -2958,8 +2958,15 @@ These differ:
 - **Untargeted packages**: under `resolve = "alone"`, a package that has none of
   the targets the sweep selects isn't built.
 - **An empty lane**: binaries that hold no tests at all pass, as long as no
-  filter took any away. A selection that matches no binary fails.
+  filter took any away. A selection that matches no binary fails. When `-p`
+  leaves no resolution with a configured target, the serial lane builds
+  nothing and defers the verdict to the test phase.
 - **`exclude_tests`** is refused when the sweep resolves.
+
+The test phase checks the total passed count after all lanes succeed when
+a forwarded filter narrows the run, a serial lane defers as above or an
+isolated lane selects only ignored tests. A zero total then fails. If a
+later lane fails, brokkr prints the earlier empty units with that failure.
 
 ### Running doctests
 
