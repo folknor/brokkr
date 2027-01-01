@@ -87,8 +87,10 @@ the answer. Check the source and test coverage before changing a manifest.
 
 ## Refusals
 
-The command reports planning errors as a check does. For a selection
-error, check the package and target names in the selected profile.
+Like `check --graph`, fanout skips the check's dependency inventory.
+A missing crate for another platform can stop a check even when fanout
+prints a report. For a selection error, check the package and target names
+in the selected profile.
 
 | Message | Cause | Fix |
 | --- | --- | --- |

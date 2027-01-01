@@ -992,8 +992,9 @@ besides its lanes.
 brokkr plans under the lock in scratch space and releases the lock before
 printing. It leaves stored builds and the workspace lockfile alone. Cargo
 can still fetch dependencies. Every build needs an up-to-date `Cargo.lock`.
-Run a check first if Cargo needs to create or update it. brokkr refuses
-the flags that shape a run.
+Run a check first if Cargo needs to create or update it. The graph skips
+the check's dependency inventory, so it can miss an unavailable crate for
+another platform. brokkr refuses the flags that shape a run.
 
 ## Markdown-only shortcut
 
