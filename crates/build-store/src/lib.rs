@@ -56,7 +56,7 @@ pub use checkouts::{Members, artifact_target};
 pub use closures::{Census, CensusTarget, ConfiguredBuild};
 pub use collect::{Collected, Disposed, dispose, trash_bytes, wait_for_disposal};
 pub use libraries::pin_libraries;
-pub use records::BUILD_GENERATION;
+pub use records::{BUILD_GENERATION, SCHEMA_VERSION};
 pub use usage::{RootUsage, TestSpace, TestSpending, Usage};
 
 /// The store's directory inside the target directory.

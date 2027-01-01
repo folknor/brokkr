@@ -996,8 +996,9 @@ a stamp after installing a bin, it fails the command and names the bin.
 
 `brokkr version` and `brokkr --version` print brokkr's stamp and protocol.
 The `build generation:` number advances when brokkr intentionally
-invalidates builds. A higher number allows the upgrade test to report
-the cost and pass. The number alone doesn't measure the cost.
+invalidates builds. The `build schema:` number identifies the format
+of the build store's records. A change of format can preserve builds
+without advancing the generation.
 
 The `front:` line shows the selected front end and its stamp. brokkr
 looks beside itself and then on `PATH` for its compatibility ID. If

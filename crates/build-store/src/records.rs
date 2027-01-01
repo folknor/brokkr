@@ -15,6 +15,9 @@ use crate::Error;
 /// the new number. A schema migration that keeps builds leaves this alone.
 pub const BUILD_GENERATION: (u32, &str) = (0, "");
 
+/// Format of the build records this binary writes.
+pub const SCHEMA_VERSION: i64 = SCHEMA.version;
+
 const SCHEMA: Schema = Schema {
     name: "brokkr build store",
     application_id: 0x6272_6273,

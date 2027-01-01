@@ -432,7 +432,6 @@ A passing test's `PASS NAME (TIME)` line goes to the run log, not stdout. On
 a terminal the status line names the test that has been running longest.
 stdout gets:
 
-- in brokkr's own suite, the upgrade test's rebuild count or skip reason
 - one line for a failed or timed-out test as it finishes:
   `FAIL SWEEP: NAME (TIME): REASON`
 - a `LEAK` warning for a test that passed while something still held its

@@ -1,8 +1,7 @@
 //! Price an upgrade in compiler calls on the same checkout and store.
 
-use super::{CHECK, Lab, ONE, PLAIN};
-use brokkr_build_store::{BUILD_GENERATION, CONTAINER};
-use std::collections::BTreeSet;
+use super::{Any, CHECK, Lab, ONE, PLAIN, TEST};
+use brokkr_build_store::{BUILD_GENERATION, SCHEMA_VERSION};
 use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -24,195 +23,144 @@ fn installed() -> Option<PathBuf> {
         })
 }
 
-fn generation(version: &str) -> Result<u32, String> {
-    // The first participants have a front end but no declaration.
-    if !version
-        .lines()
-        .any(|line| line.starts_with("front:") && !line.contains("missing, no fallback"))
-    {
-        return Err(format!("no usable installed front end: {version}"));
+/// A stamp can establish a downgrade even within one schema and generation.
+/// Missing local history (including a shallow clone) proves nothing.
+fn newer_commit(path: &Path) -> bool {
+    let Ok(Some(stamp)) = brokkr_build_stamp::file_stamp(path) else {
+        return false;
+    };
+    let mut git = std::process::Command::new("git");
+    for key in brokkr_child_env::GIT_REPOSITORY_ENV {
+        git.env_remove(key);
     }
-    version
-        .lines()
-        .find_map(|line| line.strip_prefix("build generation: "))
-        .map_or(Ok(0), |n| {
-            n.parse()
-                .map_err(|_| format!("unknown build generation {n}"))
-        })
-}
-
-fn measure(lab: &Lab, binary: &Path) -> Result<Vec<String>, String> {
-    let output = lab
-        .command(binary)
-        .args(CHECK)
+    git.env("GIT_NO_LAZY_FETCH", "1")
+        .args([
+            "rev-list",
+            "-1",
+            "--ancestry-path",
+            &format!("HEAD..{}", stamp.commit()),
+        ])
         .output()
-        .map_err(|e| e.to_string())?;
-    let ran = fs::read_to_string(lab.home.join("ran")).map_err(|e| e.to_string())?;
-    let mut records: Vec<_> = ran.lines().collect();
-    records.sort_unstable();
-    if !output.status.success() || records != ONE.split_whitespace().collect::<Vec<_>>() {
-        return Err(format!(
-            "{} ran {records:?}\n{}{}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let work = fs::read_to_string(lab.home.join("work")).map_err(|e| e.to_string())?;
-    Ok(work
-        .lines()
-        .filter(|line| line.starts_with("cc "))
-        .map(str::to_owned)
-        .collect())
+        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
 }
 
-fn baseline(lab: &Lab, path: &Path) -> Result<(u32, Vec<String>), String> {
-    let version = lab
+fn installed_generation(lab: &Lab, path: &Path) -> Result<u32, String> {
+    let out = lab
         .command(path)
         .arg("--version")
         .output()
         .map_err(|e| e.to_string())?;
-    if !version.status.success() {
+    let version = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success()
+        || !version
+            .lines()
+            .any(|line| line.starts_with("front:") && !line.contains("missing, no fallback"))
+    {
+        return Err(format!("no usable installed front end ({})", out.status));
+    }
+    // Installations predating these fields can still seed the measurement.
+    let field = |prefix| {
+        version
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or("0")
+    };
+    let generation = field("build generation: ")
+        .parse::<u32>()
+        .unwrap_or_else(|e| panic!("invalid installed build generation: {e}"));
+    let schema = field("build schema: ")
+        .parse::<i64>()
+        .unwrap_or_else(|e| panic!("invalid installed build schema: {e}"));
+    if generation > BUILD_GENERATION.0 || schema > SCHEMA_VERSION || newer_commit(path) {
         return Err(format!(
-            "--version failed ({}): {}",
-            version.status,
-            String::from_utf8_lossy(&version.stderr)
+            "installed brokkr is newer than the tree (generation {generation}, schema {schema})"
         ));
     }
-    let old = generation(&String::from_utf8_lossy(&version.stdout))?;
-    let calls = measure(lab, path)?;
-    if !lab.target.join(CONTAINER).join("target").is_dir() {
-        return Err("installed check left no build store".into());
-    }
-    if calls.len() != 14 {
-        return Err(format!(
-            "incompatible cold check ({} compiler calls, expected 14)",
-            calls.len()
-        ));
-    }
-    Ok((old, calls))
-}
-
-// Match the same target and mode. Comparing a partial rebuild with the
-// whole cold run would report flags from every still-fresh unit as lost.
-fn target(call: &str) -> (&str, bool, bool, Option<&str>) {
-    let name = call
-        .split_once(" --crate-name ")
-        .unwrap()
-        .1
-        .split_ascii_whitespace()
-        .next()
-        .unwrap();
-    (
-        name,
-        call.contains("/clippy-driver "),
-        call.contains(" --test "),
-        call.split_ascii_whitespace()
-            .find(|arg| arg.starts_with("--emit=")),
-    )
-}
-
-fn flags(call: &str) -> BTreeSet<&str> {
-    call.split_ascii_whitespace()
-        .filter(|arg| {
-            !arg.contains('/')
-                && !arg.starts_with("metadata=")
-                && !arg.starts_with("extra-filename=")
-        })
-        .collect()
-}
-
-fn evidence(cold: &[String], warm: &[String]) -> String {
-    let clippy = warm.iter().filter(|call| target(call).1).count();
-    let same = warm.iter().filter(|call| cold.contains(call)).count();
-    let mut text = format!(
-        "{clippy} Clippy, {} rustc, {same} identical compiler commands",
-        warm.len() - clippy
-    );
-    let mut added = BTreeSet::new();
-    let mut removed = BTreeSet::new();
-    for call in warm.iter().filter(|call| !cold.contains(call)) {
-        if let Some(previous) = cold.iter().find(|c| target(c) == target(call)) {
-            let before = flags(previous);
-            let after = flags(call);
-            added.extend(&after - &before);
-            removed.extend(&before - &after);
-        }
-    }
-    for (label, changes) in [("added", added), ("removed", removed)] {
-        if !changes.is_empty() {
-            text.push_str(&format!(", {label} {changes:?}"));
-        }
-    }
-    text
+    Ok(generation)
 }
 
 #[test]
 fn build_sequence_upgrade() {
+    let (new, reason) = BUILD_GENERATION;
+    assert!(
+        new == 0 || !reason.trim().is_empty(),
+        "BUILD_GENERATION {new} needs a reason"
+    );
     let Some(path) = installed() else {
         eprintln!("upgrade: skipped, no installed brokkr on PATH");
         return;
     };
     let lab = Lab::new(22);
     lab.config(PLAIN);
-    let (old, cold) = match baseline(&lab, &path) {
-        Ok(pair) => pair,
+    let old = match installed_generation(&lab, &path) {
+        Ok(old) => old,
         Err(reason) => {
-            eprintln!("upgrade: skipped, {path:?} could not seed the store: {reason}");
+            eprintln!("upgrade: skipped, {path:?}: {reason}");
             return;
         }
     };
-    // Keep the directory open so a reset can't reuse its inode.
-    let target = lab.target.join(CONTAINER).join("target");
-    let original = fs::File::open(&target).unwrap();
-    let warm = measure(&lab, Path::new(TREE))
-        .unwrap_or_else(|error| panic!("upgrade: tree check failed: {error}"));
-    let (new, reason) = BUILD_GENERATION;
-    let cost = format!(
-        "upgrade: {} builds repeated after {} cold builds",
-        warm.len(),
-        cold.len()
+
+    // Independent homes let the four commands run concurrently and keep
+    // check from warming the standalone commands' builds.
+    let cases: [(Lab, &[&str], &str); 4] = [
+        (lab, CHECK, ONE),
+        (Lab::new(30), &["clippy", "-p", "app"], ""),
+        (Lab::new(31), TEST, "bin-1-false"),
+        (Lab::new(32), &["run", "app", "--release"], "bin-1-false"),
+    ];
+    let results = std::thread::scope(|scope| {
+        let path = &path;
+        cases
+            .map(|(lab, args, expected)| {
+                scope.spawn(move || {
+                    lab.config(PLAIN);
+                    let tree = Path::new(TREE);
+                    let calls = |lab: &Lab, binary| lab.observe(binary, args, expected, Any, 0).1;
+                    let cold = calls(&lab, path);
+                    let first = calls(&lab, tree);
+                    let again = calls(&lab, tree);
+                    let control = calls(&lab.cold("control"), tree);
+                    (args[0], cold, first, again, control)
+                })
+            })
+            .map(|job| {
+                job.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+    });
+
+    let mut total = 0;
+    let mut repeated = 0;
+    for (name, cold, first, again, control) in results {
+        assert!(
+            cold > 0,
+            "upgrade: no compiler calls observed for installed cold {name}"
+        );
+        assert!(
+            control > 0,
+            "upgrade: no compiler calls observed for tree cold {name}, cannot trust measurement"
+        );
+        eprintln!(
+            "upgrade: {name} compiler calls: installed {cold}, tree {first}, again {again}, cold control {control}"
+        );
+        total += first;
+        repeated += again;
+    }
+    let mut report = format!(
+        "upgrade: {total} compiler calls after upgrade, {repeated} on repeat, generation {old} to {new}"
     );
-    if warm.is_empty() {
-        eprintln!("{cost}");
-        return;
+    if new > old {
+        report.push_str(&format!(
+            ", declaration covers all changes since the installed version: {reason}"
+        ));
     }
-    let mut detail = evidence(&cold, &warm);
-    if original.metadata().unwrap().ino() != target.metadata().unwrap().ino() {
-        detail.push_str(", store replaced its target directory");
-    }
-    let report = format!("{cost} ({detail}), generation {old} to {new}");
     assert!(
-        declared(old, BUILD_GENERATION),
+        repeated == 0,
+        "{report}, unchanged commands must reuse builds"
+    );
+    assert!(
+        total == 0 || new > old,
         "{report}, undeclared: advance BUILD_GENERATION with a reason for an intentional loss"
     );
-    eprintln!("{report}, declared: {reason}");
-}
-
-fn declared(old: u32, (new, reason): (u32, &str)) -> bool {
-    new > old && !reason.trim().is_empty()
-}
-
-#[test]
-fn only_a_new_declaration_covers_an_upgrade() {
-    assert_eq!(generation("front:   brokkr-cargo").unwrap(), 0);
-    assert!(generation("front:   missing, no fallback").is_err());
-    let old = generation("build generation: 3\nfront:   brokkr-cargo").unwrap();
-    assert!(!declared(old, (3, "previous reset")));
-    assert!(!declared(old, (2, "downgrade")));
-    assert!(!declared(old, (4, " ")));
-    assert!(declared(old, (5, "new fingerprint method")));
-}
-
-#[test]
-fn a_partial_rebuild_compares_only_matching_outputs() {
-    let cold = [
-        "cc rustc --crate-name app --test --emit=dep-info,metadata".to_owned(),
-        "cc rustc --crate-name app --test --emit=dep-info,metadata,link -Z old".to_owned(),
-    ];
-    let warm = [cold[1].replace("-Z old", "-Z new")];
-    let detail = evidence(&cold, &warm);
-    assert!(detail.contains("old") && detail.contains("new"), "{detail}");
-    assert!(!detail.contains("--emit"), "{detail}");
-    assert!(!evidence(&cold, &cold).contains("added"));
+    eprintln!("{report}");
 }

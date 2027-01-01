@@ -248,11 +248,25 @@ esac
             self.target.file_name(),
             self.flags
         );
-        let out = self
-            .command(Path::new(env!("CARGO_BIN_EXE_brokkr")))
-            .args(args)
-            .output()
-            .unwrap();
+        self.observe(
+            Path::new(env!("CARGO_BIN_EXE_brokkr")),
+            args,
+            expected,
+            work,
+            code,
+        )
+        .0
+    }
+
+    fn observe(
+        &self,
+        binary: &Path,
+        args: &[&str],
+        expected: &str,
+        work: Work,
+        code: i32,
+    ) -> (String, usize) {
+        let out = self.command(binary).args(args).output().unwrap();
         let log = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -260,6 +274,7 @@ esac
         );
         let ran = fs::read_to_string(self.home.join("ran")).unwrap();
         let calls = fs::read_to_string(self.home.join("work")).unwrap();
+        let cc = calls.lines().filter(|s| s.starts_with("cc ")).count();
         let mut actual: Vec<_> = ran.lines().collect();
         actual.sort_unstable();
         let mut wanted: Vec<_> = expected.split_whitespace().collect();
@@ -269,23 +284,22 @@ esac
                 !out.status.success() && self.home.join("collected").exists(),
                 "{log}"
             );
-            return log;
+            return (log, cc);
         }
-        assert_eq!(out.status.code(), Some(code), "{log}");
-        assert_eq!(actual, wanted, "{log}");
-        let cc = calls.lines().filter(|s| s.starts_with("cc ")).count();
+        assert_eq!(out.status.code(), Some(code), "{binary:?} {args:?}\n{log}");
+        assert_eq!(actual, wanted, "{binary:?} {args:?}\n{log}");
         let doc = calls
             .lines()
             .filter(|s| s.starts_with("doc ") && !s.contains(" --test "))
             .count();
-        eprintln!("cc={cc} doc={doc}");
+
         match work {
             Work::Calls(c, d) => assert_eq!((cc, doc), (c, d), "{log}{calls}"),
             Work::Cold => assert!(cc > 0, "{log}"),
             Work::Warm => assert_eq!((cc, doc), (0, 0), "{log}{calls}"),
             Work::Any | Work::Interrupted => {}
         }
-        log
+        (log, cc)
     }
 }
 

@@ -8,8 +8,7 @@
 //! blocks it. [`Presenter`] lives on the check's own thread, renders what
 //! arrives, and collects timings.
 //!
-//! Passes go to the log only, except for brokkr's upgrade report.
-//! A failure's whole output goes to the run
+//! A pass goes to the run log only. A failure's whole output goes to the run
 //! log as it happens, beside a one-line headline on the console, and prints on
 //! the console at the very end of the check
 //! (`check_cmd::report::hold_failed_test`), where a reader who keeps only the
@@ -38,7 +37,6 @@ pub(super) enum Shown {
     Finished { test: String, took: Duration },
     Interrupted { test: String },
     Leaked { line: String },
-    Upgrade(String),
     Failed(FailedTest),
 }
 
@@ -93,15 +91,6 @@ impl Narrator<'_> {
             });
         } else {
             self.console.detail(&format!("PASS {test} ({took})"));
-            // The host determines both the cost and whether we could
-            // measure it. Surface that result even on a green check.
-            if test == "brokkr [test build_sequences]::upgrade::build_sequence_upgrade"
-                && let Some(line) = captured_output(&status.output)
-                    .lines()
-                    .find(|line| line.starts_with("upgrade: "))
-            {
-                self.send(Shown::Upgrade(line.to_owned()));
-            }
         }
     }
 
@@ -179,7 +168,6 @@ impl<'a> Presenter<'a> {
                 self.ended(&test);
                 self.interrupted += 1;
             }
-            Shown::Upgrade(line) => self.console.test_msg(&line),
             Shown::Leaked { line } => self.console.warn(&line),
             Shown::Failed(failed) => {
                 self.failed += 1;
