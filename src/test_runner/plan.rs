@@ -73,9 +73,9 @@ impl FileHash {
         // Check the caller's stop while waiting and between read chunks.
         static READERS: OnceLock<Budget> = OnceLock::new();
         let budget = READERS.get_or_init(|| Budget::new(hash_reader_count()));
-        let Ok(_permit) =
-            budget.acquire_until(1, || crate::shutdown::should_unwind() || cancelled())
-        else {
+        let Ok(_permit) = budget.acquire_until(1, || {
+            (crate::shutdown::should_unwind() || cancelled()).then_some(())
+        }) else {
             return Self {
                 result: Err(std::io::ErrorKind::Interrupted.into()),
                 bytes: 0,

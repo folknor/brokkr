@@ -512,7 +512,7 @@ fn work_label(kind: Work, phase: &str, label: &str) -> String {
 
 fn tail_line(label: &str, tail: &super::Tail) -> String {
     format!(
-        "  test {label}: last binary {} ran {}, alone for {} with {} of {} lane slots claimed, {} available cores",
+        "  test {label}: last binary {} ran {}, alone in lane for {} with {} of {} lane slots claimed, {} available cores",
         tail.binary,
         duration(tail.binary_us),
         duration(tail.alone_us),
@@ -663,6 +663,22 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn tail_only_measures_time_alone_in_its_lane() {
+        let line = tail_line(
+            "one",
+            &super::super::Tail {
+                binary: "pkg/test".into(),
+                binary_us: 112_000,
+                alone_us: 112_000,
+                slots: 1,
+                budget: 2,
+                cores: 4,
+            },
+        );
+        assert!(line.contains("alone in lane for 112ms"), "{line}");
+    }
 
     fn insert(conn: &Connection, id: i64, cache: &str, over: bool) {
         conn.execute(

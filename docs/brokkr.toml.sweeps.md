@@ -1175,8 +1175,12 @@ Only opt in if two copies of the same test can run together, even under
 different features or environments. Each process gets its own environment,
 but both can name the same files. Check fixed ports, daemon locks, working
 directories, fixtures and scratch paths such as `CARGO_TARGET_TMPDIR`.
-Use private scratch per process. Keep the target directory read-only
-during tests, including support executables and shared libraries.
+Use private scratch per process. Isolate writes to shared databases and
+give each process its own namespace in external services. Check that
+cleanup routines delete only the files their process owns.
+
+Keep the target directory read-only during tests, including support
+executables and shared libraries.
 
 brokkr ends a group at any of these boundaries.
 
@@ -1187,10 +1191,13 @@ brokkr ends a group at any of these boundaries.
 - extra arguments forwarded to Cargo or libtest, which disable overlap
   for the invocation
 
+The run log lists each overlap group's entries and shared budget once.
+
 A failed binary stops admission to later lanes. The failing lane continues,
 and later binaries already admitted finish and report their results.
-A timeout cancels the shared group. Reports stay in sweep order. Leave
-overlap off if a later test must only start after earlier tests pass.
+A timeout cancels the shared group. Tests already refused because of a
+failure keep that reason. Reports stay in sweep order. Leave overlap off
+if a later test must only start after earlier tests pass.
 
 ### folding
 

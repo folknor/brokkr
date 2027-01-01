@@ -9,8 +9,6 @@ brokkr_policy::declare! {
 
 use std::sync::{Condvar, Mutex, PoisonError};
 
-use crate::error::DevError;
-
 /// A counting semaphore for in-flight tests or artifact hash readers.
 ///
 /// Claims are clamped to the whole budget by the caller, so a binary can
@@ -29,15 +27,15 @@ impl Budget {
         }
     }
 
-    pub(crate) fn acquire_until(
+    pub(crate) fn acquire_until<E>(
         &self,
         n: u32,
-        stopped: impl Fn() -> bool,
-    ) -> Result<BudgetPermit<'_>, DevError> {
+        stopped: impl Fn() -> Option<E>,
+    ) -> Result<BudgetPermit<'_>, E> {
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
-            if stopped() {
-                return Err(DevError::Interrupted);
+            if let Some(reason) = stopped() {
+                return Err(reason);
             }
             if *free >= n {
                 *free -= n;
@@ -83,15 +81,15 @@ mod tests {
     #[test]
     fn a_budget_permit_returns_its_whole_slice_on_unwind() {
         let pool = Budget::new(8);
-        let first = pool.acquire_until(5, || false).unwrap();
+        let first = pool.acquire_until(5, || None::<()>).unwrap();
         let unwound = std::panic::catch_unwind(|| {
-            let _second = pool.acquire_until(3, || false).unwrap();
+            let _second = pool.acquire_until(3, || None::<()>).unwrap();
             assert_eq!(*pool.free.lock().unwrap(), 0);
             std::panic::resume_unwind(Box::new("worker failed"));
         });
         assert!(unwound.is_err());
         assert_eq!(*pool.free.lock().unwrap(), 3);
-        let second = pool.acquire_until(3, || false).unwrap();
+        let second = pool.acquire_until(3, || None::<()>).unwrap();
         assert_eq!(*pool.free.lock().unwrap(), 0);
         drop((first, second));
         assert_eq!(*pool.free.lock().unwrap(), 8);
@@ -100,10 +98,10 @@ mod tests {
     #[test]
     fn a_budget_wait_observes_stop_without_a_release() {
         let pool = Budget::new(8);
-        let _permit = pool.acquire_until(5, || false).unwrap();
+        let _permit = pool.acquire_until(5, || None::<()>).unwrap();
         let checked = std::cell::Cell::new(false);
-        let result = pool.acquire_until(4, || checked.replace(true));
-        assert!(matches!(result, Err(DevError::Interrupted)));
+        let result = pool.acquire_until(4, || checked.replace(true).then_some("stopped"));
+        assert!(matches!(result, Err("stopped")));
         assert_eq!(*pool.free.lock().unwrap(), 3);
     }
 }

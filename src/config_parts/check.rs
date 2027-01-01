@@ -830,9 +830,7 @@ pub struct ProfileDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParallelBinaries {
-    /// Allow adjacent opted-in parallel entries to share a test budget.
-    #[serde(default)]
-    pub overlap: bool,
+    // Keep budget first for positional TOML such as parallel = [2].
     /// Tests allowed in flight across the sweep. Each binary claims a share
     /// proportional to its recorded serial cost (`binary_timings::allocate`),
     /// at least one slot and at most its test count, and runs under
@@ -853,6 +851,9 @@ pub struct ParallelBinaries {
     /// host, which a fixed number cannot.
     #[serde(default)]
     pub budget: Option<BudgetSpec>,
+    /// Allow adjacent opted-in parallel entries to share a test budget.
+    #[serde(default)]
+    pub overlap: bool,
 }
 
 /// A `parallel.budget` value: a fixed count, or a host-relative policy.
@@ -3357,6 +3358,29 @@ sweeps = ["all"]
 mod universe_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn parallel_preserves_positional_budgets_and_defaults() {
+        for (value, budget, overlap) in [
+            ("[2]", Some(BudgetSpec::Count(2)), false),
+            ("['cores']", Some(BudgetSpec::Cores), false),
+            ("[]", None, false),
+            ("{}", None, false),
+            ("{ budget = 2 }", Some(BudgetSpec::Count(2)), false),
+            ("{ overlap = true }", None, true),
+            (
+                "{ budget = 2, overlap = true }",
+                Some(BudgetSpec::Count(2)),
+                true,
+            ),
+        ] {
+            let entry: CheckEntry = toml::from_str(&format!(
+                "name = 'one'\nresolve = 'workspace'\nparallel = {value}"
+            ))
+            .unwrap();
+            assert_eq!(entry.parallel, Some(ParallelBinaries { budget, overlap }));
+        }
+    }
 
     fn check_entries(names: &[&str]) -> Vec<CheckEntry> {
         names

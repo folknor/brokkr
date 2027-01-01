@@ -8,14 +8,21 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[derive(Default)]
+pub(in crate::check_cmd) struct Batch {
+    pub(in crate::check_cmd) ready: VecDeque<Completed>,
+    /// First lane denied a reservation by an ordinary failure. It can be
+    /// partially admitted or entirely absent from the completed prefix.
+    pub(in crate::check_cmd) fail_fast: Option<usize>,
+}
+
 pub(in crate::check_cmd) struct Completed {
     pub(in crate::check_cmd) tap: LaneTap,
     budget: u32,
-    runs: Vec<Result<BinaryRun, DevError>>,
+    runs: Vec<RunResult>,
     winner: Option<FirstTimeout>,
     elapsed: Duration,
     allocation_elapsed: Duration,
-    pub(in crate::check_cmd) cancelled: bool,
 }
 
 impl Completed {
@@ -30,7 +37,7 @@ impl Completed {
         state_root: &Path,
         sweep: &PlannedSweep,
         timings: Option<&mut Vec<TestTiming>>,
-    ) -> Result<bool, DevError> {
+    ) -> Result<Verdict, DevError> {
         let Self {
             runs, budget, tap, ..
         } = self;
@@ -44,13 +51,28 @@ impl Completed {
         let observed: Vec<Observed> = runs
             .iter()
             .filter_map(|r| r.as_ref().ok())
-            .filter(|r| !r.skipped)
             .map(|r| Observed {
                 key: r.timing_key.clone(),
                 completed: r.completed.clone(),
             })
             .collect();
         timings_record_now(console, state_root, &sweep.entry_name, &observed);
+
+        // Stream kills identify the affected processes. Cover unstarted
+        // tests only after the phase has recorded any earlier queue closure.
+        if self.winner.is_some()
+            || runs.iter().any(|r| match r {
+                Err(RunError::Refused(TerminationCause::SiblingTimeout)) => true,
+                Ok(run) => run.outcome.cancelled_by_sibling(),
+                _ => false,
+            })
+        {
+            tap.terminate(
+                TerminationScope::Lane,
+                TerminationCause::SiblingTimeout,
+                None,
+            );
+        }
 
         // An interrupt (or the watchdog) killed the in-flight groups and refused
         // the queued ones: the runs are not a verdict, so they are not reported.
@@ -61,7 +83,7 @@ impl Completed {
             return Err(DevError::Interrupted);
         }
 
-        let passed = report_runs(
+        report_runs(
             console,
             project_root,
             sweep,
@@ -70,8 +92,7 @@ impl Completed {
             self.elapsed,
             self.allocation_elapsed,
             timings,
-        )?;
-        Ok(passed && !self.cancelled)
+        )
     }
 }
 
@@ -104,14 +125,27 @@ pub(in crate::check_cmd) fn execute(
     mut plans: Vec<Plan<'_>>,
     commands: bool,
     overlap: bool,
-) -> VecDeque<Completed> {
+) -> Batch {
     assign(console, state_root, &mut plans);
     let Some(first) = plans.first() else {
-        return VecDeque::new();
+        return Batch::default();
     };
     let budget = first.budget;
     debug_assert!(plans.iter().all(|p| p.budget == budget));
+    if plans.len() > 1 {
+        let labels = plans
+            .iter()
+            .map(|p| p.sweep.label.as_str())
+            .collect::<Vec<_>>();
+        console.detail(&format!(
+            "test overlap group: {} (shared budget {budget})",
+            labels.join(", ")
+        ));
+    }
     let pool = Budget::new(budget);
+    // The queue is ordered by lane. Once its head is refused, every
+    // remaining reservation is blocked by that same stop.
+    let closed = OnceLock::new();
     let aborted = Arc::new(OnceLock::new());
     let failed = AtomicUsize::new(plans.len());
     let progress: Vec<_> = plans.iter().map(|_| Progress::default()).collect();
@@ -151,9 +185,21 @@ pub(in crate::check_cmd) fn execute(
                 &queue,
                 &pool,
                 |(lane, ..)| {
-                    aborted.get().is_some()
-                        || *lane > failed.load(Ordering::Acquire)
+                    if let Some(&(_, reason)) = closed.get() {
+                        return Some(reason);
+                    }
+                    let reason = if crate::shutdown::should_unwind() {
+                        stop_cause()
+                    } else if aborted.get().is_some() {
+                        TerminationCause::SiblingTimeout
+                    } else if *lane > failed.load(Ordering::Acquire)
                         || plans[..*lane].iter().any(|p| p.tap.has_failed_test())
+                    {
+                        TerminationCause::FailFast
+                    } else {
+                        return None;
+                    };
+                    Some(closed.get_or_init(|| (plans[*lane].tap.lane(), reason)).1)
                 },
                 |(lane, ..)| {
                     let plan = &plans[*lane];
@@ -172,12 +218,12 @@ pub(in crate::check_cmd) fn execute(
                 break;
             };
             let plan = &plans[lane];
-            let Ok(_permit) = claim else {
-                *result = Some(Ok(BinaryRun::skipped_after_abort(
-                    run.resolution,
-                    &run.planned.binary,
-                )));
-                continue;
+            let _permit = match claim {
+                Ok(permit) => permit,
+                Err(reason) => {
+                    *result = Some(Err(RunError::Refused(reason)));
+                    continue;
+                }
             };
             let _binary = crate::lockfile::activity::Activity::begin_under(
                 &handle,
@@ -194,13 +240,6 @@ pub(in crate::check_cmd) fn execute(
             if !matches!(&out, Ok(r) if r.verdict == LaneVerdict::Pass) {
                 failed.fetch_min(lane, Ordering::Release);
             }
-            if aborted.get().is_some_and(|(first, _)| *first == index) {
-                plan.tap.terminate(
-                    TerminationScope::Lane,
-                    TerminationCause::SiblingTimeout,
-                    None,
-                );
-            }
             *result = Some(out);
             let state = &progress[lane];
             *state
@@ -211,7 +250,13 @@ pub(in crate::check_cmd) fn execute(
         }
     };
     let errors = run_parallel_workers(console, workers, &work);
-    collect(plans, progress, runs, errors, aborted.get(), overlap)
+    Batch {
+        ready: collect(plans, progress, runs, errors, aborted.get(), overlap),
+        fail_fast: match closed.into_inner() {
+            Some((lane, TerminationCause::FailFast)) => Some(lane),
+            _ => None,
+        },
+    }
 }
 
 /// Translate group-wide indices back to lane-local report positions.
@@ -219,7 +264,7 @@ pub(in crate::check_cmd) fn execute(
 fn collect(
     plans: Vec<Plan<'_>>,
     progress: Vec<Progress>,
-    runs: Vec<Option<Result<BinaryRun, DevError>>>,
+    runs: Vec<Option<RunResult>>,
     mut errors: Vec<DevError>,
     timeout: Option<&(usize, test_runner::TimeoutReason)>,
     overlap: bool,
@@ -237,11 +282,11 @@ fn collect(
             .take(count)
             .map(|r| {
                 r.unwrap_or_else(|| {
-                    Err(DevError::Internal("parallel worker left no result".into()))
+                    Err(DevError::Internal("parallel worker left no result".into()).into())
                 })
             })
             .collect();
-        results.extend(errors.drain(..).map(Err));
+        results.extend(errors.drain(..).map(|e| Err(e.into())));
         let winner = timeout.and_then(|(global, reason)| {
             let index = global.checked_sub(offset)?;
             let binary = &plan.planned.get(index)?.planned.binary;
@@ -252,19 +297,6 @@ fn collect(
             })
         });
         offset += count;
-        let cancelled = winner.is_none()
-            && (results.iter().any(|r| matches!(r, Ok(r) if r.skipped))
-                || plan
-                    .tap
-                    .decisive_termination()
-                    .is_some_and(|t| t.cause == TerminationCause::SiblingTimeout));
-        if cancelled && timeout.is_some() {
-            plan.tap.terminate(
-                TerminationScope::Lane,
-                TerminationCause::SiblingTimeout,
-                None,
-            );
-        }
         if overlap {
             runtime_budget::record_wall(
                 runtime_budget::Work::Lane,
@@ -280,7 +312,6 @@ fn collect(
             winner,
             elapsed,
             allocation_elapsed: plan.allocation_elapsed,
-            cancelled,
         });
     }
     completed

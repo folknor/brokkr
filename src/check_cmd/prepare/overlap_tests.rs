@@ -11,6 +11,7 @@ use super::fixtures::{prepared_from, revise, selected, sweep};
 use super::{PreparedLane, take_snapshot};
 use crate::check_cmd::artifacts::BuildRuntimeIndex;
 use crate::check_cmd::direct_runtime::DirectRuntime;
+use crate::check_cmd::parallel::Verdict;
 use crate::check_cmd::test_phase::{TestPhaseArgs, overlap};
 use crate::check_cmd::{LaneIdx, Lanes};
 use crate::output::ConsoleSession;
@@ -60,8 +61,10 @@ fn run(
     dir: &Path,
     sweeps: &[PlannedSweep],
     prepared: &Lanes<Option<PreparedLane>>,
-) -> Vec<(usize, bool, bool)> {
+    first_refusal: Option<usize>,
+) -> Vec<(usize, Verdict)> {
     let console = ConsoleSession::new();
+    console.open_run_log(fs::File::create(dir.join("run.log")).unwrap());
     let args = TestPhaseArgs {
         project: None,
         project_root: dir,
@@ -74,13 +77,15 @@ fn run(
         lints: &Default::default(),
         certifying: true,
     };
-    overlap(&console, &args, Some(prepared), 0)
+    let batch = overlap(&console, &args, Some(prepared), 0);
+    assert_eq!(batch.fail_fast, first_refusal);
+    batch
+        .ready
         .into_iter()
         .map(|done| {
             let i = done.tap.lane();
-            let cancelled = done.cancelled;
-            let passed = done.report(&console, dir, dir, &sweeps[i], None).unwrap();
-            (i, passed, cancelled)
+            let verdict = done.report(&console, dir, dir, &sweeps[i], None).unwrap();
+            (i, verdict)
         })
         .collect()
 }
@@ -98,8 +103,14 @@ fn adjacent_entries_meet_but_a_different_budget_waits() {
         ))
     });
     assert_eq!(
-        run(&dir, &sweeps, &prepared),
-        [(0, true, false), (1, true, false)]
+        run(&dir, &sweeps, &prepared, None),
+        [(0, Verdict::Passed), (1, Verdict::Passed)]
+    );
+    let log = fs::read_to_string(dir.join("run.log")).unwrap();
+    assert_eq!(
+        log.matches("overlap group: one, two (shared budget 2)")
+            .count(),
+        1
     );
     assert!(!dir.join("three").exists());
 }
@@ -125,17 +136,32 @@ fn drift_and_benches_end_the_group_before_any_launch() {
         }
     };
     second(&mut prepared, true);
-    assert_eq!(run(&dir, &sweeps, &prepared), [(0, true, false)]);
+    assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
     second(&mut prepared, false);
     fs::write(dir.join("two-bin"), "#!/bin/sh\ntouch two\n").unwrap();
-    assert_eq!(run(&dir, &sweeps, &prepared), [(0, true, false)]);
+    assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
     assert!(!dir.join("two").exists());
 }
 
 #[test]
 fn a_failure_preserves_an_admitted_peer_but_stops_its_queue() {
+    assert_eq!(
+        mixed("red", "sleep 0.4"),
+        [(0, Verdict::Failed), (1, Verdict::Cancelled)]
+    );
+}
+
+#[test]
+fn a_crash_is_still_a_failure_with_a_refused_peer() {
+    assert_eq!(
+        mixed("crash", "sleep 0.4; kill -KILL $$"),
+        [(0, Verdict::Failed), (1, Verdict::Failed)]
+    );
+}
+
+fn mixed(name: &'static str, body: &str) -> Vec<(usize, Verdict)> {
     let _lock = crate::test_scratch::process_global_lock();
-    let dir = crate::test_scratch::SCRATCH.dir("overlap", "red");
+    let dir = crate::test_scratch::SCRATCH.dir("overlap", name);
     let sweeps = [opted("one", 2), opted("two", 2), opted("three", 2)];
     let prepared = Lanes::from_sweeps(&sweeps, |i, s| {
         let mut p = match i.get() {
@@ -144,19 +170,19 @@ fn a_failure_preserves_an_admitted_peer_but_stops_its_queue() {
                 "one",
                 "i=0; until test -f two; do i=$((i+1)); test $i -lt 300; sleep 0.01; done; exit 1",
             ),
-            _ => lane(&dir, &s.label, "sleep 0.4"),
+            _ => lane(&dir, &s.label, body),
         };
         if i.get() == 1 {
-            let mut other = lane(&dir, "waiting", "");
+            let mut other = lane(&dir, "waiting", "touch waiting");
             let b = other.resolutions[0].binaries.remove(0);
             p.resolutions[0].binaries.push(b);
         }
         Some(p)
     });
-    let results = run(&dir, &sweeps, &prepared);
-    assert_eq!(results, [(0, false, false), (1, false, true)]);
+    let results = run(&dir, &sweeps, &prepared, Some(1));
     assert!(!dir.join("waiting").exists());
     assert!(!dir.join("three").exists());
+    results
 }
 
 #[test]
@@ -186,7 +212,7 @@ fn an_exclusive_lane_or_missing_consent_blocks_the_whole_suffix() {
         }),
     ] {
         let sweeps = [first.clone(), barrier, last.clone()];
-        assert_eq!(run(&dir, &sweeps, &prepared), [(0, true, false)]);
+        assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
     }
     assert!(!dir.join("two").exists());
     assert!(!dir.join("three").exists());

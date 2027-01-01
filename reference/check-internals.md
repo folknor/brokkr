@@ -3435,6 +3435,13 @@ ends at its last completion, before the ordered report. The tail is local
 to that lane. A failed test closes admission to later lanes while workers
 drain the failing lane. Already admitted work still reports in plan order.
 
+The first refused reservation fixes the cause for the rest of the queue.
+After the workers join, the phase records fail-fast stops for the affected
+lanes before reporting any lane-wide timeout or interrupt. Waiting for the
+join keeps a queue refusal from explaining a crash in a running process.
+Stream kills still identify which tests timed out. A lane with refused
+starts fails its sweep if any admitted binary independently failed.
+
 The first watchdog to decide a timeout publishes its binary's
 group-wide index and cause before collecting evidence. That watchdog controls
 the timed-out process while siblings observe cancellation.

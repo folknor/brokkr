@@ -78,7 +78,7 @@
 // A serial lane is this lane with one binary at a time ([`Fan::OneByOne`]).
 
 mod batch;
-pub(super) use batch::{Completed, execute};
+pub(super) use batch::{Batch, execute};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -120,39 +120,28 @@ struct BinaryRun {
     /// of the slots this run granted, so feeding it back oscillates. See
     /// `binary_timings`' header.
     elapsed: Duration,
-    finished_at: Option<Instant>,
+    finished_at: Instant,
     slots: u32,
-    /// Never started, because an earlier binary blew its budget and the lane is
-    /// stopping. Reported as such rather than counted either way.
-    skipped: bool,
 }
 
-impl BinaryRun {
-    /// A binary that reached the front of the queue after the lane was aborted.
-    fn skipped_after_abort(resolution: &Option<String>, binary: &TestBinary) -> Self {
-        Self {
-            label: format!("{}/{}", binary.package, binary.target),
-            timing_key: binary_timing_key(resolution, binary),
-            command: String::new(),
-            captured: CapturedOutput {
-                // Never spawned: an exit of 0 would read as a pass; the
-                // `skipped` flag and the incomplete verdict carry the truth.
-                ending: crate::output::Ending::Interrupted,
-                stdout: Vec::new(),
-                stderr: Vec::new(),
-                elapsed: Duration::ZERO,
-            },
-            hung: None,
-            verdict: LaneVerdict::Incomplete,
-            outcome: test_runner::ExecutionOutcome::default(),
-            completed: Vec::new(),
-            elapsed: Duration::ZERO,
-            uncaptured_failure: false,
-            finished_at: None,
-            slots: 0,
-            skipped: true,
-        }
+enum RunError {
+    Refused(TerminationCause),
+    Operational(DevError),
+}
+
+impl From<DevError> for RunError {
+    fn from(error: DevError) -> Self {
+        Self::Operational(error)
     }
+}
+
+type RunResult = Result<BinaryRun, RunError>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Verdict {
+    Passed,
+    Failed,
+    Cancelled,
 }
 
 /// The timing store's measurement key for one binary: its resolution, the
@@ -269,14 +258,14 @@ struct DirectExtras<'a> {
 fn admit<'a, T>(
     queue: &Mutex<impl Iterator<Item = (u32, T)>>,
     pool: &'a Budget,
-    aborted: impl Fn(&T) -> bool,
+    refused: impl Fn(&T) -> Option<TerminationCause>,
     admitted: impl FnOnce(&T),
-) -> Option<(T, Result<test_runner::BudgetPermit<'a>, DevError>)> {
+) -> Option<(T, Result<test_runner::BudgetPermit<'a>, TerminationCause>)> {
     let mut pending = queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (slots, item) = pending.next()?;
-    let permit = pool.acquire_until(slots, || crate::shutdown::should_unwind() || aborted(&item));
+    let permit = pool.acquire_until(slots, || refused(&item));
     if permit.is_ok() {
         admitted(&item);
     }
@@ -298,7 +287,7 @@ fn run_one_binary(
     slots: u32,
     tap: &LaneTap,
     abort: &test_runner::ParallelAbort,
-) -> Result<BinaryRun, DevError> {
+) -> RunResult {
     let binary = &run.planned.binary;
     let origin = StreamOrigin::Binary {
         resolution: run.resolution.clone(),
@@ -358,7 +347,7 @@ fn run_one_binary(
         && abort.first.get().is_some()
         && !crate::shutdown::should_unwind()
     {
-        return Ok(BinaryRun::skipped_after_abort(run.resolution, binary));
+        return Err(RunError::Refused(TerminationCause::SiblingTimeout));
     }
     let finished = run_result?;
     let finished_at = Instant::now();
@@ -399,9 +388,8 @@ fn run_one_binary(
         completed: finished.completed,
         elapsed: finished_at.duration_since(started),
         uncaptured_failure: finished.uncaptured_failure,
-        finished_at: Some(finished_at),
+        finished_at,
         slots,
-        skipped: false,
     })
 }
 
@@ -442,8 +430,8 @@ pub(super) fn run_parallel_sweep(
         commands,
         false,
     );
-    let result = results.pop_front().ok_or(DevError::Interrupted)?;
-    result.report(console, project_root, state_root, sweep, timings)
+    let result = results.ready.pop_front().ok_or(DevError::Interrupted)?;
+    Ok(result.report(console, project_root, state_root, sweep, timings)? == Verdict::Passed)
 }
 
 pub(super) struct Plan<'a> {
@@ -466,7 +454,7 @@ impl Plan<'_> {
         state_root: &Path,
         run: &PlannedRun<'_>,
         abort: &test_runner::ParallelAbort,
-    ) -> Result<BinaryRun, DevError> {
+    ) -> RunResult {
         let extras = DirectExtras {
             project_root,
             libtest_extra: &self.prepared.libtest_extra,
@@ -679,11 +667,11 @@ fn assign(console: &ConsoleSession, state_root: &Path, plans: &mut [Plan<'_>]) {
     plans[0].allocation_elapsed += started.elapsed();
 }
 
-fn record_parallel_tail(label: &str, budget: u32, runs: &[Result<BinaryRun, DevError>]) {
+fn record_parallel_tail(label: &str, budget: u32, runs: &[RunResult]) {
     let mut finishes: Vec<_> = runs
         .iter()
         .filter_map(|result| result.as_ref().ok())
-        .filter_map(|run| run.finished_at.map(|finish| (finish, run)))
+        .map(|run| (run.finished_at, run))
         .collect();
     finishes.sort_unstable_by_key(|&(finish, _)| finish);
     let Some((finish, pole)) = finishes.pop() else {
@@ -789,22 +777,23 @@ fn report_runs(
     console: &ConsoleSession,
     project_root: &Path,
     sweep: &PlannedSweep,
-    runs: Vec<Result<BinaryRun, DevError>>,
+    runs: Vec<RunResult>,
     winner: Option<&FirstTimeout>,
     elapsed: Duration,
     allocation_elapsed: Duration,
     mut timings: Option<&mut Vec<TestTiming>>,
-) -> Result<bool, DevError> {
+) -> Result<Verdict, DevError> {
     let binaries = runs.len();
     let mut passed = 0usize;
     let mut ignored = 0usize;
     let mut slowest = (String::new(), Duration::ZERO);
-    let mut ok = true;
+    let mut failed = false;
     // Set when any binary blew its budget: the lane stops rather than reporting
     // an ordinary failed sweep, and the remaining reports are still rendered
     // first so the operator sees what did run.
     let mut budget_blown = None;
-    let mut skipped = 0usize;
+    let mut cancelled = false;
+    let mut timeout_skips = 0usize;
     // Binaries whose run errored rather than reported (a spawn failure, a
     // panicked thread, a poisoned budget). Collected, not returned at once:
     // `run?` here used to abandon every later binary's report - including the
@@ -815,8 +804,12 @@ fn report_runs(
         let deciding = winner.filter(|first| first.index == index);
         let run = match run {
             Ok(run) => run,
-            Err(e) => {
-                ok = false;
+            Err(RunError::Refused(reason)) => {
+                cancelled = true;
+                timeout_skips += usize::from(reason == TerminationCause::SiblingTimeout);
+                continue;
+            }
+            Err(RunError::Operational(e)) => {
                 if let Some(FirstTimeout { label, reason, .. }) = deciding {
                     let report = console.report_errors([format!(
                         "sweep '{}' binary {label} exceeded its budget ({reason:?})",
@@ -828,10 +821,6 @@ fn report_runs(
                 continue;
             }
         };
-        if run.skipped {
-            skipped += 1;
-            continue;
-        }
         let (observed_passed, _, observed_ignored) = run.outcome.counts();
         let completed_count = run.outcome.terminal_count();
         passed += usize::try_from(observed_passed)
@@ -854,7 +843,7 @@ fn report_runs(
             && run.outcome.cancelled_by_sibling()
             && run.outcome.failed_tests().is_empty()
         {
-            ok = false;
+            cancelled = true;
             continue;
         }
         let stdout = String::from_utf8_lossy(&run.captured.stdout);
@@ -881,7 +870,7 @@ fn report_runs(
                     detail,
                     failing_command(console, &run.command, ""),
                 ]);
-                ok = false;
+                failed = true;
                 if deciding.is_some() || winner.is_none() {
                     budget_blown = Some((run.label, report));
                 }
@@ -913,7 +902,7 @@ fn report_runs(
                 {
                     console.error(&tail);
                 }
-                ok = false;
+                failed = true;
                 continue;
             }
             LaneVerdict::Incomplete => {
@@ -924,7 +913,7 @@ fn report_runs(
                     sweep.label, run.label
                 ));
                 console.error(&failing_command(console, &run.command, ""));
-                ok = false;
+                failed = true;
                 continue;
             }
         }
@@ -957,9 +946,9 @@ fn report_runs(
         if let Some(e) = &first_error {
             console.error(&format!("sweep '{}': {}", sweep.label, error_detail(e)));
         }
-        if skipped > 0 {
+        if timeout_skips > 0 {
             console.error(&format!(
-                "{skipped} binary/binaries in sweep '{}' were not started, because the lane \
+                "{timeout_skips} binary/binaries in sweep '{}' were not started, because the lane \
                  stopped when {label} exceeded its budget",
                 sweep.label
             ));
@@ -970,6 +959,13 @@ fn report_runs(
         return Err(e);
     }
 
+    if failed {
+        return Ok(Verdict::Failed);
+    }
+    if cancelled {
+        return Ok(Verdict::Cancelled);
+    }
+
     // The summary carries what no other line can: the fan-out wall time,
     // allocation time, and WHICH binary was the critical path. A
     // parallel sweep finishes when its slowest binary finishes, so that name
@@ -977,41 +973,39 @@ fn report_runs(
     // serial lane, or leave it alone because it is already the floor. The
     // per-sweep line goes to the run log; the grouped test line names the
     // slowest parallel binary across every sweep.
-    if ok && skipped == 0 {
-        // Omitted for a single binary, where it would only restate the line's
-        // own duration.
-        let critical = if binaries > 1 {
-            format!(
-                ", slowest {} {}",
-                slowest.0,
-                output::format_duration(slowest.1)
-            )
-        } else {
-            String::new()
-        };
-        console.detail(&parallel_summary(
-            &sweep.label,
-            passed,
-            elapsed,
-            binaries,
-            allocation_elapsed,
-            &critical,
-        ));
-        note_tests(console, passed, ignored, 0);
-        if binaries > 1 && sweep.lane_exec().threads().is_none() {
-            note_parallel_slowest(console, &sweep.label, &slowest.0, slowest.1);
-        }
-        // The execution unit here is the sweep, as a cargo resolution is in
-        // the serial lane: a binary listing nothing never enters the plan, and
-        // an empty plan is refused as a wrong-run. What remains is a plan
-        // whose binaries completed nothing between them - every listed test
-        // `#[ignore]`d - which passes green and must be named, not summed.
-        if passed == 0 {
-            note_empty_unit(console, sweep.label.clone());
-        }
+    // Omitted for a single binary, where it would only restate the line's
+    // own duration.
+    let critical = if binaries > 1 {
+        format!(
+            ", slowest {} {}",
+            slowest.0,
+            output::format_duration(slowest.1)
+        )
+    } else {
+        String::new()
+    };
+    console.detail(&parallel_summary(
+        &sweep.label,
+        passed,
+        elapsed,
+        binaries,
+        allocation_elapsed,
+        &critical,
+    ));
+    note_tests(console, passed, ignored, 0);
+    if binaries > 1 && sweep.lane_exec().threads().is_none() {
+        note_parallel_slowest(console, &sweep.label, &slowest.0, slowest.1);
+    }
+    // The execution unit here is the sweep, as a cargo resolution is in
+    // the serial lane: a binary listing nothing never enters the plan, and
+    // an empty plan is refused as a wrong-run. What remains is a plan
+    // whose binaries completed nothing between them - every listed test
+    // `#[ignore]`d - which passes green and must be named, not summed.
+    if passed == 0 {
+        note_empty_unit(console, sweep.label.clone());
     }
 
-    Ok(ok)
+    Ok(Verdict::Passed)
 }
 
 fn parallel_summary(
@@ -1068,7 +1062,7 @@ mod tests {
                         // The admission check runs under the pool lock. A second
                         // worker must still be unable to dequeue here.
                         locked.set(queue.try_lock().is_err());
-                        false
+                        None
                     },
                     |_| {},
                 )
@@ -1080,10 +1074,11 @@ mod tests {
                 assert_eq!(slots, 3);
             });
             reserved.wait();
-            let (slots, permit) = admit(&queue, &pool, |_| false, |_| {}).unwrap();
+            let (slots, permit) = admit(&queue, &pool, |_| None, |_| {}).unwrap();
             let _small = permit.unwrap();
             let checked = std::cell::Cell::new(false);
-            let blocked = pool.acquire_until(1, || checked.replace(true));
+            let blocked =
+                pool.acquire_until(1, || checked.replace(true).then_some(DevError::Interrupted));
             release.wait();
             assert_eq!(slots, 1);
             assert!(matches!(blocked, Err(DevError::Interrupted)));
@@ -1104,9 +1099,14 @@ mod tests {
             index: 0,
         };
         let claim = || {
-            admit(&queue, &pool, |_| first.get().is_some(), |_| {})
-                .unwrap()
-                .1
+            admit(
+                &queue,
+                &pool,
+                |_| first.get().map(|_| TerminationCause::SiblingTimeout),
+                |_| {},
+            )
+            .unwrap()
+            .1
         };
         let owner = claim().unwrap();
         let sibling = claim().unwrap();
@@ -1122,7 +1122,7 @@ mod tests {
             drop(sibling);
             let third = claim();
             release.wait();
-            assert!(matches!(third, Err(DevError::Interrupted)));
+            assert!(matches!(third, Err(TerminationCause::SiblingTimeout)));
             assert!(cleanup.join().unwrap().is_err());
         });
         assert_eq!(first.get(), Some(&(0, test_runner::TimeoutReason::Idle)));
@@ -1137,8 +1137,8 @@ mod tests {
             reason: test_runner::TimeoutReason::Idle,
         };
         let runs = vec![
-            Err(DevError::Build("other binary failed".into())),
-            Err(DevError::Internal("cleanup failed".into())),
+            Err(DevError::Build("other binary failed".into()).into()),
+            Err(DevError::Internal("cleanup failed".into()).into()),
         ];
         let result = report_runs(
             &console,
@@ -1151,6 +1151,39 @@ mod tests {
             None,
         );
         assert!(matches!(result, Err(DevError::ReportedDiagnostic(_))));
+    }
+
+    #[test]
+    fn a_later_timeout_only_explains_starts_it_refused() {
+        let console = ConsoleSession::new();
+        let winner = FirstTimeout {
+            index: 0,
+            label: "pkg/slow".into(),
+            reason: test_runner::TimeoutReason::Idle,
+        };
+        for cause in [TerminationCause::FailFast, TerminationCause::SiblingTimeout] {
+            let runs = vec![
+                Err(DevError::Internal("cleanup failed".into()).into()),
+                Err(RunError::Refused(cause)),
+            ];
+            let (result, lines) = console.capture_errors(|| {
+                report_runs(
+                    &console,
+                    Path::new("."),
+                    &bare_sweep(),
+                    runs,
+                    Some(&winner),
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    None,
+                )
+            });
+            assert!(matches!(result, Err(DevError::ReportedDiagnostic(_))));
+            assert_eq!(
+                lines.iter().any(|l| l.contains("were not started")),
+                cause == TerminationCause::SiblingTimeout
+            );
+        }
     }
 
     fn v(args: &[&str]) -> Vec<String> {
