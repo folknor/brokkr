@@ -2320,6 +2320,7 @@ caps, and script budgets at call sites covered by the index.
 | Maximum stdout per Cargo environment evaluation | 4096 bytes | Fixed | `src/cargo_env.rs` |
 | Maximum stderr retained per Cargo environment evaluation | 16384 bytes | Fixed | `src/cargo_env.rs` |
 | Artifact hash worker cap | 8 | Fixed | `src/test_runner/plan.rs` |
+| Minimum estimated binary speedup for another test thread | 1% | Fixed | `src/check_cmd/binary_timings.rs` |
 | Per-name test timing retention | 2592000s | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file size cap | 16777216 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
 | Test timing file read limit | 67108864 bytes | Fixed | `src/check_cmd/binary_timings.rs` |
@@ -3409,17 +3410,30 @@ never fails planning.
 ### The parallel lane
 
 The parallel lane runs a sweep's test binaries at once under a budget of
-in-flight tests. Each binary claims a slice of the budget proportional to its
-serial cost for this run. That cost is the sum of the recorded durations of
-the names it will execute: `PreparedBinary::executed` under the lane's
-`include_ignored`, plus its benchmark functions. The claim is floored at one
-slot and capped at that count. Workers hold the queue lock until they
-reserve the head claim. Returning slots takes only the budget lock. The
-reservation order fixes admission even when the OS runs a later worker
-first. No smaller claim can fit while the head waits. Every claim above one
-slot is a whole part of the budget, rounded down, so together they fit in
-it and are all admitted at once. Only one-slot claims ever wait, and
-backfilling behind them would gain nothing. The first watchdog to decide a timeout publishes its binary's
+in-flight tests. The starting claim is the whole part of the budget times
+the binary's fraction of serial work, clamped between one and the number
+of tests. Those tests are `PreparedBinary::executed` under the lane's
+`include_ignored`, plus benchmark functions.
+
+The allocator compares that plan in decreasing claim order with a queue
+ordered by estimated duration, longest first within each group. Multi-slot
+claims go first and must fit together. The allocator repeatedly tries
+one extra thread on the longest run above the lane's work per slot.
+A one-slot claim entering the first group costs two slots. A grant may
+grow to the full budget only for a lone binary. Each extra thread must
+shorten that binary by at least 1%. On bifrost, spending two more slots
+for less than a millisecond on a 370ms binary delayed the queue by about
+80ms. The allocator scores each successive plan against
+the best lane time so far, since widening two tied runs can help even
+when widening the first alone would not.
+
+Workers hold the queue lock until they reserve the head claim. Returning
+slots takes only the budget lock. Only one-slot claims can wait, so no
+smaller claim could pass. Launch ranks reorder the queue alone. The
+original claim order still determines report indices and the order in
+which observations merge.
+
+The first watchdog to decide a timeout publishes its binary's
 plan index and cause before collecting evidence. That watchdog controls
 the timed-out process while siblings observe cancellation.
 
@@ -3440,7 +3454,7 @@ read limit is wider, so a larger file from before the cap is trimmed and not
 lost. The write goes to a sibling file renamed over the store, so a failed write
 leaves the old store whole. Before the Unix epoch, brokkr keeps the existing
 timing store and logs why it skipped the write. The pure allocator returns
-claims by plan index, largest first, so two runs sharing a measurement key both launch. Durations
+claims by plan index, so two runs sharing a measurement key both launch. Durations
 are stored, not wall time, because wall time depends on the slots granted
 and feeding it back oscillates (see "Parallel allocator rationale").
 
@@ -3882,8 +3896,8 @@ build script dropped there) aren't verified, since no artifact stream names
 them.
 
 The lanes then **consume** the prepared selection. The serial lane runs the
-plan's binaries in order, the parallel lane claims slots from the plan's
-counts, the isolated lane runs the plan's cases, and the engine lane executes
+plan's binaries in order, the parallel lane prices the plan's
+names, the isolated lane runs the plan's cases, and the engine lane executes
 the very `TestList` it was prepared with.
 
 ### Execution accounting
@@ -4356,7 +4370,7 @@ filename argument.
 
 ## Parallel allocator rationale
 
-The parallel lane's allocator weighs serial cost and claims proportionally for
+The parallel lane's allocator starts with proportional shares of serial work for
 reasons measured on real trees. Keep these constraints when changing it.
 
 **Serial cost, specifically not wall time.** Storing each binary's measured
@@ -4388,14 +4402,12 @@ per name: a run must never write a name it didn't complete.
 `ceil(serial / slowest_test)`, read off `wall = max(serial / k, slowest)`.
 That identity is a lower bound on a binary's wall time, not its value, so the
 cap withheld slots that helped. Four tests of 10, 6, 6 and 6 seconds cap at
-three slots, which take 12s, against 10s on four. An exact list-scheduling
-simulation was weighed and declined. It's valid only when the dispatch order
-is known for every grant and selection, and nothing establishes that: a
-nightly `#![test_runner]` crate keeps the default manifest harness and can
-dispatch in any order. Shuffle and fail-fast change the model too. The
-simulation would also have cut a binary alone in its plan below slots nobody
-else could use. The cap's original reason was the collapse under wall-time
-feedback, which serial cost had already removed.
+three slots, which take 12s, against 10s on four. The scheduler uses listing
+order to estimate the finish time on each grant, then simulates the lane with each
+claim held to binary exit. A custom runner, shuffle or fail-fast can
+change dispatch order. This estimate can justify an extra slot, never a
+cut to a binary's starting grant. A lone binary still gets every slot it
+can use.
 
 **What advisory means.** History never decides which tests are selected or
 how a result is judged. But the allocation does reach the verdict through the

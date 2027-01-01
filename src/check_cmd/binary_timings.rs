@@ -1,5 +1,5 @@
 //! Per-test costs carried between runs, so one pure allocator can hand out
-//! threads in proportion to how long a binary will actually take THIS run.
+//! threads to the binaries expected to hold up this run.
 //!
 //! WHY COUNT IS THE WRONG WEIGHT. The allocation's derivation - minimise
 //! `max(c_i / k_i)` by holding `c_i / k_i` equal - is right, but `c` has to be
@@ -42,12 +42,9 @@
 //! `ceil(serial / slowest)`, read off `wall = max(serial / k, slowest)`. That
 //! identity is a LOWER BOUND on the makespan, not its value, so the cap could
 //! withhold a slot that would have helped (tests of 10, 6, 6, 6 seconds: the
-//! cap says three, three take 12s, four take 10s). An exact list-scheduling
-//! simulation is only valid when the dispatch order is known for every grant,
-//! which a custom test runner behind a default-harness manifest can break, and
-//! a single binary alone in a plan lost slots nobody else could use. The cap's
-//! original reason was the collapse under wall-time feedback, which serial
-//! cost already removed, so it is gone.
+//! cap says three, three take 12s, four take 10s). Listing order is an
+//! estimate for comparing plans. Shuffle or a custom runner may change it.
+//! Never take away a proportional grant on the strength of that estimate.
 //!
 //! WHAT "ADVISORY" MEANS HERE. History never decides which tests are selected
 //! or how a test's result is judged. Missing, unreadable and invalid history
@@ -63,6 +60,8 @@
 //! do not accumulate. A store over `TIMING_FILE_BYTES` drops its least recently
 //! observed names as well. That is retention only: an old sample is still a
 //! better prior than the plan mean, so lookups do not age records out.
+
+mod schedule;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -83,6 +82,8 @@ pub(crate) struct TestCost {
 
 brokkr_policy::declare! {
     pub(crate) BINARY_TIMINGS_POLICIES in "src/check_cmd/binary_timings.rs" {
+        const MIN_THREAD_GAIN: Percent(u64) = 1;
+        "Minimum estimated binary speedup for another test thread";
         /// How long a test name may go unobserved before a write drops it. Wall
         /// clock, not a run count: a binary's ignored tests go unobserved through
         /// every plain check between two gates, however many there are.
@@ -185,8 +186,13 @@ pub(crate) struct AllocInput<'a> {
     pub(crate) names: Vec<&'a str>,
 }
 
-/// Allocate each binary a proportional share of the test budget, returned as
-/// `(input index, slots)` ordered largest claim first.
+pub(crate) struct Allocation {
+    /// Input index and grant in the original proportional reporting order.
+    pub(crate) claims: Vec<(usize, u32)>,
+    pub(crate) ranks: Vec<usize>,
+}
+
+/// Start with proportional shares and try widening the longest runs.
 ///
 /// A binary's weight is the sum of its executed names' recorded durations.
 /// An unrecorded name is priced at the mean over every recorded name in this
@@ -198,7 +204,7 @@ pub(crate) fn allocate(
     inputs: &[AllocInput<'_>],
     history: Option<&BTreeMap<String, BinaryHistory>>,
     budget: u32,
-) -> Vec<(usize, u32)> {
+) -> Allocation {
     let budget = budget.max(1);
     let lookup = |input: &AllocInput<'_>, name: &str| -> Option<u128> {
         history?
@@ -218,29 +224,32 @@ pub(crate) fn allocate(
             (us.saturating_add(cost), n + 1)
         });
 
+    let mut costs = Vec::with_capacity(inputs.len());
     let weights: Vec<u128> = inputs
         .iter()
         .map(|input| {
-            let count = input.names.len() as u128;
-            if known_names == 0 {
-                // No history at all: weight by count.
-                return count;
-            }
-            let (recorded, unseen) =
-                input
-                    .names
-                    .iter()
-                    .fold((0_u128, 0_u128), |(sum, unseen), name| {
-                        match lookup(input, name) {
-                            Some(us) => (sum.saturating_add(us), unseen),
-                            None => (sum, unseen + 1),
-                        }
-                    });
-            // Unseen names at the plan mean, multiplied before dividing so
-            // the mean is not rounded once per name. `max(1)` keeps a
-            // zero-duration total off the zero-weight path.
-            let estimated = unseen.saturating_mul(known_us) / known_names;
-            recorded.saturating_add(estimated).max(1)
+            let mut unseen = 0_u128;
+            let mut weight = 0_u128;
+            let tests = input
+                .names
+                .iter()
+                .map(|name| {
+                    let us = if known_names == 0 {
+                        1
+                    } else if let Some(us) = lookup(input, name) {
+                        us
+                    } else {
+                        // Round the cumulative estimate, not every missing name.
+                        let prior = unseen.saturating_mul(known_us) / known_names;
+                        unseen += 1;
+                        unseen.saturating_mul(known_us) / known_names - prior
+                    };
+                    weight = weight.saturating_add(us);
+                    us
+                })
+                .collect();
+            costs.push(tests);
+            weight.max(1)
         })
         .collect();
     let total_weight = weights.iter().copied().fold(0_u128, u128::saturating_add);
@@ -268,7 +277,16 @@ pub(crate) fn allocate(
             .then_with(|| inputs[*a].key.cmp(&inputs[*b].key))
             .then_with(|| a.cmp(b))
     });
-    result
+    let ranks = schedule::schedule(
+        &mut result,
+        &costs,
+        budget,
+        total_weight / u128::from(budget),
+    );
+    Allocation {
+        claims: result,
+        ranks,
+    }
 }
 
 /// What one binary of a finished sweep observed: its measurement key and each
@@ -422,6 +440,17 @@ mod binary_timings_tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    fn launches(
+        inputs: &[AllocInput<'_>],
+        history: Option<&BTreeMap<String, BinaryHistory>>,
+        budget: u32,
+    ) -> Vec<(usize, u32)> {
+        let plan = allocate(inputs, history, budget);
+        let mut launched: Vec<_> = plan.ranks.into_iter().zip(plan.claims).collect();
+        launched.sort_unstable();
+        launched.into_iter().map(|(_, claim)| claim).collect()
+    }
+
     fn input<'a>(key: &str, names: &[&'a str]) -> AllocInput<'a> {
         AllocInput {
             key: key.into(),
@@ -458,10 +487,67 @@ mod binary_timings_tests {
     fn no_history_falls_back_to_counts() {
         let n = names("t", 10);
         let refs: Vec<&str> = n.iter().map(String::as_str).collect();
-        assert_eq!(allocate(&[input("one", &refs)], None, 8), vec![(0, 8)]);
+        assert_eq!(launches(&[input("one", &refs)], None, 8), vec![(0, 8)]);
     }
 
-    // THE TICKET. A plain run records a binary's cheap tests only; the gate,
+    #[test]
+    fn a_late_fractional_share_can_start_on_two_threads() {
+        // Four slots, 36s of work. Name order takes 18s, longest first
+        // takes 12s, and widening the 1.33-slot binary takes 9s.
+        let mut inputs: Vec<_> = (0..8).map(|_| input("a", &["short"])).collect();
+        inputs.push(input("z", &["one", "two"]));
+        let h = history(&[
+            ("a", &[("short", 3000)]),
+            ("z", &[("one", 6000), ("two", 6000)]),
+        ]);
+        let plan = allocate(&inputs, Some(&h), 4);
+        assert_eq!(
+            plan.claims,
+            (0..9)
+                .map(|i| (i, if i == 8 { 2 } else { 1 }))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(plan.ranks, [1, 2, 3, 4, 5, 6, 7, 8, 0]);
+    }
+
+    #[test]
+    fn an_indivisible_long_test_starts_before_shorter_singletons() {
+        let mut inputs: Vec<_> = (0..8).map(|_| input("a", &["short"])).collect();
+        inputs.push(input("z", &["long"]));
+        let h = history(&[("a", &[("short", 3)]), ("z", &[("long", 12)])]);
+        assert_eq!(launches(&inputs, Some(&h), 4)[0], (8, 1));
+    }
+
+    #[test]
+    fn a_marginal_gain_does_not_take_a_slot_from_the_queue() {
+        // A third thread starts the long test 1ms earlier. That is
+        // smaller than the uncertainty in the 1s prediction.
+        let h = history(&[
+            ("wide", &[("a", 1), ("b", 1), ("c", 1000)]),
+            ("other", &[("test", 350)]),
+        ]);
+        let inputs = [
+            input("wide", &["a", "b", "c"]),
+            input("other", &["test"]),
+            input("other", &["test"]),
+        ];
+        assert_eq!(launches(&inputs, Some(&h), 4)[0], (0, 2));
+    }
+
+    #[test]
+    fn widening_must_pay_for_delaying_other_binaries() {
+        // The two 5s tests would finish in 5s, but the fourth 9s
+        // singleton would then start at 5s instead of 0s.
+        let mut inputs: Vec<_> = (0..4).map(|_| input("a", &["single"])).collect();
+        inputs.push(input("z", &["one", "two"]));
+        let h = history(&[
+            ("a", &[("single", 9000)]),
+            ("z", &[("one", 5000), ("two", 5000)]),
+        ]);
+        assert_eq!(launches(&inputs, Some(&h), 5)[0], (4, 1));
+    }
+
+    // A plain run records a binary's cheap tests only; the gate,
     // which also executes its slow ignored tests, must price those from their
     // own records, which the plain run never touched.
     #[test]
@@ -477,14 +563,14 @@ mod binary_timings_tests {
         let h = history(&[("cli", &cli_tests), ("rest", &rest_tests)]);
 
         // Gate: the ignored socket tests are executed, so `cli` is the pole.
-        let gate = allocate(
+        let gate = launches(
             &[input("cli", &all), input("rest", &rest_refs)],
             Some(&h),
             24,
         );
         assert_eq!(gate[0], (0, 19), "{gate:?}");
         // Plain: only `unit` executes, and `cli` is cheap for THIS run only.
-        let plain = allocate(
+        let plain = launches(
             &[input("cli", &["unit"]), input("rest", &rest_refs)],
             Some(&h),
             24,
@@ -501,7 +587,7 @@ mod binary_timings_tests {
             &[("a", 10_000), ("b", 6_000), ("c", 6_000), ("d", 6_000)],
         )]);
         assert_eq!(
-            allocate(&[input("b", &["a", "b", "c", "d"])], Some(&h), 8),
+            launches(&[input("b", &["a", "b", "c", "d"])], Some(&h), 8),
             vec![(0, 4)]
         );
     }
@@ -517,13 +603,14 @@ mod binary_timings_tests {
             ("old", &[("x", 1_000), ("y", 1_000)]),
             ("fresh", &[("cheap", 1)]),
         ]);
-        let got = allocate(
+        let got = launches(
             &[input("old", &["x", "y"]), input("fresh", &fresh)],
             Some(&h),
             24,
         );
-        // fresh: 1 + 40 * 667 against old's 2000, so fresh takes the pool.
-        assert_eq!(got, vec![(1, 22), (0, 1)]);
+        // fresh: 1 + 40 * 667 against old's 2000, so fresh starts at 22.
+        // The two old tests can then overlap on the remaining slots.
+        assert_eq!(got, vec![(1, 22), (0, 2)]);
     }
 
     // Every claim remains satisfiable, even if the budget is smaller than the
@@ -539,10 +626,10 @@ mod binary_timings_tests {
                 names: pool[..n].iter().map(String::as_str).collect(),
             })
             .collect();
-        for (_, slots) in allocate(&inputs, None, 4) {
+        for (_, slots) in launches(&inputs, None, 4) {
             assert!((1..=4).contains(&slots));
         }
-        assert_eq!(allocate(&[input("empty", &[])], None, 0), vec![(0, 1)]);
+        assert_eq!(launches(&[input("empty", &[])], None, 0), vec![(0, 1)]);
     }
 
     // The parallel lane admits strictly in this order. That strands no slot
@@ -561,8 +648,14 @@ mod binary_timings_tests {
                 })
                 .collect();
             for budget in 1..=48 {
-                let claims = allocate(&inputs, None, budget);
+                let claims = launches(&inputs, None, budget);
                 let wide: u32 = claims.iter().map(|(_, n)| *n).filter(|n| *n > 1).sum();
+                assert!(
+                    claims
+                        .iter()
+                        .map(|(_, n)| *n > 1)
+                        .is_sorted_by(|a, b| a >= b)
+                );
                 assert!(wide <= budget, "{counts:?} at {budget}: {claims:?}");
             }
         }
@@ -574,7 +667,7 @@ mod binary_timings_tests {
         let pool = names("t", 300);
         let refs: Vec<&str> = pool.iter().map(String::as_str).collect();
         let inputs: Vec<AllocInput<'_>> = (0..8).map(|i| input(&i.to_string(), &refs)).collect();
-        let allocated = allocate(&inputs, None, 24);
+        let allocated = launches(&inputs, None, 24);
         assert!(allocated.iter().all(|(_, slots)| *slots == 3));
     }
 
@@ -582,7 +675,7 @@ mod binary_timings_tests {
     // index, so neither disappears from the plan.
     #[test]
     fn same_keyed_inputs_both_get_a_claim() {
-        let got = allocate(&[input("k", &["a"]), input("k", &["a"])], None, 4);
+        let got = launches(&[input("k", &["a"]), input("k", &["a"])], None, 4);
         assert_eq!(got.len(), 2);
     }
 
@@ -815,7 +908,7 @@ mod binary_timings_tests {
             "one".to_owned(),
             BTreeMap::from([("x".to_owned(), TestCost { us: 900, seen: 0 })]),
         );
-        let got = allocate(&[input("many", &refs), input("one", &["x"])], Some(&h), 8);
+        let got = launches(&[input("many", &refs), input("one", &["x"])], Some(&h), 8);
         assert_eq!(got, vec![(0, 7), (1, 1)]);
     }
 

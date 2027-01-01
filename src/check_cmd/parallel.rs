@@ -19,10 +19,10 @@
 //! the total, so the total is what the key takes: each binary claims a slice of
 //! the budget and runs under a matching `--test-threads`.
 //!
-//! Slices are proportional to serial duration (see `binary_timings::allocate`),
-//! handed out largest-binary-first. Proportional rather than
+//! Slices start proportional to serial duration. The allocator tries extra
+//! slots for long runs (see `binary_timings::allocate`). Starting at
 //! `min(test count, budget)`
-//! because that obvious rule silently defeats the whole lane: a binary holding
+//! silently defeats the whole lane: a binary holding
 //! at least `budget` tests claims the entire pool and runs alone, so a
 //! workspace whose binaries each hold more tests than the budget never fans
 //! out at any sane setting. Measured on a 35-binary tree before it was fixed.
@@ -259,7 +259,7 @@ struct DirectExtras<'a> {
 
 /// Hold the queue through reservation. Permit returns use only the pool,
 /// so the head can wait without blocking releases or letting smaller claims
-/// pass. Strict order strands no slot: `allocate` rounds shares down, so every
+/// pass. Strict order strands no slot: `allocate` ensures every
 /// claim above one slot fits at once and only one-slot claims ever wait.
 fn admit<'a, T>(
     queue: &Mutex<impl Iterator<Item = (u32, T)>>,
@@ -515,9 +515,15 @@ pub(super) fn run_parallel_sweep(
     // still two runs to launch.
     let mut by_index: Vec<Option<PlannedRun<'_>>> =
         counted.into_iter().map(|(run, _)| Some(run)).collect();
-    let claims = match fan {
-        Fan::Budget(_) => allocate(&allocation_inputs, recorded, budget),
-        Fan::OneByOne(_) => (0..by_index.len()).map(|index| (index, budget)).collect(),
+    let (claims, ranks) = match fan {
+        Fan::Budget(_) => {
+            let plan = allocate(&allocation_inputs, recorded, budget);
+            (plan.claims, plan.ranks)
+        }
+        Fan::OneByOne(_) => (
+            (0..by_index.len()).map(|index| (index, budget)).collect(),
+            (0..by_index.len()).collect(),
+        ),
     };
     let planned: Vec<(PlannedRun<'_>, u32)> = claims
         .into_iter()
@@ -584,13 +590,16 @@ pub(super) fn run_parallel_sweep(
     // exclusive access to that slot, and unwinding leaves earlier results in
     // place for the join to read in plan order.
     let mut runs: Vec<_> = planned.iter().map(|_| None).collect();
-    let queue = Mutex::new(
-        planned
-            .iter()
-            .zip(&mut runs)
-            .enumerate()
-            .map(|(index, ((run, slots), result))| (*slots, (index, run, *slots, result))),
-    );
+    // Reorder work only. Timeout indices and buffered results stay in
+    // reporting order, including when several runs share a timing key.
+    let mut pending: Vec<_> = planned
+        .iter()
+        .zip(&mut runs)
+        .enumerate()
+        .map(|(index, ((run, slots), result))| (*slots, (index, run, *slots, result)))
+        .collect();
+    pending.sort_unstable_by_key(|(_, (index, ..))| ranks[*index]);
+    let queue = Mutex::new(pending.into_iter());
     // The lane and each binary in flight as holder activities, so `brokkr
     // lock` shows which binaries run and how many are done. Workers name the
     // lane as their parent explicitly: threads do not inherit activities.

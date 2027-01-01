@@ -887,17 +887,24 @@ quota limits the count. An explicit count prints bare.
 
 ### allocation
 
-Each binary's slice is proportional to how long it takes, floored at one
-slot and capped at the number of tests it executes this run. brokkr admits
-binaries in order of claim size, largest first. When the long pole holds the
-largest claim, it is admitted while the pool is whole. When it doesn't (a
-one-slot pole), it queues behind every wider claim.
+brokkr starts with each binary's share of the serial work multiplied by
+the budget. It rounds down to whole slots, with at least one slot and at
+most one per test. It then tries to shorten the sweep in two ways.
 
-Proportional follows from a model. Model a binary of cost `c` on `k` threads
-as taking `c/k`; the sweep's wall time is then `max(c_i / k_i)`. That
-maximum is smallest when `c_i / k_i` is equal across binaries, which is
-threads in proportion to cost. Whole slots, the floor, the count cap and
-queued admission make the real allocation an approximation of that optimum.
+- Start the longest runs first within each group. All binaries claiming
+  several slots fit together and start first. The rest start as slots
+  become available.
+- Try an extra thread for the longest run above the total work divided
+  by the budget. Repeat while slots remain and each extra thread cuts
+  its binary's estimated time by at least 1%. A binary
+  moving from one slot to two needs room for both in the first group.
+  No increase gives one binary the whole budget while others wait.
+
+brokkr estimates when the last binary will finish, including time in the
+queue. It keeps the original plan if sorting would cost time and only
+widens grants when the estimated sweep gets shorter. It models tests in
+listing order, each taking the next free thread. A shuffle, a custom
+runner or a change in contention can make the estimate wrong.
 
 The cost is the binary's serial cost for this run: the sum of the recorded
 durations of the tests it will execute. Those are its selected tests, less
@@ -1049,22 +1056,16 @@ floor for such a suite, not an estimate of it.
 
 ### Arithmetic floor
 
-The default budget can also sit under an arithmetic floor, and that failure
-reports itself as a clean green run. The pole binary's proportional claim is
-`budget x pole_serial / total_serial`, floored at one slot. Until the budget
-clears `total_serial / pole_serial`, the pole can't claim a second slot, its
-tests run end to end, and the sweep converges to `claims 1-1` at roughly the
-pole's full serial cost.
+A low budget can still leave a long binary on one thread. For example,
+a binary with a 0.94-slot share already fits inside the estimated time
+for the whole sweep on one thread. Giving it a second thread would
+delay other work.
 
-On a suite of about 150 binaries, budget 6 gave the 193s pole a 0.94-slot
-share. Both warm runs reported `claims 1-1`, and the sweep took longer than
-not fanning out at all.
-
-No warning catches this shape, since nothing in one run distinguishes a
-starved pole from a pole that is the floor. On a many-binary suite, read the
-`claims N-M` plan line in the run log for the first warm runs. Raise the
-budget past `total_serial / pole_serial` before judging the lane; both
-figures are in `--timings`.
+On a suite of about 150 binaries, budget 6 gave the 193s pole that share.
+Both warm runs reported `claims 1-1`. On a many-binary suite, compare
+the `claims N-M` line and the slowest binary in the run log with the
+lane time in `check-history --details`. If the machine has room, try a
+higher budget and compare warm runs.
 
 ### tail
 
@@ -1074,13 +1075,9 @@ binaries finish, their slots admit queued binaries and nothing else. Once
 the queue is empty, the in-flight count decays to the claims of the binaries
 still running.
 
-The equal-finish model in allocation is the plan, and the tail is what a
-model of `c/k` can't see: tests of 10s, 9s and 9s take 18s on two threads,
-not 14s. A run whose busy count falls well before the end is showing the
-tail.
-
-The lane is work-conserving at binary granularity, so the remedy is smaller
-binaries:
+For example, tests of 10s, 9s and 9s take 18s on two threads even
+though their total divided by two is 14s. The allocator can anticipate
+that tail but may have no spare slot to shorten it. Two options remain:
 
 - **Split the long integration targets at the source.** More `[[test]]`
   targets are more planning units, so a freed slot has queued work to admit.
@@ -1094,9 +1091,9 @@ binaries:
   setup) per test, and the shared-process detector. It also stops at the
   first failure unless the entry sets `fail_fast = false`.
 
-You can't split a library's unit tests into targets this way. A one-slot
-library pole is the arithmetic floor, not the tail: its claim was small from
-the start.
+You can't split a library's unit tests into targets this way. Check
+whether a single test accounts for most of the time before raising the
+budget.
 
 brokkr doesn't split a binary into several processes itself. The split would
 change which tests share a process, so it would need an opt-in key, a

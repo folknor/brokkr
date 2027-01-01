@@ -313,8 +313,9 @@ these rules:
   name fails the build. The re-verification before the lane runs holds the same
   binaries out.
 
-Each binary claims a share of the budget proportional to its cost for this
-run: the sum of the recorded durations of the tests it will execute
+brokkr starts with proportional shares, tries to start long runs early
+and gives them an extra thread where that shortens the estimated lane.
+It weighs each binary by the sum of its selected tests' durations
 (`.brokkr/parallel-timings.toml`). A run that leaves tests out, such as a
 plain check skipping a gate's `#[ignore]`d tests, doesn't overwrite their
 records. A tree with no history weights by test count, so measuring a budget
