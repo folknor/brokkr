@@ -206,8 +206,8 @@ out not to work, do what works and correct this file.
 |---|---|---|---|
 | 1 | Done in 40ea9d8c, including old modification times | 1, 2 | Medium to large, many small parts |
 | 2 | Done in 65a7d255, one workspace and side-by-side front ends | 3, the name from 8 | Large, and the least certain |
+| 4 | Done in 24428380, one test of the whole | 5 | Medium to large |
 | 3 | Say why something was built, and keep documentation variants apart | 4, 6 | Large |
-| 4 | One test of the whole | 5 | Medium to large |
 | 5 | Plain cargo never compiles | 8 | Large |
 | 6 | One list of builds | 7 | The largest |
 
@@ -330,27 +330,44 @@ it was about 21 s.
 
 ### Landing 4: one test of the whole
 
-Step 5. It uses the tree's brokkr and front end from landing 2, and the reasons from landing 3. It has to exist
-before landings 5 and 6, which change everything it looks at.
+Done before landing 3. See "Checking build sequences" in `reference/build-store.md`.
+The wrappers count work without the outcome. There are no reasons yet.
+**Landing 3 must remove `Work::KnownDocRebuild`** and use `Warm` for the
+second two-variant check. Today that run did four documentation calls and
+no compilations. A single variant reused its warning without either call.
+Both cases check the diagnostic. Only the extra variant has the bad link.
 
-- A Rust test in the root's suite, with a workspace, home, target and store list in its scratch directory.
-  `tests/support/mod.rs` runs a nested brokkr that way. Keep the workspace very small, but give it: two members that
-  resolve differently in two sweeps, a build script, a shared dependency, documentation with a warning, a doctest, a
-  program that a test starts, and a second checkout.
-- Compilers are counted by a wrapper that the test owns, and never by the outcome.
-- For rule 4 the expected files are those of each configured build made alone in an empty target.
-- Don't fill a real disk. `enforce` takes the function that reads the free space, and a small `max_bytes` in
-  a private user config reaches eviction through the whole command.
-- The generator doesn't make an edit with an old time by accident. That is a case of its own, and passes since
-  landing 1.
-- Print the seed and the steps when it fails. The fixed seeds should add well under a minute to the
-  check. The long random run is a script in `scripts/`, which nobody needs to run for a green check.
-- Prove it with deliberate faults, each caught by the rule it breaks: a build missing from the keep list, wrong
-  targets there, a plan without an edge, collection that ignores a live attempt, documentation variants that share
-  files again, a sweep that isn't run.
-- Faults you find and can fix in place, fix. Larger ones become a named exception and a row in "What is wrong today".
+The fixed cases include full, narrow, full under inherited `RUSTFLAGS`,
+a release sweep widened by link-time optimization across an unrelated dev
+check, and two copies sharing a target. Both copies exist before either
+builds. Edits with restored modification times cover a script input and
+Rust source. The budget case sets `build_budget` to one byte in the private
+home. Collection runs while the front end is waiting for a compiler, before
+the wrapper kills that front end. No step waits a fixed interval.
 
-Done when the fixed seeds are part of `brokkr check` and each deliberate fault is caught.
+Here `brokkr test build_sequence` took 26.3s serially. With the root
+check running cases in parallel the longest took 8.2s. The whole test
+phase took 11.3s. The wrappers and test records decide the verdict,
+never an elapsed time.
+
+Deliberate faults tried locally, then removed:
+
+| Fault | What failed |
+|---|---|
+| Omit test builds from the census | Six compilers on the return to release |
+| Keep all tests for an explicit test target | Extra bin test files after narrowing the config |
+| Drop the app to shared edge from the plan seen by the probe | The direct dependency assertion |
+| Ignore directories held by a live attempt | Collection removed files under the compiler |
+| Demand zero documentation calls with shared output | The two-variant warm check |
+| Leave out the extra sweep | Missing records from the program and library |
+
+The file comparison covers the two ordinary sweeps and a change of target
+selection. It checks paths under the store's Cargo target, with incremental
+compilation off. It doesn't compare bytes or model every possible command
+history. Random runs vary the checkout, features, shell flags, input edits,
+clean and the selected test. Death, eviction, documentation and release
+are separate fixed cases. No concurrent edits, real disk exhaustion,
+fixture lints, launch probe, run or install. No new brokkr fault found.
 
 ### Landing 5: plain cargo never compiles
 
