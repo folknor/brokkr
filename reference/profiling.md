@@ -25,6 +25,13 @@ shared or private target only when checkout path and identity match.
 Dispatch releases the hold after planning and reading cached hints,
 before Git history, reachability, ranking and output.
 
+Each inspection marks its private request directory with the run token,
+device and inode. The caller takes a shared lock before marking it. The
+front end takes the same lock before reading the request. The next
+inspection removes marked leftovers only if it can take an exclusive
+lock immediately. It skips links and checks the directory identity again
+at removal.
+
 ## Reachability
 
 Build a reverse index per plan using its sparse unit numbers. Start at

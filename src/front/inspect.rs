@@ -5,11 +5,14 @@ use super::{Call, metadata, program, request};
 use crate::cargo::packages::WorkspaceMembers;
 use crate::error::DevError;
 use crate::output::{self, ConsoleSession};
+use crate::removal;
 use brokkr_build_plan::{Action, Plan};
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
 
 struct Destination {
     scratch: PathBuf,
@@ -19,6 +22,8 @@ struct Destination {
 pub(crate) struct Inspection<'a> {
     console: &'a ConsoleSession,
     root: PathBuf,
+    directory: File,
+    parent: File,
     evidence: bool,
     targets: BTreeMap<PathBuf, Destination>,
 }
@@ -29,12 +34,35 @@ impl<'a> Inspection<'a> {
             .ok_or_else(|| DevError::Config("no state directory for graph planning".into()))?;
         crate::build_store::check_path(&state)?;
         fs::create_dir_all(&state)?;
+        let state = state.canonicalize()?;
+        let parent = File::open(&state)?;
+        for entry in fs::read_dir(&state)?.flatten() {
+            let name = entry.file_name();
+            let Some(token) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("graph-"))
+                .and_then(brokkr_lock::RunToken::parse)
+            else {
+                continue;
+            };
+            let Ok(dir) = removal::open_dir(&parent, &name) else {
+                continue;
+            };
+            if let Ok(mark) = marker(&token, &dir)
+                && removal::open_dir(&dir, mark.as_ref()).is_ok()
+            {
+                reclaim(console, &parent, &entry.path(), &dir);
+            }
+        }
         let token = brokkr_lock::RunToken::try_mint()?;
-        let root = state
-            .canonicalize()?
-            .join(format!("graph-{}", token.as_str()));
+        let root = state.join(format!("graph-{}", token.as_str()));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let directory = File::open(&root)?;
+        directory.try_lock_shared().map_err(io::Error::from)?;
+        fs::create_dir(root.join(marker(&token, &directory)?))?;
         Ok(Self {
+            directory,
+            parent,
             console,
             root,
             evidence,
@@ -124,13 +152,44 @@ impl<'a> Inspection<'a> {
     }
 }
 
+// Bind ownership to this allocation. A copy or a lookalike name is insufficient.
+fn marker(token: &brokkr_lock::RunToken, dir: &File) -> io::Result<String> {
+    let meta = dir.metadata()?;
+    Ok(format!(
+        ".brokkr-graph-{}-{}-{}",
+        token.as_str(),
+        meta.dev(),
+        meta.ino()
+    ))
+}
+
+// The front end also holds a shared lock from before reading the request.
+// An orphan can still be planning after its caller lost the global lock.
+fn reclaim(console: &ConsoleSession, parent: &File, path: &Path, dir: &File) {
+    if dir.try_lock().is_err() {
+        return;
+    }
+    let Some(name) = path.file_name() else { return };
+    let result = dir.metadata().and_then(|meta| {
+        removal::remove_tree(
+            console.reclaimed(),
+            parent,
+            name,
+            removal::Accept::Directory,
+            Some((meta.dev(), meta.ino())),
+            path,
+        )
+    });
+    if let Err(error) = result {
+        console.warn(&format!(
+            "could not remove graph scratch {}: {error}",
+            output::path(path)
+        ));
+    }
+}
+
 impl Drop for Inspection<'_> {
     fn drop(&mut self) {
-        if let Err(error) = crate::reservations::remove_dir_all(self.console, &self.root) {
-            self.console.warn(&format!(
-                "could not remove graph scratch {}: {error}",
-                output::path(&self.root)
-            ));
-        }
+        reclaim(self.console, &self.parent, &self.root, &self.directory);
     }
 }

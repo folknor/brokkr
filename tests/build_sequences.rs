@@ -558,6 +558,37 @@ fn build_sequence_inventory() {
 }
 
 #[test]
+fn graph_scratch_requires_ownership_and_an_idle_front_end() -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, symlink};
+
+    let lab = Lab::new(21);
+    lab.config(PLAIN);
+    let state = lab.home.join(".brokkr");
+    let token = "0123456789abcdef0123456789abcdef";
+    let root = state.join(format!("graph-{token}"));
+    write(&root.join("request"), "payload");
+    let dir = fs::File::open(&root)?;
+    let meta = dir.metadata()?;
+    let marker = root.join(format!(
+        ".brokkr-graph-{token}-{}-{}",
+        meta.dev(),
+        meta.ino()
+    ));
+    symlink(&state, &marker)?;
+    let inspect = || lab.expect_exit(&["check", "--graph"], "", Warm, 1);
+    inspect();
+    fs::remove_file(&marker)?;
+    fs::create_dir(&marker)?;
+    dir.try_lock_shared().map_err(std::io::Error::from)?;
+    inspect();
+    assert!(root.join("request").exists());
+    drop(dir);
+    inspect();
+    assert!(!root.exists());
+    Ok(())
+}
+
+#[test]
 fn build_sequence_graph_readers_leave_the_real_sweeps_warm() -> std::io::Result<()> {
     let lab = Lab::new(20);
     let graph = &["check", "--graph"][..];
