@@ -181,7 +181,7 @@ pub(super) fn run_test_phase(
     let mut sweeps_run = 0usize;
     let mut failure_stop = None;
     let mut batch = Batch::default();
-    let mut last_reached = 0;
+    let mut reached = vec![false; sweeps.len()];
     for (i, sweep) in sweeps.iter().enumerate() {
         // The CLI `-p` set intersected with the sweep's selection when the
         // selection was built: ruled-out packages are dropped with a note, and
@@ -200,17 +200,29 @@ pub(super) fn run_test_phase(
         for note in attempt.notes() {
             console.detail(&format!("test {}: {note} (dropped)", sweep.label));
         }
-        sweeps_run += 1;
-        // Queued lanes only reach this point if they won a reservation.
-        ledger.reach(sweep);
-
-        last_reached = i;
         if batch.ready.is_empty() && sweep.overlap {
             batch = overlap(console, t, prepared, i);
         }
+        // Reservations can leave gaps anywhere in report order. Only
+        // doctests deferred past a successful group may run in a gap.
+        let completed = batch.ready.pop_front_if(|done| done.tap.lane() == i);
+        if completed.is_none() && (batch.stopped || failure_stop.is_some()) {
+            if batch.ready.is_empty() {
+                // Shutdown before even the first reservation.
+                failure_stop = Some((
+                    TestPhaseFailure::Error(DevError::Interrupted),
+                    LaneTap::for_check(i, &sweep.label),
+                    sweep.label.as_str(),
+                ));
+                break;
+            }
+            continue;
+        }
+        sweeps_run += 1;
+        ledger.reach(sweep);
+        reached[i] = true;
         let mut wall = None;
-        let (tap, lane, timed_out) = if let Some(done) = batch.ready.pop_front() {
-            debug_assert_eq!(done.tap.lane(), i);
+        let (tap, lane, timed_out) = if let Some(done) = completed {
             let tap = done.tap.clone();
             let timed_out = done.timed_out();
             if let Some(p) = prepared
@@ -338,8 +350,8 @@ pub(super) fn run_test_phase(
                 // The live trailer also needs a scope when accounting could
                 // not open. Only wholly unreached lanes need a lane stop.
                 let mut first = batch.fail_fast;
-                for lane in last_reached + 1..sweeps.len() {
-                    if selection.attempt(LaneIdx::new(lane)).is_some() {
+                for (lane, started) in reached.into_iter().enumerate() {
+                    if !started && selection.attempt(LaneIdx::new(lane)).is_some() {
                         journal_append(&JournalRecord::Terminated(fail_fast(lane)));
                         first.get_or_insert(lane);
                     }
@@ -388,9 +400,19 @@ pub(super) fn overlap(
     let mut shared = None;
     for (i, sweep) in t.sweeps.iter().enumerate().skip(start) {
         let idx = LaneIdx::new(i);
-        let (LaneExec::Parallel { budget }, Some(LaneEntry::Attempt(attempt)), Some(Some(p))) =
-            (sweep.lane_exec(), t.selection.entry(idx), prepared.get(idx))
-        else {
+        let (Some(attempt), Some(Some(p))) = (t.selection.attempt(idx), prepared.get(idx)) else {
+            break;
+        };
+        // A standalone doctest build needs exclusive access, but has no
+        // listed binary to verify. Run it after the join in report order.
+        if sweep.lane_exec().is_doc_only()
+            && attempt.support().is_empty()
+            && p.prepare_failed.is_none()
+            && p.unavailable.is_none()
+        {
+            continue;
+        }
+        let LaneExec::Parallel { budget } = sweep.lane_exec() else {
             break;
         };
         let slots = budget.resolve().0;

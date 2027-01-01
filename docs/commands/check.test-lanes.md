@@ -22,16 +22,16 @@ selected sweep:
   applies build-wide. Only rustc's own lints are passed; `clippy::`,
   `rustdoc::` and `cargo::` names never reach a build. See `[lints]` in
   `brokkr man config`.
-- **The failure list names every failure.** A lane goes on after a binary with
-  failed tests or a crash, so neither hides the failures of the binaries after
-  it. A timeout ends the run.
+- **The failure list names every failure.** By default a libtest lane
+  continues after failed tests or a crash. A timeout ends the run.
 - **A target runner.** A serial lane starts its binaries under the
   `[target.TRIPLE].runner` cargo would use. The parallel and process-isolated
   lanes refuse one. So does a `[[check]] target` sweep, on every lane, for a
   runner that may apply to its triple (`brokkr man sweeps
   check-target-execution`).
-- **A failing sweep stops later sweeps.** With `parallel.overlap`, later
-  sweeps can already have tests in flight. Those tests still count.
+- **A failing sweep stops new sweeps.** With `parallel.overlap`, a
+  failure also stops new binary reservations across the group. Already
+  admitted binaries finish and count, whichever sweep they belong to.
   See `brokkr man sweeps parallel-overlap`.
 - **Warnings** from a passing sweep's build, on every lane, and from its
   pre-builds are filtered by owner
@@ -797,11 +797,12 @@ watchdog), `interrupt`, `per_test_timeout`,
 stop was a lane's, the scope is the lane it covered.
 
 When a lane's tests or record fail, the fail-fast it causes is scoped to the
-first later lane it stopped, never one the selection excluded. Failing that
-way in the last attempted lane stops nothing, so `termination` is `null`
-unless the lane recorded its own (a timeout, say), and the error output names
-the failed sweep. An operational error that ends the phase (a refusal, a
-failed pre-build) is the run's, with scope `run`.
+first reservation it refused in an overlap group, by lane. That can be
+the failing lane itself or one earlier in the config. Otherwise the scope
+is the first selected lane it stopped in config order. If nothing stopped
+early, `termination` is `null` and the error output names the failed sweep.
+An operational error that ends the phase (a refusal or a failed pre-build)
+has scope `run`.
 
 ## Diagnostic continuation
 

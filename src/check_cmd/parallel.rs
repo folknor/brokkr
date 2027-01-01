@@ -253,8 +253,8 @@ struct DirectExtras<'a> {
 
 /// Hold the queue through reservation. Permit returns use only the pool,
 /// so the head can wait without blocking releases or letting smaller claims
-/// pass. Across lanes a multi-slot head can wait for a preceding tail.
-/// Open a lane under the queue lock so the journal sees starts in order.
+/// pass.
+/// Open a lane under the queue lock so the journal sees reservation order.
 fn admit<'a, T>(
     queue: &Mutex<impl Iterator<Item = (u32, T)>>,
     pool: &'a Budget,

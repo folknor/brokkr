@@ -892,9 +892,9 @@ the budget. It rounds down to whole slots, with at least one slot and at
 most one per test. It then tries to shorten the sweep in two ways.
 
 - Start the longest runs first within each group. All binaries claiming
-  several slots fit together and start first within the lane. The rest
-  start as slots become available. With `parallel.overlap`, lane order
-  takes precedence over launch rank across lanes.
+  several slots fit together and start first. The rest start as slots
+  become available. With `parallel.overlap`, brokkr ranks binaries across
+  the lanes sharing the budget.
 - Try an extra thread for the longest run above the total work divided
   by the budget. Repeat while slots remain and each extra thread cuts
   its binary's estimated time by at least 1%. A binary
@@ -1163,13 +1163,22 @@ tests can run alongside the others. The default is `false`. The setting
 applies to every occurrence of that entry in `brokkr check`, including
 repeats and composed profiles. It has no effect on `brokkr test`.
 
-Adjacent opted-in lanes share one budget when their slot counts match on
-this host. brokkr allocates slots across the whole group using each
-entry's recorded costs. It applies launch ranks within each lane. Once
-each binary in a lane has had its turn to claim slots, the next lane can
-use free slots while earlier binaries finish. A large claim waits for
-enough slots. A different budget starts a separate group after the first
-finishes.
+brokkr groups adjacent opted-in lanes with the same slot count on this
+host. A different budget starts a new group after the first finishes.
+Each group has one queue. brokkr uses the allocation rules above across
+all its binaries, so a long run can start early even in the last sweep.
+A large claim keeps its place until enough slots are free.
+
+You don't need to order sweeps by duration. brokkr uses each entry's
+recorded test times, or counts tests if the group has no history.
+Machine load can change the estimates. Compare repeated checks under
+similar load before raising the budget. Extra slots can cost more CPU
+time for little change in elapsed time.
+
+A `doc_only` entry between group members runs alone after the group.
+It keeps its place if it needs a support build (`build_packages`) or
+preparation failed. Leave overlap off if a test depends on an earlier
+sweep, including its doctests, running first.
 
 Only opt in if two copies of the same test can run together, even under
 different features or environments. Each process gets its own environment,
@@ -1184,8 +1193,9 @@ executables and shared libraries.
 
 brokkr ends a group at any of these boundaries.
 
-- an entry without the opt-in, a skipped entry or another execution mode,
-  including serial tests, process isolation, doctests and nextest
+- any skipped entry
+- an entry without the opt-in, except for the doctests described above
+- serial tests, process isolation and nextest
 - bench targets, selected benchmark functions and unlisted binaries
 - a missing or changed snapshot, or a lane that needs a build
 - extra arguments forwarded to Cargo or libtest, which disable overlap
@@ -1193,11 +1203,11 @@ brokkr ends a group at any of these boundaries.
 
 The run log lists each overlap group's entries and shared budget once.
 
-A failed binary stops admission to later lanes. The failing lane continues,
-and later binaries already admitted finish and report their results.
-A timeout cancels the shared group. Tests already refused because of a
-failure keep that reason. Reports stay in sweep order. Leave overlap off
-if a later test must only start after earlier tests pass.
+A failure closes the group's queue, even for the failing sweep.
+Binaries that already have slots finish. brokkr skips the rest, including
+deferred doctests and later groups. A timeout cancels the shared group.
+Tests already refused because of a failure keep that reason. Reports stay
+in sweep order, whichever binaries started first.
 
 ### folding
 
@@ -1394,7 +1404,8 @@ A `[test.profiles.NAME]` table declares a test selection layered onto one or
 more `[[check]]` entries. Its fields are:
 
 - `sweeps` (required): a list of `[[check]]` entry names.
-  The test phase admits each occurrence in order, including inherited repeats.
+  brokkr reports each occurrence in order, including inherited repeats.
+  See `brokkr man sweeps parallel-overlap` for execution order.
   A repeat gets a numbered label such as `all (2)`, after any lane
   qualification. Reports, the `--json` trailer and `brokkr test --sweep` all
   use it. A repeat never takes the name of a `[[check]]` entry or of a
@@ -1505,7 +1516,7 @@ it on a profile of its own over those entries and compose the two with
 ### lanes
 
 `lanes = ["tier1", "serial"]` composes profiles as a list of runs. Each lane
-resolves independently, and the test phase admits each lane's sweeps in order,
+resolves independently. brokkr reports each lane's sweeps in order,
 with lane-qualified labels such as `tier1/default`. Either name may hold a
 `/`, so two lanes can qualify to one label (lane `a` with entry `b/c`, lane
 `a/b` with entry `c`). The first sweep keeps it and each later one gets

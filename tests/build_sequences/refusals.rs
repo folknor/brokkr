@@ -99,3 +99,17 @@ name='two'",
         candidate(&report, name, "unobserved", Some("fail_fast"));
     }
 }
+
+#[test]
+fn a_later_sweep_can_close_its_own_queue_before_the_first_starts() {
+    // With one slot and no history, ties go by binary key. A fails,
+    // refusing B in the same sweep, then C and D in the earlier sweep.
+    let lanes = OVERLAP
+        .replace("budget=2", "budget=1")
+        .replace("tests=['a']", "tests=['c','d']")
+        .replace("tests=['b','c','d']", "tests=['a','b']");
+    let report = check(24, &lanes, "assert_eq!(std::env::args().count(), 0);", "");
+    for name in ["test_b", "test_c", "test_d"] {
+        candidate(&report, name, "unobserved", Some("fail_fast"));
+    }
+}

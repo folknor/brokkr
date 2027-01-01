@@ -277,6 +277,7 @@ pub(crate) fn allocate(
         slots_b
             .cmp(slots_a)
             .then_with(|| inputs[*a].key.cmp(&inputs[*b].key))
+            .then_with(|| inputs[*a].entry.cmp(inputs[*b].entry))
             .then_with(|| a.cmp(b))
     });
     let ranks = schedule::schedule(
@@ -498,6 +499,20 @@ mod binary_timings_tests {
             ..input("a", &["x", "y", "z"])
         };
         assert_eq!(launches(&[fast, slow], Some(&h), 4), [(1, 3), (0, 1)]);
+    }
+
+    #[test]
+    fn shared_binary_ties_use_entry_name_before_config_position() {
+        let entry = |entry| AllocInput {
+            entry,
+            ..input("shared", &["test"])
+        };
+        for order in [["a", "b"], ["b", "a"]] {
+            let inputs = order.map(entry);
+            let queue = launches(&inputs, None, 1);
+            assert_eq!(order[queue[0].0], "a");
+            assert_eq!(order[queue[1].0], "b");
+        }
     }
 
     fn names(prefix: &str, n: usize) -> Vec<String> {

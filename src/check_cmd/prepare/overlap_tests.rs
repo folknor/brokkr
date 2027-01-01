@@ -162,7 +162,7 @@ fn a_crash_is_still_a_failure_with_a_refused_peer() {
 fn mixed(name: &'static str, body: &str) -> Vec<(usize, Verdict)> {
     let _lock = crate::test_scratch::process_global_lock();
     let dir = crate::test_scratch::SCRATCH.dir("overlap", name);
-    let sweeps = [opted("one", 2), opted("two", 2), opted("three", 2)];
+    let sweeps = [opted("one", 2), opted("two", 2), opted("withheld", 2)];
     let prepared = Lanes::from_sweeps(&sweeps, |i, s| {
         let mut p = match i.get() {
             0 => lane(
@@ -181,7 +181,7 @@ fn mixed(name: &'static str, body: &str) -> Vec<(usize, Verdict)> {
     });
     let results = run(&dir, &sweeps, &prepared, Some(1));
     assert!(!dir.join("waiting").exists());
-    assert!(!dir.join("three").exists());
+    assert!(!dir.join("withheld").exists());
     results
 }
 
@@ -200,9 +200,8 @@ fn an_exclusive_lane_or_missing_consent_blocks_the_whole_suffix() {
         revise(second.clone(), |s| s.lane_exec = LaneExec::default()),
         revise(second.clone(), |s| s.lane_exec = LaneExec::Isolated),
         revise(second.clone(), |s| {
-            s.lane_exec = LaneExec::DocOnly {
-                threads: crate::profile::Threads::Watchdogged,
-            }
+            s.lane_exec = LaneExec::doc_only();
+            s.build_packages.push("helper".into());
         }),
         revise(second, |s| {
             s.lane_exec = LaneExec::Nextest {
@@ -216,4 +215,18 @@ fn an_exclusive_lane_or_missing_consent_blocks_the_whole_suffix() {
     }
     assert!(!dir.join("two").exists());
     assert!(!dir.join("three").exists());
+}
+
+#[test]
+fn doctests_wait_for_both_sides_of_the_group() {
+    let _lock = crate::test_scratch::process_global_lock();
+    let dir = crate::test_scratch::SCRATCH.dir("overlap", "docs");
+    let docs = revise(sweep("docs"), |s| s.lane_exec = LaneExec::doc_only());
+    let sweeps = [opted("one", 2), docs, opted("two", 2)];
+    let prepared = Lanes::from_sweeps(&sweeps, |_, s| Some(lane(&dir, &s.label, "")));
+    assert_eq!(
+        run(&dir, &sweeps, &prepared, None),
+        [(0, Verdict::Passed), (2, Verdict::Passed)]
+    );
+    assert!(!dir.join("docs").exists());
 }

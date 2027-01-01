@@ -3416,30 +3416,34 @@ the best lane time so far, since widening two tied runs can help even
 when widening the first alone would not.
 
 Workers hold the queue lock until they reserve the head claim. Returning
-slots takes only the budget lock. In a standalone lane only one-slot claims
-can wait. Across lanes a larger head claim can wait for earlier lanes to
-release slots. Launch ranks reorder the queue alone. The original claim
-order still determines report indices and the order in which observations
-merge.
+slots takes only the budget lock. Only one-slot claims can wait, since
+the multi-slot claims fit together and precede the rest of the queue.
 
-With `parallel.overlap`, `test_phase` verifies consecutive opted-in lanes
-of equal resolved budget before admitting any work. The first lane needing
-a rebuild ends the group. Only the ordinary entry path can rebuild, after
-the join. Shared paths can therefore serve multiple readers. The project
-must keep them unchanged and make concurrent copies of a test safe.
+With `parallel.overlap`, `test_phase` verifies opted-in lanes of equal
+resolved budget before admitting any work. The first lane needing a
+snapshot rebuild ends the group. Only the ordinary entry path can rebuild,
+after the join. Shared paths can therefore serve multiple readers. The
+project must keep them unchanged and make concurrent copies of a test safe.
+
+The planner can skip over a prepared doctest-only lane without support
+requests. It has no listed binary to verify. The phase runs its build and
+tests alone at its report position after the group joins. A failed group
+prevents that launch even if the failure reports after the doctest lane.
 
 `parallel.rs` keeps the report order from each independent allocation.
 It allocates again over the whole group, looking up each cost under the
 entry that runs the binary. A short lane with one binary could otherwise
-reserve the entire budget. The allocator estimates a single queue, so its
-estimate can miss a wait that lane order adds.
+reserve the entire budget. Equal claims sort by binary key, then entry
+name and input index.
 
-`parallel/batch.rs` concatenates the ranked queues under one semaphore.
-The first reservation opens the lane in the journal. Each lane keeps its
-own launch environment, observations and result slots. Its measured wall
-ends at its last completion, before the ordered report. The tail is local
-to that lane. A failed test closes admission to later lanes while workers
-drain the failing lane. Already admitted work still reports in plan order.
+`parallel/batch.rs` sorts reservations by the allocator's group-wide
+rank. The first reservation opens the lane in the journal. Each lane keeps
+its own launch environment, observations and result slots. Its measured
+wall ends at its last completion, before the ordered report. The tail is
+local to that lane. A failure closes the queue for every lane in the
+group. Workers finish admitted binaries. Unstarted lanes can occur
+anywhere in report order. Their result slots still count when locating
+the deciding timeout by index.
 
 The first refused reservation fixes the cause for the rest of the queue.
 With overlap enabled, workers write a `BinaryRefused` record with the
@@ -4014,7 +4018,7 @@ Each kind of termination resolves the executions it touches:
   timeout (`run_deadline`), and the affected executions stay unresolved. No
   timed-out test is ever invented from a suspect.
 - **Fail-fast**: brokkr records individual refusals in an overlap group
-  and a lane stop for each later sweep the phase would have attempted.
+  and a lane stop for each selected sweep that never started.
   Executions that never started are `unobserved` for a stated reason.
   A lane the selection excluded (`-p`, dedup, not applicable) expects
   nothing and gets no record, so it's never named as the stop's scope. The

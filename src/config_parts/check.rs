@@ -851,7 +851,7 @@ pub struct ParallelBinaries {
     /// host, which a fixed number cannot.
     #[serde(default)]
     pub budget: Option<BudgetSpec>,
-    /// Allow adjacent opted-in parallel entries to share a test budget.
+    /// Allow opted-in parallel entries to share a budget and launch queue.
     #[serde(default)]
     pub overlap: bool,
 }

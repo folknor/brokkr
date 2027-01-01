@@ -1,18 +1,20 @@
-//! One admission queue for consecutive lanes. Only execution overlaps.
+//! One admission queue for overlapping lanes. Only execution overlaps.
 //! The phase consumes completed lanes and their buffered output in plan order.
 
 use super::*;
 use std::collections::VecDeque;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 #[derive(Default)]
 pub(in crate::check_cmd) struct Batch {
     pub(in crate::check_cmd) ready: VecDeque<Completed>,
+    /// Do not launch deferred doctests while draining a failed group.
+    pub(in crate::check_cmd) stopped: bool,
     /// First lane denied a reservation by an ordinary failure. It can be
-    /// partially admitted or entirely absent from the completed prefix.
+    /// partially admitted or entirely absent from the reports.
     pub(in crate::check_cmd) fail_fast: Option<usize>,
 }
 
@@ -100,7 +102,7 @@ impl Progress {
 }
 
 /// A timeout cancels the whole live fan-out. An ordinary failure only
-/// closes admission to later lanes. Keep running the failing lane's queue.
+/// closes the shared queue. Granted binaries keep their permits and finish.
 #[allow(clippy::too_many_lines)]
 pub(in crate::check_cmd) fn execute(
     console: &ConsoleSession,
@@ -127,28 +129,27 @@ pub(in crate::check_cmd) fn execute(
         ));
     }
     let pool = Budget::new(budget);
-    // The queue is ordered by lane. Once its head is refused, every
+    // Once the head of the shared queue is refused, every
     // remaining reservation is blocked by that same stop.
     let closed = OnceLock::new();
     let aborted = Arc::new(OnceLock::new());
-    let failed = AtomicUsize::new(plans.len());
+    let failed = AtomicBool::new(false);
     let progress: Vec<_> = plans.iter().map(|_| Progress::default()).collect();
     let mut runs: Vec<_> = plans
         .iter()
         .flat_map(|p| p.planned.iter().map(|_| None))
         .collect();
     // Results are disjoint mutable slots in report order. Reorder only the
-    // references within each lane. A timeout identifies its slot even if
+    // references across the entire group. A timeout identifies its slot even if
     // the worker then fails during cleanup.
     let mut pending = Vec::with_capacity(runs.len());
     let mut results = runs.iter_mut().enumerate();
     for (lane, plan) in plans.iter().enumerate() {
-        let offset = pending.len();
         for (run, (index, result)) in plan.planned.iter().zip(&mut results) {
             pending.push((run.slots, (lane, index, run, result)));
         }
-        pending[offset..].sort_by_key(|(_, (_, _, run, _))| run.rank);
     }
+    pending.sort_by_key(|(_, (_, _, run, _))| run.rank);
     let total = pending.len() as u64;
     let workers = pending
         .len()
@@ -176,8 +177,9 @@ pub(in crate::check_cmd) fn execute(
                         stop_cause()
                     } else if aborted.get().is_some() {
                         TerminationCause::SiblingTimeout
-                    } else if *lane > failed.load(Ordering::Acquire)
-                        || plans[..*lane].iter().any(|p| p.tap.has_failed_test())
+                    } else if overlap
+                        && (failed.load(Ordering::Acquire)
+                            || plans.iter().any(|p| p.tap.has_failed_test()))
                     {
                         TerminationCause::FailFast
                     } else {
@@ -243,7 +245,7 @@ pub(in crate::check_cmd) fn execute(
                 );
             }
             if !matches!(&out, Ok(r) if r.verdict == LaneVerdict::Pass) {
-                failed.fetch_min(lane, Ordering::Release);
+                failed.store(true, Ordering::Release);
             }
             *result = Some(out);
             let state = &progress[lane];
@@ -256,6 +258,7 @@ pub(in crate::check_cmd) fn execute(
     };
     let errors = run_parallel_workers(console, workers, &work);
     Batch {
+        stopped: failed.load(Ordering::Acquire) || closed.get().is_some() || !errors.is_empty(),
         ready: collect(plans, progress, runs, errors, aborted.get(), overlap),
         fail_fast: match closed.into_inner() {
             Some((lane, TerminationCause::FailFast)) => Some(lane),
@@ -265,7 +268,8 @@ pub(in crate::check_cmd) fn execute(
 }
 
 /// Translate group-wide indices back to lane-local report positions.
-/// The unstarted suffix has no timings or verdicts to publish.
+/// An unstarted lane has no timings or verdict. Its slots still count
+/// toward the global index of a timeout in another lane.
 fn collect(
     plans: Vec<Plan<'_>>,
     progress: Vec<Progress>,
@@ -278,13 +282,14 @@ fn collect(
     let mut offset = 0;
     let mut completed = VecDeque::new();
     for (plan, state) in plans.into_iter().zip(progress) {
-        let Some(elapsed) = state.elapsed() else {
-            break;
-        };
         let count = plan.planned.len();
-        let mut results: Vec<_> = runs
-            .by_ref()
-            .take(count)
+        let lane_runs = runs.by_ref().take(count);
+        let Some(elapsed) = state.elapsed() else {
+            lane_runs.for_each(drop);
+            offset += count;
+            continue;
+        };
+        let mut results: Vec<_> = lane_runs
             .map(|r| {
                 r.unwrap_or_else(|| {
                     Err(DevError::Internal("parallel worker left no result".into()).into())
