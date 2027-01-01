@@ -25,6 +25,7 @@ use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::path::Path;
 use std::process::ExitStatus;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::boot_clock::BootInstant;
@@ -666,7 +667,7 @@ where
         std::sync::Arc::clone(&cancel),
         std::sync::Arc::clone(&truncated),
     );
-    let handle = crate::process::worker::start(stream, move || {
+    let read = move || {
         let mut reader = pipe;
         let mut chunk = [0u8; 8192];
         loop {
@@ -693,12 +694,20 @@ where
             // Either drain may publish after the other has sampled a later time.
             last_output_ms.fetch_max(now, Ordering::Relaxed);
         }
-    })?;
+    };
+    // Publish the result only after the reader, including its sink, has
+    // dropped. A panic disconnects the channel. Neither case needs a second
+    // wait for JoinHandle::is_finished to catch up with the notification.
+    let (send, done) = mpsc::channel();
+    drop(crate::process::worker::start(stream, move || {
+        drop(send.send(read()));
+    })?);
     Ok(Drain {
         buf,
         cancel: CancelOnDrop(cancel),
         truncated,
-        handle,
+        done,
+        result: None,
     })
 }
 
@@ -716,7 +725,32 @@ struct Drain {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     cancel: CancelOnDrop,
     truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: std::thread::JoinHandle<std::io::Result<Option<DrainIssue>>>,
+    done: mpsc::Receiver<std::io::Result<Option<DrainIssue>>>,
+    result: Option<std::io::Result<Option<DrainIssue>>>,
+}
+
+impl Drain {
+    fn wait(&mut self, budget: Duration) -> bool {
+        if self.result.is_none() {
+            self.result = match self.done.recv_timeout(budget) {
+                Ok(result) => Some(result),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Some(Ok(Some(DrainIssue::ReaderPanicked)))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => return false,
+            };
+        }
+        true
+    }
+}
+
+fn wait_drains(drains: &mut [Option<Drain>], budget: Duration) -> bool {
+    // Both streams share one budget even if a descendant holds both open.
+    let start = Instant::now();
+    drains
+        .iter_mut()
+        .flatten()
+        .all(|drain| drain.wait(budget.saturating_sub(start.elapsed())))
 }
 
 #[derive(Default)]
@@ -728,39 +762,29 @@ struct DrainOutput {
 
 fn settle_drains(
     console: &ConsoleSession,
-    drains: [Option<Drain>; 2],
+    mut drains: [Option<Drain>; 2],
     label: &str,
     drain_grace: Duration,
 ) -> [DrainOutput; 2] {
-    pipe_capture::settle(
-        drain_grace,
-        || {
-            drains
-                .iter()
-                .flatten()
-                .all(|drain| drain.handle.is_finished())
-        },
-        || {
-            for drain in drains.iter().flatten() {
-                drain.cancel.0.store(true, Ordering::Release);
-            }
-        },
-    );
+    if !wait_drains(&mut drains, drain_grace) {
+        for drain in drains.iter().flatten() {
+            drain.cancel.0.store(true, Ordering::Release);
+        }
+        wait_drains(&mut drains, pipe_capture::STOP_GRACE);
+    }
     let outputs = drains.map(|drain| {
-        let Some(drain) = drain else {
+        let Some(mut drain) = drain else {
             return DrainOutput::default();
         };
-        let issue = if drain.handle.is_finished() {
-            match drain.handle.join() {
-                Ok(Ok(issue)) => issue,
-                Ok(Err(error)) => {
-                    console.detail(&format!("{label}: pipe capture failed: {error}"));
-                    Some(DrainIssue::ReadFailed)
-                }
-                Err(_) => Some(DrainIssue::ReaderPanicked),
+        // The other stream may have consumed the entire cancellation grace.
+        drain.wait(Duration::ZERO);
+        let issue = match drain.result {
+            Some(Ok(issue)) => issue,
+            Some(Err(error)) => {
+                console.detail(&format!("{label}: pipe capture failed: {error}"));
+                Some(DrainIssue::ReadFailed)
             }
-        } else {
-            Some(DrainIssue::GraceExpired)
+            None => Some(DrainIssue::GraceExpired),
         };
         let bytes = match drain.buf.try_lock() {
             Ok(mut buf) => std::mem::take(&mut *buf),
@@ -895,7 +919,7 @@ fn start_drains(
     stdout_sink: Option<StdoutSink>,
     drains: &mut [Option<Drain>; 2],
 ) -> std::io::Result<()> {
-    // Publish each handle before attempting the next spawn.
+    // Publish each drain before attempting the next spawn.
     let (stdout, stderr) = child.take_pipes();
     if let Some(pipe) = stdout {
         drains[0] = Some(drain_stamped(
@@ -3597,6 +3621,87 @@ mod tests {
         );
         assert!(matches!(run.ending, Ending::Deadline(actual) if actual == limit));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn output_after_leader_exit_is_still_captured() {
+        use std::io::Write as _;
+
+        // Stand in for a descendant with a writer we can close at the exit wake.
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let mut child = shell(ChildIsolation::Inherit, "exit 0");
+        child.stdout = Some(OwnedFd::from(reader).into());
+        let mut writer = Some(writer);
+        let run = supervise_child(
+            &ConsoleSession::new(),
+            child,
+            "late output",
+            Instant::now(),
+            ChildLimit::None,
+            ChildIsolation::Inherit,
+            ChildOptions::DEFAULT,
+            |wake| {
+                if wake == Wake::Exit {
+                    writer
+                        .take()
+                        .expect("one exit")
+                        .write_all(b"late")
+                        .expect("write");
+                }
+                None
+            },
+        );
+        assert!(matches!(run.ending, Ending::Exited(0)));
+        assert_eq!(run.stdout, b"late");
+        assert!(!run.output_cut);
+    }
+
+    #[test]
+    fn a_held_writer_cannot_hide_the_other_streams_completed_capture() {
+        use std::io::Write as _;
+
+        let (stdout, _held) = std::io::pipe().expect("stdout");
+        let (stderr, mut writer) = std::io::pipe().expect("stderr");
+        let start = Instant::now();
+        let drains = [stdout, stderr].map(|pipe| {
+            Some(drain_stamped("test", pipe, start, Default::default(), 4, None).expect("drain"))
+        });
+        writer.write_all(&[42; 256 * 1024]).expect("large write");
+        drop(writer);
+        let [out, err] = settle_drains(
+            &ConsoleSession::new(),
+            drains,
+            "held pipe",
+            Duration::from_millis(500),
+        );
+        assert_eq!(out.issue, Some(DrainIssue::GraceExpired));
+        assert_eq!(err.issue, None);
+        assert_eq!(err.bytes, [42; 4]);
+        assert!(err.truncated);
+    }
+
+    #[test]
+    fn a_panicking_sink_reports_reader_failure() {
+        use std::io::Write as _;
+
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(b"x").expect("write");
+        let drain = drain_stamped(
+            "test",
+            reader,
+            Instant::now(),
+            Default::default(),
+            4,
+            Some(Box::new(|_| panic!("sink failed"))),
+        )
+        .expect("drain");
+        let [out, _] = settle_drains(
+            &ConsoleSession::new(),
+            [Some(drain), None],
+            "sink",
+            Duration::from_secs(2),
+        );
+        assert_eq!(out.issue, Some(DrainIssue::ReaderPanicked));
     }
 
     #[test]

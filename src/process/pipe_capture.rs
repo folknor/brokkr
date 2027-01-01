@@ -11,7 +11,7 @@ brokkr_policy::declare! {
         "Cancellable pipe read poll";
         const SETTLE_TICK: Milliseconds = 10;
         "Child stream drain settle tick";
-        const STOP_GRACE: Milliseconds = 250;
+        pub(crate) const STOP_GRACE: Milliseconds = 250;
         "Child stream cancellation grace";
     }
 }
