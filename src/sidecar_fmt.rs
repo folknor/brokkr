@@ -6,6 +6,7 @@
 //! `phase.rs` what `--phase` selects.
 
 use crate::output::ConsoleSession;
+use crate::output::table::Align;
 use std::num::NonZeroU32;
 
 use crate::sidecar;
@@ -403,8 +404,8 @@ pub(crate) fn print_call_timelines(streams: &CallStreams<'_>, process: Process, 
                     |end| format!("{}ms", end.saturating_sub(s.start_us) / 1_000),
                 );
                 println!(
-                    "  {:<30} {:>9}ms {end:>11} {dur:>11}",
-                    s.name,
+                    "  {} {:>9}ms {end:>11} {dur:>11}",
+                    Align::Left.pad(&s.name, 30),
                     s.start_us / 1_000
                 );
             }
@@ -655,8 +656,15 @@ fn print_phase_summary_human(
             // shown, its readings absent.
             if process.is_child() {
                 println!(
-                    "{:<24} {:>6}ms {:>10} {:>10} {:>10} {:>13} {:>13} {:>10}",
-                    s.name, s.duration_ms, "-", "-", "-", "-", "-", "-",
+                    "{} {:>6}ms {:>10} {:>10} {:>10} {:>13} {:>13} {:>10}",
+                    Align::Left.pad(&s.name, 24),
+                    s.duration_ms,
+                    "-",
+                    "-",
+                    "-",
+                    "-",
+                    "-",
+                    "-",
                 );
                 host_line();
             }
@@ -664,8 +672,8 @@ fn print_phase_summary_human(
         }
         let avg_cores = avg_cores_str(s.cpu_delta_jiffies, s.sample_span_us, cpu_tick_hz);
         println!(
-            "{:<24} {:>6}ms {:>7} kB {:>7} kB {:>10} {:>9} KiB {:>9} KiB {:>10}",
-            s.name,
+            "{} {:>6}ms {:>7} kB {:>7} kB {:>10} {:>9} KiB {:>9} KiB {:>10}",
+            Align::Left.pad(&s.name, 24),
             s.duration_ms,
             s.peak_rss_kb,
             s.peak_anon_kb,
@@ -973,7 +981,10 @@ fn print_duration_row(name: &str, start_us: i64, end_us: i64) {
     let start_ms = start_us / 1_000;
     let dur_ms = end_us.saturating_sub(start_us) / 1_000;
     let end_ms = end_us / 1_000;
-    println!("{name:<32} {start_ms:>9}ms {end_ms:>9}ms {dur_ms:>9}ms");
+    println!(
+        "{} {start_ms:>9}ms {end_ms:>9}ms {dur_ms:>9}ms",
+        Align::Left.pad(name, 32)
+    );
 }
 
 #[allow(clippy::print_stdout)] // Data output; preserve its bytes and stdout stream.
@@ -1022,7 +1033,7 @@ fn print_marker_durations_human(
         println!("Standalone markers:");
         for m in standalone {
             let ms = m.timestamp_us / 1_000;
-            println!("  {:<32} {:>9}ms", m.name, ms);
+            println!("  {} {:>9}ms", Align::Left.pad(&m.name, 32), ms);
         }
     }
 }
@@ -1193,14 +1204,15 @@ fn print_stalls_human(totals_ns: &std::collections::BTreeMap<String, i64>, wall_
     let mut entries: Vec<(&String, &i64)> = totals_ns.iter().collect();
     entries.sort_by(|a, b| b.1.cmp(a.1));
     for (cat, total_ns) in entries {
+        let cat = Align::Left.pad(cat, 28);
         let total_str = format!("{}ms", total_ns / 1_000_000);
         match wall_us {
             Some(wall_us) => {
                 let pct = wall_pct(*total_ns, wall_us);
                 let pct_str = pct.map_or_else(|| "-".to_owned(), |p| format!("{p:.2}%"));
-                println!("{cat:<28} {total_str:>12} {pct_str:>10}");
+                println!("{cat} {total_str:>12} {pct_str:>10}");
             }
-            None => println!("{cat:<28} {total_str:>12}"),
+            None => println!("{cat} {total_str:>12}"),
         }
     }
 }

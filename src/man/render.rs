@@ -14,6 +14,7 @@ use pulldown_cmark::{
     BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
 };
 use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr as _;
 
 /// ANSI escape that turns on the terminal "crossed out" attribute.
 const STRIKE_ON: &str = "\x1b[9m";
@@ -774,10 +775,10 @@ fn pad(text: &str, width: usize) -> String {
     }
 }
 
-/// Visible column count of `s`: its char count with ANSI escape sequences
+/// Visible column count of `s`: its terminal width with ANSI escape sequences
 /// removed, so styled table cells still align.
 fn visible_len(s: &str) -> usize {
-    strip_ansi(s).chars().count()
+    strip_ansi(s).width()
 }
 
 #[cfg(test)]
@@ -798,6 +799,12 @@ mod tests {
         let out = render("## Operator precedence\n\nbody", false);
         assert!(out.contains("Operator precedence"));
         assert!(out.contains("\x1b["), "heading should carry ANSI styling");
+    }
+
+    #[test]
+    fn table_padding_ignores_styles_and_counts_terminal_cells() {
+        let text = "\x1b[1m\u{754c}e\u{301}\x1b[0m";
+        assert_eq!(pad(text, 4), format!("{text} "));
     }
 
     #[test]

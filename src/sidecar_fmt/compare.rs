@@ -16,8 +16,10 @@
 //! none), in B order within that slot. When pairs cross, slots and B order can
 //! disagree; `index` in the JSONL gives each side's own position.
 
+use crate::output::table::Align;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use unicode_width::UnicodeWidthStr as _;
 
 use super::{
     HostProjection, HostWindow, PhaseStats, Process, avg_cores_f64, build_phases, host_human,
@@ -298,7 +300,7 @@ fn human_cell(side: Option<&Side>, from: &CompareSide<'_>) -> String {
 fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
     let name_width = rows
         .iter()
-        .map(|r| r.name().chars().count())
+        .map(|r| r.name().width())
         .max()
         .unwrap_or(0)
         .max(20);
@@ -312,8 +314,8 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
     let ordinal = |cell: &str| ordinal_width.map_or_else(String::new, |w| format!(" {cell:>w$}"));
 
     println!(
-        "{:<name_width$}{} {:>32} {:>32} {:>7}",
-        "Phase",
+        "{}{} {:>32} {:>32} {:>7}",
+        Align::Left.pad("Phase", name_width),
         ordinal("#"),
         format!("Run A ({})", a.label()),
         format!("Run B ({})", b.label()),
@@ -329,8 +331,8 @@ fn print_human(a: &CompareSide<'_>, b: &CompareSide<'_>, rows: &[CompareRow]) {
             .delta_pct()
             .map_or_else(|| "-".to_owned(), |pct| format!("{pct:+.0}%"));
         println!(
-            "{:<name_width$}{} {:>32} {:>32} {:>7}",
-            row.name(),
+            "{}{} {:>32} {:>32} {:>7}",
+            Align::Left.pad(row.name(), name_width),
             ordinal(&occurrence),
             human_cell(row.a.as_ref(), a),
             human_cell(row.b.as_ref(), b),

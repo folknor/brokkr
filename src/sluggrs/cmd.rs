@@ -2,6 +2,7 @@
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
+use crate::output::table::Align;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io::{self, Cursor, Read, Write};
@@ -682,8 +683,10 @@ impl Subject for SnapshotRunner<'_> {
         let console = &self.console;
         let pixels = engine::format_pct(outcome.pixel_diff_pct, 1);
         console.sluggrs_msg(&format!(
-            "  {:<25} {:<9} {}",
-            snapshot.id, pixels, outcome.status,
+            "  {} {:<9} {}",
+            Align::Left.pad(&snapshot.id, 25),
+            pixels,
+            outcome.status,
         ));
     }
 
@@ -795,8 +798,10 @@ pub(crate) fn list(
             Err(_) => "ERROR".into(),
         };
         console.sluggrs_msg(&format!(
-            "  {:<25} {:<40} {}",
-            snapshot.id, snapshot.description, approved,
+            "  {} {} {}",
+            Align::Left.pad(&snapshot.id, 25),
+            Align::Left.pad(&snapshot.description, 40),
+            approved,
         ));
     }
 
@@ -1121,8 +1126,10 @@ pub(crate) fn report(
             .unwrap_or_default();
         let px = format_pct(row.pixel_diff_pct, 1);
         console.sluggrs_msg(&format!(
-            "  {:<25} {:<9} {}{device}",
-            row.subject_id, px, row.status,
+            "  {} {:<9} {}{device}",
+            Align::Left.pad(&row.subject_id, 25),
+            px,
+            row.status,
         ));
         if let Some(failure) = &row.failure {
             VisualConsole::Sluggrs.failure(console, &row.subject_id, failure);

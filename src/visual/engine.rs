@@ -1,6 +1,7 @@
 //! Shared command mechanics for visual subjects.
 
 use crate::output::ConsoleSession;
+use crate::output::table::Align;
 use std::path::Path;
 
 use crate::clean::layout::ProjectState;
@@ -142,7 +143,8 @@ pub(crate) fn format_status_row(
     status: &str,
     annotation: &str,
 ) -> String {
-    format!("  {id:<25} {approved:<11} {pixel:<11} {delta:<9} {status}{annotation}",)
+    let id = Align::Left.pad(id, 25);
+    format!("  {id} {approved:<11} {pixel:<11} {delta:<9} {status}{annotation}",)
 }
 
 pub(crate) fn collect_clean_approval(

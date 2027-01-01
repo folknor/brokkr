@@ -8,6 +8,7 @@
 
 use crate::lockfile::LockGuard;
 use crate::output::ConsoleSession;
+use crate::output::table::Align;
 use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -138,8 +139,11 @@ impl Subject for FixtureRunner<'_> {
             ""
         };
         console.litehtml_msg(&format!(
-            "  {:<25} {:<9} {:<11} {}{note}",
-            fixture.id, px, el, outcome.status,
+            "  {} {:<9} {:<11} {}{note}",
+            Align::Left.pad(&fixture.id, 25),
+            px,
+            el,
+            outcome.status,
         ));
 
         if matches!(
@@ -1011,8 +1015,11 @@ pub(crate) fn list(
             None => "\u{2014}".into(),
         };
         console.litehtml_msg(&format!(
-            "  {:<25} {:<30} {:<10} {}",
-            fixture.id, tags, fixture.expected, approved,
+            "  {} {} {:<10} {}",
+            Align::Left.pad(&fixture.id, 25),
+            Align::Left.pad(&tags, 30),
+            fixture.expected,
+            approved,
         ));
         if let Some(notes) = fixture.notes.as_deref().filter(|notes| !notes.is_empty()) {
             VisualConsole::Litehtml.note(console, notes);
@@ -1212,8 +1219,11 @@ pub(crate) fn report(
         let px = format_pct(row.pixel_diff_pct, 1);
         let el = format_pct(row.element_match_pct, 0);
         console.litehtml_msg(&format!(
-            "  {:<25} {:<9} {:<11} {}",
-            row.subject_id, px, el, row.status,
+            "  {} {:<9} {:<11} {}",
+            Align::Left.pad(&row.subject_id, 25),
+            px,
+            el,
+            row.status,
         ));
         if row.pixel_diff_pct.is_some() {
             let width = recorded_width(row.viewport_width);

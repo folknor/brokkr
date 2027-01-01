@@ -13,8 +13,10 @@
 //! child's executable and page-cache preparation are seen whatever the
 //! run's class.
 
+use crate::output::table::Align;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use unicode_width::UnicodeWidthStr as _;
 
 use super::super::config_snapshot::{Snapshot, Table};
 use super::super::run_ids::RunIds;
@@ -851,30 +853,16 @@ pub(crate) fn format_compare(
         ]);
     }
     let widths: Vec<usize> = (0..5)
-        .map(|c| {
-            table
-                .iter()
-                .map(|r| r[c].chars().count())
-                .max()
-                .unwrap_or(0)
-        })
+        .map(|c| table.iter().map(|r| r[c].width()).max().unwrap_or(0))
         .collect();
     let render = |row: &[String; 5]| {
-        let pad = |c: usize, right: bool| {
-            let fill = " ".repeat(widths[c].saturating_sub(row[c].chars().count()));
-            if right {
-                format!("{fill}{}", row[c])
-            } else {
-                format!("{}{fill}", row[c])
-            }
-        };
         format!(
             "{}  {}  {}  {}  {}",
-            pad(0, false),
-            pad(1, false),
-            pad(2, true),
-            pad(3, true),
-            pad(4, true)
+            Align::Left.pad(&row[0], widths[0]),
+            Align::Left.pad(&row[1], widths[1]),
+            Align::Right.pad(&row[2], widths[2]),
+            Align::Right.pad(&row[3], widths[3]),
+            Align::Right.pad(&row[4], widths[4])
         )
     };
 

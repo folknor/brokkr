@@ -1,7 +1,9 @@
 //! Pretty-print hotpath profiling data as column-aligned tables for the
 //! script-bench results views.
 
+use crate::output::table::Align;
 use std::collections::{BTreeSet, HashMap};
+use unicode_width::UnicodeWidthStr as _;
 
 use crate::hotpath::{HotpathData, HotpathFunction, HotpathThread, Percentile, Quantity};
 
@@ -275,15 +277,12 @@ fn display_cell(text: &str) -> String {
     cell
 }
 
-/// Align cells using the same character count as Rust's format widths.
+/// Align cells by terminal width.
 fn format_table(out: &mut String, headers: &[String], rows: &[Vec<String>], left_columns: usize) {
-    let mut widths: Vec<_> = headers
-        .iter()
-        .map(|header| header.chars().count())
-        .collect();
+    let mut widths: Vec<_> = headers.iter().map(|header| header.width()).collect();
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.chars().count());
+            *width = (*width).max(cell.width());
         }
     }
     for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
@@ -291,11 +290,12 @@ fn format_table(out: &mut String, headers: &[String], rows: &[Vec<String>], left
             if index > 0 {
                 out.push_str("  ");
             }
-            if index < left_columns {
-                out.push_str(&format!("{cell:<width$}"));
+            let align = if index < left_columns {
+                Align::Left
             } else {
-                out.push_str(&format!("{cell:>width$}"));
-            }
+                Align::Right
+            };
+            out.push_str(&align.pad(cell, width));
         }
         out.push('\n');
     }
@@ -442,6 +442,18 @@ mod tests {
         clippy::useless_vec
     )]
     use super::*;
+
+    #[test]
+    fn table_pads_both_sides_by_terminal_width() {
+        let mut out = String::new();
+        format_table(
+            &mut out,
+            &["ab".into(), "cd".into()],
+            &[vec!["\u{754c}".into(), "e\u{301}".into()]],
+            1,
+        );
+        assert_eq!(out, "ab  cd\n\u{754c}   e\u{301}\n");
+    }
 
     fn q(value: &str) -> Quantity {
         Quantity::parse(value).expect("valid metric")

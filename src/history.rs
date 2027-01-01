@@ -5,6 +5,7 @@
 //! Startup skips early exits and exempts inspection and recovery commands
 //! in `run_cli` before recording dispatch results.
 
+use crate::output::table::Align;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -494,7 +495,7 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
         .unwrap_or(1);
     let mut lines = Vec::with_capacity(entries.len());
     for entry in entries {
-        let project = entry.project.as_deref().unwrap_or("-");
+        let project = Align::Left.pad(entry.project.as_deref().unwrap_or("-"), 10);
         let elapsed = entry
             .run_ms()
             .map_or_else(|| "-".to_owned(), crate::output::format_duration_ms);
@@ -523,7 +524,7 @@ pub fn format_history(entries: &[HistoryEntry]) -> String {
         };
 
         lines.push(format!(
-            "{id:>id_width$}  {ts}  {project:<10} {elapsed:>7}  {cmd}{commit_display}{fail_tag}{wait_tag}",
+            "{id:>id_width$}  {ts}  {project} {elapsed:>7}  {cmd}{commit_display}{fail_tag}{wait_tag}",
             id = entry.id,
             ts = entry.timestamp,
             cmd = format_history_command(&entry.command),

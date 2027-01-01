@@ -11,6 +11,17 @@ pub(crate) enum Align {
     Right,
 }
 
+impl Align {
+    /// Pad to a minimum number of terminal cells. Rust format widths count chars.
+    pub(crate) fn pad(self, text: &str, width: usize) -> String {
+        let spaces = " ".repeat(width.saturating_sub(text.width()));
+        match self {
+            Self::Left => format!("{text}{spaces}"),
+            Self::Right => format!("{spaces}{text}"),
+        }
+    }
+}
+
 /// The narrowest last column a cut leaves, however narrow the terminal.
 const MIN_LAST: usize = 20;
 
@@ -44,12 +55,8 @@ pub(crate) fn table(
         let mut out = String::new();
         for (&i, &size) in padded.iter().zip(&sizes) {
             let text = cell(i);
-            // The formatter's own padding counts chars.
-            let pad = " ".repeat(size.saturating_sub(text.width()));
-            out.push_str(&match columns[i].1 {
-                Align::Left => format!("{text}{pad}  "),
-                Align::Right => format!("{pad}{text}  "),
-            });
+            out.push_str(&columns[i].1.pad(&text, size));
+            out.push_str("  ");
         }
         out.push_str(&cut(&cell(last), room));
         out.truncate(out.trim_end().len());

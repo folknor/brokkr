@@ -2458,7 +2458,7 @@ caps, and script budgets at call sites covered by the index.
 | Page residency scan window | 1073741824 bytes | Fixed | `src/bench/cache.rs` |
 | Page cache warm-read window | 8388608 bytes | Fixed | `src/bench/cache.rs` |
 | SQLite busy wait | 5s | Fixed | `crates/sqlite/src/lib.rs` |
-| Bench results cell width | 40 chars | Fixed | `src/bench/results/table.rs` |
+| Bench results cell width in terminal cells | 40 | Fixed | `src/bench/results/table.rs` |
 | Bench resolved config change preview count | 6 | Fixed | `src/bench/results/config_diff.rs` |
 | Bench stderr display excerpt | 2000 chars | Fixed | `src/bench/evidence.rs` |
 | Results server whole-connection deadline | 300s | Fixed | `crates/bench-store/src/wire.rs` |

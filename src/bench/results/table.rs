@@ -2,23 +2,20 @@
 
 use super::{display_bench, hidden_by, ms, params_summary, summary_commit, timestamp, verdict};
 use crate::bench::run_ids::RunIds;
+use crate::output::table::Align;
 use brokkr_bench_store::{MarkView, RunOutcome, RunSummary};
+use unicode_width::UnicodeWidthStr as _;
 
 brokkr_policy::declare! {
     pub(crate) RESULT_TABLE_POLICIES in "src/bench/results/table.rs" {
         /// Widest a params or env cell grows before it is cut with `...`.
-        const CELL_MAX: Chars(usize) = 40;
-        "Bench results cell width";
+        const CELL_MAX: Count(usize) = 40;
+        "Bench results cell width in terminal cells";
     }
 }
 
-fn cut(text: String) -> String {
-    if text.chars().count() <= CELL_MAX {
-        return text;
-    }
-    let mut out: String = text.chars().take(CELL_MAX - 3).collect();
-    out.push_str("...");
-    out
+fn cut(text: &str) -> String {
+    crate::output::table::cut(text, Some(CELL_MAX))
 }
 
 /// A run's result cell: the best wall, or the outcome of a run without one.
@@ -33,7 +30,7 @@ fn result_cell(run: &RunSummary) -> String {
 
 fn env_cell(run: &RunSummary) -> String {
     let env = &run.captured_env;
-    cut(env
+    cut(&env
         .iter()
         .map(|(k, v)| format!("{}={}", super::one_line(k), super::one_line(v)))
         .collect::<Vec<_>>()
@@ -75,7 +72,7 @@ pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView, ids: &RunIds) 
             summary_commit(run),
             display_bench(marks, &run.bench),
             result_cell(run),
-            cut(params_summary(&run.params)),
+            cut(&params_summary(&run.params)),
         ];
         if with_verdict {
             row.push(
@@ -94,7 +91,7 @@ pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView, ids: &RunIds) 
     }
     let columns = rows[0].len();
     let widths: Vec<usize> = (0..columns)
-        .map(|c| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0))
+        .map(|c| rows.iter().map(|r| r[c].width()).max().unwrap_or(0))
         .collect();
     // The result column is right-aligned, as walls are in every view.
     let result_column = 4;
@@ -104,13 +101,12 @@ pub(crate) fn format_table(runs: &[RunSummary], marks: &MarkView, ids: &RunIds) 
                 .iter()
                 .enumerate()
                 .map(|(c, cell)| {
-                    let pad = widths[c].saturating_sub(cell.chars().count());
                     if c == result_column {
-                        format!("{}{cell}", " ".repeat(pad))
+                        Align::Right.pad(cell, widths[c])
                     } else if c + 1 == columns {
                         cell.clone()
                     } else {
-                        format!("{cell}{}", " ".repeat(pad))
+                        Align::Left.pad(cell, widths[c])
                     }
                 })
                 .collect();
