@@ -185,6 +185,19 @@ fn plan_inputs<'a>(check: &'a cli::CheckCmd, inputs: CheckInputs<'a>) -> check_c
     }
 }
 
+pub(super) fn fanout(
+    console: &ConsoleSession,
+    inputs: CheckInputs<'_>,
+    query: &cli::FanoutCmd,
+) -> Result<(), DevError> {
+    let check = cli::CheckCmd {
+        profile: query.profile.clone(),
+        ..Default::default()
+    };
+    let _lock = context::reenter_command_lock(console)?;
+    check_cmd::fanout(console, &plan_inputs(&check, inputs), inputs.config, query)
+}
+
 /// What a check can settle before it queues for the lock: a name no entry has,
 /// raw libtest arguments a selected nextest sweep refuses, a failure in its
 /// first seconds, or a whole selection of named entries.

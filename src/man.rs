@@ -92,6 +92,12 @@ const TOPICS: &[Topic] = &[
         scope: Scope::Command(CommandId::Env),
     },
     Topic {
+        name: "profiling",
+        summary: "compiler outputs exposed by a package or target change",
+        content: include_str!("../docs/commands/profiling.md"),
+        scope: Scope::Command(CommandId::Profiling),
+    },
+    Topic {
         name: "test-lanes",
         summary: "check's test phase: lanes, nextest, coverage, continuation",
         content: include_str!("../docs/commands/check.test-lanes.md"),

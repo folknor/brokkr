@@ -565,6 +565,7 @@ mod tests {
             kind,
             target: None,
             optional: false,
+            features: Vec::new(),
             path: Some(format!("/ws/{name}").into()),
             req: req.to_string(),
         }

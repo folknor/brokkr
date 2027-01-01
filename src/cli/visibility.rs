@@ -114,6 +114,7 @@ macro_rules! commands {
 
 commands! {
 Check => ("check", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Check), &["cargo"]; Console),
+Profiling => ("profiling", Visibility::Any, Optional, Blocking, false, None, &["cargo"]; Reserved),
 CheckHistory => ("check-history", Visibility::Any, Optional, None, false, None, &[]; Reserved),
 Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
 Fmt => ("fmt", Visibility::Any, Optional, None, true, Some(RunLogKind::Shared), &["cargo"]; Console),

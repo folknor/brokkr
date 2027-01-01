@@ -49,29 +49,62 @@ pub(crate) fn cmd_check_graph(
     rustdoc: Option<&RustdocConfig>,
     lints: &LintsConfig,
 ) -> Result<(), DevError> {
-    let graph = walk(console, inputs, rustdoc, lints)?;
+    let graph = walk(console, inputs, rustdoc, lints, None)?;
     console
         .write_stdout(&graph.render())
         .map_err(DevError::from)
 }
 
-fn walk<'a>(
+pub(super) struct Build {
+    pub sweep: String,
+    pub operation: String,
+    pub plan: Rc<Plan>,
+}
+
+pub(super) fn builds(
+    console: &ConsoleSession,
+    inputs: &PlanInputs<'_>,
+    cfg: &crate::config::DevConfig,
+) -> Result<Vec<Build>, DevError> {
+    let mut result = Vec::new();
+    let defaults = LintsConfig::default();
+    walk(
+        console,
+        inputs,
+        cfg.rustdoc.as_ref(),
+        cfg.lints.as_ref().unwrap_or(&defaults),
+        Some(&mut result),
+    )?;
+    Ok(result)
+}
+
+fn walk<'a, 'b>(
     console: &'a ConsoleSession,
     inputs: &PlanInputs<'a>,
     rustdoc: Option<&RustdocConfig>,
     lints: &LintsConfig,
-) -> Result<Graph<'a>, DevError> {
+    builds: Option<&'b mut Vec<Build>>,
+) -> Result<Graph<'a, 'b>, DevError> {
     let mut graph = Graph {
         console,
         root: inputs.project_root,
         blocks: Vec::new(),
+        builds,
         #[cfg(not(test))]
         plans: HashMap::new(),
         #[cfg(test)]
         requests: Vec::new(),
     };
     let tree = LazyTree::new(inputs.project_root);
-    for profile in profiles(inputs)? {
+    let selected = if graph.builds.is_some() {
+        vec![super::effective_profile_name(
+            inputs.test_cfg,
+            inputs.profile_name,
+        )?]
+    } else {
+        profiles(inputs)?
+    };
+    for profile in selected {
         let of_profile = PlanInputs {
             profile_name: profile.as_deref(),
             force_rust: true,
@@ -88,7 +121,7 @@ fn walk<'a>(
             owner.part = Some(member.clone());
             let plan = graph.plan(&args, Vec::new(), Phase::MemberCheck, owner)?;
             let operation = format!("check -p {member}");
-            graph.add(profile, "[member_check]", &operation, describe(&plan));
+            graph.visit(profile, "[member_check]", &operation, &plan, |_| {});
         }
     }
     Ok(graph)
@@ -119,7 +152,8 @@ struct Block {
     profiles: Vec<String>,
 }
 
-struct Graph<'a> {
+struct Graph<'a, 'b> {
+    builds: Option<&'b mut Vec<Build>>,
     console: &'a ConsoleSession,
     root: &'a Path,
     blocks: Vec<Block>,
@@ -130,7 +164,28 @@ struct Graph<'a> {
     requests: Vec<(crate::front::Owner, Vec<String>)>,
 }
 
-impl Graph<'_> {
+impl Graph<'_, '_> {
+    fn visit(
+        &mut self,
+        profile: &str,
+        sweep: &str,
+        operation: &str,
+        plan: &Rc<Plan>,
+        extra: impl FnOnce(&mut Vec<String>),
+    ) {
+        if let Some(builds) = &mut self.builds {
+            builds.push(Build {
+                sweep: sweep.to_owned(),
+                operation: operation.to_owned(),
+                plan: Rc::clone(plan),
+            });
+        } else {
+            let mut lines = describe(plan);
+            extra(&mut lines);
+            self.add(profile, sweep, operation, lines);
+        }
+    }
+
     fn plan(
         &mut self,
         args: &[String],
@@ -227,7 +282,7 @@ impl Graph<'_> {
                             sweep.owner("check", run.resolution.as_deref()),
                         )?;
                         let operation = of_resolution(operation, run.resolution.as_deref());
-                        self.add(profile, entry_of(sweep), &operation, describe(&plan));
+                        self.visit(profile, entry_of(sweep), &operation, &plan, |_| {});
                     }
                 }
                 LaneEntry::Deduped(folded) => {
@@ -261,7 +316,7 @@ impl Graph<'_> {
                     sweep.owner("check", sweep.part_of(request.package())),
                 )?;
                 let operation = format!("build {}", request.package());
-                self.add(profile, entry_of(sweep), &operation, describe(&plan));
+                self.visit(profile, entry_of(sweep), &operation, &plan, |_| {});
             }
             self.lane(sweep, attempt, &env, plan.tests.doctests, profile)?;
             if lane_runs_doctests(sweep, plan.tests.doctests) {
@@ -306,11 +361,11 @@ impl Graph<'_> {
                 Phase::Prepare,
                 sweep.owner("check", run.resolution.as_deref()),
             )?;
-            let mut lines = describe(&plan);
-            lines.extend(test_programs(&plan, sweep.lane_filters()));
-            lines.extend(policy(sweep));
             let operation = of_resolution("test", run.resolution.as_deref());
-            self.add(profile, entry_of(sweep), &operation, lines);
+            self.visit(profile, entry_of(sweep), &operation, &plan, |lines| {
+                lines.extend(test_programs(&plan, sweep.lane_filters()));
+                lines.extend(policy(sweep));
+            });
         }
         Ok(())
     }
@@ -356,12 +411,12 @@ impl Graph<'_> {
                 .filter(|library| !library.doctested)
                 .map(|library| library.package)
                 .collect();
-            let mut lines = describe(&plan);
-            lines.extend(programs(&plan, |unit| {
-                unit.mode == Mode::Doctest && !declined.contains(&unit.package)
-            }));
             let operation = of_resolution("doctest", run.resolution.as_deref());
-            self.add(profile, entry_of(sweep), &operation, lines);
+            self.visit(profile, entry_of(sweep), &operation, &plan, |lines| {
+                lines.extend(programs(&plan, |unit| {
+                    unit.mode == Mode::Doctest && !declined.contains(&unit.package)
+                }));
+            });
         }
         Ok(())
     }
@@ -492,7 +547,7 @@ fn edge(kinds: &[DepKind]) -> String {
     format!(" ({})", names.join(", "))
 }
 
-fn kind(kind: TargetKind) -> &'static str {
+pub(super) fn kind(kind: TargetKind) -> &'static str {
     match kind {
         TargetKind::Lib => "lib",
         TargetKind::Bin => "bin",
@@ -503,9 +558,8 @@ fn kind(kind: TargetKind) -> &'static str {
     }
 }
 
-/// What a unit is: enough to tell two variants of a package apart.
-fn name(unit: &Unit) -> String {
-    let mode = match unit.mode {
+pub(super) fn mode(mode: Mode) -> &'static str {
+    match mode {
         Mode::Build => "build",
         Mode::Test => "test",
         Mode::Check => "check",
@@ -514,7 +568,12 @@ fn name(unit: &Unit) -> String {
         Mode::Doctest => "doctest",
         Mode::DocScrape => "doc-scrape",
         Mode::RunBuildScript => "run",
-    };
+    }
+}
+
+/// What a unit is: enough to tell two variants of a package apart.
+fn name(unit: &Unit) -> String {
+    let mode = mode(unit.mode);
     let version = unit
         .package_id
         .rsplit_once(['#', '@'])
@@ -543,6 +602,7 @@ pub(super) fn requests(
         inputs,
         cfg.rustdoc.as_ref(),
         &LintsConfig::default(),
+        None,
     )?
     .requests)
 }

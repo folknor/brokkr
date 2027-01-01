@@ -259,6 +259,12 @@ pub(super) fn run(
         Command::Lock(cli::LockCmd { json: true, .. }) => crate::lock_cmd::cmd_lock_json(console),
         Command::Lock(cli::LockCmd { live: true, .. }) => crate::lockfile::live::follow(console),
         Command::Lock(cli::LockCmd { full, .. }) => cmd_lock(console, *full),
+        Command::Profiling(cli::ProfilingCmd {
+            action: cli::ProfilingAction::Fanout(query),
+        }) => {
+            let config = CheckConfig::resolve(console, detection, fallback_roots.as_ref())?;
+            super::check::fanout(console, config.inputs(), query)
+        }
         Command::CheckHistory(query) => {
             let root = state_root
                 .ok_or_else(|| DevError::Internal("check history resolves a state root".into()))?;
@@ -621,6 +627,7 @@ fn run_project(
         | Command::Guard(_)
         | Command::Fstrim(_)
         | Command::History(_)
+        | Command::Profiling(_)
         | Command::CheckHistory(_)
         | Command::Check(_)
         | Command::Clippy(_)

@@ -2335,6 +2335,55 @@ mod replan_tests {
     }
 
     #[test]
+    fn fanout_selects_one_profile_and_honours_phase_skips() {
+        let console = ConsoleSession::new();
+        let ws = Workspace::new("fanout-profile", &[("a", true), ("b", true)]);
+        let cfg = crate::config::parse_table_for_tests(
+            &toml::from_str(
+                r#"
+project = "fixture"
+[test]
+default_profile = "edit"
+[test.profiles.edit]
+sweeps = ["first"]
+[test.profiles.other]
+sweeps = ["second"]
+certifies = "partial"
+skip_phases = ["clippy"]
+[[check]]
+name = "first"
+resolve = "workspace"
+packages = ["a"]
+[[check]]
+name = "second"
+resolve = "workspace"
+packages = ["b"]
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let builds = |profile_name| {
+            let i = PlanInputs {
+                profile_name,
+                gate: false,
+                ..inputs(&ws, &cfg.check, cfg.test.as_ref().unwrap())
+            };
+            crate::check_cmd::graph_cmd::builds(&console, &i, &cfg).unwrap()
+        };
+        let edit = builds(None);
+        assert!(edit.iter().all(|b| b.sweep == "first"));
+        assert!(edit.iter().any(|b| b.operation == "clippy"));
+        let other = builds(Some("other"));
+        assert!(
+            other
+                .iter()
+                .all(|b| b.sweep == "second" && b.operation != "clippy")
+        );
+        assert!(other.iter().any(|b| b.operation == "test"));
+    }
+
+    #[test]
     fn a_check_protects_both_selected_sweeps_before_building() {
         let console = &ConsoleSession::new();
         let ws = Workspace::new("active", &[("a", true), ("b", true)]);

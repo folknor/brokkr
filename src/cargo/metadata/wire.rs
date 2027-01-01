@@ -311,6 +311,8 @@ pub(crate) struct PackageDep {
     pub(crate) target: Option<String>,
     #[serde(default)]
     pub(crate) optional: bool,
+    #[serde(default)]
+    pub(crate) features: Vec<String>,
     /// Absolute directory of a local path dependency.
     #[serde(default)]
     pub(crate) path: Option<PathBuf>,

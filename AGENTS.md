@@ -19,6 +19,8 @@ The `docs/` files are also compiled into the binary as `brokkr man <topic>` (bar
 - `docs/brokkr.toml.bench.md` - script bench config: `[bench.*]`, params and binding, the resolved view, `[bench_params.*]`, `[data]`, `bench_lib`, the `bench` check phase.
 - `docs/brokkr.toml.sweeps.md` - `[[check]]` and `[[lint_sweep]]` sweeps, `[test]` profiles, `[[quarantine]]`.
 - `docs/brokkr.toml.datasets.md` - the datasets config block.
+- `docs/commands/profiling.md` - `brokkr profiling fanout` and how to read the report.
+- `reference/profiling.md` - which compiler outputs fanout counts.
 - `docs/commands/check.md` - using `brokkr check`.
 - `docs/commands/check.test-lanes.md` - check's test phase and its lanes, the test environment, and the test scratch allocator sibling projects can depend on.
 - `docs/commands/check.hygiene.md` - time ceilings, `brokkr lock` and the lock queue, `brokkr kill`'s scope, strays and orphans, the rustc guard.

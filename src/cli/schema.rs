@@ -152,6 +152,8 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
+    /// Inspect the work a change exposes without compiling.
+    Profiling(ProfilingCmd),
     /// Show this project's check runtime history by host.
     CheckHistory(CheckHistoryCmd),
     /// Run ONLY the clippy phase against an ad-hoc target (investigative).
@@ -779,6 +781,33 @@ impl CheckCmd {
             _ => None,
         }
     }
+}
+
+#[derive(Args)]
+pub(crate) struct ProfilingCmd {
+    #[command(subcommand)]
+    pub(crate) action: ProfilingAction,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ProfilingAction {
+    /// Rank compiler outputs exposed by a change in one workspace package.
+    Fanout(FanoutCmd),
+}
+
+#[derive(Args, Default)]
+pub(crate) struct FanoutCmd {
+    /// Workspace package or unique suffix after a hyphen. Omit to rank groups.
+    pub(crate) package: Option<String>,
+    /// Plan this check profile instead of the default.
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
+    /// Change one target, e.g. test:calendar_hidden or bin:server.
+    #[arg(long, requires = "package")]
+    pub(crate) target: Option<String>,
+    /// List each output with its target, mode, sweep and operation.
+    #[arg(long)]
+    pub(crate) details: bool,
 }
 
 #[derive(Args)]
