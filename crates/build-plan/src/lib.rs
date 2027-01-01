@@ -33,6 +33,19 @@ pub const FORMAT: u32 = 2;
 /// The front end's executable name.
 pub const FRONT_END: &str = "brokkr-cargo";
 
+/// The matching planner, including the Cargo revision and release channel.
+pub const COMPATIBLE: &str = concat!("brokkr-cargo-", env!("CARGO_FRONT_COMPATIBILITY_ID"));
+
+/// Accept only names we publish, including previous installations.
+pub fn compatibility_name(name: &str) -> bool {
+    name.strip_prefix("brokkr-cargo-").is_some_and(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
 /// One build, as brokkr asks for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -495,7 +508,7 @@ impl fmt::Display for Error {
             Cause::Format(found) => write!(
                 f,
                 "it has format {found} and this program reads {FORMAT}; brokkr and {FRONT_END} \
-                 must come from the same commit"
+                 need compatible build formats"
             ),
         }
     }

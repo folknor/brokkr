@@ -166,7 +166,11 @@ fn bootstrap_host(name: &str) -> Host {
         "project = 'brokkr'\n[bin]\nfuture_key = true\n",
     )
     .unwrap();
-    fs::write(dir.join("Cargo.toml"), "[package]\nname = 'brokkr'\n").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\n[package]\nname = 'brokkr'\n",
+    )
+    .unwrap();
     fs::write(dir.join("Cargo.lock"), "").unwrap();
     fs::create_dir(dir.join("cargo-front")).unwrap();
     fs::write(
@@ -268,7 +272,7 @@ fn self_install_retries_only_once_and_only_for_its_own_checkout() {
     assert!(host.home.join("install/bin/brokkr").exists());
     fs::write(
         host.project.join("Cargo.toml"),
-        "[package]\nname = 'another'\n",
+        "[workspace]\n[package]\nname = 'another'\n",
     )
     .unwrap();
     fails(&["install"]);

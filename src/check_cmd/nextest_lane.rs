@@ -1012,6 +1012,7 @@ mod nextest_lane_tests {
     pub(super) fn engine_fixture(root: &Path, tests: &[&str]) -> (String, String) {
         use std::os::unix::fs::PermissionsExt as _;
         let pkg = root.join("core");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['core']\n").unwrap();
         let deps = root.join("target/debug/deps");
         std::fs::create_dir_all(pkg.join("tests")).unwrap();
         std::fs::create_dir_all(&deps).unwrap();

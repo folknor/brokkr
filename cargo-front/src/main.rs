@@ -30,6 +30,7 @@ mod freshness;
 mod launch;
 mod lto;
 mod plan;
+mod publish;
 mod watch;
 
 use std::io::{self, Write as _};
@@ -43,7 +44,7 @@ use brokkr_build_plan::Request;
 // directory it shares with the real cargo.
 const _: () = assert!(
     matches!(option_env!("CFG_RELEASE_CHANNEL"), Some(channel) if is_nightly(channel)),
-    "build brokkr-cargo from the cargo-front directory: CFG_RELEASE_CHANNEL must be nightly"
+    "build brokkr-cargo from the workspace: CFG_RELEASE_CHANNEL must be nightly"
 );
 
 const fn is_nightly(channel: &str) -> bool {
@@ -59,6 +60,15 @@ fn main() -> ExitCode {
         complain("usage: brokkr-cargo REQUEST. brokkr writes the request file");
         return ExitCode::from(USAGE);
     };
+    if request == "--publish" {
+        return match publish::install() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                complain(&format!("cannot publish compatible front end: {error}"));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let request = Path::new(request);
     // Take this before reading the request. Recovery can withdraw it if
     // the caller died before we started. File::open sets close-on-exec.

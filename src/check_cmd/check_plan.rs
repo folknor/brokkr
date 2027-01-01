@@ -2286,6 +2286,50 @@ mod replan_tests {
         }
     }
 
+    /// Fixture lints belong to another workspace. A complete claim also
+    /// lists tests outside the graph. Here every lane is a normal check,
+    /// and named tests use its profile. Only the explicitly named extra
+    /// doctests (for a forwarded --doc) should remain in the census.
+    #[test]
+    fn graph_and_store_agree_before_planning() {
+        let console = ConsoleSession::new();
+        let ws = Workspace::new("graph-census", &[("a", true), ("b", true)]);
+        let compare = |text: &str, extra: &[(&str, Option<&str>)]| {
+            let text = format!("project='fixture'\n[test]\ndebug=true\n{text}");
+            let cfg =
+                crate::config::parse_table_for_tests(&toml::from_str(&text).unwrap()).unwrap();
+            let i = PlanInputs {
+                gate: false,
+                lint_sweeps: &cfg.lint_sweeps,
+                rustdoc_configured: cfg.rustdoc.is_some(),
+                gated: GatedPhases {
+                    member_check: cfg.member_check.as_ref(),
+                    fixture_lints: &cfg.fixture_lints,
+                },
+                ..inputs(&ws, &cfg.check, cfg.test.as_ref().unwrap())
+            };
+            let requests = crate::check_cmd::graph_cmd::requests(&console, &i, &cfg).unwrap();
+            crate::front::compare_graph(&console, &ws.0, &cfg, requests, extra).unwrap();
+        };
+        compare("", &[("[default]", None)]);
+        compare(
+            "[[check]]\nname='docs'\nresolve='workspace'\ndoc_only=true",
+            &[],
+        );
+        compare(
+            "[rustdoc]\n[member_check]\n[[check]]\nname='all'\nresolve='workspace'\nbuild_packages=['b']\nharness='nextest'",
+            &[("all", None)],
+        );
+        compare(
+            "[[check]]\nname='each'\nresolve='alone'\npackages=['a','b']\nlib_tests=true",
+            &[("each", Some("a")), ("each", Some("b"))],
+        );
+        compare(
+            "[[check]]\nname='pair'\nresolve='group'\npackages=['a']\nbuild_packages=['b']\n[[lint_sweep]]\nname='lint'\nresolve='alone'\npackages=['b']",
+            &[("pair", None)],
+        );
+    }
+
     #[test]
     fn a_check_protects_both_selected_sweeps_before_building() {
         let console = &ConsoleSession::new();

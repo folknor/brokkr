@@ -22,6 +22,17 @@ pub(crate) fn print_version(console: &ConsoleSession) {
         wire::PROTOCOL_VERSION
     ));
     let local = local.as_ref().ok().and_then(Option::as_ref);
+    let expected = brokkr_build_plan::COMPATIBLE;
+    match crate::front::program() {
+        Ok(path) => {
+            let name = crate::output::path(&path).to_string();
+            console.data_stdout(&helper_line("front:  ", &name, &path, local));
+            if !path.ends_with(expected) {
+                console.data_stdout(&format!("fallback for {expected}"));
+            }
+        }
+        Err(_) => console.data_stdout(&format!("front:   {expected} missing, no fallback")),
+    }
     helper_lines(console, local);
     server_line(console, local);
 }

@@ -15,7 +15,9 @@
 //! list them, which runs nothing its lanes don't. And a `[[fixture_lint]]` is
 //! about a workspace of its own.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(test))]
+use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
 
@@ -29,6 +31,7 @@ use super::selection::{
     Attempt, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection, Resolution,
     ResolutionRun, lane_kind, lane_runs_doctests,
 };
+#[cfg(not(test))]
 use super::sweep_plans::plan_args;
 use super::{Phase, diagnostics, doctests, member_check, nextest_lane, support};
 use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
@@ -46,11 +49,26 @@ pub(crate) fn cmd_check_graph(
     rustdoc: Option<&RustdocConfig>,
     lints: &LintsConfig,
 ) -> Result<(), DevError> {
+    let graph = walk(console, inputs, rustdoc, lints)?;
+    console
+        .write_stdout(&graph.render())
+        .map_err(DevError::from)
+}
+
+fn walk<'a>(
+    console: &'a ConsoleSession,
+    inputs: &PlanInputs<'a>,
+    rustdoc: Option<&RustdocConfig>,
+    lints: &LintsConfig,
+) -> Result<Graph<'a>, DevError> {
     let mut graph = Graph {
         console,
         root: inputs.project_root,
         blocks: Vec::new(),
+        #[cfg(not(test))]
         plans: HashMap::new(),
+        #[cfg(test)]
+        requests: Vec::new(),
     };
     let tree = LazyTree::new(inputs.project_root);
     for profile in profiles(inputs)? {
@@ -66,14 +84,14 @@ pub(crate) fn cmd_check_graph(
         for (member, args) in
             member_check::builds(console, inputs.project_root, &plan.selections.members)?
         {
-            let plan = graph.plan(&args, Vec::new(), Phase::MemberCheck)?;
+            let mut owner = crate::front::member_owner();
+            owner.part = Some(member.clone());
+            let plan = graph.plan(&args, Vec::new(), Phase::MemberCheck, owner)?;
             let operation = format!("check -p {member}");
             graph.add(profile, "[member_check]", &operation, describe(&plan));
         }
     }
-    console
-        .write_stdout(&graph.render())
-        .map_err(DevError::from)
+    Ok(graph)
 }
 
 /// The profiles a check can run under. `None` is a run without one, which a
@@ -106,26 +124,45 @@ struct Graph<'a> {
     root: &'a Path,
     blocks: Vec<Block>,
     /// Profiles share most builds, and each is planned once.
+    #[cfg(not(test))]
     plans: HashMap<(Vec<String>, Env), Rc<Plan>>,
+    #[cfg(test)]
+    requests: Vec<(crate::front::Owner, Vec<String>)>,
 }
 
 impl Graph<'_> {
-    fn plan(&mut self, args: &[String], env: Env, phase: Phase) -> Result<Rc<Plan>, DevError> {
-        let key = (args.to_vec(), env);
-        if let Some(plan) = self.plans.get(&key) {
-            return Ok(Rc::clone(plan));
+    fn plan(
+        &mut self,
+        args: &[String],
+        env: Env,
+        phase: Phase,
+        owner: crate::front::Owner,
+    ) -> Result<Rc<Plan>, DevError> {
+        // Capture before deduplication. Two sweeps can ask for the same
+        // arguments and need separate entries in the census.
+        #[cfg(test)]
+        {
+            let _ = (env, phase);
+            self.requests.push((owner, args.to_vec()));
+            Ok(Rc::new(tests::plan()))
         }
-        let owner = crate::front::Owner::command("graph", "");
-        let plan = Rc::new(plan_args(
-            self.console,
-            self.root,
-            args,
-            &key.1,
-            owner,
-            phase,
-        )?);
-        self.plans.insert(key, Rc::clone(&plan));
-        Ok(plan)
+        #[cfg(not(test))]
+        {
+            let key = (args.to_vec(), env);
+            if let Some(plan) = self.plans.get(&key) {
+                return Ok(Rc::clone(plan));
+            }
+            let plan = Rc::new(plan_args(
+                self.console,
+                self.root,
+                args,
+                &key.1,
+                owner,
+                phase,
+            )?);
+            self.plans.insert(key, Rc::clone(&plan));
+            Ok(plan)
+        }
     }
 
     fn add(&mut self, profile: &str, sweep: &str, operation: &str, lines: Vec<String>) {
@@ -183,7 +220,12 @@ impl Graph<'_> {
                 LaneEntry::Attempt(attempt) => {
                     for run in attempt.runs() {
                         let env = self.env(sweep)?;
-                        let plan = self.plan(&args(sweep, run), env, Phase::Clippy)?;
+                        let plan = self.plan(
+                            &args(sweep, run),
+                            env,
+                            Phase::Clippy,
+                            sweep.owner("check", run.resolution.as_deref()),
+                        )?;
                         let operation = of_resolution(operation, run.resolution.as_deref());
                         self.add(profile, entry_of(sweep), &operation, describe(&plan));
                     }
@@ -212,7 +254,12 @@ impl Graph<'_> {
             };
             for request in attempt.support() {
                 let args = support::pre_build_args(sweep, request, &[]);
-                let plan = self.plan(&args, env.env.clone(), Phase::Prepare)?;
+                let plan = self.plan(
+                    &args,
+                    env.env.clone(),
+                    Phase::Prepare,
+                    sweep.owner("check", sweep.part_of(request.package())),
+                )?;
                 let operation = format!("build {}", request.package());
                 self.add(profile, entry_of(sweep), &operation, describe(&plan));
             }
@@ -253,7 +300,12 @@ impl Graph<'_> {
             };
             let mut args = vec!["test".to_owned(), "--no-run".to_owned()];
             args.extend(selection);
-            let plan = self.plan(&args, env.env.clone(), Phase::Prepare)?;
+            let plan = self.plan(
+                &args,
+                env.env.clone(),
+                Phase::Prepare,
+                sweep.owner("check", run.resolution.as_deref()),
+            )?;
             let mut lines = describe(&plan);
             lines.extend(test_programs(&plan, sweep.lane_filters()));
             lines.extend(policy(sweep));
@@ -292,7 +344,12 @@ impl Graph<'_> {
                 &ForwardedArgs::parse(&[]),
                 &[],
             ));
-            let plan = self.plan(&args, env.env.clone(), Phase::Test)?;
+            let plan = self.plan(
+                &args,
+                env.env.clone(),
+                Phase::Test,
+                sweep.owner("check", run.resolution.as_deref()),
+            )?;
             let declined: BTreeSet<String> = owed
                 .iter()
                 .flat_map(|facts| facts.rustdoc_dispositions().into_values())
@@ -476,6 +533,21 @@ fn name(unit: &Unit) -> String {
 }
 
 #[cfg(test)]
+pub(super) fn requests(
+    console: &ConsoleSession,
+    inputs: &PlanInputs<'_>,
+    cfg: &crate::config::DevConfig,
+) -> Result<Vec<(crate::front::Owner, Vec<String>)>, DevError> {
+    Ok(walk(
+        console,
+        inputs,
+        cfg.rustdoc.as_ref(),
+        &LintsConfig::default(),
+    )?
+    .requests)
+}
+
+#[cfg(test)]
 mod tests {
     use brokkr_build_plan::Dep;
 
@@ -503,7 +575,7 @@ mod tests {
         }
     }
 
-    fn plan() -> Plan {
+    pub(super) fn plan() -> Plan {
         let dep = |unit, kinds: &[DepKind]| Dep {
             unit,
             name: String::new(),

@@ -73,7 +73,7 @@ pub(super) fn marker_harness(
     let dir = crate::test_scratch::SCRATCH.dir("prepare", scratch);
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"custom\"\nharness = false\n",
+        "[workspace]\n[package]\nname = \"core\"\nversion = \"0.1.0\"\n\n[[test]]\nname = \"custom\"\nharness = false\n",
     )
     .unwrap();
     let marker = dir.join("RAN");

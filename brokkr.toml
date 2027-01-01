@@ -3,8 +3,7 @@ project = "brokkr"
 # Several bin targets since brokkr-rustc-guard; keep bare `brokkr run` on brokkr.
 [bin]
 default = "brokkr"
-# Plain cargo must install this workspace before brokkr can build itself.
-bootstrap_cargo_front = true
+install = ["brokkr-cargo", "brokkr"]
 
 # The smallest script bench there is: brokkr's own startup, end to end
 # through `brokkr bench startup` (`brokkr man bench`).
@@ -32,6 +31,7 @@ name = "default"
 resolve = "workspace"
 harness = "nextest"
 fail_fast = false
+build_packages = ["brokkr-cargo"]
 
 # Every workspace member inherits the root's lint policy. The phase parses
 # every selected manifest, but the inheritance rule applies only to one with
@@ -464,3 +464,8 @@ name = "litehtml-script-budgets-have-one-owner"
 pattern = '\b(?:timeout\s*:\s*[0-9]|const (?:MAX_IMAGE_BYTES|IMAGE_TRANSFER_DEADLINE_MS|MAX_IMAGE_CACHE_BYTES|MAX_IMAGE_CACHE_ENTRIES)\s*=\s*[0-9])'
 paths = ["src/litehtml/capture.js", "scripts/litehtml-prepare/prepare.js"]
 message = "declare browser and image budgets in the script policy JSON"
+
+# Publish with the newly installed front end, even on the first upgrade.
+[[install]]
+name = "cargo-front"
+run = { command = '"${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/brokkr-cargo" --publish' }

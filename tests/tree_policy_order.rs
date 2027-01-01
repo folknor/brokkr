@@ -808,3 +808,79 @@ fn main() {
         third.finish(true);
     }
 }
+
+/// A waiting CLI still has to build both packages after a different
+/// generation has replaced the plain name.
+#[test]
+fn install_uses_the_matching_planner() {
+    let (home, project) = checkout("upgrade");
+    let tools = home.join("tools");
+    fs::create_dir(&tools).unwrap();
+    let cli = tools.join("brokkr");
+    let plain = tools.join("brokkr-cargo");
+    let dir = PathBuf::from(std::env::var_os("BROKKR_TEST_BIN_DIR").unwrap());
+    for path in [&cli, &plain] {
+        let source = dir.join(path.file_name().unwrap());
+        if fs::hard_link(&source, path).is_err() {
+            fs::copy(source, path).unwrap();
+        }
+    }
+    assert!(
+        Command::new(&plain)
+            .arg("--publish")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let paired = tools.join(brokkr_build_plan::COMPATIBLE);
+    assert!(paired.is_file());
+    fs::remove_file(&plain).unwrap();
+    fs::write(&plain, "#!/bin/sh\ntouch wrong-format\nexit 2\n").unwrap();
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir_all(project.join("cargo-front/src")).unwrap();
+    fs::write(
+        project.join("brokkr.toml"),
+        "project='brokkr'\n[bin]\ninstall=['brokkr-cargo','brokkr']\n",
+    )
+    .unwrap();
+    fs::write(project.join("Cargo.toml"),
+        "[workspace]\nmembers=['cargo-front']\n[package]\nname='brokkr'\nversion='0.1.0'\nedition='2024'\n").unwrap();
+    fs::write(
+        project.join("cargo-front/Cargo.toml"),
+        "[package]\nname='brokkr-cargo'\nversion='0.1.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    for main in ["src/main.rs", "cargo-front/src/main.rs"] {
+        fs::write(project.join(main), "fn main() {}").unwrap();
+    }
+    let run = |args: &[&str]| {
+        command_in(Command::new(&cli), &home, &project, args)
+            .output()
+            .unwrap()
+    };
+    let banner = run(&["version"]);
+    assert!(String::from_utf8_lossy(&banner.stdout).contains(brokkr_build_plan::COMPATIBLE));
+    let result = run(&["install", "--debug"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(home.join(".cargo/bin/brokkr-cargo").is_file());
+    assert!(home.join(".cargo/bin/brokkr").is_file());
+    assert!(!project.join("wrong-format").exists());
+}
+
+#[test]
+fn nested_build_refuses_an_ambient_store() {
+    let (home, project) = checkout("outside");
+    fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+    let outside = SCRATCH
+        .run_root()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("forbidden");
+    let ran = brokkr(&home, &project, &["build", "sample"])
+        .env("CARGO_TARGET_DIR", &outside)
+        .output()
+        .unwrap();
+    assert!(!ran.status.success());
+    assert!(stderr(&ran).contains("outside scratch"), "{}", stderr(&ran));
+}

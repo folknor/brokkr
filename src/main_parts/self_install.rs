@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 // Private argv[0] survives exec without leaking a retry flag to child commands.
 const RETRY: &str = "brokkr-self-install";
 
-fn own_manifests(dir: &Path) -> bool {
+pub(crate) fn own_manifests(dir: &Path) -> bool {
     let package = |path: &str, name: &str| {
         manifest::read_manifest(&dir.join(path))
             .is_ok_and(|doc| manifest::package_name(&doc) == Some(name))

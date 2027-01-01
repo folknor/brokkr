@@ -396,10 +396,10 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     let captured = captured?;
     let built = settled.map_err(refused)?;
     if captured.ending.exit_code() == Some(2)
-        && String::from_utf8_lossy(&captured.stderr).contains("must come from the same commit")
+        && String::from_utf8_lossy(&captured.stderr).contains("and this program reads")
     {
         return Err(DevError::Refused(format!(
-            "{}. Run `cargo install --locked --path .` in brokkr's cargo-front directory, then retry",
+            "{}. Run `brokkr install` in brokkr's checkout, then retry",
             String::from_utf8_lossy(&captured.stderr).trim()
         )));
     }
@@ -732,6 +732,8 @@ fn store(
             own.as_ref()
         }
     };
+    build_store::check_path(target)?;
+    build_store::check_path(checkout)?;
     std::fs::create_dir_all(target)?;
     let opened = match stores.entry(target.canonicalize()?) {
         std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -873,22 +875,94 @@ fn refused(error: brokkr_build_store::Error) -> DevError {
     DevError::Build(error.to_string())
 }
 
-/// `brokkr-cargo`, next to this brokkr or on `PATH`. The two are installed
-/// together, and the files they exchange say so when they don't match.
+/// Try both locations for our own generation before accepting a plain
+/// front end. The file format check still applies to either.
+#[cfg(not(test))]
 pub(crate) fn program() -> Result<PathBuf, DevError> {
-    let name = brokkr_build_plan::FRONT_END;
-    let beside = crate::build_info::companions::sibling_bin_dir()?.join(name);
-    if beside.is_file() {
-        return Ok(beside);
-    }
+    let beside = crate::build_info::companions::sibling_bin_dir()?;
     let path = crate::startup::var_os("PATH");
-    crate::process::spawn::lookup_executable(name, Path::new("/"), path.as_deref()).map_err(|_| {
-        DevError::Refused(format!(
-            "{name} is not installed next to brokkr or on PATH, and brokkr builds with it, itself \
-             included; run `cargo install --locked --path .` in the cargo-front \
-             directory of brokkr's checkout"
-        ))
-    })
+    for name in [brokkr_build_plan::COMPATIBLE, brokkr_build_plan::FRONT_END] {
+        let sibling = beside.join(name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        if build_store::test_root().is_none()
+            && let Ok(found) =
+                crate::process::spawn::lookup_executable(name, Path::new("/"), path.as_deref())
+        {
+            return Ok(found);
+        }
+    }
+    Err(DevError::Refused(
+        "brokkr-cargo is missing beside brokkr and on PATH. Run `brokkr install` in brokkr's checkout".into(),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) fn program() -> Result<PathBuf, DevError> {
+    let dir = crate::startup::var_os(brokkr_child_env::TEST_BIN_DIR_ENV)
+        .ok_or_else(|| DevError::Refused("missing BROKKR_TEST_BIN_DIR".into()))?;
+    let path = Path::new(&dir).join(brokkr_build_plan::FRONT_END);
+    if !path.is_absolute() || !path.is_file() {
+        return Err(DevError::Refused(format!(
+            "missing test front end {}",
+            output::path(&path)
+        )));
+    }
+    Ok(path)
+}
+
+/// Compare the check graph before planning with the census before settlement.
+/// The store ignores diagnostic arguments and documentation visibility.
+#[cfg(test)]
+pub(crate) fn compare_graph(
+    console: &ConsoleSession,
+    root: &Path,
+    config: &crate::config::DevConfig,
+    requests: Vec<(Owner, Vec<String>)>,
+    extra_docs: &[(&str, Option<&str>)],
+) -> Result<(), DevError> {
+    let metadata = metadata::load(console, root, Query::workspace(), &[], None)?;
+    let members = WorkspaceMembers::of(&metadata);
+    let key = |name: &str, part: Option<&str>, op: &Operation, targets: &Targets| {
+        let operation = match op {
+            Operation::Build => "build",
+            Operation::Test => "test",
+            Operation::Check => "check",
+            Operation::Clippy { .. } => "clippy",
+            Operation::Doc { .. } => "doc",
+            Operation::Doctest => "doctest",
+        };
+        format!("{name} {part:?} {operation} {targets:?}")
+    };
+    let mut graph = BTreeSet::new();
+    for (owner, args) in requests {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let request = request::parse(&args, root, &members)?;
+        let Sweep::Configured(name) = owner.sweep else {
+            return Err(DevError::Internal(format!("unexpected one-off {args:?}")));
+        };
+        graph.insert(key(
+            &name,
+            owner.part.as_deref(),
+            &request.operation,
+            &request.targets,
+        ));
+    }
+    for &(name, part) in extra_docs {
+        assert!(graph.insert(key(name, part, &Operation::Doctest, &Targets::Default)));
+    }
+    let mut kept = BTreeSet::new();
+    for build in ConfiguredBuilds::of(config)?.census(&metadata)? {
+        kept.insert(key(
+            &build.sweep,
+            build.part.as_deref(),
+            &build.operation,
+            &build.targets.expect("fixture has specific targets"),
+        ));
+    }
+    assert_eq!(graph, kept);
+    Ok(())
 }
 
 #[cfg(test)]

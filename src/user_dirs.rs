@@ -17,8 +17,13 @@ pub(crate) use brokkr_lock::home::state_dir_at as brokkr_state_dir_at;
 
 /// Check the per-user home at command and config entry points.
 pub(crate) fn checked_home() -> Result<Option<PathBuf>, crate::error::DevError> {
-    brokkr_lock::home::checked_home(crate::startup::var_os)
-        .map_err(|error| crate::error::DevError::Config(error.into()))
+    let home = brokkr_lock::home::checked_home(crate::startup::var_os)
+        .map_err(|error| crate::error::DevError::Config(error.into()))?;
+    #[cfg(not(test))]
+    if let Some(path) = &home {
+        crate::build_store::check_path(path)?;
+    }
+    Ok(home)
 }
 
 /// The optional directory for callers after startup has checked HOME.

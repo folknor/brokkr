@@ -835,10 +835,17 @@ Build stamp) and runs the project's `[[install]]` steps (see Post-install
 steps). `cargo install --path` installs every bin the package has, so the
 selection is by package, not by target.
 
-In brokkr's checkout, `[bin] bootstrap_cargo_front = true` installs and
-stamps `brokkr-cargo` first. Plain cargo runs in `cargo-front/` with
-`--locked` and the release profile, even with `--unlocked` or a profile
-override. This works with a missing or incompatible front end.
+In brokkr's checkout, `brokkr install` installs `brokkr-cargo` first.
+Without a matching front end it uses plain Cargo for that package, with
+`--locked` and the release profile. The separate-workspace option
+`[bin] bootstrap_cargo_front = true` always uses that bootstrap.
+
+The final step adds a hard link to the stamped front end under a name
+with a compatibility ID. Queued commands keep using their matching
+front ends. A later install with an empty queue removes retired links
+after 30 days. Cargo tracks only the plain name. If you set Cargo's
+`install.root`, set `CARGO_INSTALL_ROOT` to the same directory so the
+step can locate the new program.
 
 If the installed brokkr rejects a new config key, run `brokkr install` in
 brokkr's checkout root as usual. Brokkr checks the project name and both
@@ -982,7 +989,12 @@ an error reading the
 checkout, brokkr fails before installing any package. If brokkr cannot write
 a stamp after installing a bin, it fails the command and names the bin.
 
-`brokkr --version` prints brokkr's own stamp and protocol. The banner shows
+`brokkr version` and `brokkr --version` print brokkr's stamp and protocol.
+The `front:` line shows the selected front end and its stamp. brokkr
+looks beside itself and then on `PATH` for its compatibility ID. If
+neither has it, brokkr tries the plain name and reports the fallback.
+
+The banner shows
 the first nine hex digits of the commit as the build script saw it, with
 `-dirty` for changes Git reports, and `-unknown` when the script resolves
 HEAD but can't confirm its status.

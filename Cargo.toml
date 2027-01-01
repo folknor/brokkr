@@ -4,8 +4,8 @@
 # lint policy below.
 [workspace]
 resolver = "3"
-members = ["crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/build-store", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
-default-members = [".", "crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/build-store", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
+members = ["cargo-front", "crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/build-store", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
+default-members = ["cargo-front", ".", "crates/bench-store", "crates/build-plan", "crates/build-stamp", "crates/build-store", "crates/cargo-flags", "crates/child-env", "crates/exec-fd", "crates/fs-regular", "crates/lock", "crates/marker-fifo", "crates/marker-report", "crates/paths", "crates/policy", "crates/provenance", "crates/results-client", "crates/rustc-args", "crates/server-policy", "crates/sqlite", "crates/test-scratch"]
 
 [workspace.package]
 edition = "2024"
@@ -16,7 +16,7 @@ license = "Apache-2.0"
 glob = "0.3"
 percent-encoding = "2"
 libc = "0.2.191"
-rusqlite = "0.44.0"
+rusqlite = "0.42.0"
 serde = "1"
 serde_json = "1.0.150"
 toml = "1.1.3"
@@ -78,8 +78,7 @@ brokkr-policy = { path = "crates/policy" }
 brokkr-paths = { path = "crates/paths" }
 brokkr-provenance = { path = "crates/provenance" }
 brokkr-build-stamp = { path = "crates/build-stamp" }
-# What brokkr and its cargo front end tell each other. The front end is a
-# workspace of its own (cargo-front/), not a bin of this one.
+# What brokkr and its cargo front end tell each other.
 brokkr-build-plan = { path = "crates/build-plan" }
 # Where those builds are kept in the target directory, and how long.
 brokkr-build-store = { path = "crates/build-store" }

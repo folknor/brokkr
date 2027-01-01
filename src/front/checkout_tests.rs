@@ -8,6 +8,10 @@ fn shared_target_runs_each_checkouts_own_tests() -> Result<(), DevError> {
     let console = ConsoleSession::new();
     let root = crate::test_scratch::cargo_fixture("two-copies");
     let mut observed = Vec::new();
+    console.run_msg(&format!(
+        "test front end {}",
+        crate::output::path(&super::program()?)
+    ));
     for (order, names) in [["old", "fixed"], ["fixed", "old"]].iter().enumerate() {
         let base = root.join(order.to_string());
         let target = base.join("shared");

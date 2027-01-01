@@ -7,12 +7,40 @@ cargo it links. Read it before changing `cargo-front/` or `crates/build-plan/`.
 
 brokkr runs the front end from `src/front/` for builds in its build store.
 "Builds through the front end" in `reference/check-internals.md` has that
-side. brokkr looks next to its own executable and then on `PATH`.
+side. The root check builds and tests both programs together.
 
-In brokkr's checkout, `[bin] bootstrap_cargo_front = true` adds the separate
-workspace to the start of the install selection, including `--names`.
-Plain cargo installs it from its own directory before the first build that
-needs it. The usual install code stamps it from cargo's artifact records.
+## Choosing a front end
+
+The two programs share a compatibility ID. The build script in
+`crates/build-plan/` hashes its own script, manifest and sources, the
+front end's sources and manifest (including the pinned cargo), and the
+root Cargo config that sets the release channel. It hashes relative paths
+and file contents in sorted order. An unrelated commit leaves the ID alone.
+
+brokkr tries `brokkr-cargo-ID` beside itself and then on `PATH`. It tries
+`brokkr-cargo` in the same order if neither has its ID. The receiver
+checks `FORMAT` in either case. The rustc guard checks the compile lease
+and capability independently of the executable name. The stray scan
+accepts the truncated process name as a candidate and checks the full
+executable name before signalling.
+
+The root install selection names the front end first. An installer with
+its own matching front end uses that for both builds, even after Cargo
+replaces the plain name. Without a match, plain Cargo installs the front
+end from its directory with `--locked` in release mode. That lets a
+manual installation of brokkr alone bootstrap the pair.
+
+The post-install step runs the newly stamped front end. It publishes a
+hard link under its own ID by rename. This also works on the first upgrade
+from an installer that only knows the plain name. The link shares the
+stamp. Only the plain name belongs to Cargo's install ledger.
+
+Replacing the plain name drops a link, so inode change time measures
+retirement even after a long interval between installs. After a successful
+install, brokkr skips cleanup if the lock queue has waiters. Otherwise
+it removes single-link generations older than 30 days, sparing its own ID.
+An interrupted install can leave the new pair with only the plain name.
+Run `brokkr install` again to publish the link.
 
 ## Why cargo is linked
 
@@ -31,22 +59,19 @@ selected and every unit only they needed, writes down where the rest goes, and
 lets cargo build it. Cargo still decides what is stale and how to compile it.
 It is linked unpatched, so moving it means compiling, not merging.
 
-## Its own workspace
+## Checking both programs
 
-`cargo-front/` isn't a member of brokkr's workspace. Cargo and brokkr link
-different versions of the SQLite bindings, and a lockfile can hold only one
-version of a crate that links a native library. It also keeps cargo, its
-hundreds of dependencies and the system's OpenSSL out of brokkr's own build.
+The workspace uses cargo's version of `rusqlite` (0.42). The single
+lockfile resolves one native SQLite binding. The workspace trial passed
+the front end's comparisons with the toolchain and an upgrade from
+7401cf47. A warm root check on bygg took 16.1s with 1,492 fresh artifacts
+and none rebuilt.
 
-It has its own `Cargo.lock` and `brokkr.toml`. Build and check it from its
-directory:
-
-```sh
-brokkr -C cargo-front check
-```
-
-`brokkr check` in the root doesn't cover it, apart from the checks that read
-tracked files.
+Run `brokkr check` at the root. The default sweep builds `brokkr-cargo`
+as a support package. Unit tests require it in `BROKKR_TEST_BIN_DIR`.
+Integration tests verify that directory also contains the CLI they run.
+The nested CLI searches only beside itself. The member's `brokkr.toml`
+keeps `brokkr -C cargo-front check` available for the front end's tests.
 
 ## Its C libraries
 
@@ -63,7 +88,7 @@ their crates:
 - A release build takes about as long as it did against the system's OpenSSL.
 - Certificates still come from the host.
 - A security fix in OpenSSL arrives by updating `openssl-src` in
-  `cargo-front/Cargo.lock` and installing again, not with the system's updates.
+  `Cargo.lock` and installing again, not with the system's updates.
 
 `scripts/cargo-front-network.py` checks that a build can still download a crate.
 
@@ -223,5 +248,5 @@ rebuilds what the other built.
 
 One such difference is known. Cargo must be built with
 `CFG_RELEASE_CHANNEL=nightly` to behave as the nightly it is.
-`cargo-front/.cargo/config.toml` sets it, and the front end doesn't compile
-without it, so build it from its own directory.
+The workspace's `.cargo/config.toml` sets it. The front end refuses to
+compile without it.

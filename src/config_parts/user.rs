@@ -271,6 +271,7 @@ pub(super) fn load_user_table(warn: &mut dyn FnMut(&str)) -> Result<UserConfigRe
         };
         return Ok(UserConfigRead::Absent(absence));
     };
+    crate::build_store::check_path(&path)?;
     match read_user_table(Some(path.clone()), explicit, warn)? {
         Some(layer) => Ok(UserConfigRead::Loaded(layer)),
         None if explicit => Ok(UserConfigRead::Absent(UserConfigAbsence::MissingOverride(

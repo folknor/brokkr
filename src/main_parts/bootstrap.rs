@@ -195,7 +195,8 @@ fn run_public(console: &ConsoleSession, entered: Result<Option<&Path>, DevError>
     }
     let entered = entered.map(drop);
     let words = startup::public_words();
-    let version = matches!(words, [flag, ..] if flag == "--version" || flag == "-V");
+    let version =
+        matches!(words, [flag, ..] if flag == "--version" || flag == "-V" || flag == "version");
     if version && entered.is_err() {
         // Clap would answer the flag and exit 0 before the failure is reported.
         ProcessVerdict::from_result(&entered).render(console).exit();

@@ -66,6 +66,7 @@ fn is_cargo_family(comm: &str) -> bool {
             | "brokkr-rustc-guard"
             | brokkr_build_plan::FRONT_END
     ) || comm.starts_with("cargo-")
+        || comm.starts_with("brokkr-cargo-")
 }
 
 fn is_cargo_executable(name: &str) -> bool {
@@ -80,7 +81,8 @@ fn is_cargo_executable(name: &str) -> bool {
             | "clippy-driver"
             | "brokkr-rustc-guard"
             | brokkr_build_plan::FRONT_END
-    ) || is_build_script(name)
+    ) || brokkr_build_plan::compatibility_name(name)
+        || is_build_script(name)
 }
 
 fn is_build_script(name: &str) -> bool {
@@ -629,7 +631,8 @@ fn has_scoped_lock(
                         name,
                         Some(".cargo-lock" | ".cargo-build-lock" | ".cargo-artifact-lock")
                     ) && FileId::from_path(&path) == Some(id);
-                    let attempt = executable == brokkr_build_plan::FRONT_END
+                    let attempt = (executable == brokkr_build_plan::FRONT_END
+                        || brokkr_build_plan::compatibility_name(executable))
                         && mode == "READ"
                         && in_build_dirs(dirs, &path)
                         && holds_attempt(proc, &path, id);
@@ -982,6 +985,9 @@ fn build_dirs(console: &ConsoleSession, root: &Path) -> Result<Vec<PathBuf>, Dev
         Some(target) => vec![target],
         None => live_dirs(root),
     };
+    for path in &paths {
+        crate::build_store::check_path(path)?;
+    }
     Ok(paths
         .into_iter()
         .filter_map(|dir| fs::canonicalize(dir).ok())
@@ -1415,6 +1421,10 @@ mod tests {
         assert!(is_cargo_family("brokkr-rustc-guard"));
         assert!(is_cargo_family("brokkr-cargo"));
         assert!(is_cargo_executable("brokkr-cargo"));
+        let name = brokkr_build_plan::COMPATIBLE;
+        assert!(is_cargo_family(&name[..15]));
+        assert!(is_cargo_executable(name));
+        assert!(!is_cargo_executable("brokkr-cargo-env"));
         // brokkr itself must never be reapable.
         assert!(!is_cargo_family("brokkr"));
     }

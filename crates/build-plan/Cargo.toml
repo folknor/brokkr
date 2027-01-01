@@ -1,7 +1,6 @@
 # What brokkr and its cargo front end (cargo-front/) tell each other: the
 # request for one build, the plan written before its first compiler starts and
-# the outcome written when it ends. The front end is a workspace of its own, so
-# this crate is the only code the two share.
+# the outcome written when it ends.
 [package]
 name = "brokkr-build-plan"
 version = "0.1.0"
@@ -16,6 +15,9 @@ path = "src/lib.rs"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 brokkr-paths = { path = "../paths" }
+
+[build-dependencies]
+blake3 = "1"
 
 [dev-dependencies]
 brokkr-test-scratch = { path = "../test-scratch" }

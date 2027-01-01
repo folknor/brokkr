@@ -64,3 +64,17 @@ pub(crate) fn process_global_lock() -> std::sync::MutexGuard<'static, ()> {
     SEQ.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+
+#[test]
+fn test_builds_refuse_ambient_paths() -> std::io::Result<()> {
+    use crate::build_store::check_path as require_private;
+    let root = cargo_fixture("boundaries");
+    let outside = Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::os::unix::fs::symlink(outside, root.join("link"))?;
+    assert!(require_private(&root.join("new/target")).is_ok());
+    assert!(require_private(&root.join("link/new")).is_err());
+    assert!(require_private(&root.join("new/../target")).is_err());
+    assert!(require_private(&outside.join("target")).is_err());
+    assert!(crate::build_store::budget(&crate::output::ConsoleSession::new()).is_err());
+    Ok(())
+}

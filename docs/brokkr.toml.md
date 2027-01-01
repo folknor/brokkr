@@ -1104,8 +1104,8 @@ The keys:
 - **`install_feature_check`**: when `brokkr check` compiles the selected
   packages' bins, each package resolved alone, in place of the check of every
   member. See "install_feature_check" below.
-- **`bootstrap_cargo_front`**: brokkr's own checkout sets this to `true` to
-  install `brokkr-cargo` from `cargo-front/` first. Defaults to `false`.
+- **`bootstrap_cargo_front`**: set this to `true` to install `brokkr-cargo`
+  first from a separate workspace in `cargo-front/`. Defaults to `false`.
   See `brokkr man run install`.
 - **`install_enabled`**: `false` in the composed config turns `brokkr
   install` off for the project: it refuses before building, and `install

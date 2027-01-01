@@ -37,6 +37,9 @@ pub const EXEC_ENV: &str = "BROKKR_EXEC";
 // Test and reserved launches stamp the orphan reaper's run token when one
 // is registered. Descendants inherit it. An empty token names no run.
 pub const TEST_RUN_ENV: &str = "BROKKR_TEST_RUN";
+// Set only by brokkr's integration harness for a nested command. It
+// restricts build state to that test run and disables planner lookup on PATH.
+pub const TEST_SCRATCH_ENV: &str = "BROKKR_TEST_SCRATCH";
 // Serve stamps a generation token on the server and its peer. Presence
 // blocks nesting, even if empty. The reaper matches the exact token.
 pub const SERVE_ENV: &str = "BROKKR_SERVE";

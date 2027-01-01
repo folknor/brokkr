@@ -34,6 +34,7 @@ impl Host {
             .unwrap();
         fs::create_dir_all(root.join("project/checkout")).unwrap();
         fs::create_dir(root.join("caller")).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
         fs::write(
             root.join("project/brokkr.toml"),
             "project = \"fixture\"\n[program.where]\ncommand = [\"/bin/pwd\", \"-P\"]\n\

@@ -719,6 +719,12 @@ through `plan_check` instead, and asks the front end about each build with the
 arguments the phases would use. A phase that builds something new, or with other
 arguments, has to be added there too, or a change of it doesn't show.
 
+The test `graph_and_store_agree_before_planning` records each request
+before the graph cache and the front end. It compares sweep, part,
+operation and targets with the store census in both directions. Its
+fixtures name extra doctest selections explicitly. Fixture lints and
+complete-claim inventory builds remain outside the graph.
+
 A feature claim takes production and build dependencies from a plan of the
 libraries and programs alone, and dev-dependencies from one of all targets. In a
 build that has tests, cargo lets dev-dependencies lend their features to

@@ -38,6 +38,42 @@ impl From<Error> for DevError {
     }
 }
 
+/// The integration harness starts the production binary, with a private
+/// home and this absolute, canonical scratch root.
+#[cfg(not(test))]
+pub(crate) fn test_root() -> Option<PathBuf> {
+    crate::startup::var_os(brokkr_child_env::TEST_SCRATCH_ENV).map(PathBuf::from)
+}
+
+/// Check before creation, resolving every existing ancestor. A missing
+/// component followed by `..` must not turn into an escape after mkdir.
+pub(crate) fn check_path(path: &Path) -> Result<(), crate::error::DevError> {
+    let refused = || {
+        crate::error::DevError::Refused(format!(
+            "test build path outside scratch: {}",
+            crate::output::path(path)
+        ))
+    };
+    #[cfg(test)]
+    let root = crate::test_scratch::SCRATCH
+        .run_root()
+        .ok_or_else(refused)?
+        .canonicalize()?;
+    #[cfg(not(test))]
+    let Some(root) = test_root() else {
+        return Ok(());
+    };
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) if ancestor.canonicalize()?.starts_with(&root) => return Ok(()),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound && ancestor.file_name().is_some() => {}
+            _ => return Err(refused()),
+        }
+    }
+    Err(refused())
+}
+
 /// What waits until the lock is free.
 enum Waiting {
     /// The trash of the store in this target directory.
@@ -87,6 +123,7 @@ pub(crate) fn dispose(console: &ConsoleSession) {
 
 /// Open the store in `target`, and list it.
 pub(crate) fn open(hold: &LockGuard, target: &Path) -> Result<Store, DevError> {
+    check_path(target)?;
     let store = Store::open(target, &hold.lock_metadata()?)?;
     let target = target_of(&store);
     wait(Waiting::Store(target.to_owned()));
@@ -124,8 +161,15 @@ fn enlist(list: &Path, target: &Path) -> io::Result<()> {
 }
 
 fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
+    check_path(list).map_err(io::Error::other)?;
     match std::fs::read_to_string(list) {
-        Ok(text) => Ok(text.lines().map(PathBuf::from).collect()),
+        Ok(text) => {
+            let paths: BTreeSet<_> = text.lines().map(PathBuf::from).collect();
+            for path in &paths {
+                check_path(path).map_err(io::Error::other)?;
+            }
+            Ok(paths)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(error) => Err(error),
     }
@@ -134,6 +178,8 @@ fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
 /// This machine's budget: the user-wide config's, or the defaults. No project
 /// can set it, since it decides over every project's builds.
 pub(crate) fn budget(console: &ConsoleSession) -> Result<Budget, DevError> {
+    #[cfg(test)]
+    check_path(&crate::user_dirs::checked_home()?.unwrap_or_default())?;
     let sources = crate::config::compose_user_only(console)?;
     let limits = sources
         .user_layer()
@@ -475,6 +521,15 @@ mod tests {
                 .iter()
                 .any(|w| matches!(w, Waiting::Store(path) if path == &target))
         );
+    }
+
+    #[test]
+    fn tests_refuse_a_host_list_or_a_list_naming_a_host_store() {
+        let root = crate::test_scratch::SCRATCH.dir("build_store", "boundary");
+        let list = root.join("build-stores");
+        assert!(listed(Path::new(env!("CARGO_MANIFEST_DIR"))).is_err());
+        std::fs::write(&list, env!("CARGO_MANIFEST_DIR")).unwrap();
+        assert!(listed(&list).is_err());
     }
 
     #[test]

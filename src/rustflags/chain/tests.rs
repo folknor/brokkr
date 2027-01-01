@@ -86,7 +86,13 @@ fn config_env_merges_per_key_as_cargo_merges() {
     assert_eq!(foo.value, physical.join("data").into_os_string());
     let bar = env.iter().find(|e| e.key == "BAR").unwrap();
     assert_eq!(bar.value, std::ffi::OsStr::new("high"));
-    assert_eq!(env.len(), 2);
+    // Ancestor configs can contribute unrelated keys.
+    assert_eq!(
+        env.iter()
+            .filter(|e| matches!(e.key.as_str(), "FOO" | "BAR"))
+            .count(),
+        2
+    );
 
     std::fs::write(inner.join(".cargo/config.toml"), "[env]\nFOO = \"plain\"\n").unwrap();
     let files = read_config_files_under(&inner, EffectiveEnv::new(&[("CARGO_HOME", "h")])).unwrap();

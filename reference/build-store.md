@@ -335,6 +335,16 @@ After a build, the deletions wait for the lock.
 the floor is at least that share, so the gate never refuses what eviction could
 have helped.
 
+## Test stores
+
+Unit tests open their own stores in the scratch allocator's run directory.
+They bypass the host list and budget. A nested CLI gets a scratch root
+from the integration harness through `BROKKR_TEST_SCRATCH`. Its home,
+checkout, target, store list and listed stores must stay under that root.
+The check resolves existing ancestors before creating a directory.
+A private home gives the nested CLI a separate lock. Store admission
+still applies.
+
 ## Pins are copies
 
 A served program outlives the build. `pin_libraries` copies the shared libraries

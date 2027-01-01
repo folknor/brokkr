@@ -13,7 +13,7 @@ cargo install --locked --path .
 brokkr install
 ```
 
-The second program, `brokkr-cargo`, does brokkr's builds. It needs a C compiler, `make` and `perl`. In brokkr's checkout, `brokkr install` installs and stamps it before building brokkr itself.
+The second program, `brokkr-cargo`, does brokkr's builds. It needs a C compiler, `make` and `perl`. In brokkr's checkout, `brokkr install` installs and stamps it before building brokkr itself. The last step links it under its compatibility name for queued commands. Run `brokkr version` to see the selected pair.
 
 ## How it works
 

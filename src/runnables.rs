@@ -1376,10 +1376,11 @@ pub fn cmd_install(
     // installed. There is no resume record: a rerun is a fresh install from
     // the inputs of that moment over whatever the failed run left, which is
     // what Cargo itself does after it replaces some bins and fails on one.
+    let (own_front, bootstrap_front) = front_install(&selected, &workspace_root, cfg);
     let mut planned = Vec::with_capacity(selected.len());
     let mut needs_objcopy = false;
     for (index, (package, stamp)) in selected.into_iter().zip(stamps).enumerate() {
-        let bootstrap = index == 0 && cfg.is_some_and(|c| c.bootstrap_cargo_front);
+        let bootstrap = index == 0 && bootstrap_front;
         let (cwd, install_profile, locked) = if bootstrap {
             (
                 package.package_dir.clone(),
@@ -1409,6 +1410,7 @@ pub fn cmd_install(
         None
     };
 
+    let mut front_dir = None;
     for (package, stamp, publication, mut cargo_args, mut env, cwd, bootstrap) in planned {
         if !bootstrap && !unlocked && !has_lock {
             console.run_msg(&format!(
@@ -1447,8 +1449,79 @@ pub fn cmd_install(
             &stdout,
             &mut objcopy,
         )?;
+        if own_front
+            && package.name == brokkr_build_plan::FRONT_END
+            && let Publication::Known { bin, .. } = publication
+        {
+            front_dir = Some(bin);
+        }
     }
-    plan.execute(console, lock)
+    plan.execute(console, lock)?;
+    if let Some(dir) = front_dir
+        && let Err(error) = expire_fronts(&dir)
+    {
+        console.warn(&format!("cannot retire old cargo front ends: {error}"));
+    }
+    Ok(())
+}
+
+/// Whether we are installing brokkr's own front end and whether plain
+/// Cargo must install the first package.
+fn front_install(
+    selected: &[InstallPackage],
+    workspace_root: &Path,
+    cfg: Option<&BinConfig>,
+) -> (bool, bool) {
+    let own = selected.first().is_some_and(|p| {
+        p.name == brokkr_build_plan::FRONT_END
+            && p.package_dir == workspace_root.join("cargo-front")
+            && crate::main_parts::own_manifests(workspace_root)
+    });
+    // A manual install of brokkr alone has no matching planner yet.
+    let bootstrap_front = cfg.is_some_and(|c| c.bootstrap_cargo_front)
+        || (own
+            && !crate::front::program().is_ok_and(|p| p.ends_with(brokkr_build_plan::COMPATIBLE)));
+    (own, bootstrap_front)
+}
+
+/// Replacing the plain name drops a hard link and advances ctime. Even a
+/// years-old installation therefore gets the entire grace period. Skip
+/// collection altogether while another brokkr waits in this lock queue.
+fn expire_fronts(dir: &Path) -> Result<(), DevError> {
+    use crate::lockfile;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    if let Some(queue) = lockfile::queue_dir()?
+        && !lockfile::queue::list(&queue.fd_path())?.is_empty()
+    {
+        return Ok(());
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    retire_before(
+        dir,
+        i64::try_from(now.as_secs()).unwrap_or_default() - 30 * 24 * 60 * 60,
+    )
+}
+
+fn retire_before(dir: &Path, cutoff: i64) -> Result<(), DevError> {
+    use std::os::unix::fs::MetadataExt as _;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != brokkr_build_plan::COMPATIBLE
+            && name
+                .to_str()
+                .is_some_and(brokkr_build_plan::compatibility_name)
+        {
+            let meta = entry.metadata()?;
+            if meta.is_file() && meta.nlink() == 1 && meta.ctime() < cutoff {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Install the root package without a front end. Pin the destination so the
@@ -1790,6 +1863,25 @@ pub(crate) fn run_cargo(
 mod tests {
     use super::*;
     use crate::error::ProcessVerdict;
+
+    #[test]
+    fn only_retired_fronts_age_out() -> Result<(), DevError> {
+        let dir = crate::test_scratch::SCRATCH.dir("runnables", "retire");
+        let old = dir.join(format!("brokkr-cargo-{}", "0".repeat(64)));
+        let current = dir.join(format!("brokkr-cargo-{}", "1".repeat(64)));
+        let own = dir.join(brokkr_build_plan::COMPATIBLE);
+        let other = dir.join("brokkr-cargo-other");
+        for file in [&old, &current, &own, &other] {
+            std::fs::write(file, "")?;
+        }
+        std::fs::hard_link(&current, dir.join("brokkr-cargo"))?;
+        retire_before(&dir, 0)?;
+        assert!(old.exists());
+        retire_before(&dir, i64::MAX)?;
+        assert!(!old.exists());
+        assert!(own.exists() && current.exists() && other.exists());
+        Ok(())
+    }
 
     #[test]
     fn publication_keeps_the_ledger_spelling_and_normalizes_only_bins() -> std::io::Result<()> {

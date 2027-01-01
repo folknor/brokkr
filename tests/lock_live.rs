@@ -34,6 +34,7 @@ impl Host {
         let root = SCRATCH.dir("lock_live", name);
         let (project, home) = (root.join("project"), root.join("home"));
         std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "[workspace]\n").unwrap();
         std::fs::create_dir(&home).unwrap();
         let mut git = Command::new("git");
         for name in brokkr_child_env::GIT_REPOSITORY_ENV {
