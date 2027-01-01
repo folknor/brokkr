@@ -249,12 +249,12 @@ fn run_library(
         args: launch.argv.get(1..).unwrap_or_default(),
         cwd: &launch.cwd,
     };
-    let failing = failing_command(console, &format!("failing command: {command}"), "");
+    let failing = || failing_command(console, &format!("failing command: {command}"), "");
     if let Some(hung) = &run.hung {
         return Err(DevError::ReportedDiagnostic(console.report_errors([
             format!("a doctest exceeded its deadline in sweep '{unit}' - stopping"),
             test_runner::format_hung_test(hung, lane.project_root),
-            failing,
+            failing(),
         ])));
     }
     let stdout = String::from_utf8_lossy(&run.captured.stdout);
@@ -282,7 +282,7 @@ fn run_library(
                 "doctests of {} failed:",
                 output::path(&launch.subject)
             ));
-            console.error(&failing);
+            console.error(&failing());
             console.error(&test_runner::filter_test(&stdout, &stderr).text);
             for reason in run.outcome.structural_reasons() {
                 console.error(&format!("test record: {reason}"));
