@@ -1,7 +1,8 @@
 # Keeping the build solver and the store right
 
 Written 2026-12-31, at 55827c7d. Checkout identity is done in 7cf5481a.
-Landing 1 is done in 40ea9d8c and landing 2 in 65a7d255. Landing 4 and the documentation part of landing 3 are done.
+Landing 1 is done in 40ea9d8c and landing 2 in 65a7d255.
+Landing 4 is done in 24428380 and documentation variants in 39f94f82.
 The rest of landing 3 and landings 5 and 6 remain.
 
 `brokkr-cargo` works out which directories a build uses, and the build store keeps those that
@@ -207,7 +208,7 @@ out not to work, do what works and correct this file.
 | 1 | Done in 40ea9d8c, including old modification times | 1, 2 | Medium to large, many small parts |
 | 2 | Done in 65a7d255, one workspace and side-by-side front ends | 3, the name from 8 | Large, and the least certain |
 | 4 | Done in 24428380, one test of the whole | 5 | Medium to large |
-| 3 | Documentation variants done. Say why something was built remains | 4, 6 | Large |
+| 3 | Documentation variants done in 39f94f82. Reasons remain | 4, 6 | Large |
 | 5 | Plain cargo never compiles | 8 | Large |
 | 6 | One list of builds | 7 | The largest |
 
@@ -331,7 +332,32 @@ Format 5 names the private directory in the plan and distinguishes a
 diagnostic request from a site. The store schema stays the same. The
 unit's hash goes into place last with its JSON, timestamp, dependency
 information and messages. The input digest stays in the private directory.
-No changes to Cargo, the outcome or history.
+No changes to Cargo, the outcome fields or history.
+
+Compared the installed release at 40df8152 with a local release of the
+change in 39f94f82, on bygg. Each private clone used the same private
+target before and after. The table gives three unchanged full checks
+after a priming check on each side. Times come from check history, which
+excludes lock waits. A RUSTDOC wrapper counted documentation calls
+separately from capability probes and doctests. The inherited wrapper
+made the measured builds ad hoc. The sequence test declares the wrapper in
+`build_env` and checks configured retention.
+
+| Project and phase | Before | After |
+|---|---|---|
+| straumr a2f92379 full | 92.14s, 89.85s, 89.98s | 84.29s, 81.90s, 81.15s |
+| straumr rustdoc | 13.9s, 14.2s, 13.9s | 5.1s, 5.0s, 5.1s |
+| straumr documentation calls | 111, 111, 111 | 0, 0, 0 |
+| bifrost eb43b88c full | 29.25s, 28.83s, 28.50s | 28.25s, 28.55s, 28.05s |
+
+All 29 documentation sweeps still ran, as did all 22 doctest calls.
+The full check passed 9,517 tests with 42 ignored. The 122 documentation
+units in the plans used 111 private directories. They occupied 2,727,936
+bytes on disk after priming and after the last check. History reported
+zero rebuilt artifacts on both sides.
+
+Bifrost has no rustdoc phase. Its default `edit` profile covers all 13
+sweeps. Each run passed 36,879 tests and ran three doctest calls.
 
 ### Landing 4: one test of the whole
 
