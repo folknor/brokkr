@@ -1175,10 +1175,10 @@ Machine load can change the estimates. Compare repeated checks under
 similar load before raising the budget. Extra slots can cost more CPU
 time for little change in elapsed time.
 
-A `doc_only` entry between group members runs alone after the group.
-It keeps its place if it needs a support build (`build_packages`) or
-preparation failed. Leave overlap off if a test depends on an earlier
-sweep, including its doctests, running first.
+A doctest lane splits the group. It runs alone where you put it, and a
+failure there stops later lanes. For the most overlap, put doctests after
+the other lanes. Leave overlap off for tests that depend on an earlier
+sweep running first.
 
 Only opt in if two copies of the same test can run together, even under
 different features or environments. Each process gets its own environment,
@@ -1193,19 +1193,20 @@ executables and shared libraries.
 
 brokkr ends a group at any of these boundaries.
 
-- any skipped entry
-- an entry without the opt-in, except for the doctests described above
-- serial tests, process isolation and nextest
+- a skipped entry or an entry without the opt-in
+- serial tests, process isolation, doctests and nextest
 - bench targets, selected benchmark functions and unlisted binaries
 - a missing or changed snapshot, or a lane that needs a build
 - extra arguments forwarded to Cargo or libtest, which disable overlap
   for the invocation
 
-The run log lists each overlap group's entries and shared budget once.
+A sweep with no eligible neighbor runs as if you left `overlap` off.
+It continues to the next binary after a test fails or a binary crashes.
 
-A failure closes the group's queue, even for the failing sweep.
-Binaries that already have slots finish. brokkr skips the rest, including
-deferred doctests and later groups. A timeout cancels the shared group.
+For groups of two or more lanes, the run log lists the entries and shared
+budget once. A failure closes the group's queue, even for the failing
+sweep. Binaries that already have slots finish. brokkr skips the rest
+and all later lanes. A timeout cancels the shared group.
 Tests already refused because of a failure keep that reason. Reports stay
 in sweep order, whichever binaries started first.
 

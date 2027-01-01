@@ -422,14 +422,7 @@ pub(super) fn run_parallel_sweep(
     let Some(plan) = plan_lane(console, sweep, attempt, fan, prepared, tap.clone())? else {
         return Ok(true);
     };
-    let mut results = execute(
-        console,
-        project_root,
-        state_root,
-        vec![plan],
-        commands,
-        false,
-    );
+    let mut results = execute(console, project_root, state_root, vec![plan], commands);
     let result = results.ready.pop_front().ok_or(DevError::Interrupted)?;
     Ok(result.report(console, project_root, state_root, sweep, timings)? == Verdict::Passed)
 }

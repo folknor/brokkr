@@ -31,7 +31,7 @@ impl StreamOrigin {
     }
 }
 
-/// One lane's handle on its run's journal. The tap keeps the first
+/// One lane's handle on its run's journal. The tap keeps the decisive
 /// termination, failed builds, and the planned binaries that presented a
 /// stream so its memory use stays bounded as records arrive.
 #[derive(Clone)]
@@ -47,7 +47,7 @@ pub(crate) struct LaneTap {
 
 #[derive(Default)]
 struct TapState {
-    first_termination: Option<Termination>,
+    decisive: Option<Termination>,
     failed_builds: BTreeSet<Resolution>,
     /// Failed tests since the last [`LaneTap::report_failures`].
     failures: Vec<ObservedFailure>,
@@ -255,7 +255,7 @@ impl LaneTap {
         if let JournalRecord::Terminated(t) = rec
             && let Ok(mut s) = self.state.lock()
         {
-            s.first_termination.get_or_insert(t);
+            s.decisive.get_or_insert(t);
         }
         appended
     }
@@ -291,22 +291,48 @@ impl LaneTap {
         cause: TerminationCause,
         test: Option<String>,
     ) {
-        self.record(JournalRecord::Terminated(Termination {
+        self.record(JournalRecord::Terminated(
+            self.termination(scope, cause, test),
+        ));
+    }
+
+    fn termination(
+        &self,
+        scope: TerminationScope,
+        cause: TerminationCause,
+        test: Option<String>,
+    ) -> Termination {
+        Termination {
             scope,
             lane: Some(self.lane),
             stream: None,
             cause,
             test,
             charged: None,
-        }));
+        }
     }
 
-    /// The first termination this lane recorded: the one that decided it.
+    /// At the join, use the winning watchdog's clock for the run stop and
+    /// trailer. A sibling can record its cancellation before evidence collection
+    /// finishes. Leave those stream records in their original order.
+    pub(crate) fn decide_timeout(&self, reason: &crate::test_runner::TimeoutReason) {
+        use crate::test_runner::TimeoutReason;
+        let cause = match reason {
+            TimeoutReason::Watched | TimeoutReason::OneTestWall => {
+                TerminationCause::PerTestDeadline
+            }
+            TimeoutReason::NoCompletion | TimeoutReason::Idle | TimeoutReason::Wall { .. } => {
+                TerminationCause::RunDeadline
+            }
+        };
+        if let Ok(mut state) = self.state.lock() {
+            state.decisive = Some(self.termination(TerminationScope::Lane, cause, None));
+        }
+    }
+
+    /// The winning parallel deadline, otherwise the first termination.
     pub(crate) fn decisive_termination(&self) -> Option<Termination> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|s| s.first_termination.clone())
+        self.state.lock().ok().and_then(|s| s.decisive.clone())
     }
 
     /// A sink for one runner call. `origin` resolves each stream's source

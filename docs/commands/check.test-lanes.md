@@ -29,7 +29,7 @@ selected sweep:
   lanes refuse one. So does a `[[check]] target` sweep, on every lane, for a
   runner that may apply to its triple (`brokkr man sweeps
   check-target-execution`).
-- **A failing sweep stops new sweeps.** With `parallel.overlap`, a
+- **A failing sweep stops new sweeps.** When sweeps share a queue, a
   failure also stops new binary reservations across the group. Already
   admitted binaries finish and count, whichever sweep they belong to.
   See `brokkr man sweeps parallel-overlap`.
@@ -340,9 +340,8 @@ The lane writes its plan and result to the run log:
 ```
 
 On stdout its tests fold into the grouped test line, which names the slowest
-parallel binary: the sweep's floor, and the one to split. When two or more
-binaries each claim the whole budget (budget above 1), they couldn't overlap,
-and that prints as a warning.
+parallel binary. Splitting that binary can shorten the sweep. All binaries
+claiming more than one slot fit together within the shared budget.
 
 A passing binary prints nothing of its own. A failing one prints its label,
 its failed tests and a Cargo repro command with the libtest arguments it ran
@@ -794,7 +793,9 @@ nothing stopped it. It's present outside complete profiles too. The kinds are
 `phase_deadline` (scope: the expired phase or `"run"` for the whole-run
 watchdog), `interrupt`, `per_test_timeout`,
 `run_deadline`, `sibling_timeout`, `fail_fast` and `engine_error`. Where the
-stop was a lane's, the scope is the lane it covered.
+stop was a lane's, the scope is the lane it covered. For a parallel
+timeout, brokkr reports the first deadline and the lane that reached it,
+even if a sibling reports its cancellation first.
 
 When a lane's tests or record fail, the fail-fast it causes is scoped to the
 first reservation it refused in an overlap group, by lane. That can be

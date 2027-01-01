@@ -376,3 +376,24 @@ fn rollback_reserves_the_opening_slot_and_retention_uses_bytes() {
         vec![name(10)]
     );
 }
+
+#[test]
+fn the_deciding_clock_outweighs_an_earlier_sibling_record() {
+    use crate::test_runner::TimeoutReason;
+    for (clock, expected) in [
+        (TimeoutReason::Watched, TerminationCause::PerTestDeadline),
+        (TimeoutReason::Idle, TerminationCause::RunDeadline),
+    ] {
+        let tap = LaneTap::new(2);
+        tap.terminate(
+            TerminationScope::Stream,
+            TerminationCause::SiblingTimeout,
+            None,
+        );
+        tap.terminate(TerminationScope::Stream, expected, None);
+        tap.decide_timeout(&clock);
+        let stop = tap.decisive_termination().unwrap();
+        assert_eq!(stop.cause, expected);
+        assert_eq!(stop.lane, Some(2));
+    }
+}

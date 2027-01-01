@@ -202,12 +202,7 @@ pub(super) fn run_test_phase(
         }
         if batch.ready.is_empty() && sweep.overlap {
             batch = overlap(console, t, prepared, i);
-        }
-        // Reservations can leave gaps anywhere in report order. Only
-        // doctests deferred past a successful group may run in a gap.
-        let completed = batch.ready.pop_front_if(|done| done.tap.lane() == i);
-        if completed.is_none() && (batch.stopped || failure_stop.is_some()) {
-            if batch.ready.is_empty() {
+            if batch.ready.is_empty() && crate::shutdown::should_unwind() {
                 // Shutdown before even the first reservation.
                 failure_stop = Some((
                     TestPhaseFailure::Error(DevError::Interrupted),
@@ -216,13 +211,16 @@ pub(super) fn run_test_phase(
                 ));
                 break;
             }
+        }
+        // Shared rank can leave unstarted lanes anywhere in report order.
+        if batch.ready.front().is_some_and(|done| done.tap.lane() != i) {
             continue;
         }
         sweeps_run += 1;
         ledger.reach(sweep);
         reached[i] = true;
         let mut wall = None;
-        let (tap, lane, timed_out) = if let Some(done) = completed {
+        let (tap, lane, timed_out) = if let Some(done) = batch.ready.pop_front() {
             let tap = done.tap.clone();
             let timed_out = done.timed_out();
             if let Some(p) = prepared
@@ -400,19 +398,11 @@ pub(super) fn overlap(
     let mut shared = None;
     for (i, sweep) in t.sweeps.iter().enumerate().skip(start) {
         let idx = LaneIdx::new(i);
-        let (Some(attempt), Some(Some(p))) = (t.selection.attempt(idx), prepared.get(idx)) else {
-            break;
-        };
-        // A standalone doctest build needs exclusive access, but has no
-        // listed binary to verify. Run it after the join in report order.
-        if sweep.lane_exec().is_doc_only()
-            && attempt.support().is_empty()
-            && p.prepare_failed.is_none()
-            && p.unavailable.is_none()
-        {
-            continue;
-        }
-        let LaneExec::Parallel { budget } = sweep.lane_exec() else {
+        let (LaneExec::Parallel { budget }, Some(attempt), Some(Some(p))) = (
+            sweep.lane_exec(),
+            t.selection.attempt(idx),
+            prepared.get(idx),
+        ) else {
             break;
         };
         let slots = budget.resolve().0;
@@ -443,14 +433,10 @@ pub(super) fn overlap(
         shared = Some(slots);
         plans.push(plan);
     }
-    parallel::execute(
-        console,
-        t.project_root,
-        t.state_root,
-        plans,
-        t.commands,
-        true,
-    )
+    if plans.len() < 2 {
+        return Batch::default();
+    }
+    parallel::execute(console, t.project_root, t.state_root, plans, t.commands)
 }
 
 /// Drain in plan order. The deciding timeout outranks other errors, which

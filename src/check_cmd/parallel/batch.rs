@@ -11,8 +11,6 @@ use std::sync::{
 #[derive(Default)]
 pub(in crate::check_cmd) struct Batch {
     pub(in crate::check_cmd) ready: VecDeque<Completed>,
-    /// Do not launch deferred doctests while draining a failed group.
-    pub(in crate::check_cmd) stopped: bool,
     /// First lane denied a reservation by an ordinary failure. It can be
     /// partially admitted or entirely absent from the reports.
     pub(in crate::check_cmd) fail_fast: Option<usize>,
@@ -110,15 +108,15 @@ pub(in crate::check_cmd) fn execute(
     state_root: &Path,
     mut plans: Vec<Plan<'_>>,
     commands: bool,
-    overlap: bool,
 ) -> Batch {
+    let overlap = plans.len() > 1;
     assign(console, state_root, &mut plans);
     let Some(first) = plans.first() else {
         return Batch::default();
     };
     let budget = first.budget;
     debug_assert!(plans.iter().all(|p| p.budget == budget));
-    if plans.len() > 1 {
+    if overlap {
         let labels = plans
             .iter()
             .map(|p| p.sweep.label.as_str())
@@ -258,7 +256,6 @@ pub(in crate::check_cmd) fn execute(
     };
     let errors = run_parallel_workers(console, workers, &work);
     Batch {
-        stopped: failed.load(Ordering::Acquire) || closed.get().is_some() || !errors.is_empty(),
         ready: collect(plans, progress, runs, errors, aborted.get(), overlap),
         fail_fast: match closed.into_inner() {
             Some((lane, TerminationCause::FailFast)) => Some(lane),
@@ -300,6 +297,7 @@ fn collect(
         let winner = timeout.and_then(|(global, reason)| {
             let index = global.checked_sub(offset)?;
             let binary = &plan.planned.get(index)?.planned.binary;
+            plan.tap.decide_timeout(reason);
             Some(FirstTimeout {
                 index,
                 label: format!("{}/{}", binary.package, binary.target),

@@ -3425,10 +3425,9 @@ snapshot rebuild ends the group. Only the ordinary entry path can rebuild,
 after the join. Shared paths can therefore serve multiple readers. The
 project must keep them unchanged and make concurrent copies of a test safe.
 
-The planner can skip over a prepared doctest-only lane without support
-requests. It has no listed binary to verify. The phase runs its build and
-tests alone at its report position after the group joins. A failed group
-prevents that launch even if the failure reports after the doctest lane.
+A doctest lane ends the group. The phase drains all reports before
+starting the doctests and plans the next group only after they pass.
+A lone eligible lane follows the ordinary single-sweep path.
 
 `parallel.rs` keeps the report order from each independent allocation.
 It allocates again over the whole group, looking up each cost under the
@@ -3446,7 +3445,7 @@ anywhere in report order. Their result slots still count when locating
 the deciding timeout by index.
 
 The first refused reservation fixes the cause for the rest of the queue.
-With overlap enabled, workers write a `BinaryRefused` record with the
+In a multi-lane group, workers write a `BinaryRefused` record with the
 lane, resolution, binary and cause. This includes a launch that a sibling timeout
 stops between reservation and spawn. A refusal explains only that
 binary's unstarted tests. Stream kills still identify which tests timed out.
@@ -3454,13 +3453,16 @@ A crash in an admitted binary still fails its sweep. The batch keeps the
 first lane refused by fail-fast for the JSON termination scope, which
 brokkr reports even when it couldn't open a journal.
 
-Without overlap, the deciding worker records a lane-wide sibling timeout
+In a standalone lane, the deciding worker records a lane-wide sibling timeout
 when it returns. Another worker can still be draining output when the
 phase watchdog fires.
 
 The first watchdog to decide a timeout publishes its binary's
 group-wide index and cause before collecting evidence. That watchdog controls
-the timed-out process while siblings observe cancellation.
+the timed-out process while siblings observe cancellation. At the join,
+the published decision sets the run stop and JSON termination even if
+a sibling recorded its cancellation first. Stream records keep their
+own causes.
 
 Costs live in `.brokkr/parallel-timings.toml`, one record per test name
 (integer microseconds and the time it was last observed). They're grouped by

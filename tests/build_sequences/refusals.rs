@@ -113,3 +113,58 @@ fn a_later_sweep_can_close_its_own_queue_before_the_first_starts() {
         candidate(&report, name, "unobserved", Some("fail_fast"));
     }
 }
+
+#[test]
+fn a_doctest_runs_between_opted_in_sweeps() {
+    let lab = Lab::new(25);
+    lab.config(
+        &OVERLAP
+            .replace(
+                "name='two'",
+                "name='docs'
+resolve='workspace'
+packages=['shared']
+doc_only=true
+[[check]]
+name='two'",
+            )
+            .replace("tests=['b','c','d']", "tests=['b']"),
+    );
+    write(
+        &lab.root.join("app/tests/a.rs"),
+        r#"#[test] fn first() { shared::record("first"); }"#,
+    );
+    write(
+        &lab.root.join("app/tests/b.rs"),
+        r#"#[test] fn last() { shared::record("last"); }"#,
+    );
+    lab.run(&["check"], "first-1-false doc-1-false last-1-false", Any);
+    assert_eq!(
+        std::fs::read_to_string(lab.home.join("ran")).unwrap(),
+        "first-1-false\ndoc-1-false\nlast-1-false\n"
+    );
+}
+
+#[test]
+fn a_single_opted_in_sweep_continues_after_failure() {
+    let lab = Lab::new(26);
+    lab.config(
+        "
+[[check]]
+name='alone'
+resolve='workspace'
+packages=['app']
+tests=['a','b']
+parallel={budget=1,overlap=true}
+",
+    );
+    write(
+        &lab.root.join("app/tests/a.rs"),
+        "#[test] fn first() { panic!(); }",
+    );
+    write(
+        &lab.root.join("app/tests/b.rs"),
+        r#"#[test] fn last() { shared::record("last"); }"#,
+    );
+    lab.expect_exit(&["check", "--json"], "last-1-false", Any, 1);
+}

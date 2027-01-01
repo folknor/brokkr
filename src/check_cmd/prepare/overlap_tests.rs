@@ -136,10 +136,11 @@ fn drift_and_benches_end_the_group_before_any_launch() {
         }
     };
     second(&mut prepared, true);
-    assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
+    assert_eq!(run(&dir, &sweeps, &prepared, None), []);
     second(&mut prepared, false);
     fs::write(dir.join("two-bin"), "#!/bin/sh\ntouch two\n").unwrap();
-    assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
+    assert_eq!(run(&dir, &sweeps, &prepared, None), []);
+    assert!(!dir.join("one").exists());
     assert!(!dir.join("two").exists());
 }
 
@@ -199,6 +200,7 @@ fn an_exclusive_lane_or_missing_consent_blocks_the_whole_suffix() {
         revise(second.clone(), |s| s.overlap = false),
         revise(second.clone(), |s| s.lane_exec = LaneExec::default()),
         revise(second.clone(), |s| s.lane_exec = LaneExec::Isolated),
+        revise(second.clone(), |s| s.lane_exec = LaneExec::doc_only()),
         revise(second.clone(), |s| {
             s.lane_exec = LaneExec::doc_only();
             s.build_packages.push("helper".into());
@@ -211,22 +213,9 @@ fn an_exclusive_lane_or_missing_consent_blocks_the_whole_suffix() {
         }),
     ] {
         let sweeps = [first.clone(), barrier, last.clone()];
-        assert_eq!(run(&dir, &sweeps, &prepared, None), [(0, Verdict::Passed)]);
+        assert_eq!(run(&dir, &sweeps, &prepared, None), []);
     }
+    assert!(!dir.join("one").exists());
     assert!(!dir.join("two").exists());
     assert!(!dir.join("three").exists());
-}
-
-#[test]
-fn doctests_wait_for_both_sides_of_the_group() {
-    let _lock = crate::test_scratch::process_global_lock();
-    let dir = crate::test_scratch::SCRATCH.dir("overlap", "docs");
-    let docs = revise(sweep("docs"), |s| s.lane_exec = LaneExec::doc_only());
-    let sweeps = [opted("one", 2), docs, opted("two", 2)];
-    let prepared = Lanes::from_sweeps(&sweeps, |_, s| Some(lane(&dir, &s.label, "")));
-    assert_eq!(
-        run(&dir, &sweeps, &prepared, None),
-        [(0, Verdict::Passed), (2, Verdict::Passed)]
-    );
-    assert!(!dir.join("docs").exists());
 }
