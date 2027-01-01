@@ -78,12 +78,9 @@ pub(crate) enum TerminationScope {
     Stream,
 }
 
-/// A termination as a recorded event: what it stopped, and why. Terminations
-/// are recorded in the order the stops began, and the first one that covers a
-/// lane is what kept its remaining tests from starting. Never inferred from a
-/// signal status - a SIGKILLed process says nothing about who killed it, and
-/// the parallel lane's sibling cancellation looks exactly like a crash from
-/// the outside.
+/// What stopped and why. Without a direct binary refusal, the first
+/// termination covering a lane explains its unstarted tests. A signal
+/// alone cannot distinguish sibling cancellation from a crash.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Termination {
     pub(crate) scope: TerminationScope,
@@ -166,6 +163,13 @@ pub(crate) enum JournalRecord {
         lane: usize,
         origin: StreamOrigin,
         detail: String,
+    },
+    /// A queue refusal explains only this binary's unstarted tests.
+    BinaryRefused {
+        lane: usize,
+        resolution: Option<String>,
+        unit: BinaryUnit,
+        cause: TerminationCause,
     },
     Terminated(Termination),
     LaneFinished {

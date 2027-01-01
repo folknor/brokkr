@@ -229,6 +229,7 @@ fn validate_lane(
         | JournalRecord::Observed { lane, .. }
         | JournalRecord::ObservedEnd { lane, .. }
         | JournalRecord::ProcessExited { lane, .. }
+        | JournalRecord::BinaryRefused { lane, .. }
         | JournalRecord::SpawnFailed { lane, .. } => *lane,
         JournalRecord::Terminated(t) => match t.lane {
             Some(lane) => lane,
@@ -255,6 +256,8 @@ fn validate_lane(
         }
         // A rebuild can supersede an inventory before the lane starts.
         JournalRecord::LaneSuperseded { .. } if previous != Some(false) => {}
+        // The queue can refuse every binary before a lane opens.
+        JournalRecord::BinaryRefused { .. } if previous != Some(false) => {}
         // A lane-wide stop can describe work held back by fail-fast.
         JournalRecord::Terminated(t)
             if t.scope == TerminationScope::Lane && previous != Some(false) => {}

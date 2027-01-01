@@ -737,6 +737,39 @@ fn a_late_timeout_leaves_the_fail_fast_its_casualties() {
     assert!(!text.contains("queued_a"), "{text}");
 }
 
+#[test]
+fn a_later_phase_deadline_preserves_the_refusal_in_its_resolution() {
+    let queued = example_pair("queued");
+    let mut peer = example_pair("peer");
+    peer.resolution = Resolution::from_option(Some("example"));
+    let plan = AccountingPlan {
+        lanes: vec![prepared_lane(
+            0,
+            LaneKind::Parallel,
+            vec![queued.clone(), peer],
+        )],
+        ..AccountingPlan::default()
+    };
+    let records = [
+        JournalRecord::BinaryRefused {
+            lane: 0,
+            resolution: None,
+            unit: queued.unit,
+            cause: TerminationCause::FailFast,
+        },
+        run_stop(TerminationCause::PhaseDeadline),
+    ];
+    let report = reconcile(&plan, &records, true, Vec::new());
+    assert_eq!(
+        account(&report, "queued"),
+        Some((Outcome::Unobserved, Some(Detail::FailFast)))
+    );
+    assert_eq!(
+        account(&report, "peer"),
+        Some((Outcome::Unobserved, Some(Detail::PhaseDeadline)))
+    );
+}
+
 /// The stop that began first is why a test never started, whether it was
 /// recorded for the lane or for the run.
 #[test]
@@ -757,12 +790,19 @@ fn the_earlier_of_a_lane_and_a_run_stop_explains_the_unstarted() {
             ],
             Detail::FailFast,
         ),
+        (
+            [
+                lane_stop(TerminationCause::SiblingTimeout),
+                lane_stop(TerminationCause::Interrupt),
+            ],
+            Detail::SiblingTimeout,
+        ),
         // The parallel lane's order: held back by a timeout, then
         // interrupted before the join.
         (
             [
                 lane_stop(TerminationCause::SiblingTimeout),
-                lane_stop(TerminationCause::Interrupt),
+                run_stop(TerminationCause::PhaseDeadline),
             ],
             Detail::SiblingTimeout,
         ),

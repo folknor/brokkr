@@ -3436,11 +3436,17 @@ to that lane. A failed test closes admission to later lanes while workers
 drain the failing lane. Already admitted work still reports in plan order.
 
 The first refused reservation fixes the cause for the rest of the queue.
-After the workers join, the phase records fail-fast stops for the affected
-lanes before reporting any lane-wide timeout or interrupt. Waiting for the
-join keeps a queue refusal from explaining a crash in a running process.
-Stream kills still identify which tests timed out. A lane with refused
-starts fails its sweep if any admitted binary independently failed.
+With overlap enabled, workers write a `BinaryRefused` record with the
+lane, resolution, binary and cause. This includes a launch that a sibling timeout
+stops between reservation and spawn. A refusal explains only that
+binary's unstarted tests. Stream kills still identify which tests timed out.
+A crash in an admitted binary still fails its sweep. The batch keeps the
+first lane refused by fail-fast for the JSON termination scope, which
+brokkr reports even when it couldn't open a journal.
+
+Without overlap, the deciding worker records a lane-wide sibling timeout
+when it returns. Another worker can still be draining output when the
+phase watchdog fires.
 
 The first watchdog to decide a timeout publishes its binary's
 group-wide index and cause before collecting evidence. That watchdog controls
@@ -3970,11 +3976,10 @@ answers:
 - **What ended this execution?** The stop recorded for it: with its terminal
   result on the nextest lane, or as a kill on its stream on the libtest
   lanes.
-- **Why did this execution never start?** The first stop on the record that
-  covers its lane, whether it was the lane's or the run's. A lane records a
-  stop as it begins, so record order is the order the stops happened in. A
-  timeout that arrives after another stop began ends only its own test and
-  records no lane stop.
+- **Why did this execution never start?** A refused binary has its own
+  reason. Otherwise the first stop that covers the lane applies, whether
+  it was the lane's or the run's. Replay compares those stops in journal
+  order.
 
 Replay considers lane and run stops for a running test only up to the first
 stream end or process exit. The same cutoff applies to open suites and
@@ -4002,9 +4007,10 @@ Each kind of termination resolves the executions it touches:
 - **Idle, no-completion or wall** with no defensible identity: a run-level
   timeout (`run_deadline`), and the affected executions stay unresolved. No
   timed-out test is ever invented from a suspect.
-- **Fail-fast**: the journal records a stop for each later lane with
-  work withheld. Executions that never started are `unobserved` for a stated
-  reason. A lane the selection excluded (`-p`, dedup, not applicable) expects
+- **Fail-fast**: brokkr records individual refusals in an overlap group
+  and a lane stop for each later sweep the phase would have attempted.
+  Executions that never started are `unobserved` for a stated reason.
+  A lane the selection excluded (`-p`, dedup, not applicable) expects
   nothing and gets no record, so it's never named as the stop's scope. The
   parallel lane's sibling cancellation, and the engine lane's, are recorded as
   what they are, never inferred from a signal status.

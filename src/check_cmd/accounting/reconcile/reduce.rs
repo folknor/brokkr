@@ -60,6 +60,7 @@ pub(crate) fn reduce_record(outcome: &mut ExecutionOutcome, record: &JournalReco
         ),
         JournalRecord::Opened { .. }
         | JournalRecord::LaneStarted { .. }
+        | JournalRecord::BinaryRefused { .. }
         | JournalRecord::SpawnFailed { .. }
         | JournalRecord::LaneFinished { .. }
         | JournalRecord::LaneBuildFailed { .. }

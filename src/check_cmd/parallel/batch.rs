@@ -58,22 +58,6 @@ impl Completed {
             .collect();
         timings_record_now(console, state_root, &sweep.entry_name, &observed);
 
-        // Stream kills identify the affected processes. Cover unstarted
-        // tests only after the phase has recorded any earlier queue closure.
-        if self.winner.is_some()
-            || runs.iter().any(|r| match r {
-                Err(RunError::Refused(TerminationCause::SiblingTimeout)) => true,
-                Ok(run) => run.outcome.cancelled_by_sibling(),
-                _ => false,
-            })
-        {
-            tap.terminate(
-                TerminationScope::Lane,
-                TerminationCause::SiblingTimeout,
-                None,
-            );
-        }
-
         // An interrupt (or the watchdog) killed the in-flight groups and refused
         // the queued ones: the runs are not a verdict, so they are not reported.
         // What they observed is already journaled; the stop is what explains the
@@ -218,25 +202,46 @@ pub(in crate::check_cmd) fn execute(
                 break;
             };
             let plan = &plans[lane];
-            let _permit = match claim {
-                Ok(permit) => permit,
-                Err(reason) => {
-                    *result = Some(Err(RunError::Refused(reason)));
-                    continue;
+            // Keep the claim until the result is published. A sibling
+            // can also stop a granted launch just before spawn.
+            let out = match &claim {
+                Err(reason) => Err(RunError::Refused(*reason)),
+                Ok(_) => {
+                    let _binary = crate::lockfile::activity::Activity::begin_under(
+                        &handle,
+                        format!(
+                            "{}: {}/{}",
+                            plan.sweep.label, run.planned.binary.package, run.planned.binary.target
+                        ),
+                    );
+                    let abort = test_runner::ParallelAbort {
+                        first: Arc::clone(&aborted),
+                        index,
+                    };
+                    plan.run(console, project_root, state_root, run, &abort)
                 }
             };
-            let _binary = crate::lockfile::activity::Activity::begin_under(
-                &handle,
-                format!(
-                    "{}: {}/{}",
-                    plan.sweep.label, run.planned.binary.package, run.planned.binary.target
-                ),
-            );
-            let abort = test_runner::ParallelAbort {
-                first: Arc::clone(&aborted),
-                index,
-            };
-            let out = plan.run(console, project_root, state_root, run, &abort);
+            if overlap && let Err(RunError::Refused(reason)) = &out {
+                plan.tap.record(JournalRecord::BinaryRefused {
+                    lane: plan.tap.lane(),
+                    resolution: run.resolution.clone(),
+                    unit: run.planned.unit.clone(),
+                    cause: *reason,
+                });
+            }
+            if claim.is_err() {
+                *result = Some(out);
+                continue;
+            }
+            // A standalone lane stops as soon as the deciding worker
+            // returns, even if another worker is still draining output.
+            if !overlap && aborted.get().is_some_and(|(first, _)| *first == index) {
+                plan.tap.terminate(
+                    TerminationScope::Lane,
+                    TerminationCause::SiblingTimeout,
+                    None,
+                );
+            }
             if !matches!(&out, Ok(r) if r.verdict == LaneVerdict::Pass) {
                 failed.fetch_min(lane, Ordering::Release);
             }
@@ -260,7 +265,7 @@ pub(in crate::check_cmd) fn execute(
 }
 
 /// Translate group-wide indices back to lane-local report positions.
-/// The unstarted suffix has no journal, timings or verdicts to publish.
+/// The unstarted suffix has no timings or verdicts to publish.
 fn collect(
     plans: Vec<Plan<'_>>,
     progress: Vec<Progress>,

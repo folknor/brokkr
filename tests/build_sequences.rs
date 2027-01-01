@@ -13,6 +13,8 @@ use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build_sequences/refusals.rs"]
+mod refusals;
 mod support;
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 

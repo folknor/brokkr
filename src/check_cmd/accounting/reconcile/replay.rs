@@ -76,6 +76,9 @@ pub(super) fn reconcile_records(
     let mut streams: BTreeMap<u64, StreamState> = BTreeMap::new();
     let mut lane_outcomes: BTreeMap<usize, ExecutionOutcome> = BTreeMap::new();
     let mut execs: BTreeMap<ExecKey, ExecState> = BTreeMap::new();
+    // A refusal identifies the binary directly, even if a wider stop
+    // arrives while the workers are draining the queue.
+    let mut refused = BTreeMap::new();
     // Lane and run stops keep their place in the journal: whichever began
     // first is what kept an execution from starting.
     let mut stops_seen = 0_usize;
@@ -311,6 +314,17 @@ pub(super) fn reconcile_records(
                 spawn_failures.push((*lane, origin.clone()));
             }
             JournalRecord::SpawnFailed { .. } => {}
+            JournalRecord::BinaryRefused {
+                lane,
+                resolution,
+                unit,
+                cause,
+            } => {
+                refused.insert(
+                    (*lane, resolution.clone(), unit.clone()),
+                    Detail::of_stop(*cause),
+                );
+            }
             JournalRecord::Terminated(t) => {
                 if first_termination.is_none() {
                     first_termination = Some(t.clone());
@@ -436,8 +450,7 @@ pub(super) fn reconcile_records(
             .and_then(|test| test.terminal);
         let my_streams = std::cell::LazyCell::new(|| index.matching(key));
         let my_lane_terms = lane_terms.get(&lane).map(Vec::as_slice).unwrap_or_default();
-        // The stop that kept this lane from starting more tests: the first to
-        // begin, whether it was the lane's or the run's.
+        // The first wider stop, for work without a direct refusal or kill.
         let first_stop = my_lane_terms
             .first()
             .into_iter()
@@ -590,6 +603,11 @@ pub(super) fn reconcile_records(
                                         .is_none_or(|rs| rs.contains(&key.resolution))
                                 })
                                 .then_some(Detail::BuildFailed)
+                        })
+                        .or_else(|| {
+                            refused
+                                .get(&(lane, resolution.clone(), unit.clone()))
+                                .copied()
                         })
                         .or_else(wider)
                         .or_else(|| {

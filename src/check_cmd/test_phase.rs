@@ -2,7 +2,6 @@
 //! accounting and writes each lane's stop record. A red lane stops the phase;
 //! within a serial lane, a red package resolution does not stop the rest.
 
-use std::collections::VecDeque;
 use std::path::Path;
 
 use super::doctests::{DoctestLane, run_doctests};
@@ -181,14 +180,8 @@ pub(super) fn run_test_phase(
 
     let mut sweeps_run = 0usize;
     let mut failure_stop = None;
-    let mut ready = VecDeque::new();
+    let mut batch = Batch::default();
     let mut last_reached = 0;
-    let mut first_refusal = None;
-    let attempted = |l| {
-        selection
-            .entry(LaneIdx::new(l))
-            .is_some_and(|entry| entry.attempt().is_some())
-    };
     for (i, sweep) in sweeps.iter().enumerate() {
         // The CLI `-p` set intersected with the sweep's selection when the
         // selection was built: ruled-out packages are dropped with a note, and
@@ -212,17 +205,11 @@ pub(super) fn run_test_phase(
         ledger.reach(sweep);
 
         last_reached = i;
-        if ready.is_empty() && sweep.overlap {
-            let batch = overlap(console, t, prepared, i);
-            ready = batch.ready;
-            if let Some(first) = batch.fail_fast {
-                // Admission closed before a later timeout or interrupt. Record
-                // that suffix independently of the error that ends the phase.
-                first_refusal = record_fail_fast(first, sweeps.len(), attempted, journal_append);
-            }
+        if batch.ready.is_empty() && sweep.overlap {
+            batch = overlap(console, t, prepared, i);
         }
         let mut wall = None;
-        let (tap, lane, timed_out) = if let Some(done) = ready.pop_front() {
+        let (tap, lane, timed_out) = if let Some(done) = batch.ready.pop_front() {
             debug_assert_eq!(done.tap.lane(), i);
             let tap = done.tap.clone();
             let timed_out = done.timed_out();
@@ -336,7 +323,7 @@ pub(super) fn run_test_phase(
                 timed_out,
             );
         }
-        if failure_stop.is_some() && ready.is_empty() {
+        if failure_stop.is_some() && batch.ready.is_empty() {
             break;
         }
     }
@@ -348,10 +335,16 @@ pub(super) fn run_test_phase(
         let own = tap.decisive_termination();
         let decisive = match &e {
             TestPhaseFailure::TestsFailed => {
-                let first = first_refusal.or_else(|| {
-                    record_fail_fast(last_reached + 1, sweeps.len(), attempted, journal_append)
-                });
-                own.or(first)
+                // The live trailer also needs a scope when accounting could
+                // not open. Only wholly unreached lanes need a lane stop.
+                let mut first = batch.fail_fast;
+                for lane in last_reached + 1..sweeps.len() {
+                    if selection.attempt(LaneIdx::new(lane)).is_some() {
+                        journal_append(&JournalRecord::Terminated(fail_fast(lane)));
+                        first.get_or_insert(lane);
+                    }
+                }
+                own.or_else(|| first.map(fail_fast))
             }
             TestPhaseFailure::Error(other) => record_run_stop(other, own),
         };
@@ -362,6 +355,17 @@ pub(super) fn run_test_phase(
 
     print_test_line(console, sweeps_run, phase_elapsed());
     Ok(())
+}
+
+fn fail_fast(lane: usize) -> Termination {
+    Termination {
+        scope: TerminationScope::Lane,
+        lane: Some(lane),
+        stream: None,
+        cause: TerminationCause::FailFast,
+        test: None,
+        charged: None,
+    }
 }
 
 /// Only unchanged, fully listed snapshots can share the read-only interval
@@ -449,30 +453,6 @@ fn retain_failure<'a>(
     {
         console.error(&format!("sweep '{label}': {error}"));
     }
-}
-
-/// These lane stops explain unstarted tests only. Keep them out of the
-/// tap's stream verdict so a later deadline can still decide the run.
-fn record_fail_fast(
-    first: usize,
-    lanes: usize,
-    attempted: impl Fn(usize) -> bool,
-    mut append: impl FnMut(&JournalRecord),
-) -> Option<Termination> {
-    let mut earliest = None;
-    for lane in (first..lanes).filter(|&l| attempted(l)) {
-        let t = Termination {
-            scope: TerminationScope::Lane,
-            lane: Some(lane),
-            stream: None,
-            cause: TerminationCause::FailFast,
-            test: None,
-            charged: None,
-        };
-        append(&JournalRecord::Terminated(t.clone()));
-        earliest.get_or_insert(t);
-    }
-    earliest
 }
 
 /// What one test lane needs from the phase, bundled so the lane body can be
@@ -749,32 +729,5 @@ mod fail_fast_tests {
         assert!(
             matches!(retained, Some((TestPhaseFailure::Error(DevError::Diagnostic(detail)), _, "three")) if detail == "timeout")
         );
-    }
-
-    /// An excluded lane between the failure and a later attempted one is
-    /// stopped by nothing; the attempted one is the stop's first casualty.
-    #[test]
-    fn fail_fast_spares_lanes_the_selection_excluded() {
-        let mut stops = Vec::new();
-        let first = record_fail_fast(
-            1,
-            4,
-            |l| l != 1,
-            |rec| {
-                if let JournalRecord::Terminated(t) = rec {
-                    stops.push((t.lane, t.cause));
-                }
-            },
-        );
-        assert_eq!(first.and_then(|t| t.lane), Some(2));
-        assert_eq!(
-            stops,
-            [
-                (Some(2), TerminationCause::FailFast),
-                (Some(3), TerminationCause::FailFast)
-            ]
-        );
-        assert!(record_fail_fast(1, 2, |l| l != 1, |_| unreachable!()).is_none());
-        assert!(record_fail_fast(2, 2, |_| true, |_| unreachable!()).is_none());
     }
 }
