@@ -68,8 +68,6 @@ pub(super) struct Listed {
     pub(super) enumerated: usize,
     /// Tests dropped by a package-qualified skip.
     pub(super) pkg_skipped: usize,
-    /// A configured test would have run without the lone forwarded --ignored.
-    pub(super) filtered_by_ignored: bool,
     /// One per resolution in build order, an emptied one included: the lane's
     /// re-verification rebuilds each from its recorded selection.
     pub(super) resolutions: Vec<PreparedResolution>,
@@ -85,10 +83,6 @@ pub(super) fn list_resolutions(
     policy: ListingPolicy,
     built: BuiltResolutions,
 ) -> Result<Listed, DevError> {
-    let request = &ListingRequest {
-        existence: request.existence && !matches!(policy, ListingPolicy::CertifyingSerial),
-        ..*request
-    };
     let sweep = request.sweep;
     let filter_args = lane_filter_args(sweep, request.libtest_extra);
     let target_exclusions = match policy {
@@ -105,13 +99,8 @@ pub(super) fn list_resolutions(
     let mut listed = Listed {
         enumerated: 0,
         pkg_skipped: 0,
-        filtered_by_ignored: false,
         resolutions: Vec::new(),
         target_exclusions,
-    };
-    let list = match policy {
-        ListingPolicy::Direct | ListingPolicy::CertifyingSerial => list_binary,
-        ListingPolicy::PartialSerial => list_binary_or_unlisted,
     };
     for (resolution, selection, binaries) in built {
         let runtime = (request.runtime)(&resolution)?;
@@ -123,14 +112,42 @@ pub(super) fn list_resolutions(
         };
         let mut out = Vec::new();
         for b in selected {
-            out.push(list(
-                console,
-                request,
-                b,
-                &filter_args,
-                runtime,
-                &mut listed,
-            )?);
+            let pkg_skipped = &mut listed.pkg_skipped;
+            out.push(match policy {
+                ListingPolicy::Direct => list_binary(
+                    console,
+                    sweep,
+                    b,
+                    &filter_args,
+                    request.env_refs,
+                    runtime,
+                    pkg_skipped,
+                    request.existence,
+                    request.digests,
+                )?,
+                ListingPolicy::CertifyingSerial => list_binary(
+                    console,
+                    sweep,
+                    b,
+                    &filter_args,
+                    request.env_refs,
+                    runtime,
+                    pkg_skipped,
+                    false,
+                    request.digests,
+                )?,
+                ListingPolicy::PartialSerial => list_binary_or_unlisted(
+                    console,
+                    sweep,
+                    b,
+                    &filter_args,
+                    request.env_refs,
+                    runtime,
+                    pkg_skipped,
+                    request.existence,
+                    request.digests,
+                )?,
+            });
         }
         listed.resolutions.push(PreparedResolution {
             resolution,
@@ -223,63 +240,38 @@ fn existence_listing(
 
 /// List one binary under a lane's filters: its selected names (qualified skips
 /// out) and its ignored ones, plus its unfiltered listing when `existence`.
+#[allow(clippy::too_many_arguments)]
 fn list_binary(
     console: &ConsoleSession,
-    request: &ListingRequest<'_>,
+    sweep: &PlannedSweep,
     binary: &TestBinary,
     filter_args: &[String],
+    env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
-    lane: &mut Listed,
+    pkg_skipped: &mut usize,
+    existence: bool,
+    digests: Digests<'_>,
 ) -> Result<PreparedBinary, DevError> {
     let args: Vec<&str> = filter_args.iter().map(String::as_str).collect();
-    let list = |args: &[&str]| binary_list(console, binary, args, request.env_refs, runtime);
-    let listed = list(&args)?;
-    let filters = request.sweep.lane_filters();
-    let skipped = |name: &str| {
-        filters
-            .skips()
-            .any(|skip| skip.package.is_some() && skip.matches(&binary.package, name))
-    };
-    let hash = request.digests.of(&binary.executable, HashSite::Listing)?;
-    // With just --ignored the two usual listings would be identical.
-    // Use the second to check the sweep's own selection instead. A name
-    // absent from the ignored set is an ordinary test the flag removed.
-    let ignored: BTreeSet<_> = if request.libtest_extra == ["--ignored"] && !filters.include_ignored
-    {
-        let ignored: BTreeSet<_> = listed.tests.iter().cloned().collect();
-        let configured_args = lane_filter_args(request.sweep, &[]);
-        let configured = list(
-            &configured_args
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-        )?;
-        lane.filtered_by_ignored |= configured
-            .tests
-            .iter()
-            .any(|t| !ignored.contains(t) && !skipped(t));
-        ignored
-    } else {
-        list(&ignored_listing_args(&args))?
-            .tests
-            .into_iter()
-            .collect()
-    };
+    let listed = binary_list(console, binary, &args, env_refs, runtime)?;
+    let ignored_args = ignored_listing_args(&args);
+    let ignored = binary_list(console, binary, &ignored_args, env_refs, runtime)?;
     let mut selected = Vec::new();
+    let filters = sweep.lane_filters();
     for t in listed.tests {
-        if skipped(&t) {
-            lane.pkg_skipped += 1;
+        if filters
+            .skips()
+            .filter(|skip| skip.package.is_some())
+            .any(|skip| skip.matches(&binary.package, &t))
+        {
+            *pkg_skipped += 1;
             continue;
         }
         selected.push(t);
     }
-    let existence = if request.existence {
-        Some(existence_listing(
-            console,
-            binary,
-            request.env_refs,
-            runtime,
-        )?)
+    let hash = digests.of(&binary.executable, HashSite::Listing)?;
+    let existence = if existence {
+        Some(existence_listing(console, binary, env_refs, runtime)?)
     } else {
         None
     };
@@ -289,22 +281,28 @@ fn list_binary(
         hash,
         unlisted: None,
         selected,
-        ignored,
+        ignored: ignored.tests.into_iter().collect(),
         benchmarks: listed.benchmarks,
         existence,
     })
 }
 
-/// A partial serial lane keeps a binary it cannot list as unlisted.
+/// [`list_binary`] for a serial lane that is not certifying: a binary that cannot be
+/// listed is kept, with no tests and the reason, rather than costing the lane
+/// its whole inventory. The error `list_binary` would print is held back and
+/// becomes the reason; the lane itself runs the binary through cargo as ever.
+#[allow(clippy::too_many_arguments)]
 fn list_binary_or_unlisted(
     console: &ConsoleSession,
-    request: &ListingRequest<'_>,
+    sweep: &PlannedSweep,
     binary: &TestBinary,
     filter_args: &[String],
+    env_refs: &[(&str, &str)],
     runtime: &DirectRuntime,
-    lane: &mut Listed,
+    pkg_skipped: &mut usize,
+    existence: bool,
+    digests: Digests<'_>,
 ) -> Result<PreparedBinary, DevError> {
-    let digests = request.digests;
     // The one place preparation executes binaries where nothing listed them
     // before: a serial lane under a partial profile ran them through cargo
     // only. A target whose manifest says `harness = false` is arbitrary code
@@ -314,8 +312,19 @@ fn list_binary_or_unlisted(
     if let Some(why) = custom_harness_reason(binary) {
         return unlisted_binary(binary, why, digests);
     }
-    let (listed, held) = console
-        .capture_errors(|| list_binary(console, request, binary, filter_args, runtime, lane));
+    let (listed, held) = console.capture_errors(|| {
+        list_binary(
+            console,
+            sweep,
+            binary,
+            filter_args,
+            env_refs,
+            runtime,
+            pkg_skipped,
+            existence,
+            digests,
+        )
+    });
     match listed {
         Err(DevError::ReportedDiagnostic(report)) => {
             unlisted_binary(binary, report.message().trim_end().to_owned(), digests)

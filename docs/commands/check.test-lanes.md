@@ -195,9 +195,8 @@ unskipped one in another binary. The lane:
 - runs every test even after failures, since the per-test failure list is the
   point
 - stops when a budget is blown
-- fails if a launched test doesn't report `ok` for its name
-- refuses an empty selection except for the ignored test cases in
-  `brokkr man check usage`
+- fails the sweep if no runnable tests remain after filters, skips and
+  ignore handling, or if any launched test fails to report `ok` for its name
 - marks its shape lines `process-isolated`
 
 This lane keeps a roll-call: the pre-run plan line, one
@@ -982,9 +981,8 @@ A lane that resolves its packages alone differs from any other in these ways:
 - **A package with none of the configured targets runs no tests.** A parallel
   or process-isolated lane still builds its default test set, which the
   selectors then narrow to nothing. A serial lane skips it, and so does any lane
-  when you forward a target selector the package lacks. If `-p` leaves a serial
-  lane with no matching package, another selected sweep must run tests.
-  With a forwarded test filter, the empty lane fails.
+  when you forward a target selector the package lacks. A serial lane left with
+  no package to test fails.
 
 `resolve` is part of the build shape, and of what `brokkr test` dedupes on. Two
 lanes that resolve differently never dedupe into each other, in clippy, in
@@ -1238,11 +1236,21 @@ is unjudged:
 
 ### Run-time guard
 
-A sweep whose configured filters together select no work fails at run time.
-A live sibling `only` can hide a dead one from this guard. The liveness
-check above judges each filter separately. For forwarded filters and other
-cases where brokkr checks the total across sweeps, see `brokkr man check
-usage`.
+A second guard covers the other direction. When a sweep runs and its filters
+collect no work, the test phase refuses:
+
+```text
+cargo test: zero tests ran (sweep: timing) (1 suite, 99 filtered out)
+  - a profile/filter combo collected no work; treat as a wrong-run.
+```
+
+So the run-time guard catches an `only` that leaves its sweep no work in any
+sweep that runs, though a live sibling `only` hides a dead one from it. The
+alive-check covers the case that's enumerated but not run: a curated entry
+referenced by a complete profile, whose lane the audit enumerates. Between
+them the only gap is a sweep neither enumerated under a complete profile nor
+ever run. That's a lane nobody evaluates, a larger and different defect that
+no filter check can fix.
 
 The minimum length (see "dead filters minimum length") applies everywhere,
 under every profile, because brokkr enforces it at config load rather than in

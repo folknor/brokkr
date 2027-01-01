@@ -85,7 +85,7 @@ use super::phase_type::Phase;
 use super::runtime_budget;
 use super::selection::{
     Attempt, CargoSelectionPurpose, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection,
-    Provenance, Resolution, ResolutionRun, Selection, ShapeId, cargo_selection_args, lane_kind,
+    Resolution, ResolutionRun, ShapeId, cargo_selection_args, lane_kind,
     lane_selects_only_doctests, reject_direct_execution_args, reject_forwarded_package_selectors,
     serial_target_args,
 };
@@ -207,8 +207,6 @@ pub(crate) struct PreparedLane {
     pub(crate) include_ignored: bool,
     /// Names a package-qualified skip removed, for the lane's report.
     pub(crate) pkg_skipped: usize,
-    /// A configured test would have run without the lone forwarded --ignored.
-    pub(crate) filtered_by_ignored: bool,
     pub(crate) resolutions: Vec<PreparedResolution>,
     /// Target selectors the binaries were narrowed with after the prebuild.
     pub(crate) target_filters: Vec<CargoTargetSelector>,
@@ -338,13 +336,11 @@ impl PreparedLane {
     fn record_listing(&mut self, listed: listing::Listed) {
         let listing::Listed {
             enumerated,
-            filtered_by_ignored,
             pkg_skipped,
             resolutions,
             target_exclusions,
         } = listed;
         self.enumerated = enumerated;
-        self.filtered_by_ignored = filtered_by_ignored;
         self.pkg_skipped = pkg_skipped;
         self.resolutions = resolutions;
         self.target_exclusions = target_exclusions;
@@ -354,7 +350,6 @@ impl PreparedLane {
         Self {
             env,
             include_ignored: false,
-            filtered_by_ignored: false,
             pkg_skipped: 0,
             resolutions: Vec::new(),
             target_filters: Vec::new(),
@@ -533,17 +528,9 @@ fn project_selections(
         args.extend_from_slice(defaults);
         selections.push(Some(args));
     }
-    // A serial -p selection can miss every configured target. Keep its
-    // empty resolution list so execution can judge it across sweeps.
-    let narrowed = untargeted == Untargeted::Skip
-        && matches!(
-            attempt.selection(),
-            Selection::Override {
-                provenance: Provenance::Cli,
-                ..
-            }
-        );
-    if !narrowed && !selections.is_empty() && selections.iter().all(Option::is_none) {
+    // A `-p` can leave only packages the sweep's selectors do not reach. A
+    // lane that skipped everything must not read as one that passed.
+    if !selections.is_empty() && selections.iter().all(Option::is_none) {
         return Err(DevError::Config(format!(
             "sweep '{}': zero tests ran - none of the packages selected for this run has a \
              target the sweep selects",
@@ -2735,7 +2722,7 @@ mod package_prebuild_tests {
         assert_eq!(narrowed[1], None);
 
         assert!(project(&["b"], &[], Untargeted::Build).is_ok());
-        assert_eq!(project(&["b"], &[], Untargeted::Skip).unwrap(), [None]);
+        assert!(project(&["b"], &[], Untargeted::Skip).is_err());
         assert!(project(&[], &["--test", "gone"], Untargeted::Build).is_err());
     }
 
