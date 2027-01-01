@@ -204,8 +204,7 @@ fn most_arms(rounds: NonZeroU32, per_arm: usize) -> usize {
 fn shared_params(error: DevError, axis: &Axis<'_>) -> DevError {
     match (error, axis) {
         (DevError::Usage(why), Axis::Bench) => DevError::Usage(format!(
-            "{why}; the params after a bench list are bound by every bench in it, so a param \
-             only some take cannot be given"
+            "{why}; the params after a bench list are bound by every bench in it"
         )),
         (DevError::Config(why), Axis::Bench) => DevError::Config(format!(
             "{why}; the params after a bench list are bound by every bench in it"
