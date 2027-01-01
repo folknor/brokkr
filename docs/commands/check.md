@@ -638,7 +638,11 @@ recorded order, oldest first. Use `--host NAME` to select a hostname,
 sweep wall times, test and binary counts and parallel lane tails. For a run
 over its limit, `--details` also shows the phases, sweeps, scripts and timed
 tests that grew most since the last good run. The walls of concurrent jobs
-can overlap. Cargo rebuild timing covers the whole build
+can overlap. For lanes sharing a budget through `parallel.overlap`, the
+lane wall runs from its first admission to its last completion. It excludes
+snapshot checks, allocation and waiting for other lanes to report. The
+last binary runs alone within its lane while other lanes can use free slots.
+Cargo rebuild timing covers the whole build
 invocation when it rebuilt any unit. The parallel log times history lookup
 and slot allocation separately from fan-out. Look for advance builds in
 the prepare phase and any later rebuilds in the test phase.
@@ -1293,7 +1297,7 @@ refused write. Inside a sandbox an entry can run under another restriction, or
 not at all (`brokkr man conventions script_check-sandboxes`).
 
 `post-test` entries are skipped when the test phase failed. The test phase
-fails fast, so its later lanes never ran and a sentinel gate has no
+fails fast, so later lanes can be incomplete and a sentinel gate has no
 partial-run reading. The coverage audit does run there: it reconciles the
 plan against the journal, which a failed run has as surely as a green one.
 Every stage shares the one `script_check` phase name for `skip_phases` and

@@ -182,6 +182,7 @@ pub(crate) fn timings_load(console: &ConsoleSession, state_root: &Path, lane: &s
 /// One binary of a plan as the allocator sees it: its measurement key and the
 /// names this run will execute.
 pub(crate) struct AllocInput<'a> {
+    pub(crate) entry: &'a str,
     pub(crate) key: String,
     pub(crate) names: Vec<&'a str>,
 }
@@ -202,12 +203,13 @@ pub(crate) struct Allocation {
 /// whole allocation shape can be checked without launching a test process.
 pub(crate) fn allocate(
     inputs: &[AllocInput<'_>],
-    history: Option<&BTreeMap<String, BinaryHistory>>,
+    history: Option<&Store>,
     budget: u32,
 ) -> Allocation {
     let budget = budget.max(1);
     let lookup = |input: &AllocInput<'_>, name: &str| -> Option<u128> {
         history?
+            .get(input.entry)?
             .get(&input.key)?
             .get(name)
             .map(|cost| u128::from(cost.us))
@@ -442,7 +444,7 @@ mod binary_timings_tests {
 
     fn launches(
         inputs: &[AllocInput<'_>],
-        history: Option<&BTreeMap<String, BinaryHistory>>,
+        history: Option<&Store>,
         budget: u32,
     ) -> Vec<(usize, u32)> {
         let plan = allocate(inputs, history, budget);
@@ -453,13 +455,15 @@ mod binary_timings_tests {
 
     fn input<'a>(key: &str, names: &[&'a str]) -> AllocInput<'a> {
         AllocInput {
+            entry: "default",
             key: key.into(),
             names: names.to_vec(),
         }
     }
 
-    fn history(rows: &[(&str, &[(&str, u64)])]) -> BTreeMap<String, BinaryHistory> {
-        rows.iter()
+    fn history(rows: &[(&str, &[(&str, u64)])]) -> Store {
+        let binaries = rows
+            .iter()
             .map(|(key, tests)| {
                 let tests = tests
                     .iter()
@@ -475,7 +479,25 @@ mod binary_timings_tests {
                     .collect();
                 ((*key).to_owned(), tests)
             })
-            .collect()
+            .collect();
+        Store::from([("default".into(), binaries)])
+    }
+
+    #[test]
+    fn same_binary_uses_each_entrys_own_costs() {
+        let mut h = history(&[("a", &[("x", 1000), ("y", 1000), ("z", 1000)])]);
+        h.insert(
+            "fast".into(),
+            history(&[("a", &[("x", 1), ("y", 1), ("z", 1)])])
+                .remove("default")
+                .unwrap(),
+        );
+        let slow = input("a", &["x", "y", "z"]);
+        let fast = AllocInput {
+            entry: "fast",
+            ..input("a", &["x", "y", "z"])
+        };
+        assert_eq!(launches(&[fast, slow], Some(&h), 4), [(1, 3), (0, 1)]);
     }
 
     fn names(prefix: &str, n: usize) -> Vec<String> {
@@ -622,6 +644,7 @@ mod binary_timings_tests {
             .into_iter()
             .enumerate()
             .map(|(i, n)| AllocInput {
+                entry: "default",
                 key: i.to_string(),
                 names: pool[..n].iter().map(String::as_str).collect(),
             })
@@ -643,6 +666,7 @@ mod binary_timings_tests {
                 .iter()
                 .enumerate()
                 .map(|(i, n)| AllocInput {
+                    entry: "default",
                     key: i.to_string(),
                     names: pool[..*n].iter().map(String::as_str).collect(),
                 })
@@ -908,6 +932,7 @@ mod binary_timings_tests {
             "one".to_owned(),
             BTreeMap::from([("x".to_owned(), TestCost { us: 900, seen: 0 })]),
         );
+        let h = Store::from([("default".into(), h)]);
         let got = launches(&[input("many", &refs), input("one", &["x"])], Some(&h), 8);
         assert_eq!(got, vec![(0, 7), (1, 1)]);
     }

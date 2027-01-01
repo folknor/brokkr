@@ -221,6 +221,14 @@ impl LaneTap {
         self.record_acknowledged(rec);
     }
 
+    /// Admission to a later lane stops as soon as a failure arrives,
+    /// even when its binary has other tests left to run.
+    pub(crate) fn has_failed_test(&self) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| !state.failed.is_empty())
+    }
+
     /// The tests that failed or overran so far, whatever became of the journal.
     pub(crate) fn failed_tests(&self) -> Vec<FailedName> {
         self.state

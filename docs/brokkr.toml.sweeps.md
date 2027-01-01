@@ -892,8 +892,9 @@ the budget. It rounds down to whole slots, with at least one slot and at
 most one per test. It then tries to shorten the sweep in two ways.
 
 - Start the longest runs first within each group. All binaries claiming
-  several slots fit together and start first. The rest start as slots
-  become available.
+  several slots fit together and start first within the lane. The rest
+  start as slots become available. With `parallel.overlap`, lane order
+  takes precedence over launch rank across lanes.
 - Try an extra thread for the longest run above the total work divided
   by the budget. Repeat while slots remain and each extra thread cuts
   its binary's estimated time by at least 1%. A binary
@@ -1123,7 +1124,7 @@ the safety valve, not the tuning knob.
 ### Serial twin
 
 There is deliberately no per-entry serial-group key, because the sweep list
-already composes. `[[check]]` entries run strictly one after another, so a
+already composes. `[[check]]` entries run one after another by default, so a
 second entry with no `parallel` key is the serial lane.
 
 Write the partition with the parallel side enumerated and the complement
@@ -1155,25 +1156,47 @@ Both entries have the same features, so they share a build shape and there
 is no second compile. The coverage ledger already reconciles multi-sweep
 selections.
 
+### overlap
+
+Set `parallel = { budget = "cores", overlap = true }` on each entry whose
+tests can run alongside the others. The default is `false`. The setting
+applies to every occurrence of that entry in `brokkr check`, including
+repeats and composed profiles. It has no effect on `brokkr test`.
+
+Adjacent opted-in lanes share one budget when their slot counts match on
+this host. brokkr allocates slots across the whole group using each
+entry's recorded costs. It applies launch ranks within each lane. Once
+each binary in a lane has had its turn to claim slots, the next lane can
+use free slots while earlier binaries finish. A large claim waits for
+enough slots. A different budget starts a separate group after the first
+finishes.
+
+Only opt in if two copies of the same test can run together, even under
+different features or environments. Each process gets its own environment,
+but both can name the same files. Check fixed ports, daemon locks, working
+directories, fixtures and scratch paths such as `CARGO_TARGET_TMPDIR`.
+Use private scratch per process. Keep the target directory read-only
+during tests, including support executables and shared libraries.
+
+brokkr ends a group at any of these boundaries.
+
+- an entry without the opt-in, a skipped entry or another execution mode,
+  including serial tests, process isolation, doctests and nextest
+- bench targets, selected benchmark functions and unlisted binaries
+- a missing or changed snapshot, or a lane that needs a build
+- extra arguments forwarded to Cargo or libtest, which disable overlap
+  for the invocation
+
+A failed binary stops admission to later lanes. The failing lane continues,
+and later binaries already admitted finish and report their results.
+A timeout cancels the shared group. Reports stay in sweep order. Leave
+overlap off if a later test must only start after earlier tests pass.
+
 ### folding
 
-Entries run one after another, so a config of several small package-scoped
-feature sweeps pays every sweep's tail in series, and the run idles between
-them. brokkr doesn't test two entries at once.
-
-Overlap by default would change what an existing multi-entry config means:
-the serial twin, the fail-fast order, and the in-flight count of an existing
-budget. Even as an opt-in it would need every lane's launch closure kept
-apart. Lanes in one target dir overwrite each other's uplifted executables,
-and a lane that must rebuild can't compile beside a running test. Overlap
-would also let two lanes over one package run the same test beside itself,
-over the same `CARGO_TARGET_TMPDIR` and fixture paths, which nothing can
-verify. A future pool would have to admit together only lanes that can't run
-a test beside itself (disjoint test packages, or disjoint targets of one
-package), with separate launch closures.
-
-One entry serves the case instead. Sweeps that each resolve one different
-package alone, with that package's own features, fold into a single
+By default each sweep waits for the preceding sweep to finish.
+Sweeps that each resolve one different package alone, with that package's
+own features, fold into a single
 `resolve = "alone"` entry, whose `features` are the union as bare tokens. Each
 package is still a build of its own, and a bare token reaches only a build
 whose package defines it (see `brokkr man check feature-projection`). So each
@@ -1364,7 +1387,7 @@ A `[test.profiles.NAME]` table declares a test selection layered onto one or
 more `[[check]]` entries. Its fields are:
 
 - `sweeps` (required): a list of `[[check]]` entry names.
-  The test phase runs each occurrence in order, including inherited repeats.
+  The test phase admits each occurrence in order, including inherited repeats.
   A repeat gets a numbered label such as `all (2)`, after any lane
   qualification. Reports, the `--json` trailer and `brokkr test --sweep` all
   use it. A repeat never takes the name of a `[[check]]` entry or of a
@@ -1475,7 +1498,7 @@ it on a profile of its own over those entries and compose the two with
 ### lanes
 
 `lanes = ["tier1", "serial"]` composes profiles as a list of runs. Each lane
-resolves independently, and the test phase runs every lane's sweeps in order,
+resolves independently, and the test phase admits each lane's sweeps in order,
 with lane-qualified labels such as `tier1/default`. Either name may hold a
 `/`, so two lanes can qualify to one label (lane `a` with entry `b/c`, lane
 `a/b` with entry `c`). The first sweep keeps it and each later one gets

@@ -126,16 +126,25 @@ pub(super) fn measure(kind: Work, phase: Phase, label: &str) -> Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let elapsed = micros(self.started.elapsed());
-        record(|metrics| {
-            metrics.walls.push(Wall {
-                kind: self.kind,
-                phase: self.phase.as_str().into(),
-                label: std::mem::take(&mut self.label),
-                micros: elapsed,
-            });
-        });
+        record_wall(
+            self.kind,
+            self.phase,
+            std::mem::take(&mut self.label),
+            self.started.elapsed(),
+        );
     }
+}
+
+pub(super) fn record_wall(kind: Work, phase: Phase, label: String, elapsed: Duration) {
+    let elapsed = micros(elapsed);
+    record(|metrics| {
+        metrics.walls.push(Wall {
+            kind,
+            phase: phase.as_str().into(),
+            label,
+            micros: elapsed,
+        });
+    });
 }
 
 pub(super) fn inventory(plan: &AccountingPlan, persisted: bool) {

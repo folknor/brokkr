@@ -30,8 +30,9 @@ selected sweep:
   lanes refuse one. So does a `[[check]] target` sweep, on every lane, for a
   runner that may apply to its triple (`brokkr man sweeps
   check-target-execution`).
-- **A failing sweep ends the run** before later sweeps test, so their results
-  are absent from a red run.
+- **A failing sweep stops later sweeps.** With `parallel.overlap`, later
+  sweeps can already have tests in flight. Those tests still count.
+  See `brokkr man sweeps parallel-overlap`.
 - **Warnings** from a passing sweep's build, on every lane, and from its
   pre-builds are filtered by owner
   (a path dependency outside the workspace prints nothing) and printed once.

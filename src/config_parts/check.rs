@@ -819,7 +819,7 @@ pub struct ProfileDef {
 /// (a daemon holding an instance lock, a fixed socket path, a shared state
 /// dir) becomes contended where a sequential lane never showed it. There is no
 /// per-entry serial-group key for this, because the sweep list already
-/// composes: `[[check]]` entries run strictly one after another, so a second
+/// composes: `[[check]]` entries run one after another by default, so a second
 /// unfiltered entry with no `parallel` key is the serial lane, and the
 /// enumerated `tests` list on the parallel entry is the opt-in.
 ///
@@ -830,6 +830,9 @@ pub struct ProfileDef {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParallelBinaries {
+    /// Allow adjacent opted-in parallel entries to share a test budget.
+    #[serde(default)]
+    pub overlap: bool,
     /// Tests allowed in flight across the sweep. Each binary claims a share
     /// proportional to its recorded serial cost (`binary_timings::allocate`),
     /// at least one slot and at most its test count, and runs under
@@ -3503,7 +3506,10 @@ sweeps = ["default"]
             let cfg: TestConfig = toml::from_str(fixture).unwrap();
             let mut check = check_entries(&["all"]);
             validate_check_against_test(&check, Some(&cfg)).unwrap();
-            check[0].parallel = Some(ParallelBinaries { budget: None });
+            check[0].parallel = Some(ParallelBinaries {
+                budget: None,
+                overlap: false,
+            });
             let err = validate_check_against_test(&check, Some(&cfg))
                 .unwrap_err()
                 .to_string();

@@ -42,8 +42,8 @@
 //! this lane blamed for a defect it merely exposed.
 //!
 //! There is deliberately NO per-entry serial-group key for that, because the
-//! sweep list already composes: `[[check]]` entries run strictly one after
-//! another (see `run_test_phase`'s loop, `test_phase.rs`), so a second entry with no `parallel`
+//! sweep list already composes. Entries run one after another unless both
+//! opt into `parallel.overlap`. A second entry with no `parallel`
 //! key IS the serial lane. Enumerate the parallel side with `tests` and leave
 //! the complement unfiltered, never the reverse - a binary added later then
 //! shows up serial and slow rather than parallel and flaky, and a STALE name in
@@ -76,6 +76,9 @@
 // time.
 //
 // A serial lane is this lane with one binary at a time ([`Fan::OneByOne`]).
+
+mod batch;
+pub(super) use batch::{Completed, execute};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -245,6 +248,8 @@ struct PlannedRun<'a> {
     resolution: &'a Option<String>,
     planned: &'a PreparedBinary,
     request: &'a ResolutionRun,
+    slots: u32,
+    rank: usize,
 }
 
 /// The forwarded args every binary of a lane shares.
@@ -259,18 +264,22 @@ struct DirectExtras<'a> {
 
 /// Hold the queue through reservation. Permit returns use only the pool,
 /// so the head can wait without blocking releases or letting smaller claims
-/// pass. Strict order strands no slot: `allocate` ensures every
-/// claim above one slot fits at once and only one-slot claims ever wait.
+/// pass. Across lanes a multi-slot head can wait for a preceding tail.
+/// Open a lane under the queue lock so the journal sees starts in order.
 fn admit<'a, T>(
     queue: &Mutex<impl Iterator<Item = (u32, T)>>,
     pool: &'a Budget,
-    aborted: impl Fn() -> bool,
+    aborted: impl Fn(&T) -> bool,
+    admitted: impl FnOnce(&T),
 ) -> Option<(T, Result<test_runner::BudgetPermit<'a>, DevError>)> {
     let mut pending = queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (slots, item) = pending.next()?;
-    let permit = pool.acquire_until(slots, || crate::shutdown::should_unwind() || aborted());
+    let permit = pool.acquire_until(slots, || crate::shutdown::should_unwind() || aborted(&item));
+    if permit.is_ok() {
+        admitted(&item);
+    }
     Some((item, permit))
 }
 
@@ -409,7 +418,7 @@ fn run_one_binary(
 /// that is reported: admission checks require a serial/doc-only carrier when
 /// `[test] doctests = true`. A per-run warning would be printed on every green
 /// run forever for a decision that only needs making once.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_parallel_sweep(
     console: &ConsoleSession,
     project_root: &Path,
@@ -422,6 +431,109 @@ pub(super) fn run_parallel_sweep(
     commands: bool,
     timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
+    let Some(plan) = plan_lane(console, sweep, attempt, fan, prepared, tap.clone())? else {
+        return Ok(true);
+    };
+    let mut results = execute(
+        console,
+        project_root,
+        state_root,
+        vec![plan],
+        commands,
+        false,
+    );
+    let result = results.pop_front().ok_or(DevError::Interrupted)?;
+    result.report(console, project_root, state_root, sweep, timings)
+}
+
+pub(super) struct Plan<'a> {
+    sweep: &'a PlannedSweep,
+    attempt: &'a Attempt,
+    prepared: &'a PreparedLane,
+    tap: LaneTap,
+    budget: u32,
+    planned: Vec<PlannedRun<'a>>,
+    budget_provenance: String,
+    fan: Fan,
+    allocation_elapsed: Duration,
+}
+
+impl Plan<'_> {
+    fn run(
+        &self,
+        console: &ConsoleSession,
+        project_root: &Path,
+        state_root: &Path,
+        run: &PlannedRun<'_>,
+        abort: &test_runner::ParallelAbort,
+    ) -> Result<BinaryRun, DevError> {
+        let extras = DirectExtras {
+            project_root,
+            libtest_extra: &self.prepared.libtest_extra,
+            config_args: &self.prepared.env.config_args,
+            cargo_extra: &self.prepared.cargo_extra,
+        };
+        run_one_binary(
+            console,
+            state_root,
+            self.sweep,
+            run,
+            &extras,
+            &self.prepared.env.refs(),
+            run.slots,
+            &self.tap,
+            abort,
+        )
+    }
+
+    fn announce(&self, console: &ConsoleSession, commands: bool) {
+        let sweep = self.sweep;
+        let attempt = self.attempt;
+        announce_sweep(
+            console,
+            &format!(
+                "test {}: {}",
+                sweep.label,
+                describe_sweep(
+                    sweep,
+                    true,
+                    attempt.selection(),
+                    attempt.described_features()
+                )
+            ),
+            None,
+            commands,
+        );
+
+        let planned = &self.planned;
+        let line = format!(
+            "test {}: {} {}, budget {}{} in flight (claims {}-{})",
+            sweep.label,
+            planned.len(),
+            if planned.len() == 1 {
+                "binary"
+            } else {
+                "binaries"
+            },
+            self.budget,
+            self.budget_provenance,
+            planned.iter().map(|r| r.slots).min().unwrap_or(0),
+            planned.iter().map(|r| r.slots).max().unwrap_or(0),
+        );
+        console.detail(&line);
+        console.status(&line);
+    }
+}
+
+/// Planning can look ahead. Only admission announces or starts a lane.
+pub(super) fn plan_lane<'a>(
+    console: &ConsoleSession,
+    sweep: &'a PlannedSweep,
+    attempt: &'a Attempt,
+    fan: Fan,
+    prepared: &'a PreparedLane,
+    tap: LaneTap,
+) -> Result<Option<Plan<'a>>, DevError> {
     // The cache domain supplies a slot count. Workers and test binaries
     // inherit affinity so a sweep keeps the CPU placement set by its caller.
     let (budget, budget_provenance) = match fan {
@@ -436,22 +548,7 @@ pub(super) fn run_parallel_sweep(
         ),
     };
     let allocation_started = Instant::now();
-    announce_sweep(
-        console,
-        &format!(
-            "test {}: {}",
-            sweep.label,
-            describe_sweep(
-                sweep,
-                true,
-                attempt.selection(),
-                attempt.described_features()
-            )
-        ),
-        None,
-        commands,
-    );
-    let env_refs = prepared.env.refs();
+
     let mut binaries = Vec::new();
     for resolution in &prepared.resolutions {
         let request = attempt
@@ -468,6 +565,8 @@ pub(super) fn run_parallel_sweep(
             resolution: &resolution.resolution,
             planned,
             request,
+            slots: budget,
+            rank: 0,
         }));
     }
     if binaries.is_empty() {
@@ -487,49 +586,12 @@ pub(super) fn run_parallel_sweep(
     // selection rather than whichever selection last recorded it. A binary
     // whose inventory is empty never enters the plan.
     let include_ignored = prepared.include_ignored;
-    let counted: Vec<(PlannedRun<'_>, Vec<&str>)> = binaries
-        .into_iter()
-        .map(|b| {
-            let names: Vec<&str> = b
-                .planned
-                .executed(include_ignored)
-                .chain(&b.planned.benchmarks)
-                .map(String::as_str)
-                .collect();
-            (b, names)
-        })
-        .filter(|(b, names)| !names.is_empty() || b.planned.unlisted.is_some())
-        .collect();
-    // The store is keyed by entry name, not the lane-qualified label, so
-    // `default` and `tier1/default` share the same measurements.
-    let history = timings_load(console, state_root, &sweep.label);
-    let recorded = history.get(&sweep.entry_name);
-    let allocation_inputs: Vec<AllocInput<'_>> = counted
-        .iter()
-        .map(|(run, names)| AllocInput {
-            key: binary_timing_key(run.resolution, &run.planned.binary),
-            names: names.clone(),
-        })
-        .collect();
-    // By plan index, never by key: two runs sharing a measurement key are
-    // still two runs to launch.
-    let mut by_index: Vec<Option<PlannedRun<'_>>> =
-        counted.into_iter().map(|(run, _)| Some(run)).collect();
-    let (claims, ranks) = match fan {
-        Fan::Budget(_) => {
-            let plan = allocate(&allocation_inputs, recorded, budget);
-            (plan.claims, plan.ranks)
-        }
-        Fan::OneByOne(_) => (
-            (0..by_index.len()).map(|index| (index, budget)).collect(),
-            (0..by_index.len()).collect(),
-        ),
-    };
-    let planned: Vec<(PlannedRun<'_>, u32)> = claims
-        .into_iter()
-        .filter_map(|(index, slots)| by_index.get_mut(index)?.take().map(|run| (run, slots)))
-        .collect();
-    if planned.is_empty() {
+    binaries.retain(|b| {
+        b.planned.unlisted.is_some()
+            || !b.planned.benchmarks.is_empty()
+            || b.planned.executed(include_ignored).next().is_some()
+    });
+    if binaries.is_empty() {
         // A serial lane may have binaries that hold no tests at all. Tests a
         // filter took away are another matter.
         let empty = matches!(fan, Fan::OneByOne(_))
@@ -538,7 +600,7 @@ pub(super) fn run_parallel_sweep(
         if empty {
             note_tests(console, 0, 0, 0);
             note_empty_unit(console, sweep.label.clone());
-            return Ok(true);
+            return Ok(None);
         }
         return Err(DevError::Config(format!(
             "cargo test: zero tests ran (sweep: {}) - a profile/filter combo \
@@ -547,178 +609,74 @@ pub(super) fn run_parallel_sweep(
         )));
     }
 
-    // Preparation and any drift rebuild finished before this sweep entered
-    // the allocator. History lookup and slot planning precede the fan-out.
-    let allocation_elapsed = allocation_started.elapsed();
-    let plan_line = format!(
-        "test {}: {} {}, budget {}{} in flight (claims {}-{})",
-        sweep.label,
-        planned.len(),
-        if planned.len() == 1 {
-            "binary"
-        } else {
-            "binaries"
-        },
-        budget,
-        budget_provenance,
-        planned.iter().map(|(_, c)| *c).min().unwrap_or(0),
-        planned.iter().map(|(_, c)| *c).max().unwrap_or(0),
-    );
-    console.detail(&plan_line);
-    console.status(&plan_line);
-    let fanout_started = Instant::now();
-
-    let pool = Budget::new(budget);
-    // A timeout cancels both running siblings and work not yet dequeued.
-    let aborted = std::sync::Arc::new(std::sync::OnceLock::new());
-    let extras = DirectExtras {
-        project_root,
-        libtest_extra: &prepared.libtest_extra,
-        config_args: &prepared.env.config_args,
-        cargo_extra: &prepared.cargo_extra,
-    };
-
-    // A claim is fixed for the binary's whole run, so freed slots admit only
-    // queued binaries and the in-flight count decays once the queue empties.
-    // Running a long binary as several processes over parts of its listing
-    // was weighed and declined: it changes which tests share a process (an
-    // opt-in key, a journaled per-process manifest and per-part validation),
-    // and a started part still cannot widen. Smaller units are the consumer's
-    // to draw - more test targets, or `harness = "nextest"`; see the sweeps
-    // doc's tail section.
-    // The lane owns one result slot per plan entry. Dequeuing gives a worker
-    // exclusive access to that slot, and unwinding leaves earlier results in
-    // place for the join to read in plan order.
-    let mut runs: Vec<_> = planned.iter().map(|_| None).collect();
-    // Reorder work only. Timeout indices and buffered results stay in
-    // reporting order, including when several runs share a timing key.
-    let mut pending: Vec<_> = planned
-        .iter()
-        .zip(&mut runs)
-        .enumerate()
-        .map(|(index, ((run, slots), result))| (*slots, (index, run, *slots, result)))
-        .collect();
-    pending.sort_unstable_by_key(|(_, (index, ..))| ranks[*index]);
-    let queue = Mutex::new(pending.into_iter());
-    // The lane and each binary in flight as holder activities, so `brokkr
-    // lock` shows which binaries run and how many are done. Workers name the
-    // lane as their parent explicitly: threads do not inherit activities.
-    let lane = crate::lockfile::activity::Activity::begin(format!("parallel lane {}", sweep.label));
-    let lane_handle = lane.handle();
-    let finished = std::sync::atomic::AtomicU64::new(0);
-    let total = planned.len() as u64;
-    lane_handle.progress(0, total);
-    let work = || {
-        loop {
-            let Some(((index, run, slots, result), claim)) =
-                admit(&queue, &pool, || aborted.get().is_some())
-            else {
-                break;
-            };
-            let permit = match claim {
-                Ok(permit) => Some(permit),
-                Err(error) if crate::shutdown::should_unwind() => {
-                    *result = Some(Err(error));
-                    break;
-                }
-                Err(_) => None,
-            };
-            let out = if permit.is_none() || aborted.get().is_some() {
-                Ok(BinaryRun::skipped_after_abort(
-                    run.resolution,
-                    &run.planned.binary,
-                ))
-            } else {
-                let _binary = crate::lockfile::activity::Activity::begin_under(
-                    &lane_handle,
-                    format!(
-                        "{}/{}",
-                        run.planned.binary.package, run.planned.binary.target
-                    ),
-                );
-                let abort = test_runner::ParallelAbort {
-                    first: std::sync::Arc::clone(&aborted),
-                    index,
-                };
-                let out = run_one_binary(
-                    console, state_root, sweep, run, &extras, &env_refs, slots, tap, &abort,
-                );
-                // This binary's timeout holds back the queued ones, even when
-                // its cleanup then failed. Recorded here, once, so an
-                // interrupt that arrives before the join does not claim them.
-                if aborted.get().is_some_and(|(first, _)| *first == index) {
-                    tap.terminate(
-                        TerminationScope::Lane,
-                        TerminationCause::SiblingTimeout,
-                        None,
-                    );
-                }
-                out
-            };
-            *result = Some(out);
-            let done = finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            lane_handle.progress(done, total);
-            drop(permit);
-        }
-    };
-    let workers = planned
-        .len()
-        .min(usize::try_from(budget).unwrap_or(usize::MAX));
-    let worker_errors = run_parallel_workers(console, workers, &work);
-    let winner = aborted.get().map(|(index, reason)| {
-        let binary = &planned[*index].0.planned.binary;
-        let label = format!("{}/{}", binary.package, binary.target);
-        FirstTimeout {
-            index: *index,
-            label,
-            reason,
-        }
-    });
-    let runs: Vec<_> = runs
-        .into_iter()
-        .map(|result| {
-            result
-                .unwrap_or_else(|| Err(DevError::Internal("parallel worker left no result".into())))
-        })
-        .chain(worker_errors.into_iter().map(Err))
-        .collect();
-    record_parallel_tail(&sweep.label, budget, &runs);
-
-    // Recorded before reporting, and for a red, aborted or interrupted sweep
-    // too: every test that completed took the time it took. Per test name,
-    // never `r.elapsed` (wall time moves with the grant). A test this run did
-    // not complete - unselected, ignored, never started, hung, or in a binary
-    // an interrupt cut off, which returns no observations - keeps its record.
-    let observed: Vec<Observed> = runs
-        .iter()
-        .filter_map(|r| r.as_ref().ok())
-        .filter(|r| !r.skipped)
-        .map(|r| Observed {
-            key: r.timing_key.clone(),
-            completed: r.completed.clone(),
-        })
-        .collect();
-    timings_record_now(console, state_root, &sweep.entry_name, &observed);
-
-    // An interrupt (or the watchdog) killed the in-flight groups and refused
-    // the queued ones: the runs are not a verdict, so they are not reported.
-    // What they observed is already journaled; the stop is what explains the
-    // rest.
-    if crate::shutdown::should_unwind() {
-        tap.terminate(TerminationScope::Lane, stop_cause(), None);
-        return Err(DevError::Interrupted);
-    }
-
-    report_runs(
-        console,
-        project_root,
+    Ok(Some(Plan {
         sweep,
-        runs,
-        winner.as_ref(),
-        fanout_started,
-        allocation_elapsed,
-        timings,
-    )
+        attempt,
+        prepared,
+        tap,
+        budget,
+        planned: binaries,
+        budget_provenance,
+        fan,
+        allocation_elapsed: allocation_started.elapsed(),
+    }))
+}
+
+impl Plan<'_> {
+    fn inputs(&self) -> impl Iterator<Item = AllocInput<'_>> {
+        self.planned.iter().map(|run| AllocInput {
+            entry: &self.sweep.entry_name,
+            key: binary_timing_key(run.resolution, &run.planned.binary),
+            names: run
+                .planned
+                .executed(self.prepared.include_ignored)
+                .chain(&run.planned.benchmarks)
+                .map(String::as_str)
+                .collect(),
+        })
+    }
+}
+
+/// Preserve the independent allocator's report order. For a shared group,
+/// price all the binaries together so a short single-binary lane cannot
+/// reserve the entire machine. Only launch ranks and grants change.
+fn assign(console: &ConsoleSession, state_root: &Path, plans: &mut [Plan<'_>]) {
+    let Some(first) = plans.first() else { return };
+    let started = Instant::now();
+    let budget = first.budget;
+    let history = timings_load(console, state_root, &first.sweep.label);
+    for plan in plans.iter_mut() {
+        if matches!(plan.fan, Fan::OneByOne(_)) {
+            continue;
+        }
+        let local = allocate(&plan.inputs().collect::<Vec<_>>(), Some(&history), budget);
+        for (report, (index, _)) in local.claims.iter().enumerate() {
+            plan.planned[*index].rank = report;
+        }
+        plan.planned.sort_unstable_by_key(|run| run.rank);
+        for (run, ((_, slots), rank)) in plan
+            .planned
+            .iter_mut()
+            .zip(local.claims.into_iter().zip(local.ranks))
+        {
+            run.slots = slots;
+            run.rank = rank;
+        }
+    }
+    if plans.len() > 1 {
+        let pooled = allocate(
+            &plans.iter().flat_map(Plan::inputs).collect::<Vec<_>>(),
+            Some(&history),
+            budget,
+        );
+        let mut runs: Vec<_> = plans.iter_mut().flat_map(|p| &mut p.planned).collect();
+        for ((index, slots), rank) in pooled.claims.into_iter().zip(pooled.ranks) {
+            runs[index].slots = slots;
+            runs[index].rank = rank;
+        }
+    }
+    // The shared lookup and allocation happen once, before the first lane.
+    plans[0].allocation_elapsed += started.elapsed();
 }
 
 fn record_parallel_tail(label: &str, budget: u32, runs: &[Result<BinaryRun, DevError>]) {
@@ -813,10 +771,10 @@ brokkr_policy::declare! {
 
 /// Joining keeps plan order even when the first deadline belongs to a
 /// later entry or its worker returns only a cleanup error.
-struct FirstTimeout<'a> {
+struct FirstTimeout {
     index: usize,
     label: String,
-    reason: &'a test_runner::TimeoutReason,
+    reason: test_runner::TimeoutReason,
 }
 
 /// Render every binary's buffered output and decide the sweep's verdict.
@@ -832,8 +790,8 @@ fn report_runs(
     project_root: &Path,
     sweep: &PlannedSweep,
     runs: Vec<Result<BinaryRun, DevError>>,
-    winner: Option<&FirstTimeout<'_>>,
-    started: Instant,
+    winner: Option<&FirstTimeout>,
+    elapsed: Duration,
     allocation_elapsed: Duration,
     mut timings: Option<&mut Vec<TestTiming>>,
 ) -> Result<bool, DevError> {
@@ -890,6 +848,15 @@ fn report_runs(
             }
         }
 
+        // Completed tests above still count. A sibling timeout explains
+        // the signal and the missing summary without a second failure.
+        if deciding.is_none()
+            && run.outcome.cancelled_by_sibling()
+            && run.outcome.failed_tests().is_empty()
+        {
+            ok = false;
+            continue;
+        }
         let stdout = String::from_utf8_lossy(&run.captured.stdout);
         let stderr = String::from_utf8_lossy(&run.captured.stderr);
 
@@ -1010,7 +977,7 @@ fn report_runs(
     // serial lane, or leave it alone because it is already the floor. The
     // per-sweep line goes to the run log; the grouped test line names the
     // slowest parallel binary across every sweep.
-    if ok {
+    if ok && skipped == 0 {
         // Omitted for a single binary, where it would only restate the line's
         // own duration.
         let critical = if binaries > 1 {
@@ -1025,7 +992,7 @@ fn report_runs(
         console.detail(&parallel_summary(
             &sweep.label,
             passed,
-            started.elapsed(),
+            elapsed,
             binaries,
             allocation_elapsed,
             &critical,
@@ -1094,12 +1061,17 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 let locked = std::cell::Cell::new(false);
-                let (slots, permit) = admit(&queue, &pool, || {
-                    // The admission check runs under the pool lock. A second
-                    // worker must still be unable to dequeue here.
-                    locked.set(queue.try_lock().is_err());
-                    false
-                })
+                let (slots, permit) = admit(
+                    &queue,
+                    &pool,
+                    |_| {
+                        // The admission check runs under the pool lock. A second
+                        // worker must still be unable to dequeue here.
+                        locked.set(queue.try_lock().is_err());
+                        false
+                    },
+                    |_| {},
+                )
                 .unwrap();
                 let _held = permit.unwrap();
                 reserved.wait();
@@ -1108,7 +1080,7 @@ mod tests {
                 assert_eq!(slots, 3);
             });
             reserved.wait();
-            let (slots, permit) = admit(&queue, &pool, || false).unwrap();
+            let (slots, permit) = admit(&queue, &pool, |_| false, |_| {}).unwrap();
             let _small = permit.unwrap();
             let checked = std::cell::Cell::new(false);
             let blocked = pool.acquire_until(1, || checked.replace(true));
@@ -1131,7 +1103,11 @@ mod tests {
             first: Arc::clone(&first),
             index: 0,
         };
-        let claim = || admit(&queue, &pool, || first.get().is_some()).unwrap().1;
+        let claim = || {
+            admit(&queue, &pool, |_| first.get().is_some(), |_| {})
+                .unwrap()
+                .1
+        };
         let owner = claim().unwrap();
         let sibling = claim().unwrap();
         std::thread::scope(|scope| {
@@ -1158,7 +1134,7 @@ mod tests {
         let winner = FirstTimeout {
             index: 1,
             label: "pkg/slow".into(),
-            reason: &test_runner::TimeoutReason::Idle,
+            reason: test_runner::TimeoutReason::Idle,
         };
         let runs = vec![
             Err(DevError::Build("other binary failed".into())),
@@ -1170,7 +1146,7 @@ mod tests {
             &bare_sweep(),
             runs,
             Some(&winner),
-            Instant::now(),
+            Duration::ZERO,
             Duration::ZERO,
             None,
         );

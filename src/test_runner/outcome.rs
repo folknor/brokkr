@@ -407,6 +407,14 @@ impl ExecutionOutcome {
         self.streams.values().any(StreamOutcome::has_test_activity)
     }
 
+    /// The supervisor killed this process after another binary timed out.
+    /// Its signal exit alone would look like a crash.
+    pub(crate) fn cancelled_by_sibling(&self) -> bool {
+        self.streams
+            .values()
+            .any(|stream| stream.kills.contains(&KillCause::Cancelled))
+    }
+
     /// True when any stream's process ended by a signal.
     pub(crate) fn signalled(&self) -> bool {
         self.streams
@@ -800,10 +808,7 @@ pub(crate) fn lane_verdict(outcome: &ExecutionOutcome) -> LaneVerdict {
     {
         return LaneVerdict::Incomplete;
     }
-    if streams
-        .iter()
-        .any(|stream| stream.kills.contains(&KillCause::Cancelled))
-    {
+    if outcome.cancelled_by_sibling() {
         return LaneVerdict::Incomplete;
     }
     if streams.iter().any(|stream| {

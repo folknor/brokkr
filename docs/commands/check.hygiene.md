@@ -248,10 +248,11 @@ Stopping on a timeout works differently in two lanes:
 
 - **The parallel-binaries lane** runs a bounded pool of workers over a queue
   of binaries, each waiting for its budget slots before it starts.
-  Cancellation is lane-wide. The first binary to blow its budget sets a
+  Cancellation covers all lanes sharing that queue through
+  `parallel.overlap`. The first binary to exceed its budget sets a
   shared flag, and queued binaries return without starting. Every binary
   already executing sees the flag within one watchdog poll and kills its own
-  process group. Binaries never started are reported as skipped.
+  process group. The journal accounts for tests that never started.
 - **The nextest lane** stops at the first failed test of any kind, a timeout
   included, and kills the tests in flight. With `fail_fast = false` on the
   entry an ordinary failure doesn't stop it, and a timeout still does: brokkr

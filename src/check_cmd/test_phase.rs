@@ -2,13 +2,14 @@
 //! accounting and writes each lane's stop record. A red lane stops the phase;
 //! within a serial lane, a red package resolution does not stop the rest.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use super::doctests::{DoctestLane, run_doctests};
 use super::failures::{FailedHow, Failure};
 use super::isolate::run_isolated_sweep;
 use super::nextest_lane::run_nextest_sweep;
-use super::parallel::{Fan, run_parallel_sweep};
+use super::parallel::{self, Completed, Fan, run_parallel_sweep};
 use super::prepare::{
     LaneEnv, LaneInputs, NO_UNIVERSE_SELECTORS, PreparedLane, TestAllowPlacement, drift_error,
     lane_drift_of, lane_env, prepare_lane, refuse_target_sweep_args, snapshot_drift,
@@ -179,16 +180,10 @@ pub(super) fn run_test_phase(
     let target_dir = info.target_dir;
 
     let mut sweeps_run = 0usize;
-    let mut outcome: Result<(), TestPhaseFailure> = Ok(());
-    // Lanes run strictly one after another, deliberately. Overlapping them
-    // under one budget was weighed and declined: by default it changes what a
-    // multi-entry config means (a non-parallel entry is the serial lane, the
-    // fail-fast order, an existing budget's in-flight count); even opt-in,
-    // lanes sharing a target dir overwrite each other's uplifted executables,
-    // a drifted lane would rebuild beside running tests, and two lanes over
-    // one package would run the same test beside itself. Disjoint
-    // package-scoped feature sweeps fold into one `resolve = "alone"`
-    // entry instead; docs/brokkr.toml.sweeps.md says how.
+    let mut failure_stop = None;
+    let mut ready = VecDeque::new();
+    let mut last_reached = 0;
+    let mut partial = None;
     for (i, sweep) in sweeps.iter().enumerate() {
         // The CLI `-p` set intersected with the sweep's selection when the
         // selection was built: ruled-out packages are dropped with a note, and
@@ -208,36 +203,73 @@ pub(super) fn run_test_phase(
             console.detail(&format!("test {}: {note} (dropped)", sweep.label));
         }
         sweeps_run += 1;
-        // Record before the run: the sweep is reached, pass or fail. A sweep
-        // the loop never reaches (an earlier one failed fast) stays unreached.
+        // Queued lanes only reach this point if they won a reservation.
         ledger.reach(sweep);
 
-        let tap = LaneTap::for_check(i, &sweep.label);
-        tap.record(JournalRecord::LaneStarted { lane: i });
-        let wall = runtime_budget::measure(runtime_budget::Work::Lane, Phase::Test, &sweep.label);
-        let lane = run_test_lane(
-            console,
-            &LaneArgs {
-                project: project.clone(),
+        last_reached = i;
+        if ready.is_empty() && sweep.overlap {
+            ready = overlap(console, t, prepared, i);
+        }
+        let mut wall = None;
+        let (tap, lane, cancelled, timed_out) = if let Some(done) = ready.pop_front() {
+            debug_assert_eq!(done.tap.lane(), i);
+            let tap = done.tap.clone();
+            let cancelled = done.cancelled;
+            let timed_out = done.timed_out();
+            if cancelled
+                && tap.decisive_termination().is_none()
+                && !crate::shutdown::should_unwind()
+            {
+                tap.terminate(TerminationScope::Lane, TerminationCause::FailFast, None);
+                partial = tap.decisive_termination();
+            }
+            if let Some(p) = prepared
+                .and_then(|p| p.get(lane_idx))
+                .and_then(Option::as_ref)
+            {
+                allow_notes.report(console, sweep, p.env.allow_placement.as_ref());
+            }
+            let lane = done.report(
+                console,
                 project_root,
                 state_root,
-                target_dir: &target_dir,
                 sweep,
-                attempt,
-                extra_args,
-                allow_flags: &allow_flags,
-                doctests,
-                commands,
-                certifying,
-            },
-            prepared
-                .and_then(|p| p.get(lane_idx))
-                .and_then(Option::as_ref),
-            &owners,
-            &tap,
-            timings.as_deref_mut(),
-            &mut allow_notes,
-        );
+                timings.as_deref_mut(),
+            );
+            (tap, lane, cancelled, timed_out)
+        } else {
+            let tap = LaneTap::for_check(i, &sweep.label);
+            tap.record(JournalRecord::LaneStarted { lane: i });
+            wall = Some(runtime_budget::measure(
+                runtime_budget::Work::Lane,
+                Phase::Test,
+                &sweep.label,
+            ));
+            let lane = run_test_lane(
+                console,
+                &LaneArgs {
+                    project: project.clone(),
+                    project_root,
+                    state_root,
+                    target_dir: &target_dir,
+                    sweep,
+                    attempt,
+                    extra_args,
+                    allow_flags: &allow_flags,
+                    doctests,
+                    commands,
+                    certifying,
+                },
+                prepared
+                    .and_then(|p| p.get(lane_idx))
+                    .and_then(Option::as_ref),
+                &owners,
+                &tap,
+                timings.as_deref_mut(),
+                &mut allow_notes,
+            );
+            (tap, lane, false, false)
+        };
         // The parallel lane's failures, and any whose own report an error cut
         // short.
         tap.report_failures(console);
@@ -253,7 +285,7 @@ pub(super) fn run_test_phase(
             note_failure(console, failed);
         }
         // A stop that ended the lane is no failure of its sweep.
-        if !matches!(lane, Ok(true) | Err(DevError::Interrupted)) {
+        if !cancelled && !matches!(lane, Ok(true) | Err(DevError::Interrupted)) {
             note_failure(console, failure(None, None, FailedHow::Failed));
         }
         // A failed finish vetoes accounting even if the observation stream
@@ -269,10 +301,10 @@ pub(super) fn run_test_phase(
             Ok(false) => Some(TestPhaseFailure::TestsFailed),
             Err(e) => Some(TestPhaseFailure::Error(e)),
         };
-        // Every failed lane ends this loop; even an ordinary nextest `Ok(false)`
-        // does not advance to another sweep. Timeouts return `Err` so their
-        // per-test stop reason survives instead of becoming a generic red run.
-        if let Some(e) = failed {
+        // A cancelled lane is a casualty. Its earlier passing tests still count.
+        if let Some(e) = failed
+            && (!cancelled || matches!(e, TestPhaseFailure::Error(_)))
+        {
             let describe = if describes_briefly(console) {
                 describe_sweep_briefly
             } else {
@@ -288,15 +320,17 @@ pub(super) fn run_test_phase(
                     attempt.described_features()
                 )
             ));
-            let attempted = |l: usize| {
-                selection
-                    .entry(LaneIdx::new(l))
-                    .is_some_and(|entry| entry.attempt().is_some())
-            };
-            let decisive = record_phase_stop(i, sweeps.len(), &e, &tap, attempted);
-            let label = |l: usize| sweeps.get(l).map(|s| s.label.clone());
-            *stop = decisive.as_ref().map(|d| TerminationSummary::of(d, label));
-            outcome = Err(e);
+            // Drain every admitted lane in order. An error (especially the
+            // deciding timeout) takes precedence over an ordinary red test.
+            if failure_stop.is_none()
+                || timed_out
+                || matches!(e, TestPhaseFailure::Error(_))
+                    && matches!(failure_stop, Some((_, TestPhaseFailure::TestsFailed, _)))
+            {
+                failure_stop = Some((i, e, tap));
+            }
+        }
+        if failure_stop.is_some() && ready.is_empty() {
             break;
         }
     }
@@ -304,18 +338,92 @@ pub(super) fn run_test_phase(
     // Held warnings print either way: a warning from a sweep that passed
     // before a later one failed is still a warning.
     flush_warnings(console, sweeps_run);
-    outcome?;
+    if let Some((i, e, tap)) = failure_stop {
+        let attempted = |l: usize| {
+            l > last_reached
+                && selection
+                    .entry(LaneIdx::new(l))
+                    .is_some_and(|entry| entry.attempt().is_some())
+        };
+        let decisive = record_phase_stop(i, sweeps.len(), &e, &tap, partial, attempted);
+        let label = |l: usize| sweeps.get(l).map(|s| s.label.clone());
+        *stop = decisive.as_ref().map(|d| TerminationSummary::of(d, label));
+        return Err(e);
+    }
 
     print_test_line(console, sweeps_run, phase_elapsed());
     Ok(())
 }
 
+/// Only unchanged, fully listed snapshots can share the read-only interval
+/// between builds. End the group at the first barrier. Its normal entry
+/// path rechecks it after the join and owns all rebuilds and diagnostics.
+pub(super) fn overlap(
+    console: &ConsoleSession,
+    t: &TestPhaseArgs<'_>,
+    prepared: Option<&Lanes<Option<PreparedLane>>>,
+    start: usize,
+) -> VecDeque<Completed> {
+    let Some(prepared) = prepared else {
+        return VecDeque::new();
+    };
+    if !t.extra_args.is_empty() {
+        return VecDeque::new();
+    }
+    let forwarded = ForwardedArgs::parse(t.extra_args);
+    let mut plans = Vec::new();
+    let mut shared = None;
+    for (i, sweep) in t.sweeps.iter().enumerate().skip(start) {
+        let idx = LaneIdx::new(i);
+        let (LaneExec::Parallel { budget }, Some(LaneEntry::Attempt(attempt)), Some(Some(p))) =
+            (sweep.lane_exec(), t.selection.entry(idx), prepared.get(idx))
+        else {
+            break;
+        };
+        let slots = budget.resolve().0;
+        if !sweep.overlap
+            || shared.is_some_and(|n| n != slots)
+            || p.prepare_failed.is_some()
+            || !p.verify
+            || p.unavailable.is_some()
+            || p.resolutions.iter().flat_map(|r| &r.binaries).any(|b| {
+                b.unlisted.is_some()
+                    || !b.benchmarks.is_empty()
+                    || b.binary.selector_kind() == "bench"
+            })
+            || refuse_target_sweep_args(sweep, &forwarded).is_err()
+            || !p
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| snapshot_drift(console, s).is_ok_and(|d| d.is_empty()))
+        {
+            break;
+        }
+        let tap = LaneTap::for_check(i, &sweep.label);
+        let Ok(Some(plan)) =
+            parallel::plan_lane(console, sweep, attempt, Fan::Budget(budget), p, tap)
+        else {
+            break;
+        };
+        shared = Some(slots);
+        plans.push(plan);
+    }
+    parallel::execute(
+        console,
+        t.project_root,
+        t.state_root,
+        plans,
+        t.commands,
+        true,
+    )
+}
+
 /// Record why the test phase stopped at lane `failed`, and return the
 /// termination that decided it.
 ///
-/// - A lane whose tests failed stops the phase by fail-fast: every later lane
-///   the phase would have attempted is recorded as stopped by it, so its
-///   planned executions are unobserved for that stated reason, not for none.
+/// - A red test stops queued work in later lanes. A partial lane already
+///   recorded its stop before closing its journal. Only wholly unstarted
+///   lanes still need records here.
 ///   A lane the selection excluded expects nothing and was stopped by
 ///   nothing; recording it would name it as the stop's scope. With no later
 ///   attempted lane, nothing was cut short and there is no termination.
@@ -329,12 +437,13 @@ fn record_phase_stop(
     lanes: usize,
     e: &TestPhaseFailure,
     tap: &LaneTap,
+    partial: Option<Termination>,
     attempted: impl Fn(usize) -> bool,
 ) -> Option<Termination> {
     let own = tap.decisive_termination();
     match e {
         TestPhaseFailure::TestsFailed => {
-            let mut first = None;
+            let mut first = partial;
             for lane in fail_fast_casualties(failed, lanes, attempted) {
                 let t = Termination {
                     scope: TerminationScope::Lane,

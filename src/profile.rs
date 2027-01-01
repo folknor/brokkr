@@ -60,6 +60,8 @@ pub struct SweepDecl {
     pub rustflags: Vec<String>,
     /// Resolved execution policy, including the thread policy where applicable.
     pub lane_exec: LaneExec,
+    /// Execution only. Never part of the build shape.
+    pub overlap: bool,
     /// From the `[[check]]` entry's `curated`: the entry runs a hand-picked
     /// subset, and its shape's non-run pairs are exempt from the coverage
     /// universe. Audit policy only - never part of the build shape, and the
@@ -954,6 +956,7 @@ fn sweep_decl_from_entry(
         filters,
         env,
         rustflags: entry.rustflags.clone(),
+        overlap: entry.parallel.is_some_and(|p| p.overlap),
         lane_exec: lane_exec.with_entry_fail_fast(entry.fail_fast),
         curated: entry.curated,
         required_tests: entry.required_tests.clone(),
@@ -2415,6 +2418,27 @@ isolation = "process"
         assert!(
             err.contains("`test_threads = 4` (inherited from [test.profiles.threaded])"),
             "got: {err}"
+        );
+    }
+
+    #[test]
+    fn overlap_requires_an_explicit_choice_on_each_entry() {
+        let (checks, cfg) = parse_fragment(
+            r#"
+[[check]]
+name = "first"
+parallel = {}
+[[check]]
+name = "second"
+parallel = { overlap = true }
+[test.profiles.p]
+sweeps = ["first", "second", "second"]
+"#,
+        );
+        let lanes = resolve(&cfg, &checks, "p").unwrap();
+        assert_eq!(
+            lanes.iter().map(|s| s.overlap).collect::<Vec<_>>(),
+            [false, true, true]
         );
     }
 

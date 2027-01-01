@@ -3410,13 +3410,33 @@ the best lane time so far, since widening two tied runs can help even
 when widening the first alone would not.
 
 Workers hold the queue lock until they reserve the head claim. Returning
-slots takes only the budget lock. Only one-slot claims can wait, so no
-smaller claim could pass. Launch ranks reorder the queue alone. The
-original claim order still determines report indices and the order in
-which observations merge.
+slots takes only the budget lock. In a standalone lane only one-slot claims
+can wait. Across lanes a larger head claim can wait for earlier lanes to
+release slots. Launch ranks reorder the queue alone. The original claim
+order still determines report indices and the order in which observations
+merge.
+
+With `parallel.overlap`, `test_phase` verifies consecutive opted-in lanes
+of equal resolved budget before admitting any work. The first lane needing
+a rebuild ends the group. Only the ordinary entry path can rebuild, after
+the join. Shared paths can therefore serve multiple readers. The project
+must keep them unchanged and make concurrent copies of a test safe.
+
+`parallel.rs` keeps the report order from each independent allocation.
+It allocates again over the whole group, looking up each cost under the
+entry that runs the binary. A short lane with one binary could otherwise
+reserve the entire budget. The allocator estimates a single queue, so its
+estimate can miss a wait that lane order adds.
+
+`parallel/batch.rs` concatenates the ranked queues under one semaphore.
+The first reservation opens the lane in the journal. Each lane keeps its
+own launch environment, observations and result slots. Its measured wall
+ends at its last completion, before the ordered report. The tail is local
+to that lane. A failed test closes admission to later lanes while workers
+drain the failing lane. Already admitted work still reports in plan order.
 
 The first watchdog to decide a timeout publishes its binary's
-plan index and cause before collecting evidence. That watchdog controls
+group-wide index and cause before collecting evidence. That watchdog controls
 the timed-out process while siblings observe cancellation.
 
 Costs live in `.brokkr/parallel-timings.toml`, one record per test name
@@ -3965,8 +3985,8 @@ Each kind of termination resolves the executions it touches:
   queued ones `unobserved`.
 - **Per-test timeout**: the attributed execution is `timed_out`, and the test
   phase ends. Executions the timeout's stop kills are `interrupted`
-  (`sibling_timeout`): the others in its process, the parallel lane's running
-  siblings, and a fail-fast nextest lane's tests in flight. With
+  (`sibling_timeout`): the others in its process, running siblings across
+  the shared parallel budget, and a fail-fast nextest lane's tests in flight. With
   `fail_fast = false` a nextest lane's tests in flight run on and keep their
   own results. Executions never started because of the timeout are
   `unobserved` (`sibling_timeout`). The deadline is charged to the
@@ -3975,8 +3995,8 @@ Each kind of termination resolves the executions it touches:
 - **Idle, no-completion or wall** with no defensible identity: a run-level
   timeout (`run_deadline`), and the affected executions stay unresolved. No
   timed-out test is ever invented from a suspect.
-- **Fail-fast**: every later lane the test phase would have attempted is
-  recorded as stopped by it, so its executions are `unobserved` for a stated
+- **Fail-fast**: the journal records a stop for each later lane with
+  work withheld. Executions that never started are `unobserved` for a stated
   reason. A lane the selection excluded (`-p`, dedup, not applicable) expects
   nothing and gets no record, so it's never named as the stop's scope. The
   parallel lane's sibling cancellation, and the engine lane's, are recorded as

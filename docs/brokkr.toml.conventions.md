@@ -1004,7 +1004,7 @@ nothing that they read: sources, generated inputs, and the target dirs the run
 builds into.
 
 brokkr skips `post-test` entries **entirely when the test phase failed**. The
-test phase fails fast, so its later lanes never ran. A script check has no
+test phase fails fast, so later lanes can be incomplete. A script check has no
 partial-run reading, unlike the coverage audit, which deliberately still runs
 there.
 

@@ -53,6 +53,8 @@ mod doc_facts;
 mod fixtures;
 mod lane_env;
 mod listing;
+#[cfg(test)]
+mod overlap_tests;
 mod universe;
 mod verify;
 

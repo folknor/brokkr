@@ -1326,9 +1326,8 @@ fn finish_build_phases(
     }
 
     // Only past a green test phase: the test phase fails fast, so a post-test
-    // gate on a failing run would be judging a tree whose later lanes never
-    // ran. Unlike the coverage audit above, which is deliberately best-effort
-    // there, a script-check has no partial-run reading - it just lies.
+    // gate on a failing run could see incomplete lanes. The coverage audit
+    // above is best-effort there. A script check has no partial-run reading.
     //
     // "Green" means the phase ran and passed, not merely that it left no
     // error: a skipped test phase (`skip_phases = ["test"]`, or the
