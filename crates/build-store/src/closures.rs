@@ -305,12 +305,6 @@ impl Settle<'_> {
                     None => insert(conn, unit, &path)?,
                 };
                 self.record_outside(conn, unit, variant)?;
-                // Transfer only this target's HTML from the shared directory.
-                // Older plans charged both trees there.
-                conn.prepare_cached(
-                    "DELETE FROM outside WHERE directory = ?1 AND source IS NULL
-                     AND path IN (SELECT path FROM outside WHERE directory = ?2 AND source IS NULL)",
-                )?.execute(params![id, variant])?;
                 self.measure(conn, variant, dir, true)?;
                 self.measure(conn, id, &unit.dir, true)?;
                 ids.push(UnitDirs {

@@ -94,11 +94,13 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let built = watch::run(|| compile(&bcx, &selection, &executor));
     // A failed build has compiled something too.
     outcome.compiled = watch.compiled();
+    if built.is_ok() {
+        for input in inputs {
+            input.finish(gctx, &mut cache)?;
+        }
+    }
     docs.save(built.is_ok())?;
     let built = built?;
-    for input in inputs {
-        input.finish(gctx, &mut cache)?;
-    }
     if gctx.warning_handling()? == WarningHandling::Deny
         && built.lint_warnings + manifests.lint_warning_count > 0
     {

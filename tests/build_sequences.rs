@@ -415,7 +415,7 @@ fn build_sequence_doc_input() {
     lab.config(&format!("\n[rustdoc]\n{PLAIN}"));
     lab.run(CHECK, ONE, Calls(14, 2));
     lab.run(LIB, "lib-1-false", Warm);
-    lab.run(CHECK, ONE, Warm);
+    lab.run(CHECK, ONE, Calls(0, 2));
 
     let source = lab.root.join("shared/src/lib.rs");
     let text = fs::read_to_string(&source).unwrap();
@@ -438,7 +438,7 @@ fn build_sequence_docs() {
         ),
     );
     let first = lab.expect_exit(CHECK, "", Calls(16, 4), 1);
-    let again = lab.expect_exit(CHECK, "", Warm, 1);
+    let again = lab.expect_exit(CHECK, "", Calls(0, 4), 1);
     let diagnostics = |log: &str| {
         log.lines()
             .filter(|line| line.contains("error["))
@@ -472,7 +472,7 @@ fn build_sequence_docs() {
     let both = records();
     assert_eq!(both.len(), 4, "{both:?}");
     lab.config(&format!("\n[rustdoc]\n{PLAIN}"));
-    let plain = lab.expect_exit(CHECK, "", Warm, 1);
+    let plain = lab.expect_exit(CHECK, "", Calls(0, 2), 1);
     assert!(
         plain.contains("plain_probe") && !plain.contains("missing_probe"),
         "{plain}"
@@ -482,10 +482,10 @@ fn build_sequence_docs() {
 }
 
 #[test]
-fn build_sequence_cached_warning() {
+fn build_sequence_custom_rustdoc_always_runs() {
     let lab = Lab::new(11);
     lab.config(&format!("\n[rustdoc]\n{EXTRA}"));
-    for work in [Calls(8, 2), Warm] {
+    for work in [Calls(8, 2), Calls(0, 2)] {
         let log = lab.expect_exit(CHECK, "", work, 1);
         assert!(log.contains("unresolved link to `missing_probe`"), "{log}");
     }

@@ -1135,6 +1135,25 @@ fn lint_variants_and_rendered_docs_keep_their_own_records() {
     assert_eq!(fs::read_to_string(&page).unwrap(), html);
     all_fresh("render after lint", &project.cargo(&args));
 
+    // A stale lint removes the page and must leave no render hash behind.
+    let mid = plan
+        .units
+        .iter()
+        .find(|u| u.package == "mid" && u.mode == Mode::Doc)
+        .unwrap();
+    let hash = mid.dir.join("fingerprint/doc-lib-mid");
+    assert!(hash.exists());
+    fs::remove_file(
+        mid.doc_variant
+            .as_ref()
+            .unwrap()
+            .join("fingerprint/doc-lib-mid"),
+    )
+    .unwrap();
+    project.run(&lint).passed();
+    assert!(!page.exists());
+    assert!(!hash.exists());
+
     // Even an unchanged package must run again without rustdoc dep-info.
     lint.unstable.clear();
     lint.config.remove(0);
@@ -1142,6 +1161,43 @@ fn lint_variants_and_rendered_docs_keep_their_own_records() {
     let run = project.run(&lint);
     assert!(String::from_utf8_lossy(&run.output.stdout).contains(r#""fresh":false"#));
     run.passed();
+}
+
+#[test]
+fn lint_needs_the_crate_root_and_default_rustdoc() {
+    let project = Project::new("lint_root");
+    let mut lint = project.request(Operation::Doc {
+        diagnostics: true,
+        private_items: false,
+    });
+    lint.domain.members = only(&["mid"]);
+    lint.messages = Messages::Json;
+    lint.config
+        .push(r#"build.rustdocflags=["-Zunstable-options","--check"]"#.into());
+    let (plan, _) = project.run(&lint).passed();
+    let dir = plan
+        .units
+        .iter()
+        .find_map(|u| u.doc_variant.as_ref())
+        .unwrap();
+    let dep = dir.join("fingerprint/dep-doc-lib-mid");
+    let rerun = |request: &Request| {
+        let run = project.run(request);
+        assert!(String::from_utf8_lossy(&run.output.stdout).contains(r#""fresh":false"#));
+        run.passed();
+    };
+    // Preserve Cargo's header and invocation time, with zero files and env vars.
+    let time = dep.metadata().unwrap().modified().unwrap();
+    let mut empty = fs::read(&dep).unwrap();
+    empty.truncate(6);
+    empty.extend([0; 8]);
+    fs::write(&dep, empty).unwrap();
+    fs::File::open(&dep).unwrap().set_modified(time).unwrap();
+    rerun(&lint);
+
+    lint.config.push(r#"build.rustdoc="rustdoc""#.into());
+    rerun(&lint);
+    rerun(&lint);
 }
 
 #[test]
@@ -1153,6 +1209,7 @@ fn lint_variants_track_rustdoc_inputs() {
         r#"
         #![doc = include_str!("../../guide.md")]
         #![doc = env!("GUIDE_NOTE")]
+        #![doc = include_str!("link.md")]
     "#,
     )
     .unwrap();
@@ -1192,9 +1249,17 @@ fn lint_variants_track_rustdoc_inputs() {
             }
         }
     };
+    let link = project.root.join("mid/src/link.md");
+    fs::write(project.root.join("first.md"), "First.").unwrap();
+    fs::write(project.root.join("second.md"), "See [retargeted].").unwrap();
+    std::os::unix::fs::symlink("../../first.md", &link).unwrap();
     fs::write(&guide, "See the guide.").unwrap();
     check("Note.", "", false);
     check("Note.", "", true);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("../../second.md", &link).unwrap();
+    check("Note.", "unresolved link to `retargeted`", false);
+    check("Note.", "unresolved link to `retargeted`", true);
     fs::write(&guide, "See [outside_a].").unwrap();
     check("Note.", "unresolved link to `outside_a`", false);
     backdated(&guide, "See [outside_b].");

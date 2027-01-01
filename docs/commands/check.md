@@ -1618,9 +1618,11 @@ same. A lint-only check can leave a placeholder in the doc directory.
 Run Cargo's doc command to render the site. Each sweep still runs on an
 unchanged check. On nightly, Cargo checks files and environment variables
 that rustdoc reports and replays each fresh lint variant's diagnostics.
-A warning still fails the check under the same sweep. Without dependency
-information brokkr runs rustdoc again. Checks that render pages share
-Cargo's records across sweeps.
+A warning still fails the check under the same sweep. brokkr also checks
+the package files for changes, including changes through symlinks.
+It runs rustdoc again if the dependency information lacks the crate root
+or you set `RUSTDOC` or Cargo's `build.rustdoc`. Checks that render pages
+share Cargo's records across sweeps and can render again after a lint.
 
 Output goes through clippy's formatter: one
 `error[LINT] FILE:LINE:COL MESSAGE` line per diagnostic, merged across

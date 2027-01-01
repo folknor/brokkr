@@ -302,10 +302,9 @@ records even when another sweep still documents the same package.
 The store measures both directories at settlement.
 
 The store charges `doc/CRATE/` and `doc/src/CRATE/` to each variant that
-uses them, including a lint-only placeholder. When recording a private
-variant it removes the same paths from the shared directory's records.
-It still counts any other targets there. It collects each path with its
-last owner.
+uses them, including a lint-only placeholder. A private check and a
+shared render can both own the same paths. The store collects each path
+with its last owner.
 
 Not collected are the files all units share: cargo's `tmp/`, where tests write
 what they like, and the common files in `doc/`. The budget doesn't count them.

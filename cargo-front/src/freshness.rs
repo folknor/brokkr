@@ -1,5 +1,5 @@
 //! Inputs outside rustc's dep-info. Use Cargo's package file list for
-//! regular sites and legacy build scripts, and the previous run's recorded
+//! documentation and legacy build scripts, and the previous run's recorded
 //! rerun-if-changed paths for scripts with explicit inputs.
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -27,6 +27,36 @@ fn changed(meta: &fs::Metadata) -> (i64, i64) {
     (meta.ctime(), meta.ctime_nsec())
 }
 
+// Cargo's dep-info reader is private. Walk only the file entries of
+// EncodedDepInfo v1. Cargo validates the rest but accepts an empty list.
+fn names_root(unit: &Unit, data: &[u8]) -> Option<bool> {
+    fn length(bytes: &mut &[u8]) -> Option<usize> {
+        Some(u32::from_le_bytes(*bytes.split_off(..4)?.first_chunk()?) as usize)
+    }
+
+    let root = unit
+        .target
+        .src_path()
+        .path()?
+        .strip_prefix(unit.pkg.root())
+        .ok()?;
+    let mut bytes = data.strip_prefix(&[1, 0, 0, 0, 255, 1])?;
+    for _ in 0..length(&mut bytes)? {
+        let kind = *bytes.split_off_first()?;
+        let len = length(&mut bytes)?;
+        let path = bytes.split_off(..len)?;
+        if kind == 0 && path == root.as_os_str().as_encoded_bytes() {
+            return Some(true);
+        }
+        if *bytes.split_off_first()? != 0 {
+            bytes.split_off(..8)?; // File size before the checksum.
+            let len = length(&mut bytes)?;
+            bytes.split_off(..len)?;
+        }
+    }
+    Some(false)
+}
+
 impl Inputs {
     pub fn check(
         runner: &BuildRunner<'_, '_>,
@@ -44,7 +74,12 @@ impl Inputs {
                 continue;
             }
             let fingerprint = runner.files().fingerprint_file_path(unit, "");
-            if unit.mode.is_doc() && operation.is_doc_check() {
+            let stamp = runner.files().fingerprint_file_path(unit, "brokkr-inputs-");
+            let checking = unit.mode.is_doc() && operation.is_doc_check();
+            if checking {
+                let gctx = runner.bcx.gctx;
+                let custom =
+                    gctx.get_env_os("RUSTDOC").is_some() || gctx.build_config()?.rustdoc.is_some();
                 // Cargo checks rustdoc's dep-info. Without it the package
                 // list misses includes outside the crate and env! inputs.
                 // Cargo translates any .d it finds after a run. Never let
@@ -58,16 +93,22 @@ impl Inputs {
                 // Cargo sets the translated file's mtime to the invocation
                 // time. An older translation belongs to a different run.
                 if fingerprint.try_exists()?
-                    && (!runner.bcx.gctx.cli_unstable().rustdoc_depinfo
+                    && (custom
+                        || !gctx.cli_unstable().rustdoc_depinfo
                         || !dep.try_exists()?
                         || !timestamp.try_exists()?
-                        || dep.metadata()?.modified()? != timestamp.metadata()?.modified()?)
+                        || dep.metadata()?.modified()? != timestamp.metadata()?.modified()?
+                        || names_root(unit, &fs::read(dep)?) != Some(true))
                 {
-                    fs::remove_file(fingerprint)?;
+                    fs::remove_file(&fingerprint)?;
                 }
-                continue;
+                if custom {
+                    if stamp.try_exists()? {
+                        fs::remove_file(stamp)?;
+                    }
+                    continue;
+                }
             }
-            let stamp = runner.files().fingerprint_file_path(unit, "brokkr-inputs-");
             let mut input = Self {
                 unit: unit.clone(),
                 fingerprint,
@@ -88,7 +129,7 @@ impl Inputs {
                     Some(digest) if input.stamp.try_exists()? => {
                         fs::read(&input.stamp)? == digest.hash.finalize().as_bytes()
                     }
-                    Some(digest) if digest.latest <= time => {
+                    Some(digest) if !checking && digest.latest <= time => {
                         input.save(&digest)?;
                         true
                     }
@@ -135,7 +176,14 @@ impl Inputs {
         let mut digest = Digest::default();
         // Another run may have replaced this unit before failing elsewhere,
         // leaving our previous stamp beside a different generation.
-        let (seconds, nanos) = changed(&fs::metadata(&self.fingerprint)?);
+        let meta = fs::metadata(&self.fingerprint)?;
+        // Moving a lint fingerprint between directories changes its ctime
+        // even when Cargo left it untouched.
+        let (seconds, nanos) = if self.unit.mode.is_doc() {
+            (meta.mtime(), meta.mtime_nsec())
+        } else {
+            changed(&meta)
+        };
         digest
             .hash
             .update(&seconds.to_le_bytes())

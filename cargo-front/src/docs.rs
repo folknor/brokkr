@@ -48,6 +48,7 @@ impl Variants {
                 files.timestamp_file(unit),
                 files.message_cache_path(unit),
                 files.fingerprint_file_path(unit, "dep-"),
+                files.fingerprint_file_path(unit, "brokkr-inputs-"),
             ];
             variants.push(Variant {
                 saved: dir.join("fingerprint"),
@@ -112,7 +113,7 @@ impl Variant {
         } else {
             remove(&self.fingerprint)?;
         }
-        if self.parked {
+        if self.parked && rendered(&self.page)? {
             self.transfer(&self.saved.join("render"), shared)?;
         }
         Ok(())

@@ -1020,12 +1020,12 @@ fn documentation_counts_and_goes_with_its_unit() {
         fs::create_dir_all(target.join(dir)).unwrap();
         fs::write(target.join(dir).join("index.html"), vec![1; 100_000]).unwrap();
     }
-    // Settle the shared layout first, as a store before private checks did.
+    // Sweep a renders the pages. Sweep b checks the same target.
     brokkr_build_plan::write(&request.plan, &plan).unwrap();
     attempt.finish().unwrap();
     attempt.release().unwrap();
     let mut attempt = store
-        .begin(&fixture.work("a"), &crate::Members::new(), &mut request)
+        .begin(&fixture.work("b"), &crate::Members::new(), &mut request)
         .unwrap();
     fs::create_dir_all(&variant).unwrap();
     fs::write(variant.join("messages"), vec![1; 200_000]).unwrap();
@@ -1043,10 +1043,15 @@ fn documentation_counts_and_goes_with_its_unit() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(owners, 2);
+    assert_eq!(owners, 4);
     assert!(store.usage().unwrap().bytes > 400_000);
-    store.discard(|_| true).unwrap();
+    let kept = census(&[("a", None, request.operation, None)]);
+    store.reconcile(&fixture.checkout, &kept).unwrap();
+    store.collect().unwrap();
     assert!(!variant.exists());
+    assert!(target.join("doc/one/index.html").exists());
+    assert!(target.join("doc/src/one/index.html").exists());
+    store.discard(|_| true).unwrap();
     assert!(target.join("doc/two").exists());
     assert!(!target.join("doc/one").exists() && !target.join("doc/src/one").exists());
 }

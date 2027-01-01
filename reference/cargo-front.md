@@ -173,8 +173,8 @@ That includes files a macro reports there. Cargo treats registry sources
 as immutable. Other compiler channels keep Cargo's timestamp checks, so
 restoring an older timestamp can hide an edit there.
 
-For site requests and build script runs of local packages, the front end
-also keeps a BLAKE3 digest beside Cargo's fingerprint. Site requests and
+For documentation and build script runs of local packages, the front end
+also keeps a BLAKE3 digest beside Cargo's fingerprint. Documentation and
 scripts without explicit inputs use Cargo's package file list. For explicit
 inputs the front end reads the previous fingerprint's `RerunIfChanged`
 paths and descends into directories. Cargo checks environment variables.
@@ -187,10 +187,13 @@ the paths it visits. Separate sweeps start separate front ends.
 The front end compares inputs under the planning lock before compilation.
 A change invalidates the fingerprint. For a script it also removes the
 saved standard output so Cargo marks dependents stale. After success it
-records the inputs of new or rebuilt units. Each digest includes the
+records the inputs of new or rebuilt units. The digest includes the
 fingerprint file's status change time so a failed build cannot silently
-replace the output under an old digest. When adopting a fingerprint
-without a digest it uses file status change times to detect later edits.
+replace the output under an old digest. Documentation uses modification
+time because moving a fingerprint changes its status change time.
+When adopting a fingerprint without a digest the front end uses file
+status change times to detect later edits. Documentation checks require
+a digest and never adopt a fingerprint.
 
 Files that neither Cargo nor the compiler tracks can still change unnoticed.
 Examples include a macro's private file reads and a script's undeclared
@@ -202,10 +205,15 @@ edit or a clock error during initial adoption can defeat that assumption.
 On nightly, brokkr adds `-Zrustdoc-depinfo` to documentation checks.
 Cargo checks the contents of files rustdoc reports, including files
 outside the package, and the values of environment variables it reports.
-Without dependency information the front end forces another run.
-It removes the raw `.d` before Cargo runs and checks that the translated
-record has the unit's invocation time. Otherwise Cargo could reuse a
-previous run's inputs when rustdoc writes none.
+The front end also checks the package digest because Cargo resolves
+symlinks when recording dependencies. Retargeting a link can leave the
+old file unchanged. The front end forces another run unless the translated
+record names the crate root. It always reruns checks with `RUSTDOC` or
+Cargo's `build.rustdoc`, since the program can change in place.
+
+The front end removes the raw `.d` before Cargo runs. It checks that
+the translated record has the unit's invocation time. Otherwise Cargo
+could reuse a previous run's inputs when rustdoc writes none.
 
 Only a diagnostic unit whose effective flags include `--check` gets a
 private directory beside Cargo's package directory. The name hashes
@@ -215,16 +223,18 @@ Cargo's shared records, so the fingerprint changes with the site.
 
 Before compilation the front end moves the selected records into Cargo's
 paths. Each target has its own fingerprint, JSON, timestamp, dependency
-information and cached messages. Moving a set withdraws the hash first
-and publishes it last. A killed transfer can cost another run. After
-success the front end moves the records back.
+information, package digest and cached messages. Moving a set withdraws
+the hash first and publishes it last. A killed transfer can cost another
+run. After success the front end moves the records back.
 
 Cargo checks that `doc/CRATE/index.html` exists. It compares dependency
 times with the unit's `.timestamp` file. Lint-only rustdoc writes no page,
 so the front end creates a placeholder only where the index is missing.
 A fresh lint leaves a rendered page alone. Cargo removes the crate's
 pages before running rustdoc on a stale unit. During a lint the front end
-sets aside an existing render's records and restores them afterwards.
+sets aside an existing render's records. It restores them only if the
+index still exists and isn't a placeholder. A later render can run again
+even when the source hasn't changed.
 It drops the shared hash before creating a placeholder for a missing page.
 Cargo decides whether a restored unit needs work and replays its cached
 messages.
