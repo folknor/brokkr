@@ -296,7 +296,8 @@ pub(crate) fn origin_toolchain(
     console: &ConsoleSession,
     origin: &Path,
 ) -> Result<Option<String>, DevError> {
-    static ASKED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Option<String>>> =
+    type Answer = Result<Option<String>, std::sync::Arc<DevError>>;
+    static ASKED: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Answer>> =
         std::sync::Mutex::new(std::collections::BTreeMap::new());
     let pinned = || {
         crate::toolchain::FILES
@@ -311,7 +312,7 @@ pub(crate) fn origin_toolchain(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(toolchain) = asked.get(origin) {
-        return Ok(toolchain.clone());
+        return toolchain.as_ref().cloned().map_err(DevError::from_shared);
     }
     if !pinned() || crate::tree_policy::is_reserved(origin) {
         return Ok(None);
@@ -324,9 +325,12 @@ pub(crate) fn origin_toolchain(
             return Err(DevError::Interrupted);
         }
     };
-    let toolchain = crate::toolchain::selected_without_pin(console, &lock, origin)?;
-    asked.insert(origin.to_owned(), toolchain.clone());
-    Ok(toolchain)
+    // A failed probe costs the same pin move and can use the whole deadline.
+    // Keep its error for later callers, including env's diagnostic probe.
+    let answer =
+        crate::toolchain::selected_without_pin(console, &lock, origin).map_err(std::sync::Arc::new);
+    asked.insert(origin.to_owned(), answer.clone());
+    answer.map_err(|error| DevError::from_shared(&error))
 }
 
 /// [`isolated_target_dir`] with the origin's Cargo target root found by

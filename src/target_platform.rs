@@ -1067,9 +1067,10 @@ pub(crate) fn cargo_program(
 pub(crate) fn active_rustup_toolchain(
     console: &ConsoleSession,
     project_root: &Path,
-    env: EffectiveEnv<'_>,
+    env: &[(&str, &str)],
+    deadline: std::time::Duration,
 ) -> Result<Option<String>, DevError> {
-    let path_var = env.get_os("PATH");
+    let path_var = EffectiveEnv::new(env).get_os("PATH");
     let Some(rustup) =
         crate::process::spawn::lookup_executable("cargo", project_root, path_var.as_deref())
             .ok()
@@ -1077,14 +1078,16 @@ pub(crate) fn active_rustup_toolchain(
     else {
         return Ok(None);
     };
-    let stdout = probe_bytes(
+    let captured = output::child::run_captured_in_group(
         console,
+        &rustup,
+        &["show", "active-toolchain"],
         project_root,
         env,
-        rustup.as_os_str(),
-        &["show", "active-toolchain"],
+        deadline,
     )?;
-    let text = String::from_utf8_lossy(&stdout);
+    captured.check_success("rustup show active-toolchain")?;
+    let text = String::from_utf8_lossy(&captured.stdout);
     toolchain_name(&text)
         .map(|name| Some(name.to_owned()))
         .ok_or_else(|| {
@@ -1373,6 +1376,26 @@ fn cargo_version(text: &str) -> Option<(u64, u64)> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn active_toolchain_probe_times_out_even_with_partial_output() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::time::Duration;
+
+        let root = crate::test_scratch::SCRATCH.dir("target_platform", "slow_rustup");
+        let rustup = root.join("rustup");
+        std::fs::write(&rustup, "#!/bin/sh\necho stable\nexec /bin/sleep 10\n").unwrap();
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::hard_link(&rustup, root.join("cargo")).unwrap();
+        let error = active_rustup_toolchain(
+            &ConsoleSession::new(),
+            &root,
+            &[("PATH", root.to_str().unwrap())],
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+    }
 
     #[test]
     fn an_active_toolchain_is_read_without_its_reason() {
