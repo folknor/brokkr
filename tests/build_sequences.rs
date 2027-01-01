@@ -273,12 +273,6 @@ esac
             Work::Calls(c, d) => assert_eq!((cc, doc), (c, d), "{log}{calls}"),
             Work::Cold => assert!(cc > 0, "{log}"),
             Work::Warm => assert_eq!((cc, doc), (0, 0), "{log}{calls}"),
-            // Known failure: documentation variants still overwrite one another.
-            // Remove this exception when their output is separate.
-            Work::KnownDocRebuild => {
-                assert_eq!(cc, 0, "{log}{calls}");
-                assert!(doc > 0, "remove the known documentation rebuild exception");
-            }
             Work::Any | Work::Interrupted => {}
         }
         log
@@ -291,7 +285,6 @@ enum Work {
     /// Compiler calls and documentation calls, excluding probes and doctests.
     Calls(usize, usize),
     Warm,
-    KnownDocRebuild,
     Interrupted,
     Any,
 }
@@ -435,8 +428,17 @@ fn build_sequence_doc_input() {
 fn build_sequence_docs() {
     let lab = Lab::new(4);
     lab.config(&format!("\n[rustdoc]\n{PLAIN}{EXTRA}"));
+    let source = lab.root.join("shared/src/lib.rs");
+    let text = fs::read_to_string(&source).unwrap();
+    write(
+        &source,
+        &format!(
+            r#"#[cfg_attr(not(feature = "extra"), doc = "See [plain_probe].")]
+{text}"#
+        ),
+    );
     let first = lab.expect_exit(CHECK, "", Calls(16, 4), 1);
-    let again = lab.expect_exit(CHECK, "", Work::KnownDocRebuild, 1);
+    let again = lab.expect_exit(CHECK, "", Warm, 1);
     let diagnostics = |log: &str| {
         log.lines()
             .filter(|line| line.contains("error["))
@@ -444,13 +446,39 @@ fn build_sequence_docs() {
             .collect::<Vec<_>>()
     };
     let messages = diagnostics(&first);
-    assert_eq!(messages.len(), 1, "{first}");
-    assert!(
-        messages[0].contains("[extra] error[rustdoc::broken_intra_doc_links]")
-            && messages[0].contains("unresolved link to `missing_probe`"),
-        "{first}"
-    );
+    assert_eq!(messages.len(), 2, "{first}");
+    for (sweep, link) in [("extra", "missing_probe"), ("plain", "plain_probe")] {
+        assert!(
+            messages.iter().any(|line| line
+                .contains(&format!("[{sweep}] error[rustdoc::broken_intra_doc_links]"))
+                && line.contains(&format!("unresolved link to `{link}`"))),
+            "{first}"
+        );
+    }
     assert_eq!(messages, diagnostics(&again), "{again}");
+
+    // Retiring extra must remove only its copies of the two targets.
+    let records = || {
+        files(&lab.target)
+            .into_iter()
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .as_encoded_bytes()
+                    .starts_with(b"brokkr-inputs-doc-")
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let both = records();
+    assert_eq!(both.len(), 4, "{both:?}");
+    lab.config(&format!("\n[rustdoc]\n{PLAIN}"));
+    let plain = lab.expect_exit(CHECK, "", Warm, 1);
+    assert!(
+        plain.contains("plain_probe") && !plain.contains("missing_probe"),
+        "{plain}"
+    );
+    let kept = records();
+    assert!(kept.is_subset(&both) && kept.len() == 2, "{kept:?}");
 }
 
 #[test]

@@ -2690,34 +2690,15 @@ warns once per sweep.
 
 ### Doc unit freshness
 
-Cargo judges a doc unit up to date by its output, `doc/CRATE/index.html` in its
-target directory, which `--check` never writes. On its own,
-every run would therefore re-document every member, changed or not.
+Each sweep submits its documentation request even when no inputs changed.
+The front end restores the selected units' fingerprints and messages
+before Cargo checks freshness. Cargo replays cached warnings through the
+same diagnostic stream, so the phase still attributes and rejects them.
 
-After a successful Cargo invocation that requested lint-only mode, brokkr
-handles non-fresh doc artifacts:
-
-- **Empty `filenames` list**: brokkr infers the `index.html` path and creates
-  a placeholder if absent.
-- **Reported index inside the target dir**: brokkr refreshes only a regular,
-  single-link file containing its exact placeholder.
-
-The scheduler resolves the output directory under each sweep's Cargo
-environment even for serial builds. It groups by the canonical path and
-passes the original path to the stamp writer. If discovery fails, brokkr
-warns and skips stamping that job.
-
-A stamp uses the time before Cargo started, so an unchanged member stays fresh
-and a source edited during the run stays newer. Cargo replays cached
-diagnostics for fresh units, so a warning keeps failing the phase on an
-unchanged rerun.
-
-Artifact records omit the effective rustdoc mode and any output that is
-absent. Host
-units and ambient `build.target` can put the page elsewhere. An inferred path
-can leave a stray placeholder or adjust the mtime of another page with the
-same name. The phase shares the sweep's target to reuse compilation under its
-deadline.
+The front end knows each unit's effective rustdoc flags and output path.
+It creates a missing index only for a unit with `--check`. See
+"Documentation checks" in `reference/cargo-front.md` for the files and
+how Cargo distinguishes a rendered site.
 
 ### Sweep tags
 

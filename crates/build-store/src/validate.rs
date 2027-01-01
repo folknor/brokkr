@@ -14,7 +14,7 @@ fn invalid(reason: &str) -> Error {
     Error::Refused(format!("invalid build plan: {reason}"))
 }
 
-fn directories(base: &Path, plan: &Plan) -> Result<(), Error> {
+fn directories(base: &Path, plan: &Plan, operation: &Operation) -> Result<(), Error> {
     for unit in &plan.units {
         let dir = relative(base, &unit.dir)?;
         let parts: Vec<_> = dir.split('/').collect();
@@ -26,7 +26,30 @@ fn directories(base: &Path, plan: &Plan) -> Result<(), Error> {
             return Err(invalid("unexpected unit directory"));
         }
     }
-    let dirs: HashSet<_> = plan.units.iter().map(|unit| unit.dir.as_path()).collect();
+    let mut dirs: HashSet<_> = plan.units.iter().map(|unit| unit.dir.as_path()).collect();
+    for unit in &plan.units {
+        let diagnostic = unit.mode == Mode::Doc
+            && matches!(
+                operation,
+                Operation::Doc {
+                    diagnostics: true,
+                    ..
+                }
+            );
+        if diagnostic != unit.doc_variant.is_some() {
+            return Err(invalid("wrong documentation storage"));
+        }
+        if let Some(variant) = &unit.doc_variant
+            && (variant.parent() != unit.dir.parent()
+                || !variant
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(crate::collect::is_hash)
+                || !dirs.insert(variant.as_path()))
+        {
+            return Err(invalid("unexpected documentation variant"));
+        }
+    }
     if dirs
         .iter()
         .any(|dir| dir.parent().is_some_and(|p| dirs.contains(p)))
@@ -67,7 +90,9 @@ pub(crate) fn plan(
         if units.insert(unit.index, unit).is_some() {
             return Err(invalid("duplicate unit index"));
         }
-        inside(&unit.dir)?;
+        for dir in unit.directories() {
+            inside(dir)?;
+        }
         if unit.mode == Mode::Doc {
             // Include both directories derived from each documented crate.
             crate::closures::outside(base, unit)?;
@@ -82,7 +107,7 @@ pub(crate) fn plan(
             }
         }
     }
-    directories(base, plan)?;
+    directories(base, plan, &request.operation)?;
     let roots: HashSet<_> = plan.roots.iter().copied().collect();
     let whole = request.select.is_empty() || plan.widened;
     if roots.len() != plan.roots.len()

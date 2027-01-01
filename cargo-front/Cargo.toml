@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+libc = "0.2.191"
 blake3 = "1"
 serde_json = "1"
 brokkr-build-plan = { path = "../crates/build-plan" }
@@ -29,7 +30,6 @@ git2 = { version = "0.21.0", default-features = false }
 
 [dev-dependencies]
 brokkr-test-scratch = { path = "../crates/test-scratch" }
-libc = "0.2.191"
 
 [lints]
 workspace = true

@@ -1,7 +1,8 @@
 # Keeping the build solver and the store right
 
 Written 2026-12-31, at 55827c7d. Checkout identity is done in 7cf5481a.
-Landing 1 is done in 40ea9d8c and landing 2 in 65a7d255. Landings 3 through 6 remain.
+Landing 1 is done in 40ea9d8c and landing 2 in 65a7d255. Landing 4 and the documentation part of landing 3 are done.
+The rest of landing 3 and landings 5 and 6 remain.
 
 `brokkr-cargo` works out which directories a build uses, and the build store keeps those that
 something needs (`reference/cargo-front.md`, `reference/build-store.md`). A change almost anywhere
@@ -60,7 +61,6 @@ omit an edge if every unit remains reachable and no reference dangles.
 
 | Problem | When |
 |---|---|
-| Documentation variants overwrite each other | Every check with several differing doc builds. Measured in straumr: about 21 s of a 47 s check that rebuilt nothing else. History shows it as 0 rebuilt |
 | Inputs that change cargo's fingerprint but not the directory | Another cargo home, linker, nightly date or path remapping. Two builds then overwrite each other each time. The swarm's 739 rebuilt units were this |
 | Plain cargo after `run`, `install` and the launch probe | It can compile again: after an edit in between, with another toolchain, or for `install` with a `.cargo/config.toml` in the member. The program installed can differ from the one built first |
 
@@ -130,9 +130,9 @@ the disk. After each step:
 
 ### 6. Documentation
 
-The front end keeps the fingerprint, the messages and the placeholder of each variant apart, by unit. It
-needs step 4 to show the gain, and nothing else, so it can move earlier. No sweep may be skipped, and cached
-warnings must still appear.
+Done independently of step 4. Cargo still decides freshness and
+replays the warnings under each sweep. See "Documentation checks" in
+`reference/cargo-front.md`.
 
 ### 7. One list of builds
 
@@ -207,7 +207,7 @@ out not to work, do what works and correct this file.
 | 1 | Done in 40ea9d8c, including old modification times | 1, 2 | Medium to large, many small parts |
 | 2 | Done in 65a7d255, one workspace and side-by-side front ends | 3, the name from 8 | Large, and the least certain |
 | 4 | Done in 24428380, one test of the whole | 5 | Medium to large |
-| 3 | Say why something was built, and keep documentation variants apart | 4, 6 | Large |
+| 3 | Documentation variants done. Say why something was built remains | 4, 6 | Large |
 | 5 | Plain cargo never compiles | 8 | Large |
 | 6 | One list of builds | 7 | The largest |
 
@@ -296,8 +296,7 @@ name with `brokkr version` on every host before changing the format.
 
 ### Landing 3: say why something was built
 
-Steps 4 and 6. **Needs landing 2 installed on every host that will install this one,** since the outcome gets
-new fields and `FORMAT` goes up.
+Step 4 remains. Adding fields to the outcome will need another format.
 
 - **Reasons.** Cargo has them as data, without reading its text: `LogMessage::UnitFingerprint` has the unit's
   index, which is the plan's, whether it was new, stale or fresh, and the cause. It comes for documentation
@@ -317,27 +316,30 @@ new fields and `FORMAT` goes up.
 - **brokkr's own check fails** on a rebuild with another reason than new, source changed or dependency changed.
   Other projects only see it reported. Exceptions: fixture lints, a unit that a killed or failed build left,
   and what the deletion record explains. Every one of those has a reason of its own.
-- **Documentation variants.** Cargo names the directory of a documentation unit by package only, and the files in it
-  by target. So variants share the fingerprint, the cached messages and `doc/CRATE/index.html`, whose time cargo
-  compares. `stamp_outputs` in `src/rustdoc_check.rs` writes that placeholder. Cargo stays unpatched. One way: the
-  front end keeps these files per unit, puts the right ones in place before cargo judges the unit, and saves them
-  after. `files.metadata(unit).unit_id()` in cargo tells variants apart. The pages of a real `cargo doc` must not pass
-  for a placeholder, or the reverse.
-- The store must know the new files, so that they are kept, measured and collected with their unit.
-- No sweep is skipped, and a warning that was cached is printed again, under its sweep.
 
-Done when documentation in two variants, A then B then A, does nothing the second time and still prints
-both variants' warnings, and history shows documentation. Measure straumr's documentation phase before and after:
-it was about 21 s.
+Done when history shows documentation and the reasons and deletion records above work.
+
+### Landing 3 documentation variants
+
+On bygg an unchanged straumr check called rustdoc 111 times for 27 targets.
+Every call changed that target's previous fingerprint. In 48 cases only
+the dependencies differed. Cargo checks that the index exists and uses
+the unit's separate timestamp for comparisons. There is no need to copy
+or retime the page for each variant.
+
+Format 5 names the private directory in the plan and distinguishes a
+diagnostic request from a site. The store schema stays the same. The
+unit's hash goes into place last with its JSON, timestamp, dependency
+information and messages. The input digest stays in the private directory.
+No changes to Cargo, the outcome or history.
 
 ### Landing 4: one test of the whole
 
 Done before landing 3. See "Checking build sequences" in `reference/build-store.md`.
 The wrappers count work without the outcome. There are no reasons yet.
-**Landing 3 must remove `Work::KnownDocRebuild`** and use `Warm` for the
-second two-variant check. Today that run did four documentation calls and
-no compilations. A single variant reused its warning without either call.
-Both cases check the diagnostic. Only the extra variant has the bad link.
+The two-variant documentation case requires a warm repeat and checks a
+different broken link under each sweep. The single variant also replays
+its warning without a compiler or rustdoc call.
 
 The original shell case narrowed by package. It missed the loss of sibling
 test targets. Under inherited `RUSTFLAGS` the test now runs a full check,
@@ -373,7 +375,7 @@ Deliberate faults tried locally, then removed:
 | Keep all tests for an explicit test target | Extra bin test files after narrowing the config |
 | Drop the app to shared edge from the plan seen by the probe | The direct dependency assertion |
 | Ignore directories held by a live attempt | Collection removed files under the compiler |
-| Demand zero documentation calls with shared output | The two-variant warm check |
+| Let documentation variants overwrite each other | The two-variant warm check |
 | Leave out the extra sweep | Missing records from the program and library |
 
 The file comparison covers two feature sweeps of the library alone and

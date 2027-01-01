@@ -67,7 +67,7 @@ pub fn options(gctx: &GlobalContext, request: &Request) -> CargoResult<CompileOp
             },
             false,
         ),
-        Operation::Doc { private_items } => (
+        Operation::Doc { private_items, .. } => (
             UserIntent::Doc {
                 deps: false,
                 json: false,

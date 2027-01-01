@@ -183,7 +183,7 @@ fn launch_diagnostic(
     line_shape: &str,
     reporter: Reporter,
     owner: crate::front::Owner,
-) -> Result<(output::CapturedOutput, String, PathBuf), DevError> {
+) -> Result<(output::CapturedOutput, String), DevError> {
     let command = output::CommandLine::cargo(project_root, args)
         .with_environment(env.iter().map(|(key, _)| key.as_str()), unset);
     reporter.diagnostic_invocation(console, line_shape, &command);
@@ -205,7 +205,7 @@ fn launch_diagnostic(
             report_failed_command(console, line_shape, &command);
         }
     })?;
-    Ok((built.captured, command, built.cargo_dir))
+    Ok((built.captured, command))
 }
 
 /// One cargo run whose stdout is a `--message-format=json` diagnostic stream:
@@ -264,8 +264,7 @@ fn run_one_diagnostic_cargo(
     }
     let shape = describe_sweep(sweep, false, selection, run.feature_args());
     let line_shape = format!("{}: {shape}", phase_sweep_tag(phase, &sweep.label));
-    let started = std::time::SystemTime::now();
-    let (captured, command, cargo_dir) = launch_diagnostic(
+    let (captured, command) = launch_diagnostic(
         console,
         phase,
         project_root,
@@ -277,9 +276,6 @@ fn run_one_diagnostic_cargo(
     )?;
     runtime_budget::cargo(&captured, Some(phase), Some(captured.elapsed), false);
     let stdout = String::from_utf8_lossy(&captured.stdout).into_owned();
-    if doc_check && captured.success() {
-        crate::rustdoc_check::stamp_outputs(console, &stdout, &cargo_dir, sweep.target(), started);
-    }
     let diagnostics = cargo_json::parse_cargo_diagnostics(console, &stdout);
     let stderr = String::from_utf8_lossy(&captured.stderr).into_owned();
     let suppressed_manifest_blocks =
@@ -1713,7 +1709,7 @@ mod tests {
         let (env, unset) = diagnostic_environment(&sweep, &generated);
         assert_eq!(unset, &["CARGO_ENCODED_RUSTFLAGS"]);
         assert!(!env.iter().any(|(k, _)| k == "CARGO_ENCODED_RUSTFLAGS"));
-        let (captured, command, _) = launch_diagnostic(
+        let (captured, command) = launch_diagnostic(
             &console,
             Phase::Clippy,
             &root,
@@ -1769,7 +1765,7 @@ mod tests {
         };
         // Code that doesn't compile gives a regular nonzero exit. A missing cwd
         // instead fails the launch, after the command has been assembled.
-        let (captured, command, _) = launch(&root).unwrap();
+        let (captured, command) = launch(&root).unwrap();
         assert!(!captured.success());
         let missing = root.join("absent");
         let (failed, lines) = console.capture_errors(|| launch(&missing));

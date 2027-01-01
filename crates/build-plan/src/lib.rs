@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of every file here. Raise it with any change to their shape or
 /// meaning.
-pub const FORMAT: u32 = 4;
+pub const FORMAT: u32 = 5;
 
 /// The front end's executable name.
 pub const FRONT_END: &str = "brokkr-cargo";
@@ -133,6 +133,8 @@ pub enum Operation {
     /// Documents the domain's packages, without their dependencies.
     Doc {
         private_items: bool,
+        /// Keep diagnostics per variant. The caller does not consume a site.
+        diagnostics: bool,
     },
     /// Builds what the doctests need. The front end doesn't run them.
     Doctest,
@@ -247,6 +249,8 @@ pub struct Unit {
     /// Cargo named `dir` by package only, so other variants of the package may
     /// use it too.
     pub shared_dir: bool,
+    /// Private sibling of Cargo's shared directory for a documentation check.
+    pub doc_variant: Option<PathBuf>,
     /// Where rustc keeps the unit's incremental state, below `dir`.
     pub incremental: Option<PathBuf>,
     pub outputs: Vec<Output>,
@@ -351,10 +355,16 @@ pub struct Launch {
     pub env: BTreeMap<String, Option<String>>,
 }
 
+impl Unit {
+    pub fn directories(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.dir.as_path()).chain(self.doc_variant.as_deref())
+    }
+}
+
 impl Plan {
     /// Every directory the build may write a unit to.
     pub fn directories(&self) -> BTreeSet<&Path> {
-        self.units.iter().map(|unit| unit.dir.as_path()).collect()
+        self.units.iter().flat_map(Unit::directories).collect()
     }
 
     /// The directories one root needs: its own and those of all it depends on.
@@ -366,7 +376,7 @@ impl Plan {
         let mut directories = BTreeSet::new();
         while let Some(index) = todo.pop() {
             let unit = units.get(&index)?;
-            directories.insert(unit.dir.as_path());
+            directories.extend(unit.directories());
             todo.extend(
                 unit.deps
                     .iter()
@@ -546,6 +556,7 @@ mod tests {
             hash: format!("{index:016x}"),
             dir: PathBuf::from(format!("/t/debug/build/p{index}/{index:016x}")),
             shared_dir: false,
+            doc_variant: None,
             incremental: None,
             outputs: Vec::new(),
             deps: deps

@@ -817,6 +817,7 @@ fn only_programs_are_offered_to_start() {
         Operation::Check,
         clippy(),
         Operation::Doc {
+            diagnostics: false,
             private_items: false,
         },
     ] {
@@ -895,6 +896,7 @@ fn programs_and_doctests_start_as_cargo_would_start_them() {
 /// Each operation with the cargo command it stands for.
 fn operations() -> Vec<(&'static str, Operation, Targets, Vec<&'static str>)> {
     let doc = Operation::Doc {
+        diagnostics: false,
         private_items: true,
     };
     let tests = Targets::Only {
@@ -1076,6 +1078,7 @@ fn backdated_script_inputs_rebuild_the_program() {
 fn backdated_doc_changes_regenerate_the_page() {
     let project = Project::new("doc_inputs");
     let request = project.request(Operation::Doc {
+        diagnostics: false,
         private_items: false,
     });
     let source = project.root.join("mid/src/lib.rs");
@@ -1090,4 +1093,61 @@ fn backdated_doc_changes_regenerate_the_page() {
     let time = fs::metadata(&page).unwrap().modified().unwrap();
     project.run(&request).passed();
     assert_eq!(fs::metadata(page).unwrap().modified().unwrap(), time);
+}
+
+#[test]
+fn lint_variants_and_rendered_docs_keep_their_own_records() {
+    let project = Project::new("doc_variants");
+    let mut lint = project.request(Operation::Doc {
+        diagnostics: true,
+        private_items: false,
+    });
+    lint.messages = Messages::Json;
+    lint.config
+        .push(r#"build.rustdocflags=["-Zunstable-options","--check"]"#.into());
+    let page = project.target.join("doc/mid/index.html");
+    let check = |request: &Request| {
+        let run = project.run(request);
+        all_fresh("documentation", &run.output);
+        run.passed();
+    };
+    let (plan, _) = project.run(&lint).passed();
+    project.only_planned(&plan);
+    check(&lint);
+    assert!(fs::read_to_string(&page).unwrap().contains("brokkr"));
+    let args = ["doc", "--no-deps"];
+    project.cargo(&args);
+    let html = fs::read_to_string(&page).unwrap();
+    assert!(html.contains("Mid."), "{html}");
+    let time = fs::metadata(&page).unwrap().modified().unwrap();
+    check(&lint);
+    assert_eq!(fs::metadata(&page).unwrap().modified().unwrap(), time);
+    assert_eq!(fs::read_to_string(&page).unwrap(), html);
+    all_fresh("render after lint", &project.cargo(&args));
+}
+
+#[test]
+fn rendered_checks_reuse_variants_with_a_path_remap() {
+    let project = Project::new("doc_render_variants");
+    let variant = |flag: &str| {
+        let mut request = project.request(Operation::Doc {
+            diagnostics: true,
+            private_items: false,
+        });
+        request.messages = Messages::Json;
+        request.config.push(format!(
+            r#"build.rustdocflags=["--remap-path-prefix=unused=other","--cfg","{flag}"]"#
+        ));
+        request
+    };
+    let a = variant("first");
+    let b = variant("second");
+    for request in [&a, &b] {
+        project.run(request).passed();
+    }
+    for request in [&a, &b] {
+        let run = project.run(request);
+        all_fresh("rendered variant", &run.output);
+        run.passed();
+    }
 }

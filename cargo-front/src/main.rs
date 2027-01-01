@@ -24,6 +24,7 @@
 //! end can't read or write.
 
 mod build;
+mod docs;
 mod domain;
 mod environment;
 mod freshness;

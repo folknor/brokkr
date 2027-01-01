@@ -157,6 +157,7 @@ The integration tests in `cargo-front/tests/` hold it to these:
 Two kinds of unit don't have a directory to themselves. Cargo names the
 directory of documentation and doctest units by package only, and the plan
 marks them as shared. The HTML goes to `doc/` for all of them.
+A documentation check also has a private directory per unit.
 
 ## Freshness
 
@@ -195,6 +196,30 @@ Files that neither Cargo nor the compiler tracks can still change unnoticed.
 Examples include a macro's private file reads and a script's undeclared
 inputs. The checks assume inputs stay fixed during the build. A concurrent
 edit or a clock error during initial adoption can defeat that assumption.
+
+## Documentation checks
+
+For a diagnostic request the front end keeps each documentation unit's
+records in a sibling of Cargo's package directory. The directory name
+hashes Cargo's unit ID and the effective rustdoc flags. Cargo omits the
+flags from that ID when any flag remaps paths. A request for a site uses
+Cargo's ordinary layout.
+
+Before compilation the front end checks the private input digest and
+moves the selected records into Cargo's paths. Each target has its own
+fingerprint, JSON, timestamp, optional dependency information and cached
+messages. Moving a set withdraws the hash first and publishes it last.
+A killed transfer can cost another run. After success the front end moves
+the records back before saving the digest, since renaming a fingerprint
+changes its status change time.
+
+Cargo checks that `doc/CRATE/index.html` exists. It compares dependency
+times with the unit's `.timestamp` file. Lint-only rustdoc writes no page,
+so the front end creates a placeholder only where the index is missing.
+It never replaces or retimes a rendered page. During a lint it sets aside
+an existing render's records and restores them afterwards. A missing
+index or a placeholder invalidates a render. Only Cargo decides whether
+a restored unit needs work and replays its cached messages.
 
 ## Where it differs from cargo
 

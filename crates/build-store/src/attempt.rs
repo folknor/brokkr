@@ -355,8 +355,9 @@ impl Store {
             }
             let plan: Plan = brokkr_build_plan::read(&path)?;
             for unit in &plan.units {
-                out.directories
-                    .insert(closures::relative(&target, &unit.dir)?);
+                for dir in unit.directories() {
+                    out.directories.insert(closures::relative(&target, dir)?);
+                }
                 for (path, _) in closures::outside(&target, unit)? {
                     out.outside.insert(path);
                 }

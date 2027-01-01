@@ -57,7 +57,7 @@ pub(crate) struct ArtifactTarget {
     pub(crate) kind: Vec<String>,
 }
 
-/// A line of cargo stdout interpreted as a diagnostic or artifact record.
+/// A line of cargo stdout classified for diagnostic reporting.
 /// Output from programs run by cargo can share this stream.
 pub(crate) struct CargoLine<'a> {
     pub(crate) number: usize,
@@ -69,7 +69,6 @@ pub(crate) enum CargoEvent {
     OtherOutput,
     Malformed(String),
     CompilerMessage(serde_json::Value),
-    CompilerArtifact(serde_json::Value),
     /// A reason-tagged record outside these projections, including new kinds.
     OtherRecord,
 }
@@ -80,7 +79,6 @@ pub(crate) fn cargo_lines(stdout: &str) -> impl Iterator<Item = CargoLine<'_>> {
         let event = match parse_cargo_json_line(text, number) {
             Ok(Some(record)) => match record.get("reason").and_then(serde_json::Value::as_str) {
                 Some("compiler-message") => CargoEvent::CompilerMessage(record),
-                Some("compiler-artifact") => CargoEvent::CompilerArtifact(record),
                 Some(_) => CargoEvent::OtherRecord,
                 // libtest JSON and arbitrary test output share cargo's stdout.
                 None => CargoEvent::OtherOutput,

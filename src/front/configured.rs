@@ -15,6 +15,7 @@ use crate::profile::{SweepDecl, TargetSelector};
 
 /// The store ignores an operation's arguments here.
 const DOC: Operation = Operation::Doc {
+    diagnostics: true,
     private_items: false,
 };
 

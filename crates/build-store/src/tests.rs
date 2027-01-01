@@ -95,6 +95,7 @@ fn unit(target: &Path, name: &str, index: u64, deps: &[u64]) -> Unit {
         features: Vec::new(),
         hash,
         shared_dir: false,
+        doc_variant: None,
         incremental: Some(dir.join("incremental")),
         outputs: vec![Output {
             path: dir.join("out").join(&file),
@@ -997,6 +998,7 @@ fn documentation_counts_and_goes_with_its_unit() {
     let store = fixture.open();
     let mut request = request();
     request.operation = Operation::Doc {
+        diagnostics: true,
         private_items: false,
     };
     let mut attempt = store
@@ -1006,6 +1008,11 @@ fn documentation_counts_and_goes_with_its_unit() {
     let mut plan = graph(1, &[("one", &[])]).plan(&target);
     let unit = &mut plan.units[0];
     unit.mode = Mode::Doc;
+    unit.shared_dir = true;
+    let variant = unit.dir.with_file_name("abcd0123456789ab");
+    unit.doc_variant = Some(variant.clone());
+    fs::create_dir_all(&variant).unwrap();
+    fs::write(variant.join("messages"), vec![1; 200_000]).unwrap();
     unit.incremental = None;
     unit.outputs = vec![Output {
         path: target.join("doc/one/index.html"),
@@ -1019,8 +1026,11 @@ fn documentation_counts_and_goes_with_its_unit() {
     brokkr_build_plan::write(&request.plan, &plan).unwrap();
     attempt.finish().unwrap();
     attempt.release().unwrap();
-    assert!(store.usage().unwrap().bytes > 200_000);
+    store.collect().unwrap();
+    assert!(variant.exists());
+    assert!(store.usage().unwrap().bytes > 400_000);
     store.discard(|_| true).unwrap();
+    assert!(!variant.exists());
     assert!(target.join("doc/two").exists());
     assert!(!target.join("doc/one").exists() && !target.join("doc/src/one").exists());
 }

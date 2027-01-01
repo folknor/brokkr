@@ -115,6 +115,7 @@ pub(super) fn parse(
             args: std::mem::take(&mut parsed.rest),
         },
         Some(&"doc") => Operation::Doc {
+            diagnostics: true,
             private_items: parsed.private_items,
         },
         _ => Operation::Build,

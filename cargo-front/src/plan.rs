@@ -1,7 +1,7 @@
 //! Where cargo will put each unit, asked before anything is built.
 
 use anyhow::Context as _;
-use brokkr_build_plan::{Dep, DepKind, Mode, Output, Plan, Unit as PlannedUnit};
+use brokkr_build_plan::{Dep, DepKind, Mode, Operation, Output, Plan, Unit as PlannedUnit};
 use cargo::compiler::unit_graph::UnitDep;
 use cargo::compiler::{BuildContext, BuildRunner, CompileMode, Unit};
 use cargo::util::CargoResult;
@@ -19,6 +19,7 @@ pub const INCREMENTAL: &str = "incremental";
 pub fn make<'a, 'g>(
     bcx: &'a BuildContext<'a, 'g>,
     selection: &Selection,
+    operation: &Operation,
 ) -> CargoResult<(Plan, BuildRunner<'a, 'g>)> {
     let mut runner = BuildRunner::new(bcx)?;
     runner.lto = lto::generate(bcx)?;
@@ -26,7 +27,7 @@ pub fn make<'a, 'g>(
     let mut units = bcx
         .unit_graph
         .keys()
-        .map(|unit| planned(bcx, &runner, unit))
+        .map(|unit| planned(bcx, &runner, unit, operation))
         .collect::<CargoResult<Vec<_>>>()?;
     units.sort_unstable_by_key(|unit| unit.index);
     let mut roots: Vec<u64> = selection
@@ -55,6 +56,7 @@ fn planned(
     bcx: &BuildContext<'_, '_>,
     runner: &BuildRunner<'_, '_>,
     unit: &Unit,
+    operation: &Operation,
 ) -> CargoResult<PlannedUnit> {
     let files = runner.files();
     let fingerprint = files.fingerprint_dir(unit);
@@ -80,6 +82,21 @@ fn planned(
         hash: files.unit_hash(unit),
         shared_dir: files.metadata(unit).pkg_dir().is_none(),
         incremental: (compiled && unit.profile.incremental).then(|| dir.join(INCREMENTAL)),
+        doc_variant: (unit.mode == CompileMode::Doc
+            && matches!(
+                operation,
+                Operation::Doc {
+                    diagnostics: true,
+                    ..
+                }
+            ))
+        .then(|| {
+            // Cargo omits the entire rustdocflags list from the unit ID
+            // when a path remap is present. Keep --check distinct even then.
+            let hash =
+                cargo::util::short_hash(&(files.metadata(unit).unit_id(), &unit.rustdocflags));
+            dir.with_file_name(hash)
+        }),
         dir,
         outputs: runner
             .outputs(unit)?

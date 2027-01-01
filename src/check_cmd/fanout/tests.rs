@@ -19,6 +19,7 @@ pub(super) fn unit(index: u64, package: &str, kind: TargetKind, deps: Vec<Dep>) 
         hash: format!("{index}"),
         dir: format!("/store/{index}").into(),
         shared_dir: false,
+        doc_variant: None,
         incremental: None,
         outputs: vec![],
         deps,

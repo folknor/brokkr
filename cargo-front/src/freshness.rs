@@ -27,7 +27,11 @@ fn changed(meta: &fs::Metadata) -> (i64, i64) {
 }
 
 impl Inputs {
-    pub fn check(runner: &BuildRunner<'_, '_>, cache: &mut Cache) -> Result<Vec<Self>> {
+    pub fn check(
+        runner: &BuildRunner<'_, '_>,
+        docs: &crate::docs::Variants,
+        cache: &mut Cache,
+    ) -> Result<Vec<Self>> {
         let mut inputs = Vec::new();
         for unit in runner.bcx.unit_graph.keys() {
             if !unit.pkg.package_id().source_id().is_path()
@@ -38,8 +42,12 @@ impl Inputs {
             {
                 continue;
             }
-            let fingerprint = runner.files().fingerprint_file_path(unit, "");
-            let stamp = runner.files().fingerprint_file_path(unit, "brokkr-inputs-");
+            let path = |prefix| {
+                let path = runner.files().fingerprint_file_path(unit, prefix);
+                docs.saved(runner.bcx.unit_to_index[unit].0, path)
+            };
+            let fingerprint = path("")?;
+            let stamp = path("brokkr-inputs-")?;
             let mut input = Self {
                 unit: unit.clone(),
                 fingerprint,

@@ -228,6 +228,11 @@ pub struct Settle<'a> {
 /// A root as an obligation names it: package, kind, target, mode, platform.
 type RootKey = [String; 5];
 
+struct UnitDirs {
+    cargo: i64,
+    variant: Option<i64>,
+}
+
 impl Settle<'_> {
     /// Record the plan's directories and give its roots their closures.
     /// Whether any obligation let go of a closure it had, or the build may
@@ -277,7 +282,7 @@ impl Settle<'_> {
 
     /// Give each unit's directory an ID, in the order of the plan's units, and
     /// measure those that changed.
-    fn record(&self, conn: &Connection, paths: &[String]) -> Result<Vec<i64>, Error> {
+    fn record(&self, conn: &Connection, paths: &[String]) -> Result<Vec<UnitDirs>, Error> {
         let mut known: HashMap<String, (i64, bool)> = records::directories(conn)?
             .into_iter()
             .map(|dir| (dir.path, (dir.id, dir.bytes.is_some())))
@@ -293,7 +298,25 @@ impl Settle<'_> {
             };
             // Units that share a directory find it measured.
             known.insert(path.clone(), (id, true));
-            ids.push(id);
+            if let Some(dir) = &unit.doc_variant {
+                let path = relative(self.target, dir)?;
+                let variant = match known.get(&path) {
+                    Some(&(id, _)) => id,
+                    None => insert(conn, unit, &path)?,
+                };
+                records::measured(conn, variant, self.measure(unit, &path)?)?;
+                self.record_outside(conn, unit, variant)?;
+                records::measured(conn, id, files::measure(&unit.dir))?;
+                ids.push(UnitDirs {
+                    cargo: id,
+                    variant: Some(variant),
+                });
+                continue;
+            }
+            ids.push(UnitDirs {
+                cargo: id,
+                variant: None,
+            });
             self.record_outside(conn, unit, id)?;
             // The outcome lists what rustc and Clippy did. It has no build
             // script's run and no documentation, so those are always measured.
@@ -451,7 +474,7 @@ impl Settle<'_> {
 
     /// The plan's roots with the directories each needs. Roots that an
     /// obligation can't tell apart share one closure.
-    fn roots(&self, ids: &[i64]) -> BTreeMap<RootKey, Ids> {
+    fn roots(&self, ids: &[UnitDirs]) -> BTreeMap<RootKey, Ids> {
         let units = &self.plan.units;
         let at: HashMap<u64, usize> = units
             .iter()
@@ -466,7 +489,8 @@ impl Settle<'_> {
             let mut todo = vec![root];
             let closure = out.entry(root_key(&units[root])).or_default();
             while let Some(position) = todo.pop() {
-                closure.insert(ids[position]);
+                closure.insert(ids[position].cargo);
+                closure.extend(ids[position].variant);
                 for dep in &units[position].deps {
                     let dep = at[&dep.unit];
                     if !std::mem::replace(&mut seen[dep], true) {
@@ -522,12 +546,12 @@ impl Settle<'_> {
 
     /// Note which directories have units a killed build didn't finish. The
     /// next collection clears them. Whether there are any.
-    fn mark_unfinished(&self, conn: &Connection, ids: &[i64]) -> Result<bool, Error> {
+    fn mark_unfinished(&self, conn: &Connection, ids: &[UnitDirs]) -> Result<bool, Error> {
         let mut any = false;
         for (unit, id) in self.plan.units.iter().zip(ids) {
             if !unit.shared_dir && files::exists(&unit.dir)? && !finished(&unit.dir)? {
                 conn.prepare_cached("UPDATE directories SET unfinished = 1 WHERE id = ?1")?
-                    .execute([id])?;
+                    .execute([id.cargo])?;
                 any = true;
             }
         }

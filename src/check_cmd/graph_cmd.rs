@@ -636,6 +636,7 @@ mod tests {
             hash: String::new(),
             dir: "/t".into(),
             shared_dir: false,
+            doc_variant: None,
             incremental: None,
             outputs: Vec::new(),
             deps,

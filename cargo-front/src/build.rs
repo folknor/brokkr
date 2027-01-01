@@ -67,19 +67,22 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let interner = UnitInterner::new();
     let mut bcx = ops::create_bcx(&ws, &options, &interner, None)?;
     let selection = domain::select(&mut bcx, &request.domain, &request.select)?;
-    let (plan, runner) = plan::make(&bcx, &selection)?;
+    let (plan, runner) = plan::make(&bcx, &selection, &request.operation)?;
     brokkr_build_plan::write(&request.plan, &plan)?;
     if request.action != Action::Compile {
         return Ok(());
     }
     let mut cache = crate::freshness::Cache::new();
-    let inputs = crate::freshness::Inputs::check(&runner, &mut cache)?;
+    let mut docs = crate::docs::Variants::new(&runner, &plan)?;
+    let inputs = crate::freshness::Inputs::check(&runner, &docs, &mut cache)?;
+    docs.restore(&request.target_dir)?;
     drop(runner);
     let watch = Arc::new(Watch::new(&plan));
     let executor: Arc<dyn Executor> = Arc::<Watch>::clone(&watch);
     let built = watch::run(|| compile(&bcx, &selection, &executor));
     // A failed build has compiled something too.
     outcome.compiled = watch.compiled();
+    docs.save(built.is_ok())?;
     let built = built?;
     for input in inputs {
         input.finish(gctx, &mut cache)?;
