@@ -289,7 +289,7 @@ pub(crate) fn origin_target_root(
 /// may read the checkout as it is: the config hides no pins, there is none,
 /// or this command has already hidden it, as `clean` run from the origin has.
 ///
-/// Asked once per checkout and command. Asking moves the pin aside for a
+/// Cache a successful answer per checkout and command. Asking moves the pin aside for a
 /// moment, and a run asks for its target root many times. A command without
 /// the lock may not move it and gets `None`.
 pub(crate) fn origin_toolchain(
@@ -325,11 +325,13 @@ pub(crate) fn origin_toolchain(
             return Err(DevError::Interrupted);
         }
     };
-    // A failed probe costs the same pin move and can use the whole deadline.
-    // Keep its error for later callers, including env's diagnostic probe.
+    // Only env bounds the whole diagnostic to one attempt, including any
+    // probe during lock acquisition. Builds can retry a transient failure.
     let answer =
         crate::toolchain::selected_without_pin(console, &lock, origin).map_err(std::sync::Arc::new);
-    asked.insert(origin.to_owned(), answer.clone());
+    if answer.is_ok() || matches!(crate::cli::invocation(), Ok(crate::cli::CommandId::Env)) {
+        asked.insert(origin.to_owned(), answer.clone());
+    }
     answer.map_err(|error| DevError::from_shared(&error))
 }
 
