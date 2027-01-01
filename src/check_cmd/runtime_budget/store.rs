@@ -522,24 +522,50 @@ fn tail_line(label: &str, tail: &super::Tail) -> String {
     )
 }
 
+fn read_runs(root: &Path, wait: bool) -> Result<Option<Connection>, DevError> {
+    let state = ProjectState::new(root);
+    if !state.existing_store_dir(state.root())? {
+        return Ok(None);
+    }
+    let path = state.check_runtime_db();
+    check_database_files(&path)?;
+    let Some(conn) = read_existing(&path)? else {
+        return Ok(None);
+    };
+    if !wait {
+        conn.busy_timeout(Duration::ZERO)?;
+    }
+    crate::sqlite_store::pin(&conn)?;
+    if SCHEMA.inspect(&conn)?.version == 0 {
+        return Ok(None);
+    }
+    Ok(Some(conn))
+}
+
+/// The most recent complete check that rebuilt every observed unit.
+pub(crate) fn last_cold(root: &Path, host: &str) -> Result<Option<u64>, DevError> {
+    let Some(conn) = read_runs(root, false)? else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT id, wall_us FROM runs WHERE host = ?1 AND cache = 'cold'
+         AND scope = 'full' AND phase_passed ORDER BY id DESC LIMIT 1",
+        [host],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()?
+    .map(|(id, us)| stored_wall(id, us))
+    .transpose()
+}
+
 pub(crate) fn history(
     console: &ConsoleSession,
     root: &Path,
     query: &CheckHistoryCmd,
 ) -> Result<(), DevError> {
-    let state = ProjectState::new(root);
-    if !state.existing_store_dir(state.root())? {
-        return Ok(console.try_data_stdout("No check runtime history.")?);
-    }
-    let path = state.check_runtime_db();
-    check_database_files(&path)?;
-    let Some(conn) = read_existing(&path)? else {
+    let Some(conn) = read_runs(root, true)? else {
         return Ok(console.try_data_stdout("No check runtime history.")?);
     };
-    crate::sqlite_store::pin(&conn)?;
-    if SCHEMA.inspect(&conn)?.version == 0 {
-        return Ok(console.try_data_stdout("No check runtime history.")?);
-    }
     let mut stmt = conn.prepare(
         "SELECT host, started, profile, cache, scope, sha, clean, phase_passed, wall_us,
                 measurements, assessment, id
@@ -694,6 +720,30 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn last_cold_requires_this_host_and_all_phases() {
+        let root = crate::test_scratch::SCRATCH.dir("runtime", "cold");
+        assert_eq!(last_cold(&root, "h").unwrap(), None);
+        let state = ProjectState::new(&root);
+        assert!(!state.root().exists());
+        state.store_dir(state.root()).unwrap();
+        let db = Writable::create(&state.check_runtime_db()).unwrap();
+        db.migrate(SCHEMA, create_schema).unwrap();
+        let conn = db.connection();
+        for id in 1..=5 {
+            insert(conn, id, "cold", false);
+        }
+        insert(conn, 6, "rebuild", false);
+        conn.execute_batch(
+            "UPDATE runs SET scope = 'partial' WHERE id = 3;
+            UPDATE runs SET phase_passed = 0 WHERE id = 4;
+            UPDATE runs SET host = 'other' WHERE id = 5;",
+        )
+        .unwrap();
+        assert_eq!(last_cold(&root, "h").unwrap(), Some(2000));
+        assert_eq!(last_cold(&root, "missing").unwrap(), None);
     }
 
     /// The baseline follows the latest runs, slower ones included.

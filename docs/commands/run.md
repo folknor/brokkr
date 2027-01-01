@@ -818,6 +818,7 @@ them and runs the project's post-install steps. It takes these options:
 ```text
 brokkr install [--debug|--release|--profile NAME] [--unlocked]
 brokkr install --names
+brokkr install --preview [--json]
 ```
 
 For each selected package, in install order (the `[bin] install` names as
@@ -1033,6 +1034,50 @@ The stamp doesn't see:
 - whether cargo was right that an artifact was fresh
 
 `[[install]]` copies aren't stamped.
+
+### --preview
+
+Run the installed `brokkr install --preview` in the root of brokkr's
+checkout before you install it. The first two lines give the forecast
+for this host. For example, a store migration can keep builds but still
+require an empty queue.
+
+```text
+builds kept
+wait until no commands run or wait
+build schema 6 to 7
+commands keep their original brokkr
+```
+
+The preview reads the working tree, including local edits. It builds
+nothing, takes no brokkr lock and writes no history. It skips config
+recovery and the results server. It checks that the running binary is
+the one at the install destination. If it can't confirm that, both
+answers are unknown. An installation without this option can't answer.
+
+Brokkr compares the checkout's declarations with its compiled values.
+A higher generation means rebuilding. The preview gives the latest
+declared reason. An older generation or schema leaves reuse unknown.
+So does a change of linked Cargo without a declared loss. The forecast
+can't detect undeclared regressions.
+
+Commands keep the brokkr that accepted them. Wait for them to finish
+if the build schema or rustc guard protocol changes. A plan format
+change also needs a pause if the installed brokkr lacks its versioned
+front end. When compatibility is unknown, wait as well.
+
+For a declared loss, brokkr lists projects from this account's existing
+build stores. It looks for the project at the target directory's parent
+or one level above. Custom target locations can leave projects out.
+Times are the last full check on this hostname that passed its phases
+and rebuilt every observed unit, across profiles. A missing sample or
+unreadable history gives `unknown`. These are past wall times, not a
+prediction of the number of units the next check will rebuild.
+
+`--json` prints one object. Both `builds_kept` and `install_while_busy`
+are booleans or `null` for unknown. `reasons` lists explanations.
+`cold_check_us` maps project paths to microseconds or `null`. It is empty
+without a declared loss or known projects. All forecasts exit 0.
 
 ### --names
 

@@ -1123,6 +1123,15 @@ pub(crate) struct InstallCmd {
     /// edit to apply or recover
     #[arg(long, conflicts_with_all = ["debug", "release", "profile", "unlocked"])]
     pub(crate) names: bool,
+
+    /// In brokkr's checkout, preview build reuse and queue safety against
+    /// the installed brokkr. No build or lock.
+    #[arg(long, conflicts_with_all = ["names", "debug", "release", "profile", "unlocked"])]
+    pub(crate) preview: bool,
+
+    /// Print the install preview as one JSON object
+    #[arg(long, requires = "preview")]
+    pub(crate) json: bool,
 }
 
 // `brokkr wc`'s arguments; see `Command::Wc`.

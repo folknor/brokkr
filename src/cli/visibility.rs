@@ -181,7 +181,7 @@ impl CommandSpec {
             StdoutPolicy::InstallNames => {
                 matches!(
                     command,
-                    Command::Install(super::InstallCmd { names: true, .. })
+                    Command::Install(install) if install.names || install.preview
                 )
             }
             StdoutPolicy::DepsData => matches!(
@@ -266,7 +266,7 @@ impl CommandSpec {
             // them (`crate::stack::ops`), never the global one.
             super::Command::Stack(stack) => stack.reads_no_config(),
             // Listing install names has no build, post-install steps or run log.
-            super::Command::Install(super::InstallCmd { names: true, .. }) => true,
+            super::Command::Install(install) => install.names || install.preview,
             // Without its dependencies the workspace needs no resolve, so the
             // query neither downloads nor writes the lockfile.
             super::Command::Deps(super::DepsCmd { metadata: true, .. }) => true,

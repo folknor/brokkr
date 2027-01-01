@@ -424,6 +424,7 @@ pub(super) fn run(
             profile,
             unlocked,
             names: false,
+            ..
         }) => run_install(
             console,
             profile_choice(*debug, *release, profile.as_ref()),

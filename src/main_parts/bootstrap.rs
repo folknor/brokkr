@@ -268,6 +268,15 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         ProcessVerdict::from_error(&error).render(console).exit();
         return;
     }
+    // Never enter self-install recovery, even if this checkout uses config
+    // keys the installed version cannot read.
+    if let Command::Install(install) = &cli.command
+        && install.preview
+    {
+        let result = super::preview::run(console, install.json);
+        ProcessVerdict::from_result(&result).render(console).exit();
+        return;
+    }
     let audit = match &cli.command {
         Command::Check(check) if check.audit => {
             startup::prepare_audit_environment();
@@ -276,25 +285,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         _ => None,
     };
 
-    // Keep recovery and inspection independent of history I/O. Lock and
-    // bare guard only inspect, and kill's authority is for cancellation and
-    // signalling. Guard enrolment and removal are administrative writes.
-    // Read-only commands outside these exceptions still record their
-    // completion so global history preserves the sequence of commands
-    // between measurements.
-    let record_history = audit.is_none()
-        && !matches!(
-            cli.command,
-            Command::History(_)
-                | Command::CheckHistory(_)
-                | Command::Clean(cli::CleanCmd { dry_run: true, .. })
-                | Command::Lock(cli::LockCmd { action: None, .. })
-                | Command::Kill(_)
-                | Command::Guard(cli::GuardCmd {
-                    install: false,
-                    remove: false,
-                })
-        );
+    let record_history = audit.is_none() && records_history(&cli.command);
 
     // Handlers return errors rather than exiting: all command-owned guards
     // (lock, disabled toolchain, scratch and streams) drop before we record
@@ -338,6 +329,27 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // The lock is free by now, and the caller has its answer.
     crate::build_store::dispose(console);
     rendered.exit();
+}
+
+fn records_history(command: &Command) -> bool {
+    // Keep recovery and inspection independent of history I/O. Lock and
+    // bare guard only inspect, and kill's authority is for cancellation and
+    // signalling. Guard enrolment and removal are administrative writes.
+    // Read-only commands outside these exceptions still record their
+    // completion so global history preserves the sequence of commands
+    // between measurements.
+    !matches!(
+        command,
+        Command::History(_)
+            | Command::CheckHistory(_)
+            | Command::Clean(cli::CleanCmd { dry_run: true, .. })
+            | Command::Lock(cli::LockCmd { action: None, .. })
+            | Command::Kill(_)
+            | Command::Guard(cli::GuardCmd {
+                install: false,
+                remove: false,
+            })
+    )
 }
 
 /// Only commands that never read a project config run past a detection error.
@@ -1141,6 +1153,7 @@ mod tests {
             (&["deps"][..], false),
             (&["deps", "pkg"][..], false),
             (&["install", "--names"][..], true),
+            (&["install", "--preview", "--json"][..], true),
             (&["install"][..], false),
             (&["lock"][..], false),
             (&["lock", "--json"][..], true),

@@ -198,7 +198,7 @@ fn enlist(list: &Path, target: &Path) -> io::Result<()> {
     std::fs::rename(&partial, list)
 }
 
-fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
+pub(crate) fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
     check_path(list).map_err(io::Error::other)?;
     match std::fs::read_to_string(list) {
         Ok(text) => {
