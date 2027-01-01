@@ -11,8 +11,8 @@ use serde::Serialize;
 
 use crate::error::DevError;
 use crate::fs_probe::{LeafSymlinks::Reject, read_regular};
-use crate::output::{ConsoleSession, format_duration};
-use crate::{build_store, check_cmd, config, git, project, startup, user_dirs};
+use crate::output::ConsoleSession;
+use crate::{git, startup};
 
 fn candidate(console: &ConsoleSession, root: &Path, commit: Option<&str>) -> Option<Compatibility> {
     const FILE: &str = "compatibility.toml";
@@ -35,20 +35,42 @@ fn candidate(console: &ConsoleSession, root: &Path, commit: Option<&str>) -> Opt
             )
             .ok()
         };
-        // A symlink is a blob too. Check the mode and size before reading.
         let commit = format!("{}^{{commit}}", id.as_str());
-        let entry = read(&["ls-tree", "-l", &commit, "--", FILE])?;
-        let fields: Vec<_> = std::str::from_utf8(&entry)
-            .ok()?
-            .split_whitespace()
-            .collect();
-        let ["100644" | "100755", "blob", blob, size, FILE] = fields[..] else {
-            return None;
-        };
-        if size.parse::<u64>().ok()? > LIMIT {
+        let resolved = read(&["rev-parse", "--verify", &commit])?;
+        if resolved.strip_suffix(b"\n")? != id.as_str().as_bytes() {
             return None;
         }
-        read(&["cat-file", "blob", blob])?
+        // A symlink is a blob too. Check the mode and size before reading.
+        let blob = |entry: &[u8]| {
+            let fields: Vec<_> = std::str::from_utf8(entry)
+                .ok()?
+                .split_whitespace()
+                .collect();
+            let ["100644" | "100755", "blob", hash, size, _] = fields[..] else {
+                return None;
+            };
+            if size.parse::<u64>().ok()? > LIMIT {
+                return None;
+            }
+            read(&["cat-file", "blob", hash])
+        };
+        // Only rely on the checkout's install destination if the candidate
+        // has no override, include, symlink or competing config spelling.
+        let cargo = read(&["ls-tree", id.as_str(), "--", ".cargo"])?;
+        if !cargo.is_empty() {
+            if !cargo.starts_with(b"040000 tree ") {
+                return None;
+            }
+            let tree = format!("{}:.cargo", id.as_str());
+            let entry = read(&["ls-tree", "-l", &tree, "--", "config", "config.toml"])?;
+            if !entry.is_empty() {
+                let config: toml::Table = toml::from_slice(&blob(&entry)?).ok()?;
+                if config.contains_key("include") || config.contains_key("install") {
+                    return None;
+                }
+            }
+        }
+        blob(&read(&["ls-tree", "-l", id.as_str(), "--", FILE])?)?
     } else {
         read_regular(&root.join(FILE), Reject, LIMIT).ok()??
     };
@@ -60,6 +82,7 @@ struct Preview {
     builds_kept: Option<bool>,
     install_while_busy: Option<bool>,
     reasons: Vec<String>,
+    // Keep the JSON shape without opening project histories.
     cold_check_us: BTreeMap<PathBuf, Option<u64>>,
 }
 
@@ -82,40 +105,6 @@ impl Preview {
         }
     }
 
-    fn costs(&mut self) {
-        let Some(targets) =
-            user_dirs::build_stores().and_then(|list| build_store::preview_targets(&list))
-        else {
-            self.reasons.push("project list unknown".into());
-            return;
-        };
-        let host = config::hostname().ok();
-        let start = std::time::Instant::now();
-        for target in targets {
-            if start.elapsed() >= Duration::from_secs(1) {
-                self.reasons.push("project costs incomplete".into());
-                break;
-            }
-            if !target.is_absolute() || !target.join(brokkr_build_store::CONTAINER).is_dir() {
-                continue;
-            }
-            let Some(parent) = target.parent() else {
-                continue;
-            };
-            let root = project::find_config_dir(parent).unwrap_or_else(|| parent.to_owned());
-            self.cold_check_us.entry(root.clone()).or_insert_with(|| {
-                host.as_ref().and_then(|h| {
-                    check_cmd::runtime_budget::last_cold(&root, h)
-                        .ok()
-                        .flatten()
-                })
-            });
-        }
-        if self.cold_check_us.is_empty() {
-            self.reasons.push("no known project costs".into());
-        }
-    }
-
     fn print(&self, console: &ConsoleSession, json: bool) -> Result<(), DevError> {
         if json {
             return Ok(console.try_data_stdout(&serde_json::to_string(self)?)?);
@@ -132,16 +121,6 @@ impl Preview {
         })?;
         for reason in &self.reasons {
             console.try_data_stdout(reason)?;
-        }
-        for (root, us) in &self.cold_check_us {
-            let wall = us.map_or_else(
-                || "unknown".into(),
-                |us| format_duration(Duration::from_micros(us)),
-            );
-            console.try_data_stdout(&format!(
-                "{}: last cold check {wall}",
-                crate::output::path(root)
-            ))?;
         }
         Ok(())
     }
@@ -174,33 +153,32 @@ pub(super) fn run(
             "run install --preview in brokkr's checkout root".into(),
         ));
     }
+    let new = candidate(console, root, commit);
     if running_installation(root) != Some(true) {
         preview.reasons.push(
             "installed version unknown, run the installed brokkr with install --preview".into(),
         );
-    } else if let (Some(old), Some(new)) =
-        (Compatibility::compiled(), candidate(console, root, commit))
-    {
+    } else if let (Some(old), Some(new)) = (Compatibility::compiled(), new) {
         preview.builds_kept = preview.compare("build", &old.build, &new.build);
         preview.install_while_busy =
             preview.compare("coexistence", &old.coexistence, &new.coexistence);
-        if preview.builds_kept == Some(false) {
-            preview.costs();
-        }
     } else {
         preview
             .reasons
-            .push("compatibility declaration unknown".into());
+            .push("candidate compatibility or install destination unknown".into());
     }
     preview.print(console, json)
 }
 
 #[test]
 fn shared_formats_require_a_coexistence_decision() {
-    use crate::{lockfile, visual::db};
+    use crate::{check_cmd, lockfile, visual::db};
     use brokkr_bench_store as bench;
     use brokkr_build_store as builds;
     let declared = Compatibility::compiled().expect("valid compatibility.toml");
+    let registry = |name: &str| crate::user_dirs::brokkr_state_dir().map(|dir| dir.join(name));
+    let mut version = Vec::new();
+    lockfile::schema::write_version(&mut version).expect("write lock version");
     let layout = brokkr_lock::LockLayout::home(Path::new("home"));
     let home = crate::clean::layout::ProjectState::new(Path::new("home"));
     let state = home.root();
@@ -229,7 +207,7 @@ fn shared_formats_require_a_coexistence_decision() {
         lockfile::HOLDER_FILES => [".holder", ".snapshot"],
         crate::lock_service::CONTROL => ["held", "status", "stop", "ok", "accepted", "gone", "busy", "signal_error="],
         lockfile::schema::AUTH => "auth",
-        lockfile::schema::RECORD_VERSION => "1",
+        version => b"schema=1\n",
         lockfile::report::VERSION_KEY => "x1",
         lockfile::STREAM_VERSION => 1,
         lockfile::queue::LAYOUT => ["queued", "cancel", "order", "first", "admit.lock", "joined_ms"],
@@ -245,6 +223,8 @@ fn shared_formats_require_a_coexistence_decision() {
         crate::history::SCHEMA_VERSION => 3,
         check_cmd::runtime_budget::SCHEMA_VERSION => 1,
         crate::reservations::LEASE_VERSIONS => (2,3),
+        crate::user_dirs::serves_dir() => registry("serves"),
+        crate::user_dirs::stacks_dir() => registry("stacks"),
         crate::stack::state::VERSION => 1,
         // The unversioned serve records have examples in serve_coexistence.
     }

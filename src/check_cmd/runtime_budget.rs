@@ -22,7 +22,7 @@ use crate::git::{self, ReadDeadline, TreeState};
 use crate::output::{CapturedOutput, ConsoleSession};
 use crate::test_runner::{ObsEvent, TestResult};
 
-pub(crate) use store::{history, last_cold};
+pub(crate) use store::history;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]

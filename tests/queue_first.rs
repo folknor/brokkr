@@ -381,7 +381,6 @@ fn preview_reads_the_requested_commit_without_waiting_or_installing() {
     assert!(
         Command::new("mkfifo")
             .arg(config)
-            .arg(host.home.join(".brokkr/build-stores"))
             .status()
             .unwrap()
             .success()
@@ -389,7 +388,7 @@ fn preview_reads_the_requested_commit_without_waiting_or_installing() {
     let preview = |args: &[&str]| {
         let out = host
             .command(&bin.join("brokkr"), &["install", "--preview", "--json"])
-            .env("CARGO_INSTALL_ROOT", host.home.join("install"))
+            .env("CARGO_HOME", host.home.join("install"))
             .args(args)
             .stdout(Stdio::piped())
             .output()
@@ -408,6 +407,24 @@ fn preview_reads_the_requested_commit_without_waiting_or_installing() {
         (Some(true), Some(true))
     );
     assert_eq!(preview(&["--commit", "bad"]), (None, None));
+    git(&["tag", "-am", "fixture", "tag"]);
+    let tag = git(&["rev-parse", "tag"]);
+    assert_eq!(preview(&["--commit", tag.trim()]), (None, None));
+    let cargo = host.project.join(".cargo");
+    fs::create_dir(&cargo).unwrap();
+    fs::write(cargo.join("config.toml"), "install.root = 'elsewhere'").unwrap();
+    git(&["add", ".cargo/config.toml"]);
+    git(&["commit", "-qm", "redirect"]);
+    let redirect = git(&["rev-parse", "HEAD"]);
+    fs::remove_file(cargo.join("config.toml")).unwrap();
+    assert_eq!(preview(&["--commit", redirect.trim()]), (None, None));
+    fs::write(
+        &file,
+        r#"build = [0, "x"]
+coexistence = [1, "y"]"#,
+    )
+    .unwrap();
+    assert_eq!(preview(&[]), (None, None));
     fs::write(&file, changed("coexistence", 1)).unwrap();
     assert_eq!(preview(&[]), (Some(true), Some(false)));
     fs::write(&file, changed("coexistence", -1)).unwrap();

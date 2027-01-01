@@ -1051,6 +1051,10 @@ coexistence generation 1 to 2: older commands cannot read the new store
 By default brokkr reads `compatibility.toml` in the checkout root,
 including local edits. After fetching, pass `--commit ID` with the full
 Git commit ID to read that commit's declaration without checking it out.
+Pass the commit itself. An annotated tag's object ID leaves both answers
+unknown. So does a commit with an `install` or `include` key in its Cargo
+config, both config filenames, a config symlink or a config over 4096 bytes.
+
 The preview skips project detection, builds nothing, takes no brokkr
 lock and writes no history. It skips config recovery and the results
 server.
@@ -1069,20 +1073,10 @@ recognise the declaration. Wait for an empty queue and no running
 commands whenever coexistence is unknown. This includes the first
 upgrade from an installation without a coexistence declaration.
 
-For a declared loss, brokkr lists projects from this account's existing
-build stores. It looks for the project at the target directory's parent
-or one level above. Custom target locations can leave projects out.
-Times are the last full check on this hostname that passed its phases
-and rebuilt every observed unit, across profiles. A missing sample,
-busy or unreadable history, or a database in write-ahead logging mode
-gives `unknown`. Brokkr stops looking up projects after a second and
-reports an incomplete list if it runs out of time. The times describe
-past runs. How much the next check rebuilds can vary.
-
 `--json` prints one object. Both `builds_kept` and `install_while_busy`
 are booleans or `null` for unknown. `reasons` lists explanations.
-`cold_check_us` maps project paths to microseconds or `null`. It is empty
-without a declared loss or known projects. All forecasts exit 0.
+Brokkr skips check history and leaves `cold_check_us` empty. All forecasts
+exit 0.
 
 ### --names
 

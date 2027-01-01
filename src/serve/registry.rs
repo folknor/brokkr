@@ -973,6 +973,9 @@ mod tests {
         const DECIDE: &str = "Can old commands still read and stop new serves and vice versa? If not, advance coexistence.generation in compatibility.toml before updating the examples.";
         assert_eq!((LOCK_EXT, STATE_EXT), ("lock", "state"), "{DECIDE}");
         let mut i = intent(Path::new("/r"));
+        let json = |bytes: &[u8]| serde_json::from_slice::<serde_json::Value>(bytes).unwrap();
+        let token = "0123456789abcdef0123456789abcdef";
+        i.token = RunToken::parse(token).unwrap();
         i.exec = Some("/x".into());
         i.kill_mode = crate::serve::KillMode::Mixed;
         i.awaits_ready = true;
@@ -980,9 +983,8 @@ mod tests {
             stack: "dev".into(),
             instance: i.token.clone(),
         });
-        let token = i.token.as_str();
         assert_eq!(
-            serde_json::to_value(&i).unwrap(),
+            json(&i.encode().unwrap()),
             serde_json::json!({
                 "token":token, "configured":false, "project":"brokkr", "root":{"Unix":[47,114]},
                 "name":"srv", "target":"srv", "exec":{"Unix":[47,120]}, "args":["--port","a\nb",""],
@@ -992,16 +994,9 @@ mod tests {
             }),
             "{DECIDE}"
         );
-        let state = StateRecord {
-            supervisor: (1, 2),
-            server: Some((3, 4)),
-            phase: Phase::Serving,
-        };
-        assert_eq!(
-            serde_json::to_string(&state).unwrap(),
-            r#"{"supervisor":[1,2],"server":[3,4],"phase":"serving"}"#,
-            "{DECIDE}"
-        );
+        let example = br#"{"supervisor":[1,2],"server":[3,4],"phase":"serving"}"#;
+        let state = State::decode(example).unwrap();
+        assert_eq!(json(&state.encode().unwrap()), json(example), "{DECIDE}");
     }
 
     #[test]

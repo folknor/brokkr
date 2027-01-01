@@ -80,7 +80,11 @@ impl Compatibility {
     }
 
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let value: Self = toml::from_slice(bytes).ok()?;
+        let doc: toml::Table = toml::from_slice(bytes).ok()?;
+        if !doc.values().all(toml::Value::is_table) {
+            return None;
+        }
+        let value: Self = doc.try_into().ok()?;
         for item in [&value.build, &value.coexistence] {
             if item.reason.trim().is_empty() || item.reason.contains(char::is_control) {
                 return None;

@@ -30,7 +30,7 @@ pub fn fields(bytes: &[u8]) -> Option<HashMap<&str, &str>> {
     Some(out)
 }
 
-pub(crate) const RECORD_VERSION: &str = "1";
+const RECORD_VERSION: &str = "1";
 const VERSION: &str = "schema";
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
