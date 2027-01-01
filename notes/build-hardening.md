@@ -1,7 +1,7 @@
 # Keeping the build solver and the store right
 
 Written 2026-12-31, at 55827c7d. Checkout identity is done in 7cf5481a.
-Landing 1 is done in 40ea9d8c. Landings 2 through 6 remain.
+Landing 1 is done in 40ea9d8c and landing 2 in 65a7d255. Landings 3 through 6 remain.
 
 `brokkr-cargo` works out which directories a build uses, and the build store keeps those that
 something needs (`reference/cargo-front.md`, `reference/build-store.md`). A change almost anywhere
@@ -77,8 +77,6 @@ a forwarded `--doc` build doctests for others too.
 
 | Problem | Why it matters |
 |---|---|
-| Root tests use the installed `brokkr-cargo`, beside the program or on `PATH` | A change to the front end is tested with the old one |
-| `brokkr check` in the root doesn't check `cargo-front/` | A change in `crates/build-plan/` can break it unseen |
 | Three lists of which cargo commands compile: `is_build`, `cargo_build` in `src/disk_gate.rs`, `NO_BUILD` in `src/cargo_env.rs` | An unknown one goes to plain cargo, and `output::run_cargo` asks none of them |
 
 Killed builds hidden by PID namespaces are covered by fc89498e, ef9a4ffe and 7401cf47.
@@ -96,15 +94,7 @@ Done for nightly and the script and documentation inputs below. See landing 1 fo
 
 ### 3. Test what is in the tree
 
-- Root tests get the tree's `brokkr-cargo` and never the installed one, and the test says which one ran.
-- `brokkr check` in the root covers the front end on every change to Rust code, not only to its own files.
-- **Try one workspace first.** The two are apart because cargo and brokkr link different SQLite bindings.
-  If brokkr can use cargo's version, `build_packages = ["brokkr-cargo"]` and the existing keys do the
-  rest. Otherwise the root check runs the second workspace too.
-- Tests can't reach a real target, store list or budget. Shared fixtures get an empty workspace of their
-  own.
-- Compare the keep list with `check --graph` over a set of configs, both ways: sweep, part, operation
-  and targets. It compiles nothing, and finds a forgotten build at once.
+Done in landing 2. Keep the comparison with the toolchain's cargo in the root check.
 
 ### 4. See what happens
 
@@ -215,7 +205,7 @@ out not to work, do what works and correct this file.
 | | Landing | Steps | Size |
 |---|---|---|---|
 | 1 | Done in 40ea9d8c, including old modification times | 1, 2 | Medium to large, many small parts |
-| 2 | Test the tree's own front end, and install front ends side by side | 3, the name from 8 | Large, and the least certain |
+| 2 | Done in 65a7d255, one workspace and side-by-side front ends | 3, the name from 8 | Large, and the least certain |
 | 3 | Say why something was built, and keep documentation variants apart | 4, 6 | Large |
 | 4 | One test of the whole | 5 | Medium to large |
 | 5 | Plain cargo never compiles | 8 | Large |
@@ -230,10 +220,8 @@ For all of them:
   commits are fine if each is green and works by itself.
 - Every fault gets a test that fails without the fix.
 - What other projects' checks catch today, they still catch, and their brokkr.toml files mean the same.
-- **`FORMAT` must not change before landing 2 is installed.** `brokkr install` lets the installed brokkr
-  install the new `brokkr-cargo` first and then build the new brokkr with it. With another `FORMAT` the
-  second half is refused, and so is every command that waits in the queue. The root's tests would fail as
-  well, since they use the installed front end.
+- **`FORMAT` must not change before landing 2 is installed.** An installer that only knows the plain name
+  still needs that program to read its requests. Verify the matching link on every host first.
 - **A new version of the store's records does the same to waiting commands:** an older brokkr refuses
   records that are newer than it. Do without a new version where a column can stay unused or a table can be added. If one is
   needed, say so in the commit message, so that brokkr is installed while the queue is empty.
@@ -280,51 +268,31 @@ reported 791 fresh, zero rebuilt in 25.2s.
 
 ### Landing 2: test the tree's own front end
 
-Step 3, and from step 8 the front end's name. Nothing here may change `FORMAT`.
+Done in 65a7d255. The two programs share a workspace and lockfile with rusqlite 0.42.
+The root Cargo config sets the release channel. The root check builds the front end as
+a support package. Keep the member's brokkr.toml for the focused check. Without it,
+the member runs the root textlint rules with the wrong source paths.
 
-**Side by side first.** Later landings need it installed.
+A warm check on bygg with 7401cf47 reported 1,492 fresh artifacts and zero rebuilt in
+16.1s. A deliberate compile error in cargo-front/src/main.rs failed the root check.
+Tests refuse build paths outside scratch. The graph comparison captures arguments
+before planning and checks the keep list both ways. It covers the default, workspace,
+group, alone, support, lint, member, documentation and test selections. Fixture lints
+and complete-claim inventory builds are outside that graph. Forwarded doctests add
+specific entries to the keep list.
 
-- `brokkr install` also puts the front end beside itself under a name with a compatibility id, and
-  brokkr looks for its own id before it looks for plain `brokkr-cargo`. The id is made at build time from
-  the contents of `crates/build-plan/`, `cargo-front/src/`, the pinned cargo and what sets its release
-  channel. No commit goes into it: that would miss uncommitted edits and change for nothing.
-- Without its own id brokkr takes the plain one, judged by `FORMAT` as today. A brokkr that was installed
-  by an older one, or by hand, has only that.
-- Another front end must stay as long as a waiting brokkr may want it. Remove old ones by age.
-- `src/stray.rs` and the rustc guard know the program by its name. `brokkr version` shows the pair.
-- Test it: with a front end of another `FORMAT` installed as the plain one, a brokkr that has its own
-  still builds, and can install the new pair.
+The plan format stays at 2. The newly installed front end publishes a hard link to
+itself in a post-install step, so even the first upgrade creates the matching name.
+The installer can then replace the plain name while building with its own ID.
+The rustc guard checks capabilities and leases without checking the parent's name.
+The stray scan recognizes both names. See `reference/cargo-front.md` for retirement.
 
-**Then one workspace, as a trial.** It worked if all of this holds:
-
-- brokkr compiles with cargo's version of rusqlite (0.42, brokkr has 0.44), and one lockfile resolves.
-- `CFG_RELEASE_CHANNEL` reaches cargo's build from the root. It is set in `cargo-front/.cargo/config.toml`,
-  which cargo reads only from that directory.
-- `brokkr install` run by the brokkr of landing 1 still works on the merged tree. That one refuses
-  `bootstrap_cargo_front` unless `cargo-front/` is a workspace of its own (`install_selection` in
-  `src/runnables.rs`), so the config would have to use `[bin] install` with both packages instead. A host
-  without a usable front end must still have a way in, which `src/main_parts/self_install.rs` and
-  `docs/commands/run.md` describe today.
-- A check in the root isn't much slower when nothing changed.
-
-Then `build_packages = ["brokkr-cargo"]` on the check sweep builds it, and tests find it in
-`BROKKR_TEST_BIN_DIR`. If one of these fails, keep two workspaces and let the root check run the second one.
-A nested brokkr can't take the lock that its parent holds, so that has to happen inside the one command.
-Write the result of the trial into `reference/cargo-front.md`.
-
-**Then the tests.**
-
-- Root tests use the tree's front end, fail if it isn't there, and say which one ran. No search of `PATH`.
-- A test that reaches a target directory, store list, home or budget outside its scratch is refused. The
-  lock and the guard stay those of the host. A nested brokkr with a private home is already kept out
-  of a store in use (`admit` in `crates/build-store/src/lib.rs`).
-- Shared fixtures get a `[workspace]` of their own.
-- Compare the keep list with what `src/check_cmd/graph_cmd.rs` plans, over a set of configs: sweep, part,
-  operation and targets, both ways. It has to compare before the front end is asked, so that it
-  compiles and plans nothing. The graph leaves out fixture lints and the listing of a complete claim, and
-  the keep list has more for doctests on purpose. Name such exceptions one by one in the test.
-
-Done when a deliberate fault in `cargo-front/src/` turns the root's `brokkr check` red.
+Private installations on bygg worked from 7401cf47 and 059f6f78, with the plain
+front end replaced by a format-1 build from before 8cbd9d5e, and with only the
+new CLI installed. The private release profile used opt-level 0. An older CLI
+needs its own readable store for a direct upgrade. The store schema is now 6.
+Deploy landings 1 and 2 together with an empty queue. Verify the compatibility
+name with `brokkr version` on every host before changing the format.
 
 ### Landing 3: say why something was built
 
