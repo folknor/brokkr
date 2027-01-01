@@ -196,14 +196,14 @@ pub(crate) fn selected_without_pin(
     if !edit.moved_a_pin() {
         return Ok(None);
     }
-    // Bound the time rustup can keep the pin hidden under the global lock,
-    // including when env asks for a worktree origin's target directory.
-    crate::target_platform::active_rustup_toolchain(
-        console,
-        dir,
-        env.pairs(),
-        std::time::Duration::from_secs(5),
-    )
+    // Only env can give up on this diagnostic. Other commands need the
+    // answer even when rustup has to install the toolchain first.
+    let deadline = if matches!(crate::cli::invocation(), Ok(crate::cli::CommandId::Env)) {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::MAX
+    };
+    crate::target_platform::active_rustup_toolchain(console, dir, env.pairs(), deadline)
 }
 
 /// Suffix appended to a disabled toolchain file while it is moved aside.
