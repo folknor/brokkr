@@ -355,3 +355,61 @@ fn quoted_toml_header_preserves_hash_and_bracket() {
     let source = "[extra.\"a#b]c\"] # header\nbad = 1\n[other]\nbad = 2\n";
     assert_eq!(lines_hit(r, "Cargo.toml", source), vec![2]);
 }
+
+#[test]
+fn sharing_projections_preserves_rule_order_gates_and_admission() {
+    let src = "\u{feff}bad();\r\n// bad\r\ncut\r\n\r\nbad();\r\nbad();\r\n";
+    let start = src.rfind("bad").unwrap();
+    let spans = std::iter::once(start..src.len()).collect::<Vec<_>>();
+    let mask = crate::test_code::FileMask::Production(spans.clone());
+    let class = FileClass {
+        mask: Some(&mask),
+        tests: Some(&spans),
+    };
+    let code = AuthoredTextlintRule {
+        region: Some("code".into()),
+        ..rs(rule("bad"))
+    };
+    let mut rules = Vec::new();
+    for multiline in [false, true] {
+        for test_code in [TestCode::Skip, TestCode::Only, TestCode::Include] {
+            let base = AuthoredTextlintRule {
+                multiline,
+                test_code,
+                ..code.clone()
+            };
+            rules.extend([
+                AuthoredTextlintRule {
+                    only_if_file_matches: Some("cut".into()),
+                    only_if_file_matches_above: true,
+                    ..base.clone()
+                },
+                AuthoredTextlintRule {
+                    skip_after: Some("cut".into()),
+                    ..base.clone()
+                },
+                AuthoredTextlintRule {
+                    region: Some("comment".into()),
+                    ..base.clone()
+                },
+                base,
+            ]);
+        }
+    }
+    for (i, r) in rules.iter_mut().enumerate() {
+        r.name = format!("rule-{i}");
+    }
+    let compiled = compile(&rules).unwrap();
+    let refs: Vec<_> = compiled.iter().collect();
+    let path = Path::new("t.rs");
+    let mut expected = Vec::new();
+    let mut admitted = Vec::new();
+    for (i, r) in refs.iter().enumerate() {
+        if !scan_file(path, src, &[r], class, &mut expected).is_empty() {
+            admitted.push(i);
+        }
+    }
+    let mut actual = Vec::new();
+    assert_eq!(scan_file(path, src, &refs, class, &mut actual), admitted);
+    assert_eq!(actual, expected);
+}

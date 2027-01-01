@@ -19,7 +19,7 @@ use unicode_ident as _;
 /// Which lexical region a byte belongs to. Numeric literals, identifiers,
 /// punctuation and whitespace are all [`Region::Code`]; only *textual* literals
 /// (string/char/byte, raw or not) count as [`Region::Str`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Region {
     Code,
     Str,

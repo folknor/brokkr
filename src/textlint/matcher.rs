@@ -5,6 +5,8 @@
 //! while joined-import exceptions use the reconstructed import.
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -367,6 +369,10 @@ struct Gates<'a> {
     rule: &'a Compiled,
     first: usize,
     last: usize,
+    suppressions: OnceCell<Suppressions>,
+}
+
+struct Suppressions {
     markers: Vec<usize>,
     exceptions: Vec<usize>,
     windows: Vec<WindowHits>,
@@ -390,6 +396,50 @@ impl<'a> Gates<'a> {
             .as_ref()
             .and_then(|re| lines.iter().position(|l| re.is_match(l)))
             .unwrap_or(usize::MAX);
+        Some(Self {
+            rule,
+            first,
+            last,
+            suppressions: OnceCell::new(),
+        })
+    }
+
+    fn admits(&self, span: SourceSpan) -> bool {
+        self.first <= span.first && span.last <= self.last
+    }
+
+    fn report(
+        &self,
+        file: &FileText<'_>,
+        span: SourceSpan,
+        joined: Option<&str>,
+        budget: &mut ScanBudget,
+        out: &mut Vec<TextlintViolation>,
+    ) -> Result<(), ScanLimit> {
+        if self.admits(span)
+            && !self
+                .suppressions
+                .get_or_init(|| Suppressions::new(self.rule, &file.lines))
+                .suppresses(self.rule, span, joined)
+        {
+            budget.finding()?;
+            out.push(TextlintViolation {
+                file: file.rel.to_path_buf(),
+                line: span.first + 1,
+                rule: self.rule.name.clone(),
+                message: self.rule.message.clone(),
+                content: joined.map_or_else(
+                    || span_excerpt(file.lines.get(span.first..=span.last).unwrap_or_default()),
+                    |s| cap(s.chars()),
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Suppressions {
+    fn new(rule: &Compiled, lines: &[&str]) -> Self {
         // The empty substring matches every line, including when authored
         // as an empty allow_marker in an existing config.
         let markers = rule
@@ -417,53 +467,31 @@ impl<'a> Gates<'a> {
             })
         })
         .collect();
-        Some(Self {
-            rule,
-            first,
-            last,
+        Self {
             markers,
             exceptions,
             windows,
-        })
+        }
     }
 
-    fn admits(&self, span: SourceSpan) -> bool {
-        self.first <= span.first && span.last <= self.last
-    }
-
-    fn suppresses(&self, span: SourceSpan, joined: Option<&str>) -> bool {
+    fn suppresses(&self, rule: &Compiled, span: SourceSpan, joined: Option<&str>) -> bool {
         let end = span.last + 1;
         any_hit(
             &self.markers,
-            span.first.saturating_sub(self.rule.allow_marker_above)..end,
+            span.first.saturating_sub(rule.allow_marker_above)..end,
         ) || any_hit(&self.exceptions, span.first..end)
-            || joined.is_some_and(|s| self.rule.except.iter().any(|re| re.is_match(s)))
+            || joined.is_some_and(|s| rule.except.iter().any(|re| re.is_match(s)))
             || self.windows.iter().any(|window| window.suppresses(span))
     }
+}
 
-    fn report(
-        &self,
-        file: &FileText<'_>,
-        span: SourceSpan,
-        joined: Option<&str>,
-        budget: &mut ScanBudget,
-        out: &mut Vec<TextlintViolation>,
-    ) -> Result<(), ScanLimit> {
-        if self.admits(span) && !self.suppresses(span, joined) {
-            budget.finding()?;
-            out.push(TextlintViolation {
-                file: file.rel.to_path_buf(),
-                line: span.first + 1,
-                rule: self.rule.name.clone(),
-                message: self.rule.message.clone(),
-                content: joined.map_or_else(
-                    || span_excerpt(file.lines.get(span.first..=span.last).unwrap_or_default()),
-                    |s| cap(s.chars()),
-                ),
-            });
-        }
-        Ok(())
-    }
+/// For a fixed file, region and test scope determine both projections.
+/// Keep at most one of each per pair (four regions including unrestricted,
+/// three scopes). A multiline cut changes eligibility and needs its own view.
+#[derive(Default)]
+struct Projection<'a> {
+    lines: Vec<OnceCell<Option<Cow<'a, str>>>>,
+    multiline: OnceCell<View>,
 }
 
 /// Scan one file, keeping gate indexes only while the rule that uses them
@@ -485,6 +513,9 @@ pub(super) fn scan_file(
         .filter(|_| rules.iter().any(|r| r.join_wrapped_use))
         .map_or_else(Vec::new, |regions| lex::use_statements(body, regions));
 
+    // Bound both the retained text and line indexes on newline-heavy input.
+    let share = body.len() <= 64 * 1024 && file.lines.len() <= 4096;
+    let mut projections = HashMap::new();
     let mut admitted = Vec::new();
     for (index, rule) in rules.iter().enumerate() {
         let Some(gates) = Gates::new(rule, &file.lines) else {
@@ -494,9 +525,20 @@ pub(super) fn scan_file(
             scan_imports(&file, &gates, &imports, budget, out)?
         } else {
             let hidden = views.hidden(rule);
-            let eligible = scan_lines(&file, &gates, hidden, budget, out)?;
+            let mut scratch = Projection::default();
+            let projection = if share && (rule.multiline.is_none() || gates.last == usize::MAX) {
+                let key = (rule.region, rule.test_code);
+                let shared = projections.entry(key).or_insert_with(Projection::default);
+                if rule.multiline.is_none() && shared.lines.is_empty() {
+                    shared.lines.resize_with(file.lines.len(), OnceCell::new);
+                }
+                shared
+            } else {
+                &mut scratch
+            };
+            let eligible = scan_lines(&file, &gates, hidden, projection, budget, out)?;
             if let Some(re) = &rule.multiline {
-                scan_multiline(&file, &gates, re, hidden, budget, out)?;
+                scan_multiline(&file, &gates, re, hidden, projection, budget, out)?;
             }
             eligible
         };
@@ -507,14 +549,16 @@ pub(super) fn scan_file(
     Ok(admitted)
 }
 
-fn scan_lines(
-    file: &FileText<'_>,
+fn scan_lines<'a>(
+    file: &FileText<'a>,
     gates: &Gates<'_>,
     hidden: Hidden<'_>,
+    projection: &Projection<'a>,
     budget: &mut ScanBudget,
     out: &mut Vec<TextlintViolation>,
 ) -> Result<bool, ScanLimit> {
     let rule = gates.rule;
+    let rust = is_rust(file.rel);
     let mut admitted = false;
     for (i, raw) in file
         .lines
@@ -528,18 +572,27 @@ fn scan_lines(
             continue;
         }
         let offset = file.starts[i];
-        if wholly_hidden(hidden, raw, offset) {
+        let regions = file.regions.as_deref();
+        if rule.multiline.is_some() {
+            // Multiline matching has its own projection. Only admission matters here.
+            if !wholly_hidden(hidden, raw, offset)
+                && holds_content(rust, rule, raw, offset, regions, hidden)
+            {
+                return Ok(true);
+            }
             continue;
         }
-        let regions = file.regions.as_deref();
-        if !admitted && holds_content(is_rust(file.rel), rule, raw, offset, regions, hidden) {
+        let scratch = OnceCell::new();
+        let Some(line) = projection.lines.get(i).unwrap_or(&scratch).get_or_init(|| {
+            (!wholly_hidden(hidden, raw, offset))
+                .then(|| haystack(rule, raw, offset, regions, hidden))
+        }) else {
+            continue;
+        };
+        if !admitted && holds_content(rust, rule, raw, offset, regions, hidden) {
             admitted = true;
         }
-        if rule.multiline.is_none()
-            && rule
-                .pattern
-                .is_match(&haystack(rule, raw, offset, regions, hidden))
-        {
+        if rule.pattern.is_match(line) {
             gates.report(file, SourceSpan::line(i), None, budget, out)?;
         }
     }
@@ -595,13 +648,16 @@ fn scan_multiline(
     gates: &Gates<'_>,
     re: &regex_automata::meta::Regex,
     hidden: Hidden<'_>,
+    projection: &Projection<'_>,
     budget: &mut ScanBudget,
     out: &mut Vec<TextlintViolation>,
 ) -> Result<(), ScanLimit> {
     if matches!(hidden, Hidden::All) {
         return Ok(());
     }
-    let view = View::of(file, gates.rule, hidden, gates.last);
+    let view = projection
+        .multiline
+        .get_or_init(|| View::of(file, gates.rule, hidden, gates.last));
     let mut time_left = MAX_MULTILINE_RESEARCH;
     for range in view.ranges() {
         // The range bounds consumption. Assertions still see its neighbours.

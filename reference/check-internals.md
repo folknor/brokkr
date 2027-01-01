@@ -352,14 +352,20 @@ refuses any `paths` glob not ending in `.rs`, so the domain is names ending
 in `.rs`, a basename of just `.rs` included, and the check holds the same
 in every tree. Structural test-code scoping uses the Rust extension.
 
-The matcher holds the current file's masks and one rule's context index.
-The scan retains only admitted sentinel paths and bounded findings. The
-input budget counts selected bytes. Each multiline rule has a fresh time
-budget per file for regex searches after the first in each eligible span.
-The matcher measures thread CPU time and falls back to elapsed time if the
-CPU clock is unavailable. Linear passes and the first search in each
-disjoint span run within the source byte limits. A limit yields an
-incomplete result so partial findings cannot certify the phase.
+The matcher shares masked lines and multiline views within the current
+file by lexical region and test scope. A multiline rule whose `skip_after`
+matched gets a separate view because the cut changes byte eligibility.
+To bound memory, files over 64 KiB or 4,096 lines skip projection sharing.
+Each rule keeps its own admission gates. The matcher indexes exceptions,
+markers and context windows only on the first candidate within those gates.
+
+Across files the scan retains only admitted sentinel paths and bounded
+findings. The input budget counts selected bytes. Each multiline rule has a
+fresh time budget per file for regex searches after the first in each
+eligible span. The matcher measures thread CPU time and falls back to
+elapsed time if the CPU clock is unavailable. Linear passes and the first
+search in each disjoint span run within the source byte limits. A limit
+yields an incomplete result so partial findings cannot certify the phase.
 
 ## Invocation selection
 

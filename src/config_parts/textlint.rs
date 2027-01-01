@@ -239,7 +239,7 @@ impl std::ops::Deref for TextlintRule {
 }
 
 /// A `[[textlint]]` rule's `test_code` scope.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TestCode {
     /// Match every byte.
