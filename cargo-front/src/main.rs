@@ -32,7 +32,6 @@ mod launch;
 mod lto;
 mod plan;
 mod publish;
-mod timing;
 mod watch;
 
 use std::io::{self, Write as _};
@@ -98,7 +97,6 @@ fn main() -> ExitCode {
             return ExitCode::from(USAGE);
         }
     };
-    timing::open(directory);
     match build::run(&request) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(FAILED),

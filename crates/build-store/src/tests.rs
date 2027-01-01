@@ -225,6 +225,7 @@ impl Fixture {
             make(unit, true);
         }
         let outcome = Outcome {
+            timings: None,
             error: None,
             compiled: plan
                 .units
@@ -1745,6 +1746,7 @@ fn invalid_answers_leave_the_previous_closure_alone_even_after_recovery() {
         let mut attempt = store.begin(&work, &members, &mut request).unwrap();
         let mut plan = graph(1, &[("one", &[1]), ("other", &[])]).plan(&request.target_dir);
         let mut outcome = Outcome {
+            timings: None,
             compiled: Vec::new(),
             programs: Vec::new(),
             doctests: Vec::new(),

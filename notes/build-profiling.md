@@ -107,93 +107,111 @@ No config keys. Failing a check when a dev-dependency gets too expensive is an i
 
 ## Part 2: where a command's time goes
 
-Brokkr's own record of each command, without anything new from cargo. In an unchanged bifrost check 15 of 36 s were
-cargo's front end, metadata and compiler questions, and no tool showed that. Sleeps of 10 ms, over 300 of them, took
-3 s. Both were found by hand.
-
-- **Recorded:** waiting for the lock apart from the work, each phase, and inside it planning, metadata, the store,
-  compiling, listing and running tests, and waiting for output. Time nobody accounts for is shown as such.
-- **Each compile's time** comes from `cargo-front/src/watch.rs`, which sees every one already.
-- **Never recorded:** environment values, whole command lines, secrets.
-- **`brokkr profiling show [ID]`** gives the whole on one screen, `--json` the rest.
-- **Every command by itself, if it costs next to nothing.** The question comes afterwards, when it is too late for a
-  flag. `--profile` already means something else. Aim for 1%, measured over many alternating runs, with the absolute
-  cost shown too: 1% of a small check is 14 ms. If it costs more, it gets a flag.
-- **Kept** per user and project under an id made when the command starts, since a killed command has no history row.
-  A recording that broke off is kept and says so. Old ones go by themselves: 14 days and 512 MB per project.
-- A recording that fails never changes the result of the command.
+Use `brokkr profiling show [ID]` for a command and `--json` for all its
+intervals. The question usually comes after the slow run. Recording is
+automatic for check, clippy, test, build, run and install, with the
+exceptions in `docs/commands/profiling.md`. No config key.
 
 ### Built on bygg, 2027-01-01
 
-Recording is automatic for commands that record history. No config key.
-`show` reads without the lock and never becomes the most recent command.
-`check-history --details` gives its ID. See `docs/commands/profiling.md`.
+The history row arrives at exit. The runtime budget measures the check
+handler. The accounting journal knows individual tests on another clock.
+The timeline puts the lock wait, phases and activities on one clock,
+including the history and accounting IDs when available. A shared result
+identifies the recipient. Only the runner measures the shared work.
 
-The history row comes at exit. Check runtime rows cover the handler,
-the accounting journal has the test events but no common command clock,
-the lock journal rotates and the human logs can lose their middle.
-So the history row number and the accounting ID, when present, go into
-a private timeline. It uses the queue's wait clock, the existing phase
-and sweep timers, the scheduler and prepared inventory. It never copies
-arguments, diagnostics, environments or the test streams.
+Keep completed events in memory up to 8 MiB. A hard kill during the
+command leaves no recording. Once the verdict is settled and printed and
+the lock released, compress once with Zstandard and publish by rename.
+The result code is the handler's verdict. The process can still die
+during shutdown. A slow save can delay return to the shell. A failed
+save leaves no new report. A detached hourly sweep applies 14 days and
+256 MB per user across every checkout, including abandoned ones. These
+are sweep limits, so they can be exceeded between passes.
 
-For E and brokkr#339, read `group`, `lane` and `program` together.
-Use actual starts and ends, not the order in which the lanes reported.
-The rank, slots and budget are those of the parallel scheduler.
-`inventory` distinguishes selected tests from executions and says whether
-listing worked. A zero after filtering doesn't mean an empty program.
-Use an unfiltered count where available. Program and support records
-identify executable paths by digest. The same program name alone doesn't
-establish that the executable was shared. Script records have their
-stage and write policy. None of this proves that two lanes can safely overlap.
+Both compatibility generations stand. The caller opts into timing by
+the outcome filename. An ordinary caller gets the ordinary outcome.
+A front end without timings still builds and the report counts the
+missing observations. The clocks cover failed plans and failed compiler
+calls too. No extra file, tracer or Cargo patch. An interrupted build
+without an outcome loses its detail. Neither the plan nor the meaning
+of the builds changed.
 
-Both compatibility generations stand. No build input changed. The
-optional timing file beside a request has its own versioned name.
-A plain front end without that observer still builds, with less timing
-detail. An older reader ignores the optional ID in the check runtime row.
-The CLI imports compiler completions when the front end returns. Killing
-the CLI mid-build can lose that attempt's compiler detail, with the
-attempt left open. No tracer, Cargo patch or per-test event copy.
+### Reading the data for E and brokkr#339
 
-### Cost and cross-checks
+Use `group`, `lane` and `program` intervals together. Use actual starts and
+ends, since report order follows the configuration. The direct parallel
+scheduler supplies rank, slots and budget. The check event has observed
+counts and lane tails. Other runners lack individual program intervals.
+A script's stage, duration and write policy help estimate the cost of
+running it in the foreground. Its background join can take less time.
 
-Private clones of nidhogg 97ee0ca (`check -p nidhogg-devkit`), bifrost
-eb43b88c and straumr b1aa7c96 (default checks). One private target per
-clone. Release binaries, alternating warm pairs in both orders, with
-the recording directory available or blocked by a regular file.
-The latter also tests that a write failure leaves a passing check green.
-Both paths still have the probes for whether to record. Times include
-startup and exit on an external monotonic clock. Omit pairs with lock
-contention from the cost comparison. Negative differences reflect noise.
+Inventory gives selected tests, planned executions, listing status and
+unfiltered counts where available. An empty selection alone doesn't
+prove an empty program. Join executable digests across program, support,
+inventory and unfiltered events. A matching program name alone doesn't
+establish sharing. A different path doesn't establish independence.
+Estimates from these observations still need a trial. The first overlap
+simulation for straumr predicted 18.7s saved and the trial gave 9.5s.
 
-| Check | Pairs | Median off | Median on | Median paired change | Median recording |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| nidhogg-devkit | 40 | 1.072 s | 1.074 s | -0.57 ms (-0.05%) | 23,871 bytes |
-| bifrost | 8 | 28.520 s | 28.354 s | -127 ms (-0.45%) | 568,575 bytes |
-| straumr | 6 | 82.680 s | 82.751 s | +132 ms (+0.16%) | 610,899 bytes |
+### Resource and privacy checks
 
-All 112 checks passed with zero rebuilds. Two bifrost pairs had lock
-waits. No recording dropped events. The median paired CPU increases
-were 3 ms, 71 ms and 538 ms respectively, at most 0.31% of CPU time.
-The wall time differences were small enough to keep recording automatic.
+I repeated the review's experiments with private homes and a one-test
+fixture. Both release binaries used the same warm target. With a 2s
+budget, delaying the old check-plan write by 2.1s failed a passing check
+at 2.5s. Delaying the only new recording write by 2.1s let the check
+print success at 324 ms. It returned 0 after 2.471s externally.
+Injecting ENOSPC on that write also returned 0, at 327 ms on the check
+clock, and left the previous recording readable.
 
-On a separate fixture, the external and recorded times in milliseconds
-were 542/540 cold, 475/473 unchanged, 185/183 with a compiler error and
-3527/3525 behind a three-second lock holder. The last recorded 3016 ms
-of queueing and 509 ms of work. Killing a queued check left a readable
-prefix with an open wait. A marker in the environment, a command
-argument and a compiler error never appeared in the records.
+With 14 descriptors, `lock run -- true` went from 125 to 0. With history
+unavailable and a 120-byte file limit, `man profiling` went from SIGXFSZ
+and no output to 0 and 11,927 bytes. Neither command records now.
+An undeclared profile on an unreadable source reached the old recording.
+It was absent from the new one. Path-shaped script and sweep names became
+digests. The run argument was absent too. The command's own diagnostic
+can still name a bad argument.
 
-The straumr runs made 210 Cargo calls without a compiler call. Planning
-took 8.4 s of 15.3 s in Cargo. Dependency rules alone asked for 67 plans.
-The median test phase took 48 s. In http1-server, conformance runs one
-test for 12 s and has the lane to itself for the last 4 s. In all,
-server's suite takes 15.8 s but runs alone for only 0.34 s.
-Bifrost made 146 Cargo calls without a compiler call and spent 7 s
-planning. Waiting for output after exit covered 1.09 s of wall time.
-A median of 200 such waits took 9 to 13 ms each, consistent with the
-10 ms pipe poll interval. Waits can overlap. These timings alone
-cannot establish how much time a change would save.
+One queued check ran, one received its result and a third, killed while
+waiting, left nothing. The recipient identified its shared result and
+included the wait for it. A failed build with a missing feature showed
+planning time. A syntax error showed two failed compiler calls.
+Both mixed CLI and front-end pairs passed. A final matching pair reused
+all three fixture artifacts, as did the mixed pairs.
+
+### Cost and sizes
+
+Release builds on bygg. I compared facb4bea, before recording, with
+the revision here. I alternated the order of warm pairs, keeping the
+same private home, checkout and target within each pair. Wall time
+includes shutdown. CPU time includes children. Each delta is the
+median of pairwise differences. Percentages use each pair's baseline.
+
+| Check | Pairs | Baseline | Recording | Wall delta | CPU delta |
+|---|---:|---:|---:|---:|---:|
+| One test | 64 | 296 ms | 300 ms | +3.63 ms (+1.24%) | -0.55 ms |
+| nidhogg-devkit | 32 | 1.025 s | 1.028 s | +6.65 ms (+0.65%) | +1.77 ms |
+| straumr | 4 | 82.415 s | 81.934 s | -500 ms (-0.60%) | +230 ms |
+
+I ran `check -p nidhogg-devkit` on nidhogg 97ee0ca and plain `check`
+on straumr b1aa7c96. The fixture exceeded the original 1% aim by
+less than a millisecond. The four straumr differences ranged from
+-1.57 s to +1.13 s. They don't establish a speedup. The fixture and
+the first three straumr pairs predate the compiler report cap and
+cleanup of abandoned stages. Neither path fired on these warm runs.
+
+| Warm recording | be610b9d, one file | Revised, median bytes |
+|---|---:|---:|
+| One test | 17,035 | 1,962 |
+| nidhogg-devkit | 23,763 | 2,545 |
+| straumr | 610,981 | 58,053 |
+
+Each revised straumr recording had 210 Cargo intervals with planning
+times, 3,162 reused artifacts, zero rebuilds and no dropped events.
+All 163 scheduled program intervals matched inventory entries by lane
+and executable. The recorder and timing modules went from 802 lines
+to 659. Including Rust callers and tests, the net addition over
+facb4bea went from 982 lines to 930.
 
 ## Part 3: why something was compiled
 

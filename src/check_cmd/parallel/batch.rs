@@ -126,10 +126,13 @@ pub(in crate::check_cmd) fn execute(
             labels.join(", ")
         ));
     }
-    let _group = crate::recording::detail(
-        "group",
-        || serde_json::json!({"budget":budget,"lanes":plans.iter().map(|p| &p.sweep.label).collect::<Vec<_>>()}),
-    );
+    let _group = crate::recording::detail("group", || {
+        let labels = plans
+            .iter()
+            .map(|p| crate::recording::label(&p.sweep.label))
+            .collect::<Vec<_>>();
+        serde_json::json!({"budget": budget, "lanes": labels})
+    });
     let pool = Budget::new(budget);
     // Once the head of the shared queue is refused, every
     // remaining reservation is blocked by that same stop.
@@ -315,7 +318,7 @@ fn collect(
                     "lane",
                     start,
                     elapsed,
-                    || serde_json::json!({"label":plan.sweep.label,"phase":"test","overlap":true}),
+                    || serde_json::json!({"label":crate::recording::label(&plan.sweep.label),"phase":"test","overlap":true}),
                 );
             }
             runtime_budget::record_wall(

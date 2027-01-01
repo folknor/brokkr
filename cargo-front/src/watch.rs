@@ -6,7 +6,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use brokkr_build_plan::{Compiled, Plan};
+use brokkr_build_plan::{
+    Compiled, Plan,
+    timing::{Call, Timings, now},
+};
 use cargo::compiler::{BuildRunner, CompileMode, DefaultExecutor, Executor, Unit};
 use cargo::util::CargoResult;
 use cargo::workspace::{PackageId, Target};
@@ -18,18 +21,18 @@ use crate::plan::INCREMENTAL;
 pub struct Watch {
     /// Every planned directory, with its unit if it belongs to one alone.
     units: BTreeMap<PathBuf, Option<u64>>,
-    compiled: Mutex<Vec<Compiled>>,
+    completed: Mutex<(Vec<Compiled>, Option<Timings>)>,
 }
 
 impl Watch {
-    pub fn new(plan: &Plan) -> Self {
+    pub fn new(plan: &Plan, timings: Option<Timings>) -> Self {
         Self {
             units: plan
                 .units
                 .iter()
                 .map(|unit| (unit.dir.clone(), (!unit.shared_dir).then_some(unit.index)))
                 .collect(),
-            compiled: Mutex::default(),
+            completed: Mutex::new((Vec::new(), timings)),
         }
     }
 
@@ -45,8 +48,8 @@ impl Watch {
     }
 
     /// What has been compiled so far.
-    pub fn compiled(&self) -> Vec<Compiled> {
-        held(&self.compiled).clone()
+    pub fn finish(&self) -> (Vec<Compiled>, Option<Timings>) {
+        std::mem::take(&mut *held(&self.completed))
     }
 }
 
@@ -84,7 +87,7 @@ impl Executor for Watch {
         if let Some((dir, _)) = planned {
             own_incremental(&mut cmd, dir);
         }
-        let timing = crate::timing::Span::start();
+        let start = now();
         let (stats, result) = DefaultExecutor.exec(
             &cmd,
             id,
@@ -94,15 +97,28 @@ impl Executor for Watch {
             on_stderr_line,
             capture_rusage,
         );
-        timing.finish(brokkr_build_plan::timing::Work::Compile {
-            unit: planned.and_then(|(_, unit)| unit),
-            success: result.is_ok(),
-        });
-        if let Some((_, Some(unit))) = planned {
-            held(&self.compiled).push(Compiled {
+        let end = now();
+        let unit = planned.and_then(|(_, unit)| unit);
+        let success = result.is_ok();
+        let (compiled, timings) = &mut *held(&self.completed);
+        if let Some(unit) = unit {
+            compiled.push(Compiled {
                 unit,
-                succeeded: result.is_ok(),
+                succeeded: success,
             });
+        }
+        // Keep the required outcome intact even if the optional report overflows.
+        if let Some(t) = timings {
+            if t.compilers.len() == 32_768 {
+                *timings = None;
+            } else {
+                t.compilers.push(Call {
+                    start,
+                    end,
+                    unit,
+                    success,
+                });
+            }
         }
         (stats, result)
     }
@@ -151,7 +167,7 @@ mod tests {
     fn a_unit_is_found_from_either_output_directory() {
         let watch = Watch {
             units: BTreeMap::from([(PathBuf::from("/t/debug/build/p/1"), Some(4))]),
-            compiled: Mutex::default(),
+            completed: Mutex::default(),
         };
         let unit = |out: &str| {
             let mut cmd = ProcessBuilder::new("rustc");

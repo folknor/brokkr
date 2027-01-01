@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use brokkr_build_plan::{Action, Launch, Outcome, Request};
+use brokkr_build_plan::{
+    Action, Launch, Outcome, Request,
+    timing::{OUTCOME, Timings, now},
+};
 use cargo::GlobalContext;
 use cargo::compiler::{BuildContext, BuildRunner, Executor, UnitInterner};
 use cargo::context::WarningHandling;
@@ -28,6 +31,10 @@ pub fn run(request: &Request) -> anyhow::Result<bool> {
     unsafe { git2::opts::set_verify_owner_validation(false) }?;
     let mut gctx = GlobalContext::default()?;
     let mut outcome = Outcome {
+        timings: request.outcome.ends_with(OUTCOME).then(|| Timings {
+            planning: (now(), 0),
+            compilers: Vec::new(),
+        }),
         error: None,
         compiled: Vec::new(),
         programs: Vec::new(),
@@ -36,6 +43,11 @@ pub fn run(request: &Request) -> anyhow::Result<bool> {
     if let Err(error) =
         domain::configure(&mut gctx, request).and_then(|()| build(&gctx, request, &mut outcome))
     {
+        if let Some(t) = &mut outcome.timings
+            && t.planning.1 == 0
+        {
+            t.planning.1 = now();
+        }
         cargo::display_error(&error, &mut gctx.shell());
         outcome.error = Some(format!("{error:#}"));
     }
@@ -70,7 +82,6 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     } else {
         None
     };
-    let planning = crate::timing::Span::start();
     let ws = domain::workspace(gctx, request)?;
     let options = domain::options(gctx, request)?;
     let manifests = cargo::diagnostics::passes::emit_parse_diagnostics(
@@ -82,7 +93,9 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let selection = domain::select(&mut bcx, &request.domain, &request.select)?;
     let (plan, runner) = plan::make(&bcx, &selection, &request.operation)?;
     brokkr_build_plan::write(&request.plan, &plan)?;
-    planning.finish(brokkr_build_plan::timing::Work::Plan);
+    if let Some(t) = &mut outcome.timings {
+        t.planning.1 = now();
+    }
     if request.action != Action::Compile {
         return Ok(());
     }
@@ -91,11 +104,11 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     docs.restore(&request.target_dir)?;
     let inputs = crate::freshness::Inputs::check(&runner, &request.operation, &mut cache)?;
     drop(runner);
-    let watch = Arc::new(Watch::new(&plan));
+    let watch = Arc::new(Watch::new(&plan, outcome.timings.take()));
     let executor: Arc<dyn Executor> = Arc::<Watch>::clone(&watch);
     let built = watch::run(|| compile(&bcx, &selection, &executor));
     // A failed build has compiled something too.
-    outcome.compiled = watch.compiled();
+    (outcome.compiled, outcome.timings) = watch.finish();
     if built.is_ok() {
         for input in inputs {
             input.finish(gctx, &mut cache)?;

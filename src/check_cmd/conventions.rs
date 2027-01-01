@@ -574,7 +574,7 @@ pub(super) fn run_script_entry(
 ) -> Result<crate::script_check::Run, DevError> {
     let _script = crate::recording::detail("script", || {
         serde_json::json!({
-            "label": check.name, "stage": format!("{:?}", check.stage),
+            "label": crate::recording::label(&check.name), "stage": format!("{:?}", check.stage),
             "may_write": check.may_write(), "runs_unlocked": check.runs_unlocked()
         })
     });

@@ -1,220 +1,193 @@
-//! One command's monotonic timeline. Only fixed categories, declared names,
-//! counts and opaque identities cross this boundary. Never pass a command,
-//! environment, path, diagnostic or child output to a span.
+//! Completed intervals on one monotonic clock. Only fixed categories,
+//! declared names, counts and opaque identities belong in event details.
 
 mod show;
 mod store;
 
-use std::fs::File;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use brokkr_build_plan::timing::{self, Timing, Work, now};
+use brokkr_build_plan::timing::now;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub(crate) use show::show;
+pub(crate) use store::{PRUNE, prune};
 
-pub(crate) const VERSION: u32 = 1;
-static ACTIVE: OnceLock<Mutex<Writer>> = OnceLock::new();
+pub(crate) const VERSION: u32 = 2;
+const LIMIT: usize = 8 * 1024 * 1024;
+static ACTIVE: OnceLock<Recording> = OnceLock::new();
 
-struct Writer {
-    dir: PathBuf,
+struct Recording {
+    root: PathBuf,
     id: String,
-    file: File,
+    command: &'static str,
     origin: u64,
-    bytes: u64,
+    events: Mutex<Events>,
+}
+
+#[derive(Default)]
+struct Events {
+    bytes: Vec<u8>,
     lost: u64,
 }
 
-impl Writer {
-    fn append(&mut self, mut event: Value) {
-        event["at_us"] = Value::from(now().saturating_sub(self.origin));
-        if let Ok(mut row) = serde_json::to_vec(&event) {
-            row.push(b'\n');
-            let len = row.len() as u64;
-            if self.bytes + len <= store::MAX_RUN || event.get("exit").is_some() {
-                self.bytes += len;
-                if self.file.write_all(&row).is_ok() {
-                    return;
-                }
-            }
-        }
-        self.lost += 1;
-    }
-}
-
 pub(crate) fn id() -> Option<String> {
-    Some(ACTIVE.get()?.lock().ok()?.id.clone())
-}
-
-fn enabled() -> bool {
-    ACTIVE.get().is_some()
-}
-
-fn write(f: impl FnOnce(&mut Writer)) {
-    if let Some(active) = ACTIVE.get()
-        && let Ok(mut writer) = active.lock()
-    {
-        f(&mut writer);
-    }
+    Some(ACTIVE.get()?.id.clone())
 }
 
 pub(crate) fn begin(start: Instant, command: &'static str, root: &Path) {
-    let Ok((file, id, dir)) = store::create(root) else {
-        return;
-    };
-    let mut writer = Writer {
-        dir,
-        id: id.clone(),
-        file,
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let _ignored = ACTIVE.set(Recording {
+        root: root.into(),
+        command,
+        id: format!("{epoch:020x}{:08x}", std::process::id()),
         origin: now().saturating_sub(micros(start.elapsed())),
-        bytes: 0,
-        lost: 0,
-    };
-    writer.append(json!({"version":VERSION,"id":id,"command":command}));
-    let _ignored = ACTIVE.set(Mutex::new(writer));
+        events: Mutex::default(),
+    });
 }
 
-pub(crate) fn finish(code: i32) {
-    write(|w| {
-        w.append(json!({"exit":code,"lost":w.lost}));
-        let _ignored = store::prune(&w.dir, std::time::SystemTime::now());
-        let _ignored = w.file.unlock();
-    });
+pub(crate) fn finish(console: &crate::output::ConsoleSession, code: i32) {
+    let Some(r) = ACTIVE.get() else { return };
+    let Ok(mut events) = r.events.lock().map(|mut e| std::mem::take(&mut *e)) else {
+        return;
+    };
+    let footer = json!({"version":VERSION,"id":r.id,"command":r.command,
+        "elapsed_us":now().saturating_sub(r.origin),"exit":code,"lost":events.lost});
+    if serde_json::to_writer(&mut events.bytes, &footer).is_ok() {
+        let _ignored = store::save(console, &r.root, &r.id, &events.bytes);
+    }
 }
 
 fn micros(d: Duration) -> u64 {
     u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// Config permits free-form display text. Keep identifiers readable and
+/// give other labels a stable key across the lane and inventory events.
+pub(crate) fn label(name: &str) -> String {
+    if name.len() <= 80
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        name.to_owned()
+    } else {
+        format!("@{}", identity(name))
+    }
+}
+
 pub(crate) fn identity(value: &str) -> String {
     format!("{:032x}", xxhash_rust::xxh3::xxh3_128(value.as_bytes()))
 }
 
-pub(crate) struct Span(u64);
+#[derive(Deserialize, Serialize)]
+struct Interval {
+    kind: String,
+    start_us: u64,
+    end_us: u64,
+    detail: Value,
+}
 
-/// A start survives even if the process never gets to drop the guard.
+fn event(kind: &str, start: u64, end: u64, detail: Value) {
+    let Some(r) = ACTIVE.get() else { return };
+    let row = serde_json::to_vec(&Interval {
+        kind: kind.into(),
+        start_us: start.saturating_sub(r.origin),
+        end_us: end.saturating_sub(r.origin),
+        detail,
+    });
+    if let Ok(mut e) = r.events.lock() {
+        if let Ok(bytes) = row
+            && e.bytes.len() + bytes.len() < LIMIT
+        {
+            e.bytes.extend(bytes);
+            e.bytes.push(b'\n');
+        } else {
+            e.lost += 1;
+        }
+    }
+}
+
+pub(crate) struct Span(&'static str, u64, Value);
+
 pub(crate) fn span(kind: &'static str) -> Span {
     detail(kind, || Value::Null)
 }
 
 pub(crate) fn detail(kind: &'static str, fields: impl FnOnce() -> Value) -> Span {
-    let mut id = 0;
-    write(|w| {
-        id = w.bytes + 1;
-        w.append(json!({"span":id,"kind":kind,"detail":fields()}));
-    });
-    Span(id)
+    if ACTIVE.get().is_some() {
+        Span(kind, now(), fields())
+    } else {
+        Span(kind, 0, Value::Null)
+    }
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
-        if self.0 != 0 {
-            write(|w| w.append(json!({"end":self.0})));
+        if self.1 != 0 {
+            event(self.0, self.1, now(), self.2.take());
         }
     }
 }
 
 pub(crate) fn fact(kind: &'static str, fields: impl FnOnce() -> Value) {
-    write(|w| {
-        let at = now().saturating_sub(w.origin);
-        w.append(json!({"kind":kind,"start_us":at,"end_us":at,"detail":fields()}));
-    });
+    if ACTIVE.get().is_some() {
+        let at = now();
+        event(kind, at, at, fields());
+    }
 }
 
-/// For operations where the existing observer already owns both clocks.
 pub(crate) fn interval(
     kind: &'static str,
     start: Instant,
     elapsed: Duration,
     fields: impl FnOnce() -> Value,
 ) {
-    write(|w| {
-        let begin = now()
-            .saturating_sub(micros(start.elapsed()))
-            .saturating_sub(w.origin);
-        w.append(json!({"kind":kind,"start_us":begin,"end_us":begin.saturating_add(micros(elapsed)),"detail":fields()}));
-    });
-}
-
-pub(crate) struct Front {
-    file: Option<File>,
-    attempt: Span,
-}
-
-impl Front {
-    pub(crate) fn start(request: &Path) -> Self {
-        let attempt = span("cargo");
-        let file = enabled()
-            .then(|| {
-                File::options()
-                    .create_new(true)
-                    .write(true)
-                    .read(true)
-                    .mode(0o600)
-                    .open(request.with_file_name(timing::FILE))
-                    .ok()
-            })
-            .flatten();
-        Self { file, attempt }
-    }
-
-    pub(crate) fn stop(self) -> impl FnOnce(Option<&brokkr_build_plan::Plan>) {
-        let attempt = self.attempt.0;
-        drop(self.attempt);
-        move |plan| collect(self.file, attempt, plan)
+    if ACTIVE.get().is_some() {
+        let begin = now().saturating_sub(micros(start.elapsed()));
+        event(kind, begin, begin.saturating_add(micros(elapsed)), fields());
     }
 }
 
-fn collect(file: Option<File>, attempt: u64, plan: Option<&brokkr_build_plan::Plan>) {
-    let Some(file) = file else {
-        write(|w| w.lost += 1);
+/// Number attempts within this recording, including concurrent ones.
+pub(crate) fn cargo() -> (Span, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    (detail("cargo", || json!({"attempt":id})), id)
+}
+
+pub(crate) fn collect(attempt: usize, built: Option<&brokkr_build_store::Built>) {
+    let Some(r) = ACTIVE.get() else { return };
+    let Some(times) = built.and_then(|b| b.outcome.as_ref()?.timings.as_ref()) else {
+        if let Ok(mut e) = r.events.lock() {
+            e.lost += 1;
+        }
         return;
     };
-    let mut planned = false;
-    let units = std::cell::OnceCell::new();
-    for line in BufReader::new(file.take(store::MAX_RUN))
-        .lines()
-        .map_while(Result::ok)
-    {
-        let Ok(t) = serde_json::from_str::<Timing>(&line) else {
-            write(|w| w.lost += 1);
-            continue;
-        };
-        let (kind, fields) = match t.work {
-            Work::Plan => {
-                planned = true;
-                ("planning", Value::Null)
-            }
-            Work::Compile { unit, success } => {
-                let target = unit.and_then(|i| {
-                    let plan = plan?;
-                    units
-                        .get_or_init(|| {
-                            plan.units
-                                .iter()
-                                .map(|u| (u.index, u))
-                                .collect::<std::collections::HashMap<_, _>>()
-                        })
-                        .get(&i)
-                });
-                (
-                    "compiler",
-                    json!({"unit":unit,"success":success,
-                        "package":target.map(|u| &u.package),"target":target.map(|u| &u.target),
-                        "mode":target.map(|u| &u.mode),"hash":target.map(|u| &u.hash)}),
-                )
-            }
-        };
-        write(|w| {
-            w.append(json!({"kind":kind,"attempt":attempt,
-                "start_us":t.start.saturating_sub(w.origin),"end_us":t.end.saturating_sub(w.origin),"detail":fields}));
+    event(
+        "planning",
+        times.planning.0,
+        times.planning.1,
+        json!({"attempt":attempt}),
+    );
+    for call in &times.compilers {
+        let target = call.unit.and_then(|i| {
+            let units = &built?.plan.as_ref()?.units;
+            units.get(units.binary_search_by_key(&i, |u| u.index).ok()?)
         });
-    }
-    if !planned && plan.is_some() {
-        write(|w| w.lost += 1);
+        event(
+            "compiler",
+            call.start,
+            call.end,
+            json!({"attempt":attempt,"unit":call.unit,
+            "success":call.success,"package":target.map(|u|&u.package),"target":target.map(|u|&u.target),
+            "mode":target.map(|u|&u.mode),"hash":target.map(|u|&u.hash)}),
+        );
     }
 }

@@ -279,12 +279,19 @@ loop measures each reached lane. Background scripts record their own walls
 and the foreground wait at the first join. Job walls can overlap and do
 not add up to the run wall.
 
-The command recorder takes the same phase and sweep clocks and records
-their positions on a timeline. For overlapping lanes it uses the first
-admission and last completion, since reporting can happen later. The
-optional recording ID in the measurements links a check to the timeline.
-The timeline keeps the command history row number and accounting run ID
-when available. Neither database needs a row before the command starts.
+The command recorder observes phase and sweep scopes on a common clock.
+Overlapping lanes use first admission and last completion, since reporting
+can happen later. Inventory counts use the execution plan as it grows.
+The recording ID in the runtime measurements links a check to its
+timeline. The timeline keeps the history row number and accounting run ID
+when available. A check can have a runtime row even if the command dies
+before saving its timeline.
+
+Workers encode completed intervals before taking the mutex to append
+them. After rendering the verdict and releasing the build lock, the CLI
+takes the buffer out of the mutex, compresses it and publishes by rename.
+A detached process sweeps all checkout directories. Neither the write
+nor the sweep contributes to the check runtime budget.
 
 The recorder consumes the accounting plan for expected counts and the same
 typed events that `LaneTap` journals for observed counts and test times.

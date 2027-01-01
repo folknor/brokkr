@@ -839,7 +839,7 @@ pub(super) fn run_nextest_sweep(
     let policy = run::EnginePolicy { threads, fail_fast };
     let passed = match np.inventory.work() {
         LaneWork::Runnable => {
-            let _tests = crate::recording::span("tests");
+            let _tests = crate::recording::span("nextest");
             let ran = run::run_nextest_engine(
                 console,
                 &sweep.label,

@@ -164,7 +164,10 @@ pub(super) fn run(
                 .inspect_err(|_| drop(console.take_transcript()))?;
             match acquired {
                 lockfile::Acquired::Held(guard) => Some(guard),
-                lockfile::Acquired::Delivered(verdict) => return verdict.replay(console),
+                lockfile::Acquired::Delivered(verdict) => {
+                    crate::recording::fact("shared", || serde_json::Value::Null);
+                    return verdict.replay(console);
+                }
             }
         }
     };

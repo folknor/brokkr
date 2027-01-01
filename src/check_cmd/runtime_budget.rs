@@ -130,7 +130,7 @@ pub(super) fn measure(kind: Work, phase: Phase, label: &str) -> Timer {
                     Work::Sweep => "sweep",
                     _ => "phase",
                 },
-                || serde_json::json!({"phase":phase.as_str(),"label":label}),
+                || serde_json::json!({"phase":phase.as_str(),"label":crate::recording::label(label)}),
             )),
         },
         kind,
@@ -467,12 +467,17 @@ impl<'a> Recording<'a> {
         measurements.recording = crate::recording::id();
         crate::recording::fact("check", || {
             serde_json::json!({
-                "scope": outcome.scope.name(), "whole":outcome.whole, "profile":outcome.profile.filter(|_| !matches!(outcome.scope, Scope::Planning)),
-                "fresh": measurements.fresh, "rebuilt": measurements.rebuilt,
+                "scope": outcome.scope.name(), "whole":outcome.whole,
                 "accounting_run": measurements.accounting_run,
-                "lanes": measurements.lanes
+                "lanes": measurements.lanes.iter().map(|(name,lane)| (crate::recording::label(name),lane)).collect::<BTreeMap<_,_>>()
             })
         });
+        if measurements.fresh + measurements.rebuilt > 0 {
+            crate::recording::fact(
+                "artifacts",
+                || serde_json::json!({"fresh":measurements.fresh,"rebuilt":measurements.rebuilt}),
+            );
+        }
         let clean = if !outcome.whole {
             // Only a run known to be clean is a baseline candidate.
             None

@@ -158,6 +158,10 @@ fn shed_inherited_run_env() {
 pub(crate) fn main() {
     crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
+    if matches!(startup::raw_argv(), [_,flag] if flag == crate::recording::PRUNE) {
+        let _ignored = crate::recording::prune();
+        return;
+    }
     let mode = InvocationMode::from_argv(startup::raw_argv());
     if matches!(mode, InvocationMode::Public | InvocationMode::EarlyCheck(_)) {
         shed_inherited_run_env();
@@ -336,7 +340,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     let rendered = verdict.render(console);
     // The lock is free by now, and the caller has its answer.
     crate::build_store::dispose(console);
-    crate::recording::finish(code);
+    crate::recording::finish(console, code);
     rendered.exit();
 }
 
@@ -370,7 +374,18 @@ fn before_dispatch(
             crate::recording::show(console, path, query.id.as_deref(), query.json)
         }));
     }
-    if record && let Ok(path) = root {
+    if record
+        && matches!(
+            command,
+            Command::Check(_)
+                | Command::Clippy(_)
+                | Command::Test(_)
+                | Command::Build(_)
+                | Command::Run(_)
+                | Command::Install(cli::InstallCmd { names: false, .. })
+        )
+        && let Ok(path) = root
+    {
         crate::recording::begin(start, id.spec().name, path);
     }
     None

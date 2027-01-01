@@ -336,6 +336,9 @@ pub enum Mode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Outcome {
+    /// Optional observations for callers requesting [`timing::OUTCOME`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<timing::Timings>,
     /// `None` when everything asked for was done.
     pub error: Option<String>,
     /// The units rustc or clippy ran for, in the order they ended. The plan's
@@ -602,6 +605,7 @@ mod tests {
 
     fn outcome() -> Outcome {
         Outcome {
+            timings: None,
             error: None,
             compiled: vec![Compiled {
                 unit: 3,

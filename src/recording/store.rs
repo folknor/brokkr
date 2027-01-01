@@ -1,125 +1,177 @@
-//! Private append-only companions to command history. A killed command
-//! has no history row. Its file loses the writer lock but has no trailer.
+//! Publish one private file after the verdict. Only a detached invocation
+//! walks all checkouts, at most once per hour.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::Stdio;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(super) const MAX_RUN: u64 = 32 * 1024 * 1024;
-const MAX_PROJECT: u64 = 512 * 1024 * 1024;
-const AGE: Duration = Duration::from_secs(14 * 86400);
+use crate::fs_probe::{LeafSymlinks::Reject, read_regular};
+use crate::output::ConsoleSession;
+use crate::process::spawn::{self, ChildPolicy};
+
+pub(crate) const PRUNE: &str = "--prune-recordings";
+const BUDGET: u64 = 256_000_000;
+
+fn base() -> io::Result<PathBuf> {
+    Ok(crate::user_dirs::brokkr_state_dir()
+        .ok_or(io::ErrorKind::NotFound)?
+        .join("profiling"))
+}
 
 fn directory(root: &Path) -> io::Result<PathBuf> {
-    let base = crate::user_dirs::brokkr_state_dir().ok_or(io::ErrorKind::NotFound)?;
     let key = xxhash_rust::xxh3::xxh3_128(root.as_os_str().as_encoded_bytes());
-    Ok(base.join("profiling").join(format!("{key:032x}")))
+    Ok(base()?.join(format!("{key:032x}")))
 }
 
-fn files(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for entry in fs::read_dir(dir)?.flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
-            continue;
-        };
-        if id.len() == 28
-            && id.bytes().all(|b| b.is_ascii_hexdigit())
-            && entry.file_type().is_ok_and(|t| t.is_file())
-        {
-            paths.push(entry.path());
-        }
+fn hour() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600
+}
+
+pub(super) fn save(
+    console: &ConsoleSession,
+    root: &Path,
+    id: &str,
+    events: &[u8],
+) -> io::Result<()> {
+    let bytes = zstd::bulk::compress(events, 1)?;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limit is writable. Avoid SIGXFSZ without changing signal handling.
+    if unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut limit) } != 0
+        || bytes.len() as u64 > limit.rlim_cur
+    {
+        return Ok(());
     }
-    paths.sort_unstable_by(|a, b| b.cmp(a));
-    Ok(paths)
-}
-
-fn open(path: &Path) -> io::Result<File> {
-    File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-}
-
-pub(super) fn prune(dir: &Path, now: SystemTime) -> io::Result<()> {
-    let mut kept = 0_u64;
-    for path in files(dir)? {
-        let Ok(meta) = path.symlink_metadata() else {
-            continue;
-        };
-        let stale = meta
-            .modified()
-            .is_ok_and(|m| now.duration_since(m).unwrap_or_default() > AGE);
-        if (stale || kept.saturating_add(meta.len()) > MAX_PROJECT)
-            && let Ok(file) = open(&path)
-            && file.try_lock().is_ok()
-            && fs::remove_file(&path).is_ok()
-        {
-            continue;
-        }
-        kept = kept.saturating_add(meta.len());
-    }
-    Ok(())
-}
-
-pub(super) fn create(root: &Path) -> io::Result<(File, String, PathBuf)> {
     let dir = directory(root)?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&dir)?;
-    let now = SystemTime::now();
-    let id = format!(
-        "{:020x}{:08x}",
-        now.duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos(),
-        std::process::id()
-    );
-    let file = File::options()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join(format!("{id}.jsonl")))?;
-    file.try_lock()?;
-    Ok((file, id, dir))
+    crate::atomic_write::replace_no_follow(
+        console,
+        &dir.join(format!("{id}.zst")),
+        &bytes,
+        Some(0o600),
+    )?;
+    if fs::create_dir(base()?.join(format!("sweep-{}", hour()))).is_ok() {
+        let mut cmd = ChildPolicy::plain_command(std::env::current_exe()?);
+        cmd.arg(PRUNE)
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _child = spawn::spawn_detached(console, cmd, libc::STDERR_FILENO);
+    }
+    Ok(())
 }
 
-pub(super) fn find(root: &Path, id: Option<&str>) -> io::Result<File> {
-    for path in files(&directory(root)?)? {
-        if id.is_none_or(|s| path.file_stem().is_some_and(|name| name == s)) {
-            return open(&path);
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn files(dir: &Path) -> io::Result<impl Iterator<Item = (String, PathBuf)>> {
+    Ok(fs::read_dir(dir)?.flatten().filter_map(|entry| {
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        // A kill during publication can leave a private stage. Only the
+        // sweeper sees these, and only after the retention period.
+        let id = if let Some(stage) = name.strip_prefix('.') {
+            let (id, counter) = stage.split_once(".zst.tmp-")?;
+            if !crate::atomic_write::is_stage_counter(counter) || !expired(&entry.metadata().ok()?)
+            {
+                return None;
+            }
+            id
+        } else {
+            name.strip_suffix(".zst")
+                .or_else(|| name.strip_suffix(".jsonl"))?
+        };
+        (hex(id, 28) && entry.file_type().ok()?.is_file()).then(|| (id.to_owned(), entry.path()))
+    }))
+}
+
+pub(super) fn read(root: &Path, id: Option<&str>) -> io::Result<Vec<u8>> {
+    let (_, path) = files(&directory(root)?)?
+        .filter(|(key, p)| id.is_none_or(|i| i == key) && p.extension().is_some_and(|e| e == "zst"))
+        .max()
+        .ok_or(io::ErrorKind::NotFound)?;
+    let bytes =
+        read_regular(&path, Reject, (super::LIMIT * 2) as u64)?.ok_or(io::ErrorKind::NotFound)?;
+    zstd::bulk::decompress(&bytes, super::LIMIT + 1024)
+}
+
+pub(crate) fn prune() -> io::Result<()> {
+    sweep(&base()?, BUDGET)
+}
+
+fn expired(meta: &fs::Metadata) -> bool {
+    meta.modified()
+        .is_ok_and(|m| m.elapsed().unwrap_or_default().as_secs() > 14 * 86400)
+}
+
+fn sweep(base: &Path, mut budget: u64) -> io::Result<()> {
+    let mut records = Vec::new();
+    for entry in fs::read_dir(base)?.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if hex(name, 32) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            records.extend(files(&entry.path()).into_iter().flatten());
+        } else if name
+            .strip_prefix("sweep-")
+            .and_then(|h| h.parse::<u64>().ok())
+            .is_some_and(|h| h < hour())
+        {
+            let _ignored = fs::remove_dir(entry.path());
         }
     }
-    Err(io::ErrorKind::NotFound.into())
+    records.sort_unstable();
+    for (_, path) in records.into_iter().rev() {
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if expired(&meta) {
+            let _ignored = fs::remove_file(path);
+            continue;
+        }
+        if meta.len() > budget {
+            let _ignored = fs::remove_file(path);
+        }
+        budget = budget.saturating_sub(meta.len());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_scratch::SCRATCH;
-
     #[test]
-    fn prune_old_and_excess_bytes_but_spare_open_files() -> io::Result<()> {
-        let dir = SCRATCH.dir("profiling", "retention");
-        let old = dir.join(format!("{:028x}.jsonl", 1));
-        let new = dir.join(format!("{:028x}.jsonl", 2));
-        let other = dir.join("unrelated.jsonl");
-        File::create(&old)?.set_len(1)?;
-        File::create(&other)?;
-        let current = File::create(&new)?;
-        current.set_len(MAX_PROJECT)?;
-        current.lock()?;
-        prune(&dir, SystemTime::now())?;
-        assert!(!old.exists());
-        let future = SystemTime::now() + AGE + Duration::from_secs(1);
-        prune(&dir, future)?;
-        assert!(new.exists());
-        drop(current);
-        prune(&dir, future)?;
-        assert!(!new.exists());
-        assert!(other.exists());
+    fn one_budget_includes_abandoned_checkouts() -> io::Result<()> {
+        let dir = crate::test_scratch::SCRATCH.dir("profiling", "sweep");
+        for i in 1..=3 {
+            let bucket = dir.join(format!("{i:032x}"));
+            fs::create_dir(&bucket)?;
+            fs::write(bucket.join(format!("{i:028x}.zst")), b"ab")?;
+        }
+        let bucket = dir.join(format!("{:032x}", 3));
+        for name in [
+            format!("{:028x}.jsonl", 4),
+            format!(".{:028x}.zst.tmp-1-2", 5),
+        ] {
+            fs::File::create(bucket.join(name))?.set_modified(UNIX_EPOCH)?;
+        }
+        sweep(&dir, 4)?;
+        assert_eq!(fs::read_dir(bucket)?.count(), 1);
+        assert_eq!(files(&dir.join(format!("{:032x}", 1)))?.count(), 0);
+        assert_eq!(files(&dir.join(format!("{:032x}", 2)))?.count(), 1);
         Ok(())
     }
 }

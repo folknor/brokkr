@@ -1,21 +1,22 @@
-//! Optional observations beside a request. Neither program needs the other
-//! to understand them. Change the filename for an incompatible revision.
+//! The outcome filename opts into this extension. A plain outcome stays
+//! readable by callers which refuse unknown fields.
 
 use serde::{Deserialize, Serialize};
 
-pub const FILE: &str = "timing-v1.jsonl";
+pub const OUTCOME: &str = "outcome-timed-v1.json";
 
-#[derive(Serialize, Deserialize)]
-pub struct Timing {
-    pub start: u64,
-    pub end: u64,
-    pub work: Work,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timings {
+    pub planning: (u64, u64),
+    pub compilers: Vec<Call>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub enum Work {
-    Plan,
-    Compile { unit: Option<u64>, success: bool },
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Call {
+    pub start: u64,
+    pub end: u64,
+    pub unit: Option<u64>,
+    pub success: bool,
 }
 
 /// Shared clock across the two processes, in microseconds.

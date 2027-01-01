@@ -352,6 +352,7 @@ dependencies = [
  "unicode-width 0.2.3",
  "ureq",
  "xxhash-rust",
+ "zstd",
 ]
 
 [[package]]

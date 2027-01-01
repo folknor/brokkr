@@ -1280,10 +1280,12 @@ fn build_lane(
     }
     verify_support_paths(&support)?;
     for artifact in &support {
-        crate::recording::fact(
-            "support",
-            || serde_json::json!({"lane":sweep.label,"target":artifact.target,"executable":crate::recording::identity(&artifact.executable)}),
-        );
+        crate::recording::fact("support", || {
+            serde_json::json!({
+                "lane": crate::recording::label(&sweep.label), "target": artifact.target,
+                "executable": crate::recording::identity(&artifact.executable)
+            })
+        });
     }
     // The lane build can re-uplift the same support target. The snapshot
     // describes the files the harness will read after that build.
@@ -1668,16 +1670,7 @@ pub(crate) fn prepare_profile(
         for resolution in &prepared.resolutions {
             let resolution_id = Resolution::from_option(resolution.resolution.as_deref());
             for binary in &resolution.binaries {
-                crate::recording::fact("inventory", || {
-                    serde_json::json!({
-                        "lane":sweep.label, "kind":record.kind, "resolution":resolution.resolution,
-                        "program":binary.unit.id(), "executable":crate::recording::identity(&binary.binary.executable),
-                        "content":binary.hash, "listed":binary.unlisted.is_none(),
-                        "unfiltered":binary.existence.as_ref().and_then(|r| r.as_ref().ok()).map(|e| e.all.len()),
-                        "selected":binary.selected.len(), "executions":binary.executed(prepared.include_ignored).count(),
-                        "benchmarks":binary.benchmarks.len()
-                    })
-                });
+                let before = executions.len();
                 for name in &binary.selected {
                     let pair = PairId {
                         shape: shape.clone(),
@@ -1691,6 +1684,17 @@ pub(crate) fn prepare_profile(
                         ignored_selected.push(pair);
                     }
                 }
+                crate::recording::fact("inventory", || {
+                    serde_json::json!({
+                        "lane": crate::recording::label(&sweep.label), "kind": record.kind,
+                        "resolution": resolution.resolution.as_deref().map(crate::recording::identity),
+                        "program":binary.unit.id(), "executable":crate::recording::identity(&binary.binary.executable),
+                        "content":binary.hash, "listed":binary.unlisted.is_none(),
+                        "unfiltered":binary.existence.as_ref().and_then(|r| r.as_ref().ok()).map(|e| e.all.len()),
+                        "selected":binary.selected.len(), "planned":executions.len()-before,
+                        "benchmarks":binary.benchmarks.len()
+                    })
+                });
                 for name in &binary.benchmarks {
                     outside_claim.push(PairId {
                         shape: shape.clone(),

@@ -43,7 +43,11 @@ impl Host {
         )
         .unwrap();
         fs::write(root.join("project/a.txt"), "FIXME\n").unwrap();
-        for args in [&["init", "--quiet", "--template="][..], &["add", "a.txt"]] {
+        fs::write(root.join("project/b.rs"), "").expect("tracked source");
+        for args in [
+            &["init", "--quiet", "--template="][..],
+            &["add", "a.txt", "b.rs"],
+        ] {
             let mut git = Command::new("git");
             for name in brokkr_child_env::GIT_REPOSITORY_ENV {
                 git.env_remove(name);
@@ -119,6 +123,31 @@ fn the_command_runs_in_the_named_directory() {
     );
     assert!(!ran.stdout.contains("../project"), "{}", ran.stdout);
     assert!(!ran.stderr.contains("[dir]"), "{}", ran.stderr);
+}
+
+#[test]
+fn the_checkout_keeps_only_the_failed_check_and_no_private_argument() {
+    let host = Host::new("recording");
+    let project = host.root.join("project");
+    fs::write(project.join("brokkr.toml"), "project='fixture'\n[test]\n")
+        .expect("recording fixture");
+    // Make a tracked input unreadable before the planner validates the profile.
+    fs::remove_file(project.join("b.rs")).expect("recording fixture");
+    std::os::unix::fs::symlink("b.rs", project.join("b.rs")).expect("recording fixture");
+    let ran = host.brokkr(&["-C", "../project", "check", "--profile", "private_marker"]);
+    assert_eq!(ran.status, Some(1));
+    assert!(ran.stdout.contains("gremlins"), "{}", ran.stdout);
+    assert_eq!(
+        host.brokkr(&["-C", "../project", "man", "profiling"])
+            .status,
+        Some(0)
+    );
+    let show = host.brokkr(&["-C", "../project", "profiling", "show", "--json"]);
+    assert_eq!(show.status, Some(0), "{}", show.stderr);
+    let report: serde_json::Value = serde_json::from_str(&show.stdout).expect("recording fixture");
+    assert_eq!(report["command"], "check");
+    assert_eq!(report["exit"], 1);
+    assert!(!show.stdout.contains("private_marker"));
 }
 
 /// The early pass is a process of its own, which gets the same directory and

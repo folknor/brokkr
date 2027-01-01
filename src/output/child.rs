@@ -1217,7 +1217,6 @@ fn supervise(
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
-    let _child = crate::recording::span("child");
     let last_output_ms = Arc::new(AtomicU64::new(0));
 
     // An unrepresentable deadline includes the Duration::MAX sentinel used

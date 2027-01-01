@@ -450,7 +450,8 @@ impl Plan<'_> {
     ) -> RunResult {
         let _program = crate::recording::detail("program", || {
             serde_json::json!({
-                "lane":self.sweep.label,"program":run.planned.unit.id(),"resolution":run.resolution,
+                "lane": crate::recording::label(&self.sweep.label), "program": run.planned.unit.id(),
+                "resolution": run.resolution.as_deref().map(crate::recording::identity),
                 "executable":crate::recording::identity(&run.planned.binary.executable),
                 "slots":run.slots,"budget":self.budget,"rank":run.rank
             })

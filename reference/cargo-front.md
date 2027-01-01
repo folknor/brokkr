@@ -129,13 +129,19 @@ selected, as long as the domain is the same.
 
 ## Optional timings
 
-The caller can create an empty `timing-v1.jsonl` beside the request.
-The front end appends planning and executor intervals in microseconds on
-`CLOCK_MONOTONIC`. The caller reads its own open file after the build
-and looks up unit numbers in that attempt's plan. Recovery and settlement
-ignore the file. Neither side requires observations, and the build inputs
-and the request, plan and outcome formats stay the same. Change the timing
-filename when its format changes.
+The build store requests `outcome-timed-v1.json` to opt into timing
+observations. Only this basename permits the optional `timings` field.
+A front end without the extension writes the ordinary outcome to that
+path. A caller that requests the ordinary filename still gets the exact
+document it expects, including when it rejects unknown fields.
+
+Planning runs from configuration through writing the plan or returning
+an error. The compiler executor collects start, end, optional unit index
+and success in completion order. Above 32,768 calls the front end omits
+the timing report for that attempt. Both programs use microseconds on
+`CLOCK_MONOTONIC`. The CLI joins calls to that attempt's plan. Settlement
+doesn't use timings. Change the opt-in filename for incompatible timing
+changes. The base documents, build inputs and plan meaning stay the same.
 
 ## What it guarantees
 
