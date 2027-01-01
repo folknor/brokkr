@@ -278,11 +278,13 @@ fn run_library(
             }))
         }
         _ => {
+            // Ahead of the heading: a compacted run log keeps the first error.
+            let failing = failing();
             console.error(&format!(
                 "doctests of {} failed:",
                 output::path(&launch.subject)
             ));
-            console.error(&failing());
+            console.error(&failing);
             console.error(&test_runner::filter_test(&stdout, &stderr).text);
             for reason in run.outcome.structural_reasons() {
                 console.error(&format!("test record: {reason}"));
