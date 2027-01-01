@@ -33,8 +33,6 @@ struct Summary {
     outside_us: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     unexplained_in_phases_us: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failed_compilers: Option<usize>,
     totals_us: BTreeMap<String, u64>,
 }
 
@@ -53,9 +51,7 @@ impl Union {
 
 fn activity(kind: &str) -> Option<&'static str> {
     Some(match kind {
-        "compiler" => "Compiler calls",
-        "planning" => "Configuring and planning Cargo builds",
-        "inspection" => "Planning builds for inspection",
+        "planning" => "Plan-only Cargo calls",
         "check_plan" => "Planning the check",
         "metadata" => "Reading Cargo metadata",
         "store" => "Managing saved builds",
@@ -67,7 +63,7 @@ fn activity(kind: &str) -> Option<&'static str> {
         "preflight" => "Checking files before the lock",
         "maintenance" => "Removing leftovers",
         "history" => "Saving command history",
-        "cargo" => "Cargo including planning and compilers",
+        "cargo" => "Cargo build calls including planning",
         _ => return None,
     })
 }
@@ -99,10 +95,6 @@ impl Report {
         for s in &self.spans {
             let kind = s.kind.as_str();
             summary.shared |= kind == "shared";
-            if kind == "compiler" {
-                *summary.failed_compilers.get_or_insert(0) +=
-                    usize::from(s.detail["success"] == false);
-            }
             if s.start_us == s.end_us {
                 continue;
             }
@@ -150,7 +142,7 @@ impl Report {
         }
         if self.lost > 0 {
             lines.push(format!(
-                "Incomplete observations ({} dropped events or missing Cargo reports)",
+                "Incomplete observations ({} dropped events)",
                 self.lost
             ));
         }
@@ -193,9 +185,6 @@ impl Report {
                 "Reported Cargo artifacts   {} rebuilt, {} reused",
                 a.detail["rebuilt"], a.detail["fresh"]
             ));
-        }
-        if let Some(n @ 1..) = s.failed_compilers {
-            lines.push(format!("Failed compiler calls   {n}"));
         }
         if let Some(gap) = s.unexplained_in_phases_us {
             lines.push(format!(
@@ -243,14 +232,13 @@ mod tests {
         let report = Report::parse(
             br#"{"kind":"phase","start_us":20,"end_us":90,"detail":{"phase":"test"}}
 {"kind":"lane","start_us":10,"end_us":100,"detail":null}
-{"kind":"compiler","start_us":41,"end_us":73,"detail":{"success":false}}
-{"kind":"compiler","start_us":32,"end_us":63,"detail":{"success":true}}
+{"kind":"cargo","start_us":41,"end_us":73,"detail":null}
+{"kind":"cargo","start_us":32,"end_us":63,"detail":null}
 {"version":2,"id":"abc","command":"check","elapsed_us":100,"exit":130,"lost":0}"#,
         )
         .expect("valid recording");
         let s = &report.summary;
-        assert_eq!(s.failed_compilers, Some(1));
-        assert_eq!(s.totals_us["compiler"], 41);
+        assert_eq!(s.totals_us["cargo"], 41);
         assert_eq!(s.outside_us, 30);
         assert_eq!(s.unexplained_in_phases_us, Some(29));
         assert!(!report.render().contains("interrupted"));

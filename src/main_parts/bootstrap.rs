@@ -158,10 +158,6 @@ fn shed_inherited_run_env() {
 pub(crate) fn main() {
     crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
-    if matches!(startup::raw_argv(), [_,flag] if flag == crate::recording::PRUNE) {
-        let _ignored = crate::recording::prune();
-        return;
-    }
     let mode = InvocationMode::from_argv(startup::raw_argv());
     if matches!(mode, InvocationMode::Public | InvocationMode::EarlyCheck(_)) {
         shed_inherited_run_env();
@@ -340,7 +336,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     let rendered = verdict.render(console);
     // The lock is free by now, and the caller has its answer.
     crate::build_store::dispose(console);
-    crate::recording::finish(console, code);
+    crate::recording::finish(code);
     rendered.exit();
 }
 

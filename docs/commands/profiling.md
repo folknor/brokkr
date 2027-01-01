@@ -23,8 +23,7 @@ Work excludes lock wait. When another command supplies a shared result,
 the wait includes waiting for that result. Only the runner records the
 work it did. A recipient records its own work, including any early checks.
 
-Each row counts a given instant once. Rows can overlap. For example,
-Cargo time includes planning and compiler calls. The report shows rows
+Each row counts a given instant once. Rows can overlap. The report shows rows
 of at least 1 ms and two gaps. One counts time outside phases, activities
 and lock wait. The other counts time inside measured phases that no
 activity explains. Both include the effect of shorter measurements.
@@ -34,14 +33,16 @@ A background script's phase measures the wait to join it. The activity
 measures the script itself. Test runner invocations and nextest sessions
 have separate rows. Brokkr doesn't time the application alone in `run`.
 It omits counts it didn't observe. Artifact counts cover distinct sets
-of output filenames Cargo reported during a check. Failed compiler calls
-appear separately. Compiler times cover Cargo's compiler executor, which
-doesn't run every build step.
+of output filenames Cargo reported during a check.
+
+Brokkr times Cargo front-end calls from outside. Plan-only calls have
+a separate row. A build call includes planning, even if Cargo reuses
+every artifact. Brokkr can't split that time or see individual compiler
+calls. A missing front end contributes no call.
 
 Use `brokkr profiling show --json` for the timeline. Times ending in
-`_us` count microseconds from command entry or give durations. Match
-compiler and planning intervals to Cargo by `detail.attempt`. Unit
-numbers apply within one attempt. Only the direct parallel scheduler
+`_us` count microseconds from command entry or give durations.
+Only the direct parallel scheduler
 reports individual program intervals. Inventory counts describe planned
 executions. A missing listing or an empty selection can't establish that
 a program contains no tests.
@@ -54,17 +55,18 @@ package, target and test program names from Cargo. Keep private data out
 of these names. Brokkr omits command arguments, profile selections,
 environment values, diagnostics, test names and program output.
 
-Brokkr holds up to 8 MiB of events in memory. A nonzero `lost` counts
-dropped events and missing Cargo timing reports. Treat those totals as
-incomplete. After printing the result and releasing the lock, brokkr
-saves one compressed file under `~/.brokkr/profiling`. Elapsed time
-excludes saving it. A hard kill during the command leaves no recording.
-A failed save can also leave a history ID without a file.
+Brokkr stops collecting events when the next one would exceed 8 MiB.
+A nonzero `lost` counts dropped events. Treat those totals as incomplete.
+After printing the result and releasing the lock, brokkr silently saves
+one compressed file under `~/.brokkr/profiling`. Elapsed time excludes
+saving it. A hard kill or failed save can leave a history ID without a
+file.
 
-At most once per hour a save starts background cleanup. It removes
-recordings older than 14 days and keeps the newest files within 256 MB
-across all your checkouts, including deleted projects. Usage can exceed
-the limits between sweeps.
+At most once per hour the saving command also trims old recordings.
+Across checkouts it aims to keep the latest 4,096 files within 14 days
+and 256 MB. Abandoned partial files count too. Each pass examines up
+to 512 entries in the profiling directory and 4,352 entries across
+checkout directories. Files outside the scan can remain over budget.
 
 ## Test costs
 

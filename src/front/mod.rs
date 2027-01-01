@@ -413,7 +413,6 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         .begin(&work, &packages, &mut request)
         .map_err(refused)?;
     drop(opening);
-    let (timing, number) = crate::recording::cargo();
     let captured = output::child::run_front_end(
         console,
         &program()?,
@@ -423,12 +422,10 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         (action == Action::Compile).then_some((store.root(), &request.target_dir)),
     );
     // Also when it was stopped: what it finished is then kept.
-    drop(timing);
     let settled = {
         let _timer = crate::recording::span("store");
         attempt.finish()
     };
-    crate::recording::collect(number, settled.as_ref().ok());
     let captured = captured?;
     let built = settled.map_err(refused)?;
     if captured.ending.exit_code() == Some(2)

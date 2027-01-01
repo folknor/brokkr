@@ -1490,7 +1490,11 @@ pub(crate) fn run_front_end(
         let request = crate::utf8_path::path_str(request)?;
         let isolation = ChildIsolation::Inherit;
         let command = ChildPolicy::full_env(program, &[request], Some(call.cwd), env, isolation);
-        return run_captured_full_env(console, command, call.hold, isolation, ChildOptions::CARGO);
+        let start = Instant::now();
+        let output =
+            run_captured_full_env(console, command, call.hold, isolation, ChildOptions::CARGO)?;
+        record_front_end(start, destination.is_some());
+        return Ok(output);
     }
     // Its own group, so that a limit reaches the compilers too.
     let (isolation, limit) = match &call.idle {
@@ -1524,10 +1528,16 @@ pub(crate) fn run_front_end(
     );
     drop(registration);
     let captured = captured?;
+    record_front_end(start, destination.is_some());
     if captured.killed_on_deadline() {
         return Ok(captured.captured);
     }
     captured_without_incomplete_output(program.as_os_str(), captured, ChildOptions::CARGO)
+}
+
+fn record_front_end(start: Instant, build: bool) {
+    let kind = if build { "cargo" } else { "planning" };
+    crate::recording::interval(kind, start, start.elapsed(), || serde_json::Value::Null);
 }
 
 /// Shared body of the captured runners.

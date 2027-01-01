@@ -127,22 +127,6 @@ order, so it requires a complete resolution from the start.
 A unit's index is its number in the domain, so it is the same whatever was
 selected, as long as the domain is the same.
 
-## Optional timings
-
-The build store requests `outcome-timed-v1.json` to opt into timing
-observations. Only this basename permits the optional `timings` field.
-A front end without the extension writes the ordinary outcome to that
-path. A caller that requests the ordinary filename still gets the exact
-document it expects, including when it rejects unknown fields.
-
-Planning runs from configuration through writing the plan or returning
-an error. The compiler executor collects start, end, optional unit index
-and success in completion order. Above 32,768 calls the front end omits
-the timing report for that attempt. Both programs use microseconds on
-`CLOCK_MONOTONIC`. The CLI joins calls to that attempt's plan. Settlement
-doesn't use timings. Change the opt-in filename for incompatible timing
-changes. The base documents, build inputs and plan meaning stay the same.
-
 ## What it guarantees
 
 The integration tests in `cargo-front/tests/` hold it to these:

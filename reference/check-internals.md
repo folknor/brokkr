@@ -290,8 +290,8 @@ before saving its timeline.
 Workers encode completed intervals before taking the mutex to append
 them. After rendering the verdict and releasing the build lock, the CLI
 takes the buffer out of the mutex, compresses it and publishes by rename.
-A detached process sweeps all checkout directories. Neither the write
-nor the sweep contributes to the check runtime budget.
+After publication the same process occasionally trims recordings.
+Neither operation contributes to the check runtime budget.
 
 The recorder consumes the accounting plan for expected counts and the same
 typed events that `LaneTap` journals for observed counts and test times.

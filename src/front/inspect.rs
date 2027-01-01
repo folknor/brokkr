@@ -110,7 +110,6 @@ impl<'a> Inspection<'a> {
         request.outcome = self.root.join("outcome");
         let file = self.root.join("request");
         brokkr_build_plan::write(&file, &request).map_err(|e| DevError::Build(e.to_string()))?;
-        let planning = crate::recording::span("inspection");
         let captured = output::child::run_front_end(
             self.console,
             &program()?,
@@ -119,7 +118,6 @@ impl<'a> Inspection<'a> {
             output::child::prepare_front_end(self.console, call)?,
             None,
         )?;
-        drop(planning);
         if captured.ending.exit_code() != Some(0) {
             let args: Vec<_> = call.args.iter().map(|arg| (*arg).to_owned()).collect();
             let command = output::CommandLine::cargo(call.cwd, &args)

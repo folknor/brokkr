@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use brokkr_build_plan::{Action, Outcome, Plan, Request, timing::OUTCOME};
+use brokkr_build_plan::{Action, Outcome, Plan, Request};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::closures::{self, Settle};
@@ -21,6 +21,7 @@ use crate::{ATTEMPTS, Collected, Error, Store, files, mint};
 
 const REQUEST: &str = "request.json";
 const PLAN: &str = "plan.json";
+const OUTCOME: &str = "outcome.json";
 const MEMBERS: &str = "members";
 const OWNER: &str = "owner";
 
@@ -388,9 +389,7 @@ fn read_killed(dir: &Path) -> Built {
         plan: brokkr_build_plan::read(&dir.join(PLAN))
             .ok()
             .filter(|_| readable),
-        outcome: brokkr_build_plan::read(&dir.join(OUTCOME))
-            .ok()
-            .or_else(|| brokkr_build_plan::read(&dir.join("outcome.json")).ok()),
+        outcome: brokkr_build_plan::read(&dir.join(OUTCOME)).ok(),
     }
 }
 

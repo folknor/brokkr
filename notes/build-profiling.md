@@ -120,28 +120,22 @@ The timeline puts the lock wait, phases and activities on one clock,
 including the history and accounting IDs when available. A shared result
 identifies the recipient. Only the runner measures the shared work.
 
-Keep completed events in memory up to 8 MiB. A hard kill during the
-command leaves no recording. Once the verdict is settled and printed and
-the lock released, compress once with Zstandard and publish by rename.
-The result code is the handler's verdict. The process can still die
-during shutdown. A slow save can delay return to the shell. A failed
-save leaves no new report. A detached hourly sweep applies 14 days and
-256 MB per user across every checkout, including abandoned ones. These
-are sweep limits, so they can be exceeded between passes.
+The CLI measures front-end calls from outside. It knows whether it
+asked for a plan alone. It can't separate planning from compilation
+in a build. The front end, plan, outcome and build store match facb4bea.
+There is no compiler timeline.
 
-Both compatibility generations stand. The caller opts into timing by
-the outcome filename. An ordinary caller gets the ordinary outcome.
-A front end without timings still builds and the report counts the
-missing observations. The clocks cover failed plans and failed compiler
-calls too. No extra file, tracer or Cargo patch. An interrupted build
-without an outcome loses its detail. Neither the plan nor the meaning
-of the builds changed.
+The CLI stops collecting at 8 MiB of events. After printing the verdict
+and releasing the lock it compresses once and publishes by rename.
+A slow save can delay return to the shell. A failed save or hard kill
+can leave a history ID without a recording. The first writer each hour
+trims a bounded sample across checkouts. See the command docs for limits.
 
 ### Reading the data for E and brokkr#339
 
 Use `group`, `lane` and `program` intervals together. Use actual starts and
 ends, since report order follows the configuration. The direct parallel
-scheduler supplies rank, slots and budget. The check event has observed
+scheduler supplies rank, slots and budget. Check history has observed
 counts and lane tails. Other runners lack individual program intervals.
 A script's stage, duration and write policy help estimate the cost of
 running it in the foreground. Its background join can take less time.
@@ -154,64 +148,37 @@ establish sharing. A different path doesn't establish independence.
 Estimates from these observations still need a trial. The first overlap
 simulation for straumr predicted 18.7s saved and the trial gave 9.5s.
 
-### Resource and privacy checks
+### Second review experiments on bygg
 
-I repeated the review's experiments with private homes and a one-test
-fixture. Both release binaries used the same warm target. With a 2s
-budget, delaying the old check-plan write by 2.1s failed a passing check
-at 2.5s. Delaying the only new recording write by 2.1s let the check
-print success at 324 ms. It returned 0 after 2.471s externally.
-Injecting ENOSPC on that write also returned 0, at 327 ms on the check
-clock, and left the previous recording readable.
+I used release builds, a private home and a fixture with one test.
+With a long package description and a 5,310-byte file limit, both
+facb4bea and the revised CLI succeeded with a 5,281-byte outcome.
+Neither wrote timings. Adding a bogus timings field by hand failed
+both builds because the original format rejects unknown fields.
 
-With 14 descriptors, `lock run -- true` went from 125 to 0. With history
-unavailable and a 120-byte file limit, `man profiling` went from SIGXFSZ
-and no output to 0 and 11,927 bytes. Neither command records now.
-An undeclared profile on an unreadable source reached the old recording.
-It was absent from the new one. Path-shaped script and sweep names became
-digests. The run argument was absent too. The command's own diagnostic
-can still name a bad argument.
+I broke a working binary and killed the CLI after the front end wrote
+the failed outcome. Building a different binary recovered the attempt.
+The revised CLI, facb4bea and the revised CLI again all preserved out,
+incremental and fingerprint. Hiding the front end gave a failed build
+without a Cargo interval.
 
-One queued check ran, one received its result and a third, killed while
-waiting, left nothing. The recipient identified its shared result and
-included the wait for it. A failed build with a missing feature showed
-planning time. A syntax error showed two failed compiler calls.
-Both mixed CLI and front-end pairs passed. A final matching pair reused
-all three fixture artifacts, as did the mixed pairs.
+With 16,000 synthetic files the saving command removed 256. An extra
+pipe writer gave EOF immediately at process exit. I delayed return
+from the recording rename by one second. The published verdict was 0
+and the lock was free. Sending INT, TERM, HUP, QUIT and XFSZ on separate
+runs left the exit at 0. There was no recording directory fsync to fail.
+Injecting EIO into the rename left exit 0 and no warning.
 
-### Cost and sizes
+### Warm check cost
 
-Release builds on bygg. I compared facb4bea, before recording, with
-the revision here. I alternated the order of warm pairs, keeping the
-same private home, checkout and target within each pair. Wall time
-includes shutdown. CPU time includes children. Each delta is the
-median of pairwise differences. Percentages use each pair's baseline.
-
-| Check | Pairs | Baseline | Recording | Wall delta | CPU delta |
-|---|---:|---:|---:|---:|---:|
-| One test | 64 | 296 ms | 300 ms | +3.63 ms (+1.24%) | -0.55 ms |
-| nidhogg-devkit | 32 | 1.025 s | 1.028 s | +6.65 ms (+0.65%) | +1.77 ms |
-| straumr | 4 | 82.415 s | 81.934 s | -500 ms (-0.60%) | +230 ms |
-
-I ran `check -p nidhogg-devkit` on nidhogg 97ee0ca and plain `check`
-on straumr b1aa7c96. The fixture exceeded the original 1% aim by
-less than a millisecond. The four straumr differences ranged from
--1.57 s to +1.13 s. They don't establish a speedup. The fixture and
-the first three straumr pairs predate the compiler report cap and
-cleanup of abandoned stages. Neither path fired on these warm runs.
-
-| Warm recording | be610b9d, one file | Revised, median bytes |
-|---|---:|---:|
-| One test | 17,035 | 1,962 |
-| nidhogg-devkit | 23,763 | 2,545 |
-| straumr | 610,981 | 58,053 |
-
-Each revised straumr recording had 210 Cargo intervals with planning
-times, 3,162 reused artifacts, zero rebuilds and no dropped events.
-All 163 scheduled program intervals matched inventory entries by lane
-and executable. The recorder and timing modules went from 802 lines
-to 659. Including Rust callers and tests, the net addition over
-facb4bea went from 982 lines to 930.
+For 48 pairs I alternated which release CLI ran first in the same
+checkout, home and target. The fixture had one passing test. Every
+check reused three artifacts and rebuilt none. External median time
+including shutdown was 304.30 ms on facb4bea and 303.45 ms here.
+The median paired difference was -0.17 ms (-0.06%). That does not
+establish a speedup. The median paired CPU difference including
+children was -1.43 ms. Peak RSS from wait4 rose by 142 KiB in the
+median pair. These runs exclude the hourly sweep.
 
 ## Part 3: why something was compiled
 

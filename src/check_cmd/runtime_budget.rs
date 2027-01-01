@@ -469,7 +469,6 @@ impl<'a> Recording<'a> {
             serde_json::json!({
                 "scope": outcome.scope.name(), "whole":outcome.whole,
                 "accounting_run": measurements.accounting_run,
-                "lanes": measurements.lanes.iter().map(|(name,lane)| (crate::recording::label(name),lane)).collect::<BTreeMap<_,_>>()
             })
         });
         if measurements.fresh + measurements.rebuilt > 0 {

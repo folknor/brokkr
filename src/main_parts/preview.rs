@@ -195,7 +195,6 @@ fn shared_formats_require_a_coexistence_decision() {
         builds::CONTAINER => ".brokkr-build",
         builds::SCHEMA_VERSION => 6,
         brokkr_build_plan::FORMAT => 6,
-        brokkr_build_plan::timing::OUTCOME => "outcome-timed-v1.json",
         crate::recording::VERSION => 2,
         front["dependencies"]["cargo"]["git"].as_str() => Some("https://github.com/rust-lang/cargo"),
         front["dependencies"]["cargo"]["rev"].as_str() => Some("02e765c49a633093da82bc47b357e958fe0e7137"),

@@ -414,7 +414,6 @@ where
         presentation_cancel.store(true, Ordering::Release);
     }
     let settled_at = Instant::now();
-    let output_wait = crate::recording::span("output");
     settle_workers(&cancel, || {
         stdout_thread.is_finished() && stderr_thread.is_finished()
     });
@@ -433,7 +432,6 @@ where
         vec![stdout_presenter, stderr_presenter],
         &presentation_cancel,
     );
-    drop(output_wait);
     let (status, stopped, cancelled) = waited?;
     // A watchdog files its evidence after SIGKILL. Keep the event before
     // Exited, but bound the join if the evidence sink stops responding.
@@ -778,7 +776,6 @@ pub(crate) fn run_listing(
     if waited.is_err() {
         cancel.store(true, Ordering::Release);
     }
-    let output_wait = crate::recording::span("output");
     let drains = join_drains(
         console,
         vec![
@@ -793,7 +790,6 @@ pub(crate) fn run_listing(
         ],
         &cancel,
     );
-    drop(output_wait);
     let status = waited?;
     if context.stop.is_requested() {
         return Err(DevError::Interrupted);
