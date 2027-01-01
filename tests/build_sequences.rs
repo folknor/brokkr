@@ -16,6 +16,8 @@ use std::process::Command;
 #[path = "build_sequences/refusals.rs"]
 mod refusals;
 mod support;
+#[path = "build_sequences/upgrade.rs"]
+mod upgrade;
 brokkr_test_scratch::declare!(SCRATCH, root = ".");
 
 const BASE: &str = "
@@ -205,11 +207,11 @@ esac
         self.expect_exit(args, expected, work, 0)
     }
 
-    fn expect_exit(&self, args: &[&str], expected: &str, work: Work, code: i32) -> String {
+    fn command(&self, binary: &Path) -> Command {
         for name in ["ran", "work"] {
             write(&self.home.join(name), "");
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
+        let mut command = Command::new(binary);
         support::isolate(&mut command);
         for (k, _) in std::env::vars_os() {
             let key = k.to_string_lossy();
@@ -229,20 +231,26 @@ esac
         if let Some(flags) = self.flags {
             command.env("RUSTFLAGS", flags);
         }
+        command
+            .current_dir(&self.root)
+            .env("HOME", &self.home)
+            .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
+            .env("RUSTC_WRAPPER", self.home.join("cc"))
+            .env("RUSTDOC", self.home.join("doc"));
+        command
+    }
+
+    fn expect_exit(&self, args: &[&str], expected: &str, work: Work, code: i32) -> String {
         eprintln!(
             "{:?} {:?} flags={:?} {args:?} {work:?}",
             self.root,
             self.target.file_name(),
             self.flags
         );
-        let out = command
-            .current_dir(&self.root)
+        let out = self
+            .command(Path::new(env!("CARGO_BIN_EXE_brokkr")))
             .args(args)
-            .env("HOME", &self.home)
-            .env("CARGO_TARGET_DIR", &self.target)
-            .env("CARGO_BUILD_BUILD_DIR", &self.target)
-            .env("RUSTC_WRAPPER", self.home.join("cc"))
-            .env("RUSTDOC", self.home.join("doc"))
             .output()
             .unwrap();
         let log = format!(

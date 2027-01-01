@@ -995,6 +995,10 @@ checkout, brokkr fails before installing any package. If brokkr cannot write
 a stamp after installing a bin, it fails the command and names the bin.
 
 `brokkr version` and `brokkr --version` print brokkr's stamp and protocol.
+The `build generation:` number advances when brokkr intentionally
+invalidates builds. A higher number allows the upgrade test to report
+the cost and pass. The number alone doesn't measure the cost.
+
 The `front:` line shows the selected front end and its stamp. brokkr
 looks beside itself and then on `PATH` for its compatibility ID. If
 neither has it, brokkr tries the plain name and reports the fallback.

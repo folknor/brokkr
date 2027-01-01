@@ -1,5 +1,5 @@
 //! `brokkr --version` (and `-V`): this brokkr's banner, its build stamp and
-//! protocol, the build stamps of shipped siblings and the privileged trim
+//! protocol, the build generation, the build stamps of shipped siblings and the privileged trim
 //! helper, and the identity of the results server named by user-wide config.
 //! Always exits 0 and reports unreadable stamps and unreachable servers.
 
@@ -20,6 +20,10 @@ pub(crate) fn print_version(console: &ConsoleSession) {
     console.data_stdout(&format!(
         "local:   {shown}, protocol {}",
         wire::PROTOCOL_VERSION
+    ));
+    console.data_stdout(&format!(
+        "build generation: {}",
+        brokkr_build_store::BUILD_GENERATION.0
     ));
     let local = local.as_ref().ok().and_then(Option::as_ref);
     let expected = brokkr_build_plan::COMPATIBLE;

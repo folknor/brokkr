@@ -389,6 +389,37 @@ the front end waits for that compiler. It checks the dependency edge
 and library on disk, then signals the front end through a process file
 descriptor. This puts the interruption at the same point under load.
 
+### Measuring an upgrade
+
+Run `brokkr test build_sequence_upgrade` to measure how much of a cold
+check the next brokkr repeats. The root check runs this test alongside
+the other sequences. Its nextest reporter prints the `upgrade:` line even
+on a pass. The focused command also shows the line with a runner that
+discards passing output.
+
+The test looks for an executable `brokkr` in absolute directories on
+`PATH`, excluding the binary under test by device and inode. It runs
+`--version` and a cold check under the fixture's private home. Each CLI
+uses its own sibling front end. Without a usable installation the test
+reports a skip. The installed check must run the expected programs, leave
+a store and make the plain sweep's 14 compiler calls.
+
+The tree then checks the same workspace in place. Failure here fails the
+test. The cost counts compiler calls on that second check, including
+Clippy. It excludes probes, build script executions and documentation.
+The count describes this fixture. It can't predict how many units a
+particular project uses. For repeated calls the test compares compiler
+arguments by target and mode and checks whether the store replaced its
+target directory.
+
+For an intentional loss, advance the number in `BUILD_GENERATION` beside
+the schema in `crates/build-store/src/records.rs` and write the reason
+in the same constant. Keep it there after installation. The test accepts
+rebuilds only for a higher generation with a reason. It reads the installed
+number from `--version` and counts a missing generation as zero. A host
+that skipped generations sees the total measured cost and the latest
+reason. A schema or front-end format change alone excuses no rebuilds.
+
 ## Pins are copies
 
 A served program outlives the build. `pin_libraries` copies the shared libraries
