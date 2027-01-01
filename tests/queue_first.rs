@@ -321,6 +321,14 @@ impl Host {
     }
 
     fn prepare(&self) {
+        fs::write(
+            self.project.join("brokkr.toml"),
+            r#"project = "fixture"
+[program.probe]
+command = ["/bin/sh", "-c"]
+"#,
+        )
+        .unwrap();
         let dir = self.home.join("bin");
         fs::create_dir(&dir).unwrap();
         assert!(
@@ -343,7 +351,11 @@ impl Host {
     }
 
     fn replace(&self, year: u16) {
-        use std::os::unix::fs::MetadataExt as _;
+        self.stage(year);
+        self.publish();
+    }
+
+    fn stage(&self, year: u16) {
         let dir = self.home.join("bin");
         let info = format!(
             "{}{} (fixture {year:04}-01-01 00:00:00 UTC)",
@@ -355,7 +367,7 @@ impl Host {
             .current_dir(&dir)
             .args([
                 "--update-section",
-                ".brokkr.restart.v1=info",
+                ".brokkr.restart.v2=info",
                 "brokkr",
                 "next",
             ])
@@ -363,6 +375,11 @@ impl Host {
             .unwrap();
         assert!(status.success());
         fs::rename(dir.join("next"), self.installed()).unwrap();
+    }
+
+    fn publish(&self) {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = self.home.join("bin");
         let mut receipt = String::new();
         for name in ["brokkr", "brokkr-cargo", "brokkr-rustc-guard"] {
             let m = dir.join(name).metadata().unwrap();
@@ -375,18 +392,32 @@ impl Host {
                 m.ctime_nsec()
             ));
         }
-        fs::write(dir.join(".brokkr-installed-v1"), receipt).unwrap();
+        fs::write(dir.join("receipt"), receipt).unwrap();
+        fs::rename(dir.join("receipt"), dir.join(".brokkr-installed-v1")).unwrap();
     }
 
-    fn installed_run(&self, script: &str) -> Command {
+    fn installed_cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(self.installed());
         support::isolate(&mut cmd);
         cmd.current_dir(&self.home)
             .env("HOME", &self.home)
-            .args(["-C", "../project", "lock", "run", "--", "sh", "-c", script])
+            .args(["-C", "../project"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
+    }
+
+    fn installed_run(&self, script: &str) -> Command {
+        self.installed_cmd(&["run", "probe", script])
+    }
+
+    fn restarted(&self, waiter: &Waiter) {
+        use std::os::unix::fs::MetadataExt as _;
+        let ino = self.installed().metadata().unwrap().ino();
+        until(|| {
+            fs::metadata(format!("/proc/{}/exe", waiter.0.id())).is_ok_and(|m| m.ino() == ino)
+        });
     }
 }
 
@@ -407,49 +438,29 @@ impl Waiter {
     }
 
     fn streams(&mut self, code: i32) -> (String, String) {
-        use std::io::Read as _;
-        let start = Instant::now();
-        let status = loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
-                break status;
-            }
-            assert!(start.elapsed() < PATIENCE, "never exited");
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        let mut err = String::new();
-        self.0
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut err)
-            .unwrap();
-        assert_eq!(status.code(), Some(code), "{err}");
-        let mut out = String::new();
-        self.0
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut out)
-            .unwrap();
+        until(|| self.0.try_wait().unwrap().is_some());
+        let err = std::io::read_to_string(self.0.stderr.take().unwrap()).unwrap();
+        let out = std::io::read_to_string(self.0.stdout.take().unwrap()).unwrap();
+        assert_eq!(self.0.wait().unwrap().code(), Some(code), "{out}{err}");
         (out, err)
     }
 }
 
 #[test]
-fn replacement_restarts_waiters_once_with_the_same_invocation() {
+fn replacement_preserves_queue_and_invocation_across_two_installs() {
     use std::io::Write as _;
     let host = Host::new("move");
     host.prepare();
     let mut waiters = Vec::new();
-    for arg in ["a b", "", "c\n'd"] {
+    for (index, arg) in ["a b", "", "c\n'd"].into_iter().enumerate() {
         let mut cmd = host.installed_run(
             r#"read line
 printf '%s:%s:%s:%s:%s' "$PPID" "$PWD" "$line" "$1" "$VALUE"
 test -z "${BROKKR_QUEUE_FIRST+x}" || exit 1
-echo ran >> ran
+echo "$2" >> ran
 exit 42"#,
         );
-        cmd.args(["sh", arg])
+        cmd.args(["sh", arg, &index.to_string()])
             .stdin(Stdio::piped())
             .env("VALUE", "x=y");
         let mut waiter = host.enqueue(cmd);
@@ -462,7 +473,14 @@ exit 42"#,
             .unwrap();
         waiters.push((arg, waiter));
     }
+    let order = || fs::read(host.home.join(".brokkr/queue/order")).unwrap();
+    let original = order();
     host.replace(2999);
+    for (_, waiter) in &waiters {
+        host.restarted(waiter);
+    }
+    host.replace(3000);
+    assert_eq!(original, order());
     std::thread::sleep(Duration::from_millis(200));
     host.held.unlock().unwrap();
     for (arg, mut waiter) in waiters {
@@ -475,7 +493,7 @@ exit 42"#,
     }
     assert_eq!(
         fs::read_to_string(host.project.join("ran")).unwrap(),
-        "ran\n".repeat(3)
+        "0\n1\n2\n"
     );
     assert!(host.queue().is_empty());
     let db = rusqlite::Connection::open(host.home.join(".local/share/brokkr/history.db")).unwrap();
@@ -489,7 +507,7 @@ fn replacement_requires_a_finished_newer_installation() {
         let host = Host::new(case);
         host.prepare();
         let mut waiter = host.enqueue(host.installed_run("echo original"));
-        host.replace(if case == "older" { 1900 } else { 2999 });
+        host.stage(if case == "older" { 1900 } else { 2999 });
         match case {
             "gone" => fs::remove_file(host.installed()).unwrap(),
             "partial" => fs::remove_file(host.home.join("bin/brokkr-rustc-guard")).unwrap(),
@@ -498,6 +516,9 @@ fn replacement_requires_a_finished_newer_installation() {
         // A writable descriptor makes Linux refuse exec with ETXTBSY.
         let _busy = (case == "failed-exec")
             .then(|| File::options().write(true).open(host.installed()).unwrap());
+        if matches!(case, "older" | "failed-exec") {
+            host.publish();
+        }
         host.held.unlock().unwrap();
         assert_eq!(waiter.output(0, false), "original\n");
         assert!(host.queue().is_empty());
@@ -515,223 +536,104 @@ fn until(mut ready: impl FnMut() -> bool) {
     }
 }
 
-impl Host {
-    // Hold the replacement in project detection, after exec but before
-    // Ticket::join. Only the waiter sees this user-wide configuration.
-    fn restart_barrier(&self, script: &str) -> (Waiter, File) {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        self.prepare();
-        let path = self.home.join("once");
-        fs::write(&path, "").unwrap();
-        let mut cmd = self.installed_run(script);
-        cmd.env("BROKKR_USER_CONFIG", &path);
-        let waiter = self.enqueue(cmd);
-        self.replace(2999);
+#[test]
+fn replacement_refuses_a_changed_program_or_a_new_stream() {
+    for fifo in [false, true] {
+        let host = Host::new(if fifo { "fifo" } else { "changed" });
+        host.prepare();
+        let mut waiter = host.enqueue(host.installed_run("touch ran"));
+        let path = host.project.join("brokkr.toml");
         fs::remove_file(&path).unwrap();
-        assert!(
-            Command::new("mkfifo")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        self.held.unlock().unwrap();
-        let mut writer = None;
-        until(|| {
-            writer = File::options()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&path)
-                .ok();
-            writer.is_some()
-        });
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, "").unwrap();
-        assert_eq!(self.queue().len(), 1);
-        self.held.try_lock().unwrap();
-        (waiter, writer.unwrap())
-    }
-
-    fn stop_waiter(&self, waiter: &Waiter, kill: bool) {
-        if kill {
-            let answer = self
-                .brokkr(&["kill"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .unwrap();
+        if fifo {
             assert!(
-                String::from_utf8_lossy(&answer.stdout).contains("cancelled"),
-                "{answer:?}"
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
             );
         } else {
-            // SAFETY: an unreaped child of this test.
-            assert_eq!(
-                unsafe { libc::kill(i32::try_from(waiter.0.id()).unwrap(), libc::SIGINT) },
-                0
-            );
+            fs::write(&path, "project = 'other'\n").unwrap();
         }
+        host.replace(2999);
+        let text = waiter.combined(1);
+        assert!(text.contains("updated while waiting"), "{text}");
+        fs::remove_file(&path).unwrap();
+        assert!(host.queue().is_empty());
+        assert!(!host.project.join("ran").exists());
     }
 }
 
 #[test]
-fn replacement_stops_during_exec_and_after_rejoining() {
+fn replacement_can_be_cancelled_before_or_after_exec() {
     for kill in [true, false] {
-        for stage in ["before", "between", "after"] {
-            let host = Host::new(&format!("stop-{stage}-{kill}"));
-            let script = "touch ran";
-            let (mut waiter, barrier) = if stage == "before" {
-                host.prepare();
-                (host.enqueue(host.installed_run(script)), None)
-            } else {
-                let (waiter, barrier) = host.restart_barrier(script);
-                (waiter, Some(barrier))
-            };
-            let mut barrier = barrier;
-            if stage == "after" {
-                drop(barrier.take());
-                let mut ordinary = host.join(&["lock", "run", "--", "true"], "0");
-                until(|| {
-                    host.queue()
-                        .first()
-                        .is_some_and(|line| line.contains("touch ran"))
-                });
-                ordinary.0.kill().unwrap();
-                ordinary.0.wait().unwrap();
+        for after in [true, false] {
+            let host = Host::new(&format!("stop-{kill}-{after}"));
+            host.prepare();
+            let mut waiter = host.enqueue(host.installed_run("touch ran"));
+            if after {
+                host.replace(2999);
+                host.restarted(&waiter);
             }
-            host.stop_waiter(&waiter, kill);
-            drop(barrier);
-            assert_eq!(waiter.output(125, stage != "before"), "");
+            if kill {
+                let result = host
+                    .brokkr(&["kill"])
+                    .stdout(Stdio::piped())
+                    .output()
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&result.stdout).contains("cancelled"),
+                    "{result:?}"
+                );
+            } else {
+                // SAFETY: this test owns the unreaped child.
+                assert_eq!(
+                    unsafe { libc::kill(i32::try_from(waiter.0.id()).unwrap(), libc::SIGINT) },
+                    0
+                );
+            }
+            if !after {
+                host.replace(2999);
+            }
+            host.held.unlock().unwrap();
+            until(|| waiter.0.try_wait().unwrap().is_some());
+            assert!(!waiter.0.wait().unwrap().success());
             assert!(!host.project.join("ran").exists());
             assert!(host.queue().is_empty());
-            host.held.unlock().unwrap();
-            host.held.try_lock().unwrap();
         }
     }
-}
-
-#[test]
-fn replacement_goes_behind_first_and_ahead_of_ordinary_only_once() {
-    let host = Host::new("again");
-    let (mut waiter, barrier) = host.restart_barrier("echo resumed >> ran");
-    let mut ordinary = host.join(
-        &["lock", "run", "--", "sh", "-c", "echo ordinary >> ran"],
-        "0",
-    );
-    let mut first = host.join(&["lock", "run", "--", "sh", "-c", "echo first >> ran"], "1");
-    drop(barrier);
-    until(|| {
-        host.queue()
-            .get(1)
-            .is_some_and(|line| line.contains("echo resumed"))
-    });
-    host.replace(3000);
-    host.held.unlock().unwrap();
-    first.finishes();
-    assert_eq!(waiter.output(0, true), "");
-    ordinary.finishes();
-    assert_eq!(
-        fs::read_to_string(host.project.join("ran")).unwrap(),
-        "first\nresumed\nordinary\n"
-    );
-}
-
-#[test]
-fn replacement_preserves_install_config_check() {
-    let host = Host::new("install-changed");
-    host.prepare();
-    let mut cmd = Command::new(host.installed());
-    support::isolate(&mut cmd);
-    cmd.current_dir(&host.project)
-        .env("HOME", &host.home)
-        .env("CARGO_INSTALL_ROOT", host.home.join("private"))
-        .arg("install")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut waiter = host.enqueue(cmd);
-    host.replace(2999);
-    fs::write(host.project.join("brokkr.toml"), "project = 'fixture'\n").unwrap();
-    host.held.unlock().unwrap();
-    let text = waiter.combined(1);
-    assert!(
-        text.contains("updated while waiting") && text.contains("install config changed"),
-        "{text}"
-    );
-    assert!(!host.home.join("private").exists());
-    assert!(host.queue().is_empty());
 }
 
 #[test]
 fn replacement_shares_the_new_run() {
-    let host = Host::new("share");
-    host.prepare();
-    fs::write(
-        host.project.join("brokkr.toml"),
-        r#"project = "fixture"
+    for update in [false, true] {
+        let host = Host::new(if update { "update" } else { "same" });
+        host.prepare();
+        fs::write(
+            host.project.join("brokkr.toml"),
+            r#"project = "fixture"
 [[script_check]]
 name = "gate"
 command = "echo ran >> ran && echo fine"
 expect = "fine"
 writes = true
 "#,
-    )
-    .unwrap();
-    let check = || {
-        let mut cmd = Command::new(host.installed());
-        support::isolate(&mut cmd);
-        cmd.current_dir(&host.project)
-            .env("HOME", &host.home)
-            .args(["check", "--script", "gate"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        host.enqueue(cmd)
-    };
-    let mut old = check();
-    host.replace(2999);
-    let mut new = check();
-    // Keep the ordinary waiter queued through the fresh join. Otherwise it
-    // can legitimately begin its own run while the old image is in exec.
-    let pid = i32::try_from(new.0.id()).unwrap();
-    // SAFETY: this test owns the unreaped child.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-    until(|| {
-        fs::read_to_string(format!("/proc/{pid}/status"))
-            .unwrap()
-            .contains("State:\tT")
-    });
-    host.held.unlock().unwrap();
-    let first = old.combined(0);
-    // SAFETY: still our unreaped child.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    let second = new.combined(0);
-    assert!(first.contains("updated while waiting"), "{first}");
-    assert!(!second.contains("updated while waiting"), "{second}");
-    assert_eq!(
-        fs::read_to_string(host.project.join("ran")).unwrap(),
-        "ran\n",
-        "{first}\n{second}"
-    );
-}
-
-#[test]
-fn replacement_forwards_stops_to_the_running_child() {
-    for kill in [true, false] {
-        let host = Host::new(&format!("running-{kill}"));
-        host.prepare();
-        let mut waiter = host.enqueue(
-            host.installed_run("trap 'exit 36' TERM; touch started; while :; do sleep 1; done"),
-        );
-        host.replace(2999);
-        host.held.unlock().unwrap();
-        until(|| host.project.join("started").exists());
-        if kill {
-            assert!(host.brokkr(&["kill"]).status().unwrap().success());
-        } else {
-            host.stop_waiter(&waiter, false);
+        )
+        .unwrap();
+        let check = || host.enqueue(host.installed_cmd(&["check", "--script", "gate"]));
+        let waiters = [check(), check(), check()];
+        if update {
+            host.replace(2999);
         }
-        assert_eq!(waiter.output(36, true), "");
-        assert!(host.queue().is_empty());
-        host.held.try_lock().unwrap();
+        host.held.unlock().unwrap();
+        for mut waiter in waiters {
+            let text = waiter.combined(0);
+            assert_eq!(text.contains("updated while waiting"), update, "{text}");
+        }
+        assert_eq!(
+            fs::read_to_string(host.project.join("ran")).unwrap(),
+            "ran\n"
+        );
     }
 }
 
@@ -750,14 +652,7 @@ needs_lock = true
 "#,
     )
     .unwrap();
-    let mut cmd = Command::new(host.installed());
-    support::isolate(&mut cmd);
-    cmd.current_dir(&host.project)
-        .env("HOME", &host.home)
-        .args(["check", "--json"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut waiter = host.enqueue(cmd);
+    let mut waiter = host.enqueue(host.installed_cmd(&["check", "--json"]));
     host.replace(2999);
     host.held.unlock().unwrap();
     let (out, err) = waiter.streams(1);

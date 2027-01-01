@@ -4,9 +4,8 @@
 //!
 //! A waiter prepares a flocked record before publishing its token and
 //! sequence together in the order file. That atomic replacement is arrival.
-//! The token is the ID of one acquisition. A restart releases that
-//! acquisition and joins with a new ID. Its retired record stays cancellable
-//! until the new join commits, with no place or share in another run.
+//! The token is the ID of the acquisition it waits for, so a command has one
+//! ID from its arrival to its release.
 //! The record's flock proves liveness across PID namespaces. Its name stays
 //! stable through forfeiture and rejoin, so cancellation can always rename
 //! it to `TOKEN.cancel`. Claim unlinks the same name once the holder can
@@ -39,7 +38,7 @@ use crate::output::ConsoleSession;
 use brokkr_lock::PrivateDir;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
@@ -64,9 +63,6 @@ const FIRST_MARK: &str = "first";
 const MAX_TICKETS: usize = 1024;
 const MAX_SWEEP_ENTRIES: usize = 4096;
 const MAX_ORDER_BYTES: u64 = 64 * 1024;
-// A retired record kept only for cancellation must never solicit a run
-// on behalf of a process that is about to change its sharing key.
-const RESTARTING: [u8; 8] = u64::MAX.to_le_bytes();
 const HEARTBEAT_BYTES: usize = std::mem::size_of::<u64>();
 /// The admission mutex, under the queue directory. Never unlinked.
 const ADMIT_LOCK: &str = "admit.lock";
@@ -146,22 +142,22 @@ pub(crate) struct Ticket {
 }
 
 impl Ticket {
-    pub(super) fn retire_for_restart(&self) -> io::Result<()> {
-        self.file.write_all_at(&RESTARTING, 0)
-    }
-
-    /// Admission retired the place. Keep only its cancellation endpoint
-    /// live until a fresh join is visible, including across exec.
-    pub(crate) fn cancellation(&self) -> io::Result<(OwnedFd, &str)> {
+    pub(crate) fn inherit(&self) -> io::Result<(OwnedFd, bool)> {
         let fd = brokkr_exec_fd::duplicate_for_child(self.file.as_fd())?;
         brokkr_exec_fd::clear_close_on_exec(fd.as_raw_fd())?;
-        Ok((fd, self.token.as_str()))
+        Ok((fd, self.first))
     }
 
-    pub(crate) fn retired(console: &ConsoleSession, fd: RawFd, token: RunToken) -> Option<Self> {
+    pub(crate) fn resume(
+        console: &ConsoleSession,
+        fd: RawFd,
+        id: &AcqId,
+        first: bool,
+    ) -> Option<Self> {
         if fd < 10 {
             return None;
         }
+        let token = RunToken::from(id);
         let directory = super::queue_dir().ok()??;
         let dir = directory.fd_path();
         let meta = fs::metadata(format!("/proc/self/fd/{fd}")).ok()?;
@@ -172,6 +168,7 @@ impl Ticket {
         }) {
             return None;
         }
+        let mut pulse = [0; HEARTBEAT_BYTES];
         // SAFETY: before any threads or children, the descriptor must
         // have survived exec and still name the advertised record.
         unsafe {
@@ -180,14 +177,16 @@ impl Ticket {
             {
                 return None;
             }
+            let file = File::from_raw_fd(fd);
+            file.read_exact_at(&mut pulse, 0).ok()?;
             Some(Self {
                 dir,
                 directory,
                 console: console.clone(),
                 token,
-                file: File::from_raw_fd(fd),
-                first: false,
-                pulse: 0,
+                file,
+                first,
+                pulse: u64::from_le_bytes(pulse),
                 observations: Observations::default(),
             })
         }
@@ -757,13 +756,9 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
                 standing,
                 read_record(file, &mut bytes_left)
                     .map_err(|e| format!("cannot read its record: {e}"))
-                    .and_then(|(pulse, bytes)| {
-                        let mut record = WaiterRecord::decode(&bytes)
-                            .ok_or_else(|| "its record does not decode".to_owned())?;
-                        if pulse == RESTARTING {
-                            record.share = None;
-                        }
-                        Ok(record)
+                    .and_then(|bytes| {
+                        WaiterRecord::decode(&bytes)
+                            .ok_or_else(|| "its record does not decode".into())
                     }),
             ),
             Ok(None) => continue,
@@ -782,10 +777,7 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(out)
 }
 
-fn read_record(
-    mut file: File,
-    bytes_left: &mut u64,
-) -> io::Result<([u8; HEARTBEAT_BYTES], Vec<u8>)> {
+fn read_record(mut file: File, bytes_left: &mut u64) -> io::Result<Vec<u8>> {
     let size = file
         .metadata()?
         .len()
@@ -800,8 +792,7 @@ fn read_record(
     if size > limit {
         return Err(oversized());
     }
-    let mut pulse = [0; HEARTBEAT_BYTES];
-    file.read_exact(&mut pulse)?;
+    file.seek(io::SeekFrom::Start(HEARTBEAT_BYTES as u64))?;
     let mut bytes = Vec::new();
     let result = file.take(limit + 1).read_to_end(&mut bytes);
     let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -810,7 +801,7 @@ fn read_record(
     if read > limit {
         return Err(oversized());
     }
-    Ok((pulse, bytes))
+    Ok(bytes)
 }
 
 /// Whether `path` exists; only "no such file" is absence.

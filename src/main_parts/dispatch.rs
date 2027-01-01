@@ -40,12 +40,6 @@ pub(super) fn run(
         spec.require(&detection.project)?;
     }
     validate_before_dispatch(&cli.command)?;
-    if matches!(
-        cli.command,
-        Command::Install(cli::InstallCmd { names: false, .. })
-    ) {
-        crate::restart::install_inputs(detection)?;
-    }
     if let Command::Stack(stack) = &cli.command {
         // Listing, down, member stop and forget act on recorded state alone: no
         // state root, project state, lock or log, so a deleted checkout or
@@ -147,6 +141,11 @@ pub(super) fn run(
         })
         .and_then(|detection| lockfile::share::SharedRun::capture(console, detection));
     let mut lock = match lock_policy {
+        cli::LockPolicy::None if crate::restart::resumed() => {
+            return Err(DevError::Refused(
+                "lock policy changed while waiting - run the command again".into(),
+            ));
+        }
         cli::LockPolicy::None => None,
         cli::LockPolicy::Blocking(_) => {
             let Some((project_root, build_root)) = roots else {

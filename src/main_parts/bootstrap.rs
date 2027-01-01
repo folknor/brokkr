@@ -155,28 +155,21 @@ fn shed_inherited_run_env() {
 }
 
 pub(crate) fn main() {
-    crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
     let mode = InvocationMode::from_argv(startup::raw_argv());
-    let mut _signals = None;
     if matches!(mode, InvocationMode::Public | InvocationMode::EarlyCheck(_)) {
         let first = std::env::var_os(brokkr_child_env::QUEUE_FIRST_ENV);
         shed_inherited_run_env();
-        if matches!(mode, InvocationMode::Public) {
-            if let Some(marker) = first.as_deref().and_then(std::ffi::OsStr::to_str) {
-                _signals = crate::restart::resume(&console, marker);
-            }
-            if !crate::restart::resumed()
-                && !startup::raw_argv()
-                    .first()
-                    .is_some_and(|arg| arg == super::self_install::RETRY)
-            {
-                crate::restart::remember();
-            }
-        }
+        let priority = first
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .and_then(|value| crate::restart::resume(&console, value));
         crate::lockfile::set_queue_first(
-            crate::restart::resumed() || first.is_some_and(|v| v == "1"),
+            priority.unwrap_or_else(|| first.is_some_and(|v| v == "1")),
         );
+    }
+    if !crate::restart::resumed() {
+        crate::shutdown::require_waitable_children();
     }
     // Before the environment and working directory are captured.
     let entered = match mode {
@@ -249,7 +242,9 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // Clap can still print help without detection or access to per-user state.
     let ready = entered.and_then(|()| crate::user_dirs::checked_home().map(drop));
     // Lead our own process group before spawning children or acquiring the lock.
-    shutdown::isolate_process_group();
+    if !crate::restart::resumed() {
+        shutdown::isolate_process_group();
+    }
     let mut skipped_configs = Vec::new();
     let detection = if ready.is_ok() {
         project::detect_optional(console, |path, error| skipped_configs.push((path, error)))
@@ -302,8 +297,10 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // (lock, disabled toolchain, scratch and streams) drop before we record
     // history and choose the process exit, including propagated child codes.
     // A `[cargo_env]` failure some path tolerated still fails the command.
-    let result = crate::cargo_env::seal(match (detection_error, audit) {
-        (Some(error @ DevError::Config(_)), _)
+    let restart = crate::restart::prepare(&cli.command, detection.as_ref());
+    let result = crate::cargo_env::seal(match (restart, detection_error, audit) {
+        (Err(error), detection, _) => Err(detection.unwrap_or(error)),
+        (_, Some(error @ DevError::Config(_)), _)
             if matches!(
                 cli.command,
                 Command::Install(cli::InstallCmd { names: false, .. })
@@ -311,13 +308,13 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         {
             super::self_install::recover(console, error, raw_args)
         }
-        (Some(error), _) if !detection_error_is_ignored(command_id, &cli.command) => Err(error),
+        (_, Some(error), _) if !detection_error_is_ignored(command_id, &cli.command) => Err(error),
         // Dispatch's write setup precedes the check handler. Route the
         // audit before that setup so it never creates state or applies policy.
-        (_, Some(check)) => run_audit_command(console, check, detection.as_ref()),
-        (_, None) => run(console, cli, detection.as_ref(), &invocation),
+        (_, _, Some(check)) => run_audit_command(console, check, detection.as_ref()),
+        (_, _, None) => run(console, cli, detection.as_ref(), &invocation),
     });
-    crate::restart::finish_wait();
+    drop(crate::restart::take_ticket());
     let ended_at = record_history.then(SystemTime::now);
     let elapsed_ms = duration_ms(prior.saturating_add(start.elapsed()));
 

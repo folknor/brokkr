@@ -306,7 +306,7 @@ pub(super) fn read_user_table(
     // such as /dev/zero refuses instead of filling memory.
     let at = |e: std::io::Error| DevError::Config(format!("{}: {e}", crate::output::path(&path)));
     // Only the open can say that there is no file.
-    let file = match std::fs::File::open(&path) {
+    let file = match super::open_layer(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // A missing override has always meant an optional layer. Warn

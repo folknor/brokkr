@@ -1,18 +1,19 @@
-//! A public invocation can change images once, at its first admission.
+//! A public invocation can change images once, while waiting for admission.
 //! The installer commits the identities of the finished set last. A checkout
 //! stamp alone cannot distinguish two dirty builds of the same commit.
 
 use crate::build_info::companions::GUARD;
+use crate::error::DevError;
 use crate::lockfile::queue::Ticket;
 use crate::output::ConsoleSession;
 use crate::process::owned_child::monotonic_ns;
 use brokkr_build_plan::{COMPATIBLE, FRONT_END};
+use brokkr_lock::AcqId;
 use std::fs::{self, File};
-use std::io::{self, Read as _};
+use std::io::Read as _;
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ const VERSION: &str = crate::cli::LONG_VERSION;
 // SAFETY: this unique ELF section contains only bytes. It neither replaces
 // a linker-defined section nor supplies any code or pointers.
 #[used]
-#[unsafe(link_section = ".brokkr.restart.v1")]
+#[unsafe(link_section = ".brokkr.restart.v2")]
 static INFO: [u8; COMPATIBLE.len() + VERSION.len()] = {
     let mut bytes = [0; COMPATIBLE.len() + VERSION.len()];
     let (front, version) = bytes.split_at_mut(COMPATIBLE.len());
@@ -33,15 +34,10 @@ static INFO: [u8; COMPATIBLE.len() + VERSION.len()] = {
     bytes
 };
 
-fn open(path: &Path) -> io::Result<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(file)
+fn open(path: &Path) -> Option<File> {
+    crate::fs_probe::open_regular(path, crate::fs_probe::LeafSymlinks::Reject)
+        .ok()?
+        .map(|(file, _)| file)
 }
 
 fn identity(meta: &fs::Metadata) -> (u64, u64) {
@@ -56,7 +52,7 @@ struct Installation {
 
 impl Installation {
     fn read(dir: &Path) -> Option<Self> {
-        let mut cli = open(&dir.join("brokkr")).ok()?;
+        let mut cli = open(&dir.join("brokkr"))?;
         let info = brokkr_build_stamp::restart_info(&mut cli)?;
         let (name, version) = std::str::from_utf8(&info)
             .ok()?
@@ -64,17 +60,24 @@ impl Installation {
         if !brokkr_build_plan::compatibility_name(name) {
             return None;
         }
-        let front = open(&dir.join(FRONT_END)).ok()?.metadata().ok()?;
-        if identity(&front) != identity(&open(&dir.join(name)).ok()?.metadata().ok()?) {
+        let front = open(&dir.join(FRONT_END))?;
+        if identity(&front.metadata().ok()?) != identity(&open(&dir.join(name))?.metadata().ok()?) {
             return None;
         }
         let mut receipt = String::new();
-        for m in [
-            cli.metadata().ok()?,
-            front,
-            open(&dir.join(GUARD)).ok()?.metadata().ok()?,
-        ] {
-            if m.mode() & 0o111 == 0 {
+        let guard = open(&dir.join(GUARD))?;
+        for file in [&cli, &front, &guard] {
+            let m = file.metadata().ok()?;
+            // SAFETY: query effective execute access to this open file.
+            if unsafe {
+                libc::faccessat(
+                    file.as_raw_fd(),
+                    c"".as_ptr(),
+                    libc::X_OK,
+                    libc::AT_EMPTY_PATH | libc::AT_EACCESS,
+                )
+            } != 0
+            {
                 return None;
             }
             receipt.push_str(&format!(
@@ -96,6 +99,11 @@ impl Installation {
 
 /// Only after every package and the compatible front link succeeded.
 pub(crate) fn publish(console: &ConsoleSession, dir: &Path) {
+    if let Err(error) = crate::atomic_write::clear_per_process_stages(&dir.join(RECEIPT)) {
+        console.warn(&format!(
+            "cannot clear unfinished installation records: {error}"
+        ));
+    }
     let Some(set) = Installation::read(dir) else {
         console
             .warn("cannot identify the installed brokkr and its companions for waiting commands");
@@ -133,58 +141,156 @@ fn built(version: &str) -> Option<(semver::Version, &str)> {
     .then_some((release, date))
 }
 
-static ORIGINAL: OnceLock<PathBuf> = OnceLock::new();
+static START: OnceLock<u64> = OnceLock::new();
+static RESUME: OnceLock<Resume> = OnceLock::new();
+static WATCH: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+static STREAM: OnceLock<()> = OnceLock::new();
 
-/// Save the local name before unlink makes procfs append " (deleted)".
-/// Never resolve `argv[0]`, PATH, or a path reported by another namespace.
-pub(crate) fn remember() {
-    if let Ok(path) = std::env::current_exe()
-        && path.ends_with("bin/brokkr")
-        && let (Ok(named), Ok(running)) = (
-            fs::symlink_metadata(&path),
-            fs::metadata(brokkr_build_stamp::RUNNING_EXE),
-        )
-        && identity(&named) == identity(&running)
-    {
-        ORIGINAL.set(path).ok();
-    }
+struct Resume {
+    inputs: String,
+    joined: u64,
+    pending: Mutex<Option<(AcqId, Ticket)>>,
 }
-
-static DISABLED: AtomicBool = AtomicBool::new(false);
-static INSTALL: OnceLock<String> = OnceLock::new();
 
 pub(crate) fn disable() {
-    DISABLED.store(true, Ordering::Relaxed);
+    STREAM.set(()).ok();
 }
 
-/// Restart must not silently accept a different install plan. The new
-/// process still does its normal post-wait check for the second leg.
-pub(crate) fn install_inputs(
+pub(crate) fn resumed() -> bool {
+    RESUME.get().is_some()
+}
+
+pub(crate) fn elapsed_before_start() -> Duration {
+    let now = monotonic_ns().unwrap_or_default();
+    Duration::from_nanos(now.saturating_sub(*START.get_or_init(|| now)))
+}
+
+pub(crate) fn resume(console: &ConsoleSession, marker: &str) -> Option<bool> {
+    let fields = marker.split(':').collect::<Vec<_>>();
+    let ["restart2", pid, fd, id, first, start, joined, inputs] = fields.as_slice() else {
+        return None;
+    };
+    if pid.parse::<u32>().ok()? != std::process::id() {
+        return None;
+    }
+    let id = AcqId::parse(id)?;
+    let first = first.parse().ok()?;
+    let start = start.parse().ok()?;
+    let joined = joined.parse().ok()?;
+    let Some(ticket) = Ticket::resume(console, fd.parse().ok()?, &id, first) else {
+        console.error("cannot recover the lock queue record after restarting brokkr");
+        std::process::exit(crate::error::EXIT_INTERRUPTED);
+    };
+    START.set(start).ok()?;
+    RESUME
+        .set(Resume {
+            inputs: (*inputs).to_owned(),
+            joined,
+            pending: Mutex::new(Some((id, ticket))),
+        })
+        .ok()?;
+    Some(first)
+}
+
+/// Also called on startup failure, for history and queue cleanup.
+pub(crate) fn take_ticket() -> Option<(AcqId, Ticket)> {
+    let resume = RESUME.get()?;
+    let pending = resume
+        .pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()?;
+    if let Some(now) = monotonic_ns() {
+        crate::lockfile::add_lock_wait(Duration::from_nanos(now.saturating_sub(resume.joined)));
+    }
+    Some(pending)
+}
+
+/// Only these commands reach dispatch's standard hold with all
+/// pre-queue inputs covered by the sharing key. Dispatch itself refuses
+/// an unlocked path when there is a ticket to reclaim.
+pub(crate) fn prepare(
+    command: &crate::cli::Command,
     detection: Option<&crate::project::Detection>,
-) -> Result<(), crate::error::DevError> {
-    let observed = detection.map_or_else(
-        || Some("none".to_owned()),
-        |d| d.config_sources.install_identity(),
-    );
-    if resumed() {
-        if observed.as_ref() != INSTALL.get() {
-            return Err(crate::error::DevError::Refused(
-                "install config changed while waiting for the lock - run install again".into(),
+) -> Result<(), DevError> {
+    use crate::cli::Command;
+    let eligible = matches!(command, Command::Check(c) if !c.audit && !c.graph)
+        || matches!(
+            command,
+            Command::Test(_) | Command::Clippy(_) | Command::Build(_) | Command::Run(_)
+        );
+    let inputs = || detection.and_then(|d| crate::lockfile::share::key_of(d).ok());
+    if let Some(resume) = RESUME.get() {
+        if !eligible || inputs().as_ref() != Some(&resume.inputs) {
+            return Err(DevError::Refused(
+                "command or config changed while waiting for the lock - run it again".into(),
             ));
         }
-    } else if let Some(id) = observed {
-        INSTALL.set(id).ok();
-    } else {
-        disable();
+    } else if eligible
+        && STREAM.get().is_none()
+        && let Ok(path) = std::env::current_exe()
+        && path.ends_with("bin/brokkr")
+        && let Some(inputs) = inputs()
+        && let Ok(mut watch) = WATCH.lock()
+    {
+        *watch = Some((path, inputs));
     }
     Ok(())
 }
 
-pub(crate) fn candidate() -> Option<File> {
-    if DISABLED.load(Ordering::Relaxed) {
-        return None;
+pub(crate) struct Watch {
+    path: PathBuf,
+    inputs: String,
+    joined: u64,
+    seen: Option<(u64, u64, i64, i64)>,
+}
+
+pub(crate) fn watch() -> Option<Watch> {
+    let (path, inputs) = WATCH.lock().ok()?.take()?;
+    Some(Watch {
+        path,
+        inputs,
+        joined: monotonic_ns()?,
+        seen: None,
+    })
+}
+
+impl Watch {
+    fn receipt(&self) -> Option<(u64, u64, i64, i64)> {
+        let m = fs::symlink_metadata(self.path.with_file_name(RECEIPT)).ok()?;
+        Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
     }
-    let path = ORIGINAL.get()?;
+
+    pub(crate) fn changed(&self) -> bool {
+        self.seen != self.receipt()
+    }
+
+    // Publication replaces the receipt atomically. Inspect each new file
+    // once. A failed exec leaves the original process waiting as before.
+    pub(crate) fn poll(&mut self, id: &AcqId, ticket: &Ticket) {
+        let receipt = self.receipt();
+        if receipt == self.seen {
+            return;
+        }
+        self.seen = receipt;
+        let joined = self.joined;
+        if let Some(exe) = candidate(&self.path)
+            && let Some(start) = START.get()
+            && let Ok((fd, first)) = ticket.inherit()
+        {
+            let marker = format!(
+                "restart2:{}:{}:{}:{first}:{start}:{joined}:{}",
+                std::process::id(),
+                fd.as_raw_fd(),
+                id.as_str(),
+                self.inputs
+            );
+            crate::startup::restart(&exe, &marker);
+        }
+    }
+}
+
+fn candidate(path: &Path) -> Option<File> {
     let running = fs::metadata(brokkr_build_stamp::RUNNING_EXE).ok()?;
     if identity(&fs::symlink_metadata(path).ok()?) == identity(&running) {
         return None;
@@ -192,8 +298,7 @@ pub(crate) fn candidate() -> Option<File> {
     let dir = path.parent()?;
     let set = Installation::read(dir)?;
     let mut receipt = String::new();
-    open(&dir.join(RECEIPT))
-        .ok()?
+    open(&dir.join(RECEIPT))?
         .take(512)
         .read_to_string(&mut receipt)
         .ok()?;
@@ -203,174 +308,10 @@ pub(crate) fn candidate() -> Option<File> {
         .then_some(set.cli)
 }
 
-static QUEUED: OnceLock<u64> = OnceLock::new();
-static START: OnceLock<u64> = OnceLock::new();
-static RESUMED: OnceLock<u64> = OnceLock::new();
-static RETIRED: Mutex<Option<Ticket>> = Mutex::new(None);
-
-pub(crate) fn resumed() -> bool {
-    RESUMED.get().is_some()
-}
-
-pub(crate) fn elapsed_before_start() -> Duration {
-    let now = monotonic_ns().unwrap_or_default();
-    Duration::from_nanos(now.saturating_sub(*START.get_or_init(|| now)))
-}
-
-fn take_retired() -> Option<Ticket> {
-    RETIRED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take()
-}
-
-fn retain(ticket: Ticket) {
-    *RETIRED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ticket);
-}
-
-/// A restart can end before another join, for example on a config error.
-pub(crate) fn finish_wait() {
-    if take_retired().is_some() {
-        credit_wait();
-    }
-}
-
-pub(crate) fn joining() -> Option<Ticket> {
-    let retired = take_retired();
-    if retired.is_some() {
-        credit_wait();
-    } else if ORIGINAL.get().is_some()
-        && let Some(now) = monotonic_ns()
-    {
-        QUEUED.set(now).ok();
-    }
-    retired
-}
-
-/// Include the exec and second startup, even on immediate readmission.
-fn credit_wait() {
-    if let Some(first) = RESUMED.get()
-        && let Some(now) = monotonic_ns()
-    {
-        crate::lockfile::add_lock_wait(Duration::from_nanos(now.saturating_sub(*first)));
-    }
-}
-
-// lock run catches these signals while queued. Block them across the
-// final stop check and exec, then unmask only with handlers in place.
-const STOPS: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-
-struct Blocked(u8);
-
-impl Blocked {
-    fn block() -> Option<Self> {
-        // SAFETY: the signal sets are initialized before use.
-        unsafe {
-            let mut set = std::mem::zeroed();
-            let mut old = std::mem::zeroed();
-            libc::sigemptyset(&raw mut set);
-            for signal in STOPS {
-                libc::sigaddset(&raw mut set, signal);
-            }
-            if libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut old) != 0 {
-                return None;
-            }
-            let mut undo = 0;
-            for (i, signal) in STOPS.into_iter().enumerate() {
-                if libc::sigismember(&raw const old, signal) == 0 {
-                    undo |= 1 << i;
-                }
-            }
-            Some(Self(undo))
-        }
-    }
-}
-
-impl Drop for Blocked {
-    fn drop(&mut self) {
-        // SAFETY: unblock only signals this invocation blocked.
-        unsafe {
-            let mut set = std::mem::zeroed();
-            libc::sigemptyset(&raw mut set);
-            for (i, signal) in STOPS.into_iter().enumerate() {
-                if self.0 & (1 << i) != 0 {
-                    libc::sigaddset(&raw mut set, signal);
-                }
-            }
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
-        }
-    }
-}
-
-pub(crate) fn resume(
-    console: &ConsoleSession,
-    value: &str,
-) -> Option<crate::shutdown::CommandSignals> {
-    let fields = value.split(':').collect::<Vec<_>>();
-    let ["restart1", pid, fd, token, start, joined, mask, install] = fields.as_slice() else {
-        return None;
-    };
-    if pid.parse::<u32>().ok()? != std::process::id() {
-        return None;
-    }
-    let start = start.parse().ok()?;
-    let joined = joined.parse().ok()?;
-    let fd = fd.parse().ok()?;
-    let token = brokkr_lock::RunToken::parse(token)?;
-    let blocked = if *mask == "-" {
-        None
-    } else {
-        Some(Blocked(mask.parse().ok()?))
-    };
-    let Some(ticket) = Ticket::retired(console, fd, token) else {
-        // Never apply -C again or run past a cancellation we cannot check.
-        console.error("cannot recover the cancellation record after restarting brokkr");
-        std::process::exit(if blocked.is_some() {
-            125
-        } else {
-            crate::error::EXIT_INTERRUPTED
-        });
-    };
-    if *install != "-" {
-        INSTALL.set((*install).to_owned()).ok()?;
-    }
-    retain(ticket);
-    START.set(start).ok()?;
-    RESUMED.set(joined).ok()?;
-    let blocked = blocked?;
-    let signals = crate::shutdown::CommandSignals::install(console);
-    drop(blocked);
-    Some(signals)
-}
-
-pub(crate) fn attempt(exe: &File, ticket: Ticket, lock_run: bool) {
-    let blocked = lock_run.then(Blocked::block).flatten();
-    if (!lock_run || blocked.is_some())
-        && let Ok((fd, token)) = ticket.cancellation()
-        && let Some(start) = START.get()
-        && let Some(joined) = QUEUED.get()
-        && !crate::shutdown::should_unwind()
-    {
-        let mask = blocked
-            .as_ref()
-            .map_or_else(|| "-".to_owned(), |m| m.0.to_string());
-        let install = INSTALL.get().map_or("-", String::as_str);
-        let marker = format!(
-            "restart1:{}:{}:{token}:{start}:{joined}:{mask}:{install}",
-            std::process::id(),
-            fd.as_raw_fd()
-        );
-        crate::startup::restart(exe, &marker);
-    }
-    // exec failed. Rejoin with the original image and its existing clock.
-    retain(ticket);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
 
     #[test]
     fn publication_requires_the_link_and_identifies_each_companion() -> io::Result<()> {
@@ -386,6 +327,9 @@ mod tests {
         let installed = || Installation::read(&dir).ok_or(io::ErrorKind::InvalidData);
         assert_eq!(installed()?.version, VERSION);
         assert_eq!(installed()?.receipt, receipt);
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(dir.join(GUARD), fs::Permissions::from_mode(0o600))?;
+        assert!(Installation::read(&dir).is_none());
         fs::copy("/bin/true", dir.join("next"))?;
         fs::rename(dir.join("next"), dir.join(GUARD))?;
         assert_ne!(installed()?.receipt, receipt);

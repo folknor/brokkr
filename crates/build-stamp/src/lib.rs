@@ -120,7 +120,7 @@ fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8
 /// installer-written checkout stamp. Never execute a candidate to probe it.
 pub fn restart_info(file: &mut std::fs::File) -> Option<Vec<u8>> {
     let len = file.metadata().ok()?.len();
-    read_section(file, len, ".brokkr.restart.v1", 256).ok()?
+    read_section(file, len, ".brokkr.restart.v2", 256).ok()?
 }
 
 fn read_section(

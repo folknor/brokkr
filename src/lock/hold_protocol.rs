@@ -3,8 +3,7 @@
 //!
 //! 1. The flock wait. A blocking acquirer joins the lock queue first and
 //!    tries the flock only on its turn; a non-blocking try that would pass a
-//!    live waiter refuses with `QueueBusy`. A waiter moving to an updated
-//!    installation releases here and starts again at step 1.
+//!    live waiter refuses with `QueueBusy`.
 //! 2. Publish empty compile authorization, start the service and publish
 //!    the draining owner. Until publication, the waiter remains cancellable.
 //! 3. Claim the queue place and open the invocation's run log. Earlier
@@ -343,14 +342,35 @@ pub(super) fn acquire_or_share(
     // that may not write can't open it, and the I/O error would not say why.
     refuse_marked_descendant()?;
 
-    // Never restart on a later acquisition from inside a command.
-    static ADMITTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let initial = !ADMITTED.swap(true, std::sync::atomic::Ordering::Relaxed);
     let layout = LockLayout::at(path);
-    let (mut flocked, directory) = Flocked::open(console, &layout)?;
+    let open_error = |source| {
+        DevError::Lock(LockError::acquisition(AcquireRefusal::LockFileOpen {
+            path: path.to_owned(),
+            source,
+        }))
+    };
+    let directory = Arc::new(layout.directory(true).map_err(open_error)?);
+    let fd = layout.lock(&directory, true).map_err(open_error)?;
     let queue = directory.fd_path().join(layout.queue_name());
-    let records = &flocked.records.paths;
+    let records = Arc::new(RecordPaths::new(&layout, Arc::clone(&directory)));
     let identity = identity_of(ctx);
+    let acq_id = crate::lock_service::mint_id().ok_or_else(|| {
+        DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
+            purpose: EntropyPurpose::AcquisitionId,
+        }))
+    })?;
+    let mut flocked = Flocked {
+        records: RecordWriter::new(Arc::clone(&records)),
+        flock: GlobalFlock::new(
+            console,
+            fd,
+            acq_id,
+            Journal::new(&layout, Arc::clone(&directory)),
+        ),
+        service: None,
+        path: path.to_owned(),
+        ticket: None,
+    };
     let waited = match wait {
         FlockWait::Block => {
             let inherited = crate::hold::inherited_capability_hash();
@@ -359,7 +379,7 @@ pub(super) fn acquire_or_share(
                 &mut flocked.flock,
                 inherited.as_ref(),
                 &queue,
-                records,
+                &records,
                 &waiter_record(ctx, &identity),
                 super::queue_first(ctx.command),
             )?;
@@ -373,30 +393,12 @@ pub(super) fn acquire_or_share(
         }
         #[cfg(test)]
         FlockWait::NonBlocking => {
-            try_flock(flocked.flock.file().as_raw_fd(), &queue, records)?;
+            try_flock(flocked.flock.file().as_raw_fd(), &queue, &records)?;
             false
         }
     };
     // A stop accepted while this thread waited on the flock.
     refuse_if_stopping(console)?;
-    if initial
-        && waited
-        && let Some(exe) = crate::restart::candidate()
-        && flocked
-            .ticket
-            .as_ref()
-            .is_some_and(|ticket| ticket.retire_for_restart().is_ok())
-        && let Some(ticket) = flocked.ticket.take()
-    {
-        // Admission has already retired the place. Release the flock and
-        // journal it before exec. No service, log, enlistment or tree yet.
-        drop(flocked);
-        drop(pending);
-        crate::shutdown::check_stop()?;
-        crate::restart::attempt(&exe, ticket, ctx.command == crate::cli::CommandId::Lock);
-        crate::shutdown::check_stop()?;
-        return acquire_or_share(console, path, ctx, effects, wait);
-    }
     // Each transition consumes its predecessor. Their order therefore stays
     // visible here and cannot be rearranged without changing the types.
     let draining = flocked.publish_draining(console, identity, effects.service)?;
@@ -458,42 +460,6 @@ struct Flocked {
 }
 
 impl Flocked {
-    fn open(
-        console: &ConsoleSession,
-        layout: &LockLayout,
-    ) -> Result<(Self, Arc<PrivateDir>), DevError> {
-        let path = layout.lock_path();
-        let open_error = |source| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::LockFileOpen {
-                path: path.to_owned(),
-                source,
-            }))
-        };
-        let directory = Arc::new(layout.directory(true).map_err(open_error)?);
-        let fd = layout.lock(&directory, true).map_err(open_error)?;
-        let records = Arc::new(RecordPaths::new(layout, Arc::clone(&directory)));
-        let acq_id = crate::lock_service::mint_id().ok_or_else(|| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::Entropy {
-                purpose: EntropyPurpose::AcquisitionId,
-            }))
-        })?;
-        Ok((
-            Self {
-                records: RecordWriter::new(records),
-                flock: GlobalFlock::new(
-                    console,
-                    fd,
-                    acq_id,
-                    Journal::new(layout, Arc::clone(&directory)),
-                ),
-                service: None,
-                path: path.to_owned(),
-                ticket: None,
-            },
-            directory,
-        ))
-    }
-
     fn publish_draining(
         mut self,
         console: &ConsoleSession,
@@ -783,10 +749,14 @@ pub(super) fn wait_for_flock(
     // Before the join: an identical command can run for this one as soon as its
     // place is published. A first-try win still counts as no wait.
     let joined = std::time::Instant::now();
-    let retired = crate::restart::joining();
-    let continuing = retired.is_some();
-    let mut ticket =
-        super::queue::Ticket::join(console, queue, flock.id(), waiter, first || continuing)
+    let mut watch = crate::restart::watch();
+    let pending = crate::restart::take_ticket();
+    let continuing = pending.is_some();
+    let mut ticket = if let Some((id, ticket)) = pending {
+        flock.resume(id);
+        ticket
+    } else {
+        let ticket = super::queue::Ticket::join(console, queue, flock.id(), waiter, first)
             .map_err(|source| {
                 if crate::shutdown::should_unwind() {
                     DevError::Interrupted
@@ -794,18 +764,9 @@ pub(super) fn wait_for_flock(
                     DevError::Lock(LockError::acquisition(AcquireRefusal::QueueJoin { source }))
                 }
             })?;
-    flock.queued(waiter);
-    if let Some(old) = retired {
-        if !old.claim().map_err(|source| {
-            DevError::Lock(LockError::acquisition(AcquireRefusal::QueueClaim {
-                source,
-            }))
-        })? {
-            announce_cancelled(console);
-            return Err(DevError::Interrupted);
-        }
-        crate::shutdown::check_stop()?;
-    }
+        flock.queued(waiter);
+        ticket
+    };
     let mut inbox = waiter.share.clone().map(|share| ticket.inbox(share));
     // History counts queue contention through admission or cancellation.
     let mut wait_clock = WaitClock {
@@ -852,11 +813,19 @@ pub(super) fn wait_for_flock(
                 source,
             }))
         })?;
+        // Poll outside both locks. If publication races the last poll,
+        // decline the flock without retiring any places and poll again.
+        if *waited && let Some(watch) = &mut watch {
+            watch.poll(flock.id(), &ticket);
+        }
         // This is acquisition, not observation: it must establish exclusive
         // ownership. The shared probe used by status and the rustc guard would
         // allow two brokkr commands to proceed together.
         let admitted = ticket.admit(&mut || {
-            flock.try_take(|| inbox.as_ref().is_some_and(super::share::Inbox::has_news))
+            flock.try_take(|| {
+                inbox.as_ref().is_some_and(super::share::Inbox::has_news)
+                    || (*waited && watch.as_ref().is_some_and(crate::restart::Watch::changed))
+            })
         });
         // Also when the admission failed after the try won.
         flock.record_win(waiter);
