@@ -469,11 +469,15 @@ fn run_selected_entries(
         for c in &mut checks {
             c.stage = Stage::PreClippy;
         }
-        tree.get(console)
-            .and_then(crate::scope::TreeSnapshot::observe_all)
-            .and_then(|()| {
-                run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
-            })
+        // Scripts need no Git inventory. Refuse only a known partial repair.
+        let inputs = match tree.get(console) {
+            Ok(tree) => tree.check_script_inputs(false),
+            Err(DevError::Interrupted) => Err(DevError::Interrupted),
+            Err(_) => Ok(()),
+        };
+        inputs.and_then(|()| {
+            run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
+        })
     };
     let elapsed = started.elapsed();
     if active_check_run()

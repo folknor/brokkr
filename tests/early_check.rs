@@ -442,6 +442,20 @@ fn script(name: &str, command: &str, rest: &str) -> String {
 }
 
 #[test]
+fn selected_scripts_can_run_without_a_complete_inventory() {
+    let fixture = Fixture::new("script_inventory", &script("gate", "echo fine", ""), &[]);
+    fixture.held.unlock().unwrap();
+    std::os::unix::fs::symlink("loop", fixture.project.join("loop")).unwrap();
+    let check = || {
+        let (stdout, status) = fixture.check(&["--script", "gate"]);
+        assert_eq!(status, Some(0), "{stdout}");
+    };
+    check();
+    fs::rename(fixture.project.join(".git"), fixture.home.join("git")).unwrap();
+    check();
+}
+
+#[test]
 fn a_selection_of_scripts_is_answered_without_the_lock() {
     let config = [
         NO_TODO,

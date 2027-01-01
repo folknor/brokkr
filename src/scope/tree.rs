@@ -212,17 +212,27 @@ impl TreeSnapshot {
     /// Scripts can read any of them, so refuse a torn repair before launch.
     /// From here on [`Self::change`] covers all of them.
     pub(crate) fn observe_all(&self) -> Result<(), DevError> {
+        self.check_script_inputs(true)
+    }
+
+    /// Only the early worker needs every observation for its change check.
+    pub(crate) fn check_script_inputs(&self, require_observation: bool) -> Result<(), DevError> {
         for rel in &self.files {
             if crate::shutdown::should_unwind() {
                 return Err(DevError::Interrupted);
             }
-            if let Some(why) = self.unfinished_repair(rel)? {
-                return Err(DevError::io_at(
-                    "cannot run scripts with an unfinished repair",
-                    &self.root.join(rel),
-                    why,
-                ));
-            }
+            let why = match self.unfinished_repair(rel) {
+                Ok(Some(why)) => why,
+                Ok(None) => continue,
+                Err(DevError::Interrupted) => return Err(DevError::Interrupted),
+                Err(error) if require_observation => return Err(error),
+                Err(_) => continue,
+            };
+            return Err(DevError::io_at(
+                "cannot run scripts with an unfinished repair",
+                &self.root.join(rel),
+                why,
+            ));
         }
         Ok(())
     }
@@ -646,8 +656,16 @@ mod tests {
             error.contains("input.md") && error.contains("cut short"),
             "{error}"
         );
+        std::os::unix::fs::symlink("bad", root.join("bad")).unwrap();
+        let locked = || {
+            TreeSnapshot::load(console, &root)
+                .unwrap()
+                .check_script_inputs(false)
+        };
+        assert!(locked().unwrap_err().to_string().contains("input.md"));
         fs::write(&path, "- text").unwrap();
-        observe().unwrap();
+        locked().unwrap();
+        assert!(observe().is_err());
     }
 
     #[test]

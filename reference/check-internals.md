@@ -99,7 +99,9 @@ name lines that aren't on disk.
 Before a script selection runs, both the worker and the locked command
 check every file in the inventory for an unfinished repair. Scripts can
 read any of them. The worker defers on a torn file and the locked command
-refuses to run the scripts if the file still needs recovery.
+refuses to run the scripts if the file still needs recovery. Only the
+worker needs a complete inventory. Under the lock a missing inventory
+or an unresolved path leaves the scripts free to run.
 
 A torn config would stop `check` before the locked run that recovers it.
 Config composition therefore reads through an unfinished repair
