@@ -189,13 +189,32 @@ pub(super) fn fanout(
     console: &ConsoleSession,
     inputs: CheckInputs<'_>,
     query: &cli::FanoutCmd,
-) -> Result<(), DevError> {
+) -> Result<check_cmd::FanoutSnapshot, DevError> {
     let check = cli::CheckCmd {
         profile: query.profile.clone(),
         ..Default::default()
     };
-    let _lock = context::reenter_command_lock(console)?;
     check_cmd::fanout(console, &plan_inputs(&check, inputs), inputs.config, query)
+}
+
+pub(super) fn graph(
+    console: &ConsoleSession,
+    inputs: CheckInputs<'_>,
+    check: &cli::CheckCmd,
+) -> Result<String, DevError> {
+    let mut ceiling = check_cmd::CheckWatchdog::arm(console, check_cmd::CHECK_CEILING)?;
+    let config = inputs.config;
+    let graph = check_cmd::cmd_check_graph(
+        console,
+        &plan_inputs(check, inputs),
+        config.rustdoc.as_ref(),
+        config
+            .lints
+            .as_ref()
+            .unwrap_or(&config::LintsConfig::default()),
+    );
+    ceiling.settle()?;
+    graph
 }
 
 /// What a check can settle before it queues for the lock: a name no entry has,
@@ -335,12 +354,6 @@ pub(super) fn run_check(
     // Charge the whole-run ceiling after the lock wait. Disarm it before
     // releasing the hold that owns the tree policy.
     let mut ceiling = check_cmd::CheckWatchdog::arm(console, check_cmd::CHECK_CEILING)?;
-    if check.graph {
-        // The graph reaches no verdict of its own.
-        let graph = check_cmd::cmd_check_graph(console, &plan, config.rustdoc.as_ref(), lints);
-        ceiling.settle()?;
-        return graph;
-    }
     if !check.textlint_names.is_empty() || !check.script_names.is_empty() {
         let selected = check_cmd::cmd_check_selected(
             console,

@@ -2369,7 +2369,7 @@ packages = ["b"]
                 gate: false,
                 ..inputs(&ws, &cfg.check, cfg.test.as_ref().unwrap())
             };
-            crate::check_cmd::graph_cmd::builds(&console, &i, &cfg).unwrap()
+            crate::check_cmd::graph_cmd::builds(&console, &i, &cfg, false).unwrap()
         };
         let edit = builds(None);
         assert!(edit.iter().all(|b| b.sweep == "first"));

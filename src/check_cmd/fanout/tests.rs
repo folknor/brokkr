@@ -98,7 +98,34 @@ fn joint_cut_and_mixed_edge_have_different_answers() -> Result<(), DevError> {
     ])];
     let report = trace(&plans, |u| u.package == "db")?;
     assert_eq!(report.outputs.len(), 4);
-    let text = render::reports(&[report], "edit", &FanoutCmd::default());
+    let reports = [report];
+    let rank = render::reports(&reports, "edit", &FanoutCmd::default());
+    assert!(
+        rank.lines()
+            .any(|line| line.split_whitespace().take(3).eq(["1", "1", "4"])),
+        "{rank}"
+    );
+    let summary = render::reports(
+        &reports,
+        "edit",
+        &FanoutCmd {
+            package: Some("db".into()),
+            ..Default::default()
+        },
+    );
+    assert!(
+        summary.contains("joint cut") && summary.contains("survives dev cut"),
+        "{summary}"
+    );
+    assert!(!summary.contains(" -> ") && !summary.contains("resolution"));
+    let text = render::reports(
+        &reports,
+        "edit",
+        &FanoutCmd {
+            details: true,
+            ..Default::default()
+        },
+    );
     for expected in [
         "joint cut",
         "normal+dev alias_3",

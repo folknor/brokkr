@@ -8,6 +8,10 @@
 //! what is kept beyond that, comes from [`configure`].
 
 mod configured;
+#[cfg(not(test))]
+mod inspect;
+#[cfg(not(test))]
+pub(crate) use inspect::Inspection;
 mod request;
 
 use std::collections::{BTreeMap, BTreeSet};

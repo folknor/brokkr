@@ -151,7 +151,7 @@ mod doctests;
 mod fanout;
 mod feature_claims;
 mod graph_cmd;
-pub(crate) use fanout::fanout;
+pub(crate) use fanout::{Snapshot as FanoutSnapshot, fanout};
 pub(crate) use graph_cmd::cmd_check_graph;
 mod fixture_lint;
 mod required_tests;

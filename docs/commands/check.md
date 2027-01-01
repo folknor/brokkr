@@ -989,7 +989,9 @@ output has no paths or hashes, so two checkouts can be compared. Two builds are
 left out: a fixture's, and the listing of all tests that a complete claim makes
 besides its lanes.
 
-brokkr takes the lock for it, and refuses the flags that shape a run.
+brokkr plans under the lock in scratch space and releases the lock before
+printing. It leaves stored builds and the workspace lockfile alone. Cargo
+can still fetch dependencies. brokkr refuses the flags that shape a run.
 
 ## Markdown-only shortcut
 

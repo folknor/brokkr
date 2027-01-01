@@ -1,34 +1,22 @@
 //! Rank disjoint sets of exposed outputs within a change. A row gives
 //! all the direct branches together so a joint cut never adds them twice.
 
-use super::{BTreeMap, BTreeSet, Exposure, FanoutCmd, Report, Route, evidence, mode, target_name};
+use super::{BTreeMap, BTreeSet, Exposure, FanoutCmd, Report, evidence, mode, target_name};
 use std::cmp::Reverse;
 
 type Group<'a> = Vec<&'a Exposure<'a>>;
 
-// Show dev cuts together with a surviving route. A dense normal graph
-// can have dozens of branches, each with its own compiler hints.
-pub(super) fn visible<'a>(hit: &'a Exposure<'_>, details: bool) -> Vec<&'a Route<'a>> {
-    let mut routes: Vec<_> = hit.routes.iter().filter(|r| details || r.dev).collect();
-    if !details
-        && let Some(best) = hit
-            .routes
-            .iter()
-            .filter(|r| !r.dev)
-            .min_by_key(|r| (!r.declared, r.witness.len()))
-    {
-        routes.push(best);
-    }
-    routes
+pub(super) fn cut(hit: &Exposure<'_>) -> bool {
+    !hit.routes.is_empty() && hit.routes.iter().all(|r| r.dev_only)
 }
 
-fn branches(hit: &Exposure<'_>, details: bool) -> String {
-    let routes = visible(hit, details);
+fn branches(hit: &Exposure<'_>) -> String {
+    let routes = &hit.routes;
     if routes.is_empty() {
         return "own targets".into();
     }
     let mut labels = Vec::new();
-    for route in &routes {
+    for route in routes {
         let mut label = route.label.clone();
         if route.declared
             && !route.witness.contains(" -> ")
@@ -42,11 +30,7 @@ fn branches(hit: &Exposure<'_>, details: bool) -> String {
         labels.push(label);
     }
     let mut result = labels.join(" | ");
-    let hidden = hit.routes.len() - routes.len();
-    if hidden > 0 {
-        result.push_str(&format!(" +{hidden} more"));
-    }
-    if hit.routes.iter().all(|r| r.dev_only) {
+    if cut(hit) {
         let cuts: BTreeSet<_> = routes.iter().map(|r| (r.id, r.name)).collect();
         result.push_str(if cuts.len() == 1 {
             " (single cut)"
@@ -59,44 +43,69 @@ fn branches(hit: &Exposure<'_>, details: bool) -> String {
     result
 }
 
+fn rank(text: &mut String, reports: &[Report<'_>], limit: usize) {
+    let mut ranking = Vec::new();
+    for report in reports {
+        let hits = report.outputs.values().filter(|h| cut(h));
+        let consumers: BTreeSet<_> = hits.clone().map(|h| &h.unit.package_id).collect();
+        ranking.push((
+            Reverse(hits.count()),
+            Reverse(report.outputs.len()),
+            report.source,
+            consumers.len(),
+            report,
+        ));
+    }
+    ranking.sort_by_key(|&(dev, total, name, _, _)| (dev, total, name));
+    text.push_str("One change per library or bin-only package. Counts overlap across changes.\n");
+    text.push_str(" Dev-only  Consumers  All compiles  Git  Package\n");
+    for &(Reverse(dev), Reverse(total), name, count, report) in ranking.iter().take(limit) {
+        text.push_str(&format!(
+            "{dev:9}  {count:9}  {total:12}  {:>3}  {name}{}\n",
+            commits(report),
+            if report.script { " *" } else { "" }
+        ));
+    }
+    if ranking.iter().take(limit).any(|row| row.4.script) {
+        text.push_str("* Excludes rebuilds triggered by build script file watches.\n");
+    }
+    text.push_str("Dev-only counts compiles with only dev-dependency paths in the consumer.\n");
+}
+
 pub(super) fn reports(reports: &[Report<'_>], profile: &str, query: &FanoutCmd) -> String {
     let mut text = format!(
         "Full Rust check [{profile}]   exposed compiles, fixed features   Git: src/ commits in 90 days\n"
     );
-    let mut ranked: Vec<_> = reports.iter().collect();
-    ranked.sort_by_key(|r| (Reverse(r.outputs.len()), r.source));
-    let mut rows = Vec::new();
     let focused = query.package.is_some();
     let limit = if query.details { usize::MAX } else { 8 };
     if !focused {
-        text.push_str(
-            "One change per library or bin-only package. Counts overlap across changes.\n",
-        );
+        rank(&mut text, reports, limit);
+        if !query.details {
+            text.push_str("Pass a package for cuts and compiler hints or --details for all paths and outputs.\n");
+            return text;
+        }
     }
-    for (i, report) in ranked.iter().enumerate() {
-        if i < limit {
-            let commits = report
-                .commits
-                .map_or_else(|| "unknown".to_owned(), |n| n.to_string());
-            let scenario = if focused {
-                format!("   one change in its {}", report.seed)
-            } else {
-                String::new()
-            };
+    let mut rows = Vec::new();
+    for report in reports {
+        if focused {
             text.push_str(&format!(
-                "{:5}  {}{scenario}   Git {commits}",
+                "{:5}  {}   one change in its {}   Git {}\n",
                 report.outputs.len(),
-                report.source
+                report.source,
+                report.seed,
+                commits(report)
             ));
-            if focused && (report.docs + report.doctests + report.scripts.len() > 0) {
+            if report.script {
+                text.push_str("Excludes rebuilds triggered by build script file watches.\n");
+            }
+            if report.docs + report.doctests + report.scripts.len() > 0 {
                 text.push_str(&format!(
-                    "   apart: {} script runs, {} doc and {} doctest nodes",
+                    "       Separately, {} script runs, {} doc and {} doctest nodes\n",
                     report.scripts.len(),
                     report.docs,
                     report.doctests
                 ));
             }
-            text.push('\n');
         }
         let mut groups: BTreeMap<_, Group<'_>> = BTreeMap::new();
         for hit in report.outputs.values() {
@@ -114,7 +123,7 @@ pub(super) fn reports(reports: &[Report<'_>], profile: &str, query: &FanoutCmd) 
                     if own {
                         "own targets".to_owned()
                     } else {
-                        branches(hit, true)
+                        branches(hit)
                     },
                     ids,
                 ))
@@ -122,37 +131,102 @@ pub(super) fn reports(reports: &[Report<'_>], profile: &str, query: &FanoutCmd) 
                 .push(hit);
         }
         for ((consumer, _, via, _), group) in groups {
-            rows.push((report.source, consumer, via, group));
+            rows.push((report, consumer, via, group));
         }
     }
-    rows.sort_by_key(|(source, consumer, via, group)| {
-        (Reverse(group.len()), *source, *consumer, via.clone())
+    rows.sort_by_key(|(report, consumer, via, group)| {
+        (
+            !cut(group[0]),
+            Reverse(group.len()),
+            report.source,
+            *consumer,
+            via.clone(),
+        )
     });
-    if !focused {
-        text.push_str("Largest groups   change -> consumer\n");
-    }
+    let mut other = 0;
     let mut omitted = 0;
-    for (i, (source, consumer, via, group)) in rows.iter().enumerate() {
-        if i >= limit && !(focused && group[0].routes.iter().any(|r| r.dev)) {
-            omitted += 1;
-            continue;
+    for (report, consumer, via, group) in &rows {
+        if !cut(group[0]) {
+            other += 1;
+            if other > limit {
+                omitted += 1;
+                continue;
+            }
         }
-        render_group(&mut text, source, consumer, via, group, query);
+        render_group(&mut text, report, consumer, via, group, query);
     }
-    if omitted > 0 || ranked.len() > limit {
+    if omitted > 0 {
         text.push_str(&format!(
-            "{omitted} smaller groups omitted. Use --details for all packages, paths and outputs.\n"
+            "{omitted} other groups omitted. Use --details for all paths and outputs.\n"
         ));
     }
-    text.push_str(
-        "Cached rustc hints can be stale. Not flagged does not prove use.\nCuts remove paths in this graph only. Features can change. Counts are not savings.\n",
-    );
+    if query.details || rows.iter().any(|row| cut(row.3[0])) {
+        text.push_str("Cached rustc hints can be stale. Not flagged does not prove use.\n");
+        text.push_str(
+            "Cuts remove paths in this graph only. Features can change. Counts are not savings.\n",
+        );
+    } else {
+        text.push_str("No compiles depend on this change through dev-dependencies alone.\n");
+    }
     text
+}
+
+fn commits(report: &Report<'_>) -> String {
+    report
+        .commits
+        .map_or_else(|| "unknown".into(), |n| n.to_string())
+}
+
+fn summary(report: &Report<'_>, hit: &Exposure<'_>) -> String {
+    if cut(hit) {
+        let names: BTreeSet<_> = hit.routes.iter().map(|r| (r.id, r.name)).collect();
+        let how = if names.len() == 1 { "single" } else { "joint" };
+        return format!(
+            "{how} cut   dev {}",
+            names
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect::<Vec<_>>()
+                .join(",\n                    ")
+        );
+    }
+    let Some(route) = hit
+        .routes
+        .iter()
+        .filter(|r| !r.dev_only)
+        .min_by_key(|r| (!r.dev, !r.declared, r.witness.len()))
+    else {
+        return "own targets".into();
+    };
+    let reason = if hit.routes.iter().any(|r| r.dev) {
+        "survives dev cut"
+    } else if hit.routes.len() > 1 {
+        "other paths remain"
+    } else {
+        "no dev cut"
+    };
+    let library = hit.unit.kind != super::TargetKind::Lib
+        && route.declared
+        && report.outputs.values().any(|other| {
+            other.unit.package_id == hit.unit.package_id
+                && other.unit.kind == super::TargetKind::Lib
+                && matches!(other.unit.mode, super::Mode::Build | super::Mode::Check)
+                && other
+                    .routes
+                    .iter()
+                    .any(|r| r.id == route.id && r.name == route.name && r.declared)
+        });
+    let extra = if library { ", also on library" } else { "" };
+    let label = route.label.split_once(" requests ").map_or_else(
+        || route.label.clone(),
+        |(base, _)| format!("{base} +features"),
+    );
+    format!("{label}   {reason}{extra}")
 }
 
 fn render_group(
     text: &mut String,
-    source: &str,
+    report: &Report<'_>,
     consumer: &str,
     via: &str,
     group: &Group<'_>,
@@ -162,40 +236,30 @@ fn render_group(
     let via = if query.details || via == "own targets" {
         via
     } else {
-        compact = branches(group[0], false);
+        compact = summary(report, group[0]);
         &compact
     };
     let targets: BTreeSet<_> = group.iter().map(|h| target_name(h.unit)).collect();
-    let mut resolutions = BTreeSet::new();
-    let mut operations = BTreeSet::new();
-    for &(sweep, op) in group.iter().flat_map(|h| &h.requests) {
-        let (verb, part) = op.split_once(' ').unwrap_or((op, ""));
-        operations.insert(verb);
-        resolutions.insert((sweep, part));
-    }
+    let source = report.source;
     let who = if query.package.is_some() {
         consumer.to_owned()
     } else {
         format!("{source} -> {consumer}")
     };
-    let ops = operations.into_iter().collect::<Vec<_>>().join("/");
-    let target_noun = if targets.len() == 1 {
+    let noun = if targets.len() == 1 {
         "target"
     } else {
         "targets"
     };
-    let resolution_noun = if resolutions.len() == 1 {
-        "resolution"
-    } else {
-        "resolutions"
-    };
     text.push_str(&format!(
-        "  {:4}  {who}   {via}   {} {target_noun}, {} {resolution_noun}, {ops}\n",
+        "  {:4}  {who}   {} {noun}   {via}\n",
         group.len(),
-        targets.len(),
-        resolutions.len()
+        targets.len()
     ));
-    let hints = evidence::summarize(text, group, query.details);
+    if !query.details && !cut(group[0]) {
+        return;
+    }
+    let hints = evidence::summarize(text, report, group, query.details);
     if query.details {
         for (hit, hint) in group.iter().zip(hints) {
             let u = hit.unit;

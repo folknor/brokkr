@@ -6,11 +6,15 @@ The examples select a change. The report and refusals explain the results.
 
 ## Choosing a change
 
-Run without a package to rank both changed packages and consumer groups.
-Each list shows up to eight entries. Give a workspace package name or a
-unique suffix after a hyphen to include its smaller dev-dependency groups
-too. An exact name wins. The summary shows dev branches and one other
-path per group. Use `--details` for every group and path.
+Run without a package to rank up to eight packages by dev-only exposure.
+For each change, brokkr counts compiles that depend on it only through
+the consumer's dev-dependencies. The next columns count distinct consumers
+of those compiles, all exposed compiles and source commits. Ties go by
+total compiles, then package name.
+
+Give a workspace package name or a unique suffix after a hyphen. An exact
+name wins. The summary shows every dev cut and up to eight other groups.
+Use `--details` for all groups, direct branches and compiler outputs.
 
 For example, compare a library change with an edit to one integration test.
 
@@ -30,22 +34,28 @@ target. The kinds are `lib`, `bin`, `test`, `example`, `bench` and
 Brokkr uses the default check profile unless you name one with
 `--profile NAME`. It includes the builds in `check --graph` for that
 profile, even on a prose-only change. It leaves out fixture lints and
-extra builds to list tests for a complete claim.
+extra builds to list tests for a complete claim. Like `check --graph`,
+it plans in scratch space. It leaves the workspace lockfile and stored
+builds alone. Cargo can still fetch dependencies.
 
 ## Reading the report
 
-The first number counts distinct compiler outputs. A test that compiles
-under three resolutions for both Clippy and test can account for six.
-`--details` lists every output with its target, mode, platform, Cargo hash
-and the requests that reach it. Script runs and documentation appear
-separately in a package report.
+Each compile counts a distinct compiler output. Several requests can
+share it. In a package report, the first count covers the whole change.
+Consumer rows divide those outputs into groups. Brokkr counts script
+runs, documentation and doctest nodes separately. It can't predict
+rebuilds from build script file watches or files a macro reads. A star
+in the ranking marks a package with a build script.
 
-Read each consumer row as a set of paths to the changed package. A
-vertical bar separates branches. A single cut removes the only path by
-dropping one dev-dependency. A joint cut needs all the listed dev branches.
-A normal dependency still supplies a path when you remove its dev
-declaration. A normal path back means the dependency itself reaches the
-consumer's library.
+A single cut removes the only path by dropping one dev-dependency.
+A joint cut needs all the listed dev branches. A normal dependency still
+supplies a path when you remove its dev declaration. The library can
+also have the dependency even if its tests don't use it.
+
+In `--details`, a vertical bar separates direct branches. Brokkr shows
+one shortest path per branch in each plan. A normal path back means the
+dependency itself reaches the consumer's library. Each output lists its
+target, mode, platform, Cargo hash and the requests that reach it.
 
 Counts for different changes overlap. Keep the feature selection in mind.
 A dev declaration can request features that other declarations also enable.
@@ -59,10 +69,13 @@ directories, shallow clones and unavailable history give `unknown`.
 
 ## Checking who uses a dependency
 
-Each direct dependency has a line of cached compiler hints. Read
-`63/64 unused` as 63 targets whose every exposed variant reported
-that dependency unused. Brokkr names exceptions and marks conflicting
-reports. Use `--details` for the full list and each output's answer.
+For dev cuts, read `63/64 unused` as 63 targets whose every exposed
+variant reported that dependency unused. Brokkr names exceptions
+and marks conflicting reports. The missing count includes targets
+missing even one report.
+If another group in the package lacks a report or has an exception,
+brokkr qualifies an otherwise unanimous result. Use `--details` for
+individual hints, including dependencies that survive a dev cut.
 
 A compiler report that omits the dependency means `not flagged`. Without
 a matching report the answer is `unknown`, including before the first
@@ -81,5 +94,5 @@ error, check the package and target names in the selected profile.
 | --- | --- | --- |
 | `unknown workspace package` | No member matches. | Use a workspace member name. |
 | `ambiguous workspace package` | Several names match. | Give the full name. |
-| `no such compiled target in this check` | The profile omits the target or the name differs. | Check `brokkr check --graph` for the kind and name. |
+| `no such compiled target in this check` | The profile omits the target or the name differs. | Check the target kind and name in the selected profile. |
 | `unsupported binary dependency` | Cargo may use a binary as a build input. | Choose a profile without that dependency. |

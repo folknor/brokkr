@@ -119,6 +119,12 @@ Each file starts with a format number. A program that reads another number
 refuses the file, since the two are installed separately. Raise it with every
 change to the format.
 
+For `check --graph` and `profiling fanout`, the inspection action stops
+after planning. The caller supplies a private target directory. Before
+resolution the front end copies the effective lockfile there if present
+and directs Cargo to resolve against that private path. The other actions
+retain Cargo's normal lockfile behavior.
+
 A unit's index is its number in the domain, so it is the same whatever was
 selected, as long as the domain is the same.
 

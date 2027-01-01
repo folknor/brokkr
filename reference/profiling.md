@@ -17,6 +17,14 @@ any widening. Validation plans, extra inventory builds and fixture lints
 aren't part of the walk. Package identity comes from Cargo metadata.
 A package operand selects seeds only, leaving the check scope intact.
 
+Both commands use the front end's inspection action. They skip the build
+store's write path and the resolving metadata query that inventories
+path packages. Each target directory gets a separate scratch directory.
+For hints, a read-only listing maps unit directories to the recorded
+shared or private target only when checkout path and identity match.
+Dispatch releases the hold after planning and reading cached hints,
+before Git history, reachability, ranking and output.
+
 ## Reachability
 
 Build a reverse index per plan using its sparse unit numbers. Start at
@@ -52,6 +60,8 @@ declaration caused a feature to turn on.
 The union retains branches from every exposed occurrence. A cut applies
 only when it removes every supplying branch. It assumes fixed resolution
 and says nothing about orphaned producers, replacement targets or time.
+The dev-only ranking counts each output with a nonempty set of exclusively
+dev branches once, including joint cuts. Consumer counts use package IDs.
 
 ## Cached compiler messages
 
@@ -71,6 +81,7 @@ text enters the report.
 
 Each hint belongs to the direct extern name, even on a path through a
 helper. Group by target kind and name within each consumer group. Report
-disagreements across variants and show sweeps where every exposed output
-reports the extern unused. The cache can be stale even when all checks
-match.
+disagreements across variants. Count a target with any missing variant
+among those missing evidence. Summarize hints only for dev cuts and check
+unanimous results against the other exposed groups of the same package.
+The cache can be stale even when all checks match.

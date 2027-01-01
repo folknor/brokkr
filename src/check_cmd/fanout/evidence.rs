@@ -6,6 +6,22 @@ use crate::fs_probe::{LeafSymlinks, read_regular};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) type Cache = BTreeMap<std::path::PathBuf, Option<BTreeSet<String>>>;
+
+/// Finish file access before releasing the planning lock. Only workspace
+/// targets with direct dependencies can contribute hints to these rows.
+pub(super) fn snapshot(builds: &[super::Build]) -> Cache {
+    let mut cache = Cache::new();
+    for unit in builds.iter().flat_map(|b| &b.plan.units) {
+        if unit.package_id.starts_with("path+") && unit.deps.iter().any(|d| !d.kinds.is_empty()) {
+            cache
+                .entry(unit.dir.clone())
+                .or_insert_with(|| cached(unit));
+        }
+    }
+    cache
+}
+
 #[derive(Deserialize)]
 struct Message {
     #[serde(rename = "$message_type")]
@@ -120,22 +136,22 @@ impl Hint {
     }
 }
 
-pub(super) fn summarize(text: &mut String, group: &[&Exposure<'_>], details: bool) -> Vec<String> {
+pub(super) fn summarize(
+    text: &mut String,
+    report: &super::Report<'_>,
+    group: &[&Exposure<'_>],
+    details: bool,
+) -> Vec<String> {
     let mut annotations = Vec::with_capacity(group.len());
     let mut by_name = BTreeMap::new();
     for hit in group {
-        let mut cache = None;
         let mut annotation = String::new();
         let mut seen = BTreeSet::new();
-        for route in super::render::visible(hit, details)
-            .into_iter()
-            .filter(|r| r.declared)
-        {
+        for route in hit.routes.iter().filter(|r| r.declared) {
             if !seen.insert(route.name) {
                 continue;
             }
-            let names = cache.get_or_insert_with(|| cached(hit.unit));
-            let hint = match names {
+            let hint = match hit.unused {
                 None => Hint::Unknown,
                 Some(unused) if unused.contains(route.name) => Hint::Unused,
                 Some(_) => Hint::Other,
@@ -150,28 +166,49 @@ pub(super) fn summarize(text: &mut String, group: &[&Exposure<'_>], details: boo
         }
         annotations.push(annotation);
     }
-    for (name, items) in by_name {
-        summarize_extern(text, name, &items, details);
+    if super::render::cut(group[0]) {
+        for (name, items) in by_name {
+            // An extern can occur in several groups of this same consumer.
+            // Never present a clean sweep here as a manifest-level finding.
+            if items.iter().all(|(_, hint)| *hint == Hint::Unused)
+                && let Some(other) = report.outputs.values().find(|hit| {
+                    hit.unit.package_id == group[0].unit.package_id
+                        && hit.routes.iter().any(|r| r.declared && r.name == name)
+                        && hit.unused.is_none_or(|set| !set.contains(name))
+                })
+            {
+                let why = if other.unused.is_some() {
+                    "not flagged"
+                } else {
+                    "missing report"
+                };
+                text.push_str(&format!(
+                    "        {name}: {why} for {} elsewhere in this package\n",
+                    target_name(other.unit)
+                ));
+            } else {
+                summarize_extern(text, name, &items, details);
+            }
+        }
     }
     annotations
 }
 
 fn summarize_extern(text: &mut String, name: &str, items: &[(&Exposure<'_>, Hint)], details: bool) {
     let mut targets = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut requests = BTreeMap::<_, Vec<_>>::new();
     for &(hit, hint) in items {
         targets
             .entry(target_name(hit.unit))
             .or_default()
             .insert(hint);
-        for &request in &hit.requests {
-            requests.entry(request).or_default().push(hint);
-        }
     }
     let mut others = Vec::new();
     let mut unused = 0;
     let mut unknown = 0;
     for (target, hints) in &targets {
+        if hints.contains(&Hint::Unknown) {
+            unknown += 1;
+        }
         if hints.len() > 1 {
             let labels = hints
                 .iter()
@@ -181,21 +218,27 @@ fn summarize_extern(text: &mut String, name: &str, items: &[(&Exposure<'_>, Hint
             others.push(format!("{target} ({labels})"));
         } else if hints.contains(&Hint::Unused) {
             unused += 1;
-        } else if hints.contains(&Hint::Unknown) {
-            unknown += 1;
-        } else {
+        } else if hints.contains(&Hint::Other) {
             others.push(target.clone());
         }
     }
-    text.push_str(&format!(
-        "        {name}: {unused}/{} unused, {unknown} unknown",
-        targets.len()
-    ));
+    text.push_str(&format!("        {name}: "));
+    if unused > 0 {
+        text.push_str(&format!("{unused}/{} unused", targets.len()));
+    } else if unknown == targets.len() && others.is_empty() {
+        text.push_str("unknown (no reports)\n");
+        return;
+    } else {
+        text.push_str("no target consistently flagged");
+    }
+    if unknown > 0 {
+        text.push_str(&format!(", {unknown} with missing reports"));
+    }
     if !others.is_empty() {
         let n = if details {
             others.len()
         } else {
-            others.len().min(6)
+            others.len().min(2)
         };
         text.push_str(&format!(", exceptions: {}", others[..n].join(", ")));
         if n < others.len() {
@@ -203,16 +246,6 @@ fn summarize_extern(text: &mut String, name: &str, items: &[(&Exposure<'_>, Hint
         }
     }
     text.push('\n');
-    if unused < targets.len() {
-        for ((sweep, op), hints) in requests {
-            if hints.iter().all(|h| *h == Hint::Unused) {
-                text.push_str(&format!(
-                    "          {sweep} {op}: all {} unused\n",
-                    hints.len()
-                ));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -274,8 +307,37 @@ mod tests {
         for plan in &plans {
             Graph::new(plan)?.trace(&mut report, &Members::new(), |u| u.index == 3)?;
         }
-        let text = render::reports(&[report], "edit", &crate::cli::FanoutCmd::default());
+        let hints = snapshot(&plans);
+        for (dir, hit) in &mut report.outputs {
+            hit.unused = hints.get(*dir).and_then(Option::as_ref);
+        }
+        let text = render::reports(
+            &[report],
+            "edit",
+            &crate::cli::FanoutCmd {
+                details: true,
+                ..Default::default()
+            },
+        );
         assert!(text.contains("test:app (unused/not flagged)"), "{text}");
+        let mut report = Report::default();
+        for plan in &plans {
+            Graph::new(plan)?.trace(&mut report, &Members::new(), |u| u.index == 3)?;
+        }
+        for (dir, hit) in &mut report.outputs {
+            if *dir != a.dir {
+                hit.unused = hints.get(*dir).and_then(Option::as_ref);
+            }
+        }
+        let text = render::reports(
+            &[report],
+            "edit",
+            &crate::cli::FanoutCmd {
+                package: Some("leaf".into()),
+                ..Default::default()
+            },
+        );
+        assert!(text.contains("1 with missing reports"), "{text}");
         fs::write(a.dir.join("fingerprint/output-other"), EMPTY)?;
         assert!(cached(&a).is_none());
         Ok(())

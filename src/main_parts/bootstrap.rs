@@ -1122,6 +1122,9 @@ mod tests {
     #[test]
     fn data_commands_reserve_stdout() {
         for (args, reserved) in [
+            (&["check"][..], false),
+            (&["check", "--graph"][..], true),
+            (&["profiling", "fanout"][..], true),
             (&["env"][..], true),
             (&["history"][..], true),
             (&["results"][..], true),

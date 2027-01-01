@@ -143,6 +143,7 @@ complete answer would require the build the edit-loop shortcut skips.
 A check that would have to queue for the lock runs its cheap phases once first
 (`src/check_cmd/preflight.rs`). The invariant: before the lock, `check` reads
 and may reject, and every source write belongs to the locked run.
+`check --graph` skips this pass because it runs no check phases.
 
 Before the early pass, `check_before_lock` rejects a nonempty libtest tail
 when a nextest sweep certainly runs. It uses the planner's package rules

@@ -31,8 +31,6 @@ use super::selection::{
     Attempt, CargoTargetSelector, ForwardedArgs, LaneEntry, PhaseSelection, Resolution,
     ResolutionRun, lane_kind, lane_runs_doctests,
 };
-#[cfg(not(test))]
-use super::sweep_plans::plan_args;
 use super::{Phase, diagnostics, doctests, member_check, nextest_lane, support};
 use crate::build_purpose::environment::{merged_env, sweep_cargo_env};
 use crate::config::{LintsConfig, RustdocConfig};
@@ -48,11 +46,9 @@ pub(crate) fn cmd_check_graph(
     inputs: &PlanInputs<'_>,
     rustdoc: Option<&RustdocConfig>,
     lints: &LintsConfig,
-) -> Result<(), DevError> {
-    let graph = walk(console, inputs, rustdoc, lints, None)?;
-    console
-        .write_stdout(&graph.render())
-        .map_err(DevError::from)
+) -> Result<String, DevError> {
+    let graph = walk(console, inputs, rustdoc, lints, None, false)?;
+    Ok(graph.render())
 }
 
 pub(super) struct Build {
@@ -65,6 +61,7 @@ pub(super) fn builds(
     console: &ConsoleSession,
     inputs: &PlanInputs<'_>,
     cfg: &crate::config::DevConfig,
+    evidence: bool,
 ) -> Result<Vec<Build>, DevError> {
     let mut result = Vec::new();
     let defaults = LintsConfig::default();
@@ -74,6 +71,7 @@ pub(super) fn builds(
         cfg.rustdoc.as_ref(),
         cfg.lints.as_ref().unwrap_or(&defaults),
         Some(&mut result),
+        evidence,
     )?;
     Ok(result)
 }
@@ -84,11 +82,16 @@ fn walk<'a, 'b>(
     rustdoc: Option<&RustdocConfig>,
     lints: &LintsConfig,
     builds: Option<&'b mut Vec<Build>>,
+    evidence: bool,
 ) -> Result<Graph<'a, 'b>, DevError> {
+    #[cfg(test)]
+    let _ = evidence;
     let mut graph = Graph {
         console,
         root: inputs.project_root,
         blocks: Vec::new(),
+        #[cfg(not(test))]
+        inspection: crate::front::Inspection::new(console, evidence)?,
         builds,
         #[cfg(not(test))]
         plans: HashMap::new(),
@@ -157,6 +160,8 @@ struct Graph<'a, 'b> {
     console: &'a ConsoleSession,
     root: &'a Path,
     blocks: Vec<Block>,
+    #[cfg(not(test))]
+    inspection: crate::front::Inspection<'a>,
     /// Profiles share most builds, and each is planned once.
     #[cfg(not(test))]
     plans: HashMap<(Vec<String>, Env), Rc<Plan>>,
@@ -207,14 +212,15 @@ impl Graph<'_, '_> {
             if let Some(plan) = self.plans.get(&key) {
                 return Ok(Rc::clone(plan));
             }
-            let plan = Rc::new(plan_args(
-                self.console,
-                self.root,
-                args,
-                &key.1,
-                owner,
-                phase,
-            )?);
+            let args: Vec<_> = args.iter().map(String::as_str).collect();
+            let env: Vec<_> = key
+                .1
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let mut call = crate::front::Call::new(&args, self.root, &env, owner);
+            call.phase = Some(phase);
+            let plan = Rc::new(self.inspection.plan(&call)?);
             self.plans.insert(key, Rc::clone(&plan));
             Ok(plan)
         }
@@ -603,6 +609,7 @@ pub(super) fn requests(
         cfg.rustdoc.as_ref(),
         &LintsConfig::default(),
         None,
+        false,
     )?
     .requests)
 }

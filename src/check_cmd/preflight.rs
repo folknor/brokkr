@@ -582,6 +582,7 @@ pub(crate) enum Next {
 /// compile or script check refuses anyway goes straight to that refusal.
 pub(crate) fn early_pass_applies(check: &crate::cli::CheckCmd) -> bool {
     !check.audit
+        && !check.graph
         && crate::hold::inherited_capability_hash().is_none()
         && !crate::hold::inside_admitted_compilation()
         && !crate::hold::inside_script_check()

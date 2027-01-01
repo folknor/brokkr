@@ -104,14 +104,16 @@ pub(super) fn run(
     {
         return Ok(());
     }
+    let graph = matches!(&cli.command, Command::Check(check) if check.graph);
+    let inspecting = graph || matches!(&cli.command, Command::Profiling(_));
     let inspects = cli::CommandSpec::inspects_own_files(&cli.command);
-    if !inspects && spec.initializes_project_state(&cli.command, reads_only) {
+    if !inspecting && !inspects && spec.initializes_project_state(&cli.command, reads_only) {
         init_project_state(console, state_root.map(project::ProjectRoot::as_path));
     }
     let lock_policy = spec.lock_for(reads_only);
     // Dispatch owns the reservation through handler and lock cleanup. The first
     // fresh hold that carries this reservation opens and prunes the log.
-    let run_log = match spec.run_log_for(reads_only || inspects) {
+    let run_log = match spec.run_log_for(reads_only || inspects || inspecting) {
         Some(kind) => {
             let Some(root) = state_root else {
                 return Err(DevError::Internal(
@@ -129,6 +131,7 @@ pub(super) fn run(
     // Their output is all brokkr's own and their result is a verdict on the
     // tree. The other commands have effects or data each caller asked for.
     let shared = detection
+        .filter(|_| !inspecting)
         .filter(|_| {
             matches!(
                 &cli.command,
@@ -177,6 +180,7 @@ pub(super) fn run(
     // can be swept.
     let maintenance = lock
         .as_mut()
+        .filter(|_| !inspecting)
         .and_then(lockfile::LockGuard::take_maintenance)
         .map(|phase| {
             crate::maintenance::run(
@@ -224,6 +228,7 @@ pub(super) fn run(
         None => spec.uses_worktree(&cli.command)?,
     };
     if let Some(lock) = &lock
+        && !inspecting
         && !historical
         && let Some((_, build)) = roots
     {
@@ -263,7 +268,10 @@ pub(super) fn run(
             action: cli::ProfilingAction::Fanout(query),
         }) => {
             let config = CheckConfig::resolve(console, detection, fallback_roots.as_ref())?;
-            super::check::fanout(console, config.inputs(), query)
+            let snapshot = super::check::fanout(console, config.inputs(), query);
+            drop(tree_edit);
+            drop(lock);
+            return crate::cargo_env::seal(snapshot.and_then(|s| s.print(console, query)));
         }
         Command::CheckHistory(query) => {
             let root = state_root
@@ -464,6 +472,18 @@ pub(super) fn run(
             ),
         Command::Deps(deps) => run_deps(console, deps, lock.as_ref(), detection),
         // Startup routes the audit past dispatch.
+        Command::Check(check) if check.graph => {
+            let inputs = check_config
+                .as_ref()
+                .ok_or_else(|| DevError::Internal("check resolves its config".into()))?
+                .inputs();
+            let text = super::check::graph(console, inputs, check);
+            drop(tree_edit);
+            drop(lock);
+            return crate::cargo_env::seal(
+                text.and_then(|s| console.write_stdout(&s).map_err(DevError::from)),
+            );
+        }
         Command::Check(check) => run_check(
             console,
             check,

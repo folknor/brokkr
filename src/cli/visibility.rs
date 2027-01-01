@@ -65,6 +65,7 @@ pub(crate) enum WorktreePolicy {
 pub(crate) enum StdoutPolicy {
     Console,
     Reserved,
+    CheckGraph,
     InstallNames,
     DepsData,
     LockData,
@@ -113,7 +114,7 @@ macro_rules! commands {
 }
 
 commands! {
-Check => ("check", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Check), &["cargo"]; Console),
+Check => ("check", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Check), &["cargo"]; CheckGraph),
 Profiling => ("profiling", Visibility::Any, Optional, Blocking, false, None, &["cargo"]; Reserved),
 CheckHistory => ("check-history", Visibility::Any, Optional, None, false, None, &[]; Reserved),
 Clippy => ("clippy", Visibility::Any, Optional, Blocking, true, Some(RunLogKind::Shared), &["cargo"]; Console),
@@ -176,6 +177,7 @@ impl CommandSpec {
         match self.stdout {
             StdoutPolicy::Console => false,
             StdoutPolicy::Reserved => true,
+            StdoutPolicy::CheckGraph => matches!(command, Command::Check(check) if check.graph),
             StdoutPolicy::InstallNames => {
                 matches!(
                     command,

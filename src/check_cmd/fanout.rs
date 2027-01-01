@@ -19,12 +19,19 @@ mod render;
 #[cfg(test)]
 mod tests;
 
+pub(crate) struct Snapshot {
+    workspace: std::sync::Arc<metadata::CargoMetadata>,
+    builds: Vec<Build>,
+    profile: Option<String>,
+    hints: evidence::Cache,
+}
+
 pub(crate) fn fanout(
     console: &ConsoleSession,
     inputs: &PlanInputs<'_>,
     cfg: &DevConfig,
     query: &FanoutCmd,
-) -> Result<(), DevError> {
+) -> Result<Snapshot, DevError> {
     let profile = super::effective_profile_name(inputs.test_cfg, inputs.profile_name)?;
     let workspace = metadata::load(
         console,
@@ -33,58 +40,98 @@ pub(crate) fn fanout(
         &[],
         None,
     )?;
-    let members: BTreeMap<_, _> = workspace
+    if query.package.is_some() {
+        sources(&members(&workspace), query.package.as_deref())?;
+    }
+    let evidence = query.package.is_some() || query.details;
+    let builds = graph_cmd::builds(console, inputs, cfg, evidence)?;
+    let hints = if evidence {
+        evidence::snapshot(&builds)
+    } else {
+        evidence::Cache::new()
+    };
+    Ok(Snapshot {
+        workspace,
+        builds,
+        profile,
+        hints,
+    })
+}
+
+fn members(workspace: &metadata::CargoMetadata) -> Members<'_> {
+    workspace
         .packages
         .iter()
         .filter(|p| workspace.is_member(&p.id))
         .map(|p| (p.id.to_string(), p))
-        .collect();
-    let sources = sources(&members, query.package.as_deref())?;
-    let builds = graph_cmd::builds(console, inputs, cfg)?;
-    let graphs: Vec<_> = builds.iter().map(Graph::new).collect::<Result<_, _>>()?;
-    let mut reports = Vec::new();
-    for (id, package) in sources {
-        let target = query.target.as_deref();
-        let library = package.targets.iter().any(|t| {
-            t.kind.iter().any(|k| {
-                matches!(
-                    k.as_str(),
-                    "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "proc-macro"
-                )
-            })
-        });
-        let seed = target.unwrap_or(if library { "library" } else { "programs" });
-        let mut report = Report {
-            source: &package.name,
-            seed,
-            commits: frequency(console, package)?,
-            ..Report::default()
-        };
-        for graph in &graphs {
-            graph.trace(&mut report, &members, |u| {
-                u.package_id == *id
-                    && target.map_or_else(
-                        || {
-                            u.kind
-                                == if library {
-                                    TargetKind::Lib
-                                } else {
-                                    TargetKind::Bin
-                                }
-                        },
-                        |name| name == target_name(u),
+        .collect()
+}
+
+impl Snapshot {
+    pub(crate) fn print(
+        &self,
+        console: &ConsoleSession,
+        query: &FanoutCmd,
+    ) -> Result<(), DevError> {
+        let members = members(&self.workspace);
+        let sources = sources(&members, query.package.as_deref())?;
+        let builds = &self.builds;
+        let graphs: Vec<_> = builds.iter().map(Graph::new).collect::<Result<_, _>>()?;
+        let mut reports = Vec::new();
+        for (id, package) in sources {
+            let target = query.target.as_deref();
+            let library = package.targets.iter().any(|t| {
+                t.kind.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "lib" | "rlib" | "cdylib" | "dylib" | "staticlib" | "proc-macro"
                     )
-            })?;
+                })
+            });
+            let seed = target.unwrap_or(if library { "library" } else { "programs" });
+            let mut report = Report {
+                source: &package.name,
+                seed,
+                script: package
+                    .targets
+                    .iter()
+                    .any(|t| t.kind.iter().any(|k| k == "custom-build")),
+                commits: frequency(console, package)?,
+                ..Report::default()
+            };
+            for graph in &graphs {
+                graph.trace(&mut report, &members, |u| {
+                    u.package_id == *id
+                        && target.map_or_else(
+                            || {
+                                u.kind
+                                    == if library {
+                                        TargetKind::Lib
+                                    } else {
+                                        TargetKind::Bin
+                                    }
+                            },
+                            |name| name == target_name(u),
+                        )
+                })?;
+            }
+            if target.is_some() && report.outputs.is_empty() {
+                return Err(DevError::Refused(format!(
+                    "no such compiled target in this check: {seed}"
+                )));
+            }
+            for (dir, hit) in &mut report.outputs {
+                hit.unused = self.hints.get(*dir).and_then(Option::as_ref);
+            }
+            reports.push(report);
         }
-        if target.is_some() && report.outputs.is_empty() {
-            return Err(DevError::Refused(format!(
-                "no such compiled target in this check: {seed}"
-            )));
-        }
-        reports.push(report);
+        let text = render::reports(
+            &reports,
+            self.profile.as_deref().unwrap_or("unprofiled"),
+            query,
+        );
+        console.write_stdout(&text).map_err(DevError::from)
     }
-    let text = render::reports(&reports, profile.as_deref().unwrap_or("unprofiled"), query);
-    console.write_stdout(&text).map_err(DevError::from)
 }
 
 type Members<'a> = BTreeMap<String, &'a CargoPackage>;
@@ -150,6 +197,7 @@ struct Report<'a> {
     source: &'a str,
     seed: &'a str,
     commits: Option<u64>,
+    script: bool,
     outputs: BTreeMap<&'a Path, Exposure<'a>>,
     scripts: BTreeSet<&'a Path>,
     docs: usize,
@@ -158,6 +206,7 @@ struct Report<'a> {
 
 struct Exposure<'a> {
     unit: &'a Unit,
+    unused: Option<&'a BTreeSet<String>>,
     requests: BTreeSet<(&'a str, &'a str)>,
     routes: BTreeSet<Route<'a>>,
 }
@@ -360,6 +409,7 @@ impl<'a> Report<'a> {
     fn record(&mut self, unit: &'a Unit, build: &'a Build) -> Result<&mut Exposure<'a>, DevError> {
         let exposure = self.outputs.entry(&unit.dir).or_insert_with(|| Exposure {
             unit,
+            unused: None,
             requests: BTreeSet::new(),
             routes: BTreeSet::new(),
         });

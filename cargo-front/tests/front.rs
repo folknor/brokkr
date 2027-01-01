@@ -399,6 +399,27 @@ fn start(launch: &Launch) -> Output {
 }
 
 #[test]
+fn inspection_leaves_missing_and_stale_lockfiles_alone() -> std::io::Result<()> {
+    let project = Project::new("inspect");
+    let mut request = project.request(Operation::Build);
+    request.action = Action::Inspect;
+    let lock = project.root.join("Cargo.lock");
+    let (_, outcome) = project.run(&request).passed();
+    assert!(outcome.compiled.is_empty());
+    assert!(!lock.exists());
+    let custom = project.root.join("elsewhere/Cargo.lock");
+    fs::create_dir(custom.parent().expect("lock directory"))?;
+    fs::write(&custom, "version = 4\n")?;
+    request
+        .config
+        .push("resolver.lockfile-path='elsewhere/Cargo.lock'".into());
+    project.run(&request).passed();
+    assert_eq!(fs::read_to_string(&custom)?, "version = 4\n");
+    assert!(!lock.exists());
+    Ok(())
+}
+
+#[test]
 fn a_selection_builds_a_part_of_the_same_graph() {
     let whole = Project::new("whole");
     let (_, all) = whole.run(&whole.request(Operation::Test)).passed();

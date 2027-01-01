@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of every file here. Raise it with any change to their shape or
 /// meaning.
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 /// The front end's executable name.
 pub const FRONT_END: &str = "brokkr-cargo";
@@ -186,6 +186,8 @@ pub enum Action {
     /// Write the plan and stop. No compiler runs, though cargo may create the
     /// target directory and its lock files.
     Plan,
+    /// Plan in a private target with a private copy of the workspace lockfile.
+    Inspect,
     Compile,
 }
 

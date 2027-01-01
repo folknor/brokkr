@@ -69,7 +69,7 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let selection = domain::select(&mut bcx, &request.domain, &request.select)?;
     let (plan, runner) = plan::make(&bcx, &selection)?;
     brokkr_build_plan::write(&request.plan, &plan)?;
-    if request.action == Action::Plan {
+    if request.action != Action::Compile {
         return Ok(());
     }
     let mut cache = crate::freshness::Cache::new();

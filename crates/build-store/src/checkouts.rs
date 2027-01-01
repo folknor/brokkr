@@ -57,6 +57,33 @@ impl Members {
     }
 }
 
+impl crate::Listing {
+    /// Look up a previous reservation without claiming a directory or
+    /// borrowing another checkout's compiler messages.
+    pub fn recorded_target(&self, checkout: &str) -> Result<Option<PathBuf>, Error> {
+        let Some(stamp) = identity(Path::new(checkout))? else {
+            return Ok(None);
+        };
+        let token = self
+            .0
+            .db()
+            .query_row(
+                "SELECT token FROM checkouts WHERE checkout = ?1 AND identity = ?2",
+                params![checkout, stamp],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        let target = self.0.target();
+        Ok(match token {
+            Some(None) => Some(target),
+            Some(Some(name)) if RunToken::parse(&name).is_some() => {
+                Some(target.join(COPIES).join(name))
+            }
+            _ => None,
+        })
+    }
+}
+
 impl Store {
     /// Reserve the same directory a later build will use, for callers that
     /// need to set up the test environment before starting the build.
