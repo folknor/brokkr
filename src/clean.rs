@@ -352,13 +352,7 @@ fn clean_target_dir(
                 "cannot resolve Cargo's target directory, so the verify output and isolated \
                  targets were not checked: {error}"
             );
-            if c.dry_run {
-                console.warn(&message);
-                c.partial.set(true);
-                Ok(None)
-            } else {
-                c.absorb(console, Err(DevError::Config(message)))
-            }
+            c.absorb(console, Err(DevError::Config(message)))
         }
     }
 }
@@ -477,6 +471,11 @@ fn clean_steps(
     }
 
     crate::shutdown::check_stop()?;
+    if dry_run && target_dir.is_none() {
+        return Err(DevError::Refused(
+            "incomplete clean preview: Cargo's target directory could not be resolved".into(),
+        ));
+    }
     // Each failure was printed where it happened; this is the summary.
     match c.failures.get() {
         0 => Ok(()),
@@ -845,13 +844,7 @@ pub(crate) fn cargo_clean_package(
         &mut fail,
     )?;
 
-    let discarded = discard_builds(console, target, scope, &member_ids);
-    if let Err(error) = discarded {
-        if matches!(error, DevError::Interrupted) {
-            return Err(error);
-        }
-        fail("the build store", &error);
-    }
+    discard_builds(console, target, scope, &member_ids)?;
     let claim = crate::reservations::Mutation::claim(console, &destinations, &[])?;
     console.run_msg(&format!("cargo clean -p {shown}"));
     let passes = clean_passes(&custom, &targets);
@@ -1050,8 +1043,7 @@ fn clean_isolated_targets(
     if swept.removed > 0 {
         c.hits.set(c.hits.get() + swept.removed);
         console.run_msg(&format!(
-            "{} {} in {}",
-            c.verb(),
+            "retired {} in {}",
             output::count(swept.removed, "isolated target dir"),
             output::path(&target_dir.join(crate::isolated_target::CONTAINER))
         ));
@@ -1349,7 +1341,7 @@ mod tests {
     use super::{CleanOpts, cargo_clean_summary, cmd_clean, layout};
 
     #[test]
-    fn preview_works_without_cargo_and_leaves_project_state_alone() {
+    fn preview_reports_missing_cargo_and_leaves_project_state_alone() {
         let console = &crate::output::ConsoleSession::new();
         let root = crate::test_scratch::cargo_fixture("lockless_preview");
         std::fs::write(root.join("brokkr.toml"), "project = \"preview\"\n").unwrap();
@@ -1361,7 +1353,7 @@ mod tests {
         std::fs::create_dir_all(state.test_hung_dir()).unwrap();
         std::fs::write(&candidate, b"snapshot").unwrap();
 
-        cmd_clean(
+        let error = cmd_clean(
             console,
             &detected.config,
             &detected.project,
@@ -1376,7 +1368,8 @@ mod tests {
                 dry_run: true,
             },
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(error.to_string().contains("incomplete clean preview"));
 
         assert_eq!(std::fs::read(candidate).unwrap(), b"snapshot");
         assert!(!state.root().join(".sidecar.lock").exists());

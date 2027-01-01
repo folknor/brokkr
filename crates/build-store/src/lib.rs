@@ -54,12 +54,15 @@ pub use attempt::{Attempt, Built, Sweep, Work, orphan_request};
 pub use budget::{Budget, Evicted, Space, enforce};
 pub use checkouts::{Members, artifact_target};
 pub use closures::{Census, CensusTarget, ConfiguredBuild};
-pub use collect::{Collected, Disposed, dispose, trash_bytes, wait_for_disposal};
+pub use collect::{Collected, Disposed, dispose, dispose_marked, trash_bytes, wait_for_disposal};
 pub use libraries::pin_libraries;
 pub use usage::{RootUsage, TestSpace, TestSpending, Usage};
 
 /// The store's directory inside the target directory.
 pub const CONTAINER: &str = ".brokkr-build";
+
+/// Proof of ownership kept until disposal of an isolated cache finishes.
+pub const ISOLATED_MARKER: &str = ".brokkr-isolated-target";
 
 const TARGET: &str = "target";
 const ATTEMPTS: &str = "attempts";
@@ -108,7 +111,7 @@ impl Store {
         files::create_dir_all(target)?;
         let root = canonical(target)?.join(CONTAINER);
         claim(&root)?;
-        let access = admit(&root, lock)?;
+        let access = admit(&root, lock, true)?;
         for name in [TARGET, ATTEMPTS, TRASH] {
             files::create_dir_all(&root.join(name))?;
         }
@@ -158,7 +161,7 @@ impl Store {
             return Ok(None);
         }
         let root = canonical(target)?.join(CONTAINER);
-        let access = admit(&root, lock)?;
+        let access = admit(&root, lock, false)?;
         let Some(db) = records::existing(&root.join(RECORDS))? else {
             return Ok(None);
         };
@@ -199,7 +202,7 @@ impl Store {
 pub fn reserve_existing(target: &Path, lock: &Metadata) -> Result<Option<File>, Error> {
     let root = target.join(CONTAINER);
     if marked(&root)? {
-        admit(&root, lock).map(Some)
+        admit(&root, lock, false).map(Some)
     } else {
         Ok(None)
     }
@@ -297,13 +300,17 @@ pub fn may_reap(root: &Path, lock: &Metadata, mut retry: impl FnMut() -> bool) -
 /// Serialize only admission on the directory. The marker stays shared-locked
 /// throughout use. No contender can enter during the non-atomic downgrade,
 /// and after a crash the next exclusive owner replaces any stale identity.
-fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
+fn admit(root: &Path, lock: &Metadata, wait: bool) -> Result<File, Error> {
     use std::fs::TryLockError;
     use std::io::Write as _;
 
     let fail = |e| Error::io("lock", root, e);
     let gate = File::open(root).map_err(fail)?;
-    gate.lock().map_err(fail)?;
+    if wait {
+        gate.lock().map_err(fail)?;
+    } else {
+        gate.try_lock().map_err(|e| fail(e.into()))?;
+    }
     let marker = File::open(root.join(MARKER)).map_err(fail)?;
     let owner = root.join("owner");
     let identity = lock_identity(lock);
@@ -333,7 +340,7 @@ fn admit(root: &Path, lock: &Metadata) -> Result<File, Error> {
         }
         Err(TryLockError::Error(error)) => return Err(fail(error)),
     }
-    marker.lock_shared().map_err(fail)?;
+    marker.try_lock_shared().map_err(|e| fail(e.into()))?;
     Ok(marker)
 }
 

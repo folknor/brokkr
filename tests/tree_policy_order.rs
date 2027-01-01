@@ -466,12 +466,11 @@ fn main() {
 fn ordinary_build_and_plain_clean_recover_abandoned_targets() {
     let fixture = Compile::new("abandoned");
     let container = fixture.target.join(".brokkr-targets");
-    // Only the old recipe was listed, and retirement renamed it before
-    // the first build in this checkout could enlist its own store.
+    // Listing another target for budgeting does not authorize a sweep there.
     let retired = fixture
         .home
         .with_file_name("old-target")
-        .join(".brokkr-targets/.retire-one");
+        .join(".brokkr-targets/.retire-11111111111111111111111111111111");
     fs::create_dir_all(&retired).unwrap();
     fs::write(
         retired.join(".brokkr-isolated-target"),
@@ -480,19 +479,16 @@ fn ordinary_build_and_plain_clean_recover_abandoned_targets() {
     .unwrap();
     fs::write(
         fixture.home.join(".brokkr/build-stores"),
-        format!(
-            "{}\n",
-            retired.with_file_name(".rustflags-before").display()
-        ),
+        format!("{}\n", retired.with_file_name(".fixture-before").display()),
     )
     .unwrap();
     for (name, args) in [("normal", RUN), ("plain", &["clean"][..])] {
         let gone = fixture.project.join("vanished");
         fs::create_dir(&gone).unwrap();
         for (leaf, owner) in [
-            (".rustflags-gone", &gone),
-            (".rustflags-old", &fixture.other),
-            (".retire-interrupted", &fixture.other),
+            (".fixture-gone", &gone),
+            (".fixture-old", &fixture.other),
+            (".retire-22222222222222222222222222222222", &fixture.other),
             (".fixture-legacy", &fixture.other),
         ] {
             let path = container.join(leaf);
@@ -504,7 +500,7 @@ fn ordinary_build_and_plain_clean_recover_abandoned_targets() {
                 format!("brokkr isolated target v2\n{}\0", owner.display())
             };
             fs::write(&marker, record).unwrap();
-            if leaf == ".rustflags-old" {
+            if leaf == ".fixture-old" {
                 fs::File::open(marker)
                     .unwrap()
                     .set_modified(std::time::UNIX_EPOCH)
@@ -514,8 +510,69 @@ fn ordinary_build_and_plain_clean_recover_abandoned_targets() {
         fs::remove_dir(gone).unwrap();
         fixture.run(&fixture.home, name, args).finish(true);
         assert_eq!(fs::read_dir(&container).unwrap().count(), 0);
-        assert!(!retired.exists());
+        assert!(retired.exists());
     }
+}
+
+#[test]
+fn isolated_disposal_runs_with_the_global_lock_free() {
+    let fixture = Compile::new("slow_disposal");
+    fixture.run(&fixture.home, "warm", RUN).finish(true);
+    let container = fixture.target.join(".brokkr-targets");
+    let leaf = container.join(".fixture-large");
+    let payload = leaf.join("out");
+    fs::create_dir_all(&payload).unwrap();
+    fs::write(
+        leaf.join(".brokkr-isolated-target"),
+        "brokkr isolated target v1\n",
+    )
+    .unwrap();
+    fs::File::create(payload.join("large"))
+        .unwrap()
+        .set_len(100_000_000_000)
+        .unwrap();
+    fs::set_permissions(&payload, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Stall the command between unlocking and disposal. Keep the global
+    // lock ourselves through exit, so a second acquisition would hang.
+    let history = fixture.home.join(".local/share/brokkr/history.db");
+    let db = rusqlite::Connection::open(&history).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let mut run = fixture.run(&fixture.home, "retry", RUN);
+    run.until("history after retirement", |pid| {
+        !leaf.exists() && has_open(pid, &history)
+    });
+    let lock = fs::File::open(fixture.home.join(".brokkr/brokkr.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let retired = fs::read_dir(&container)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(retired.join("out/large").exists());
+    db.execute_batch("ROLLBACK").unwrap();
+    run.finish(true);
+    assert!(!retired.exists(), "{}", run.output());
+}
+
+#[test]
+fn a_missing_pinned_toolchain_makes_preview_incomplete() {
+    let fixture = Compile::new("missing_preview");
+    fs::write(
+        fixture.project.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel = 'brokkr-no-such-toolchain'\n",
+    )
+    .unwrap();
+    let mut command = brokkr(&fixture.home, &fixture.project, &["clean", "--dry-run"]);
+    command.env_remove("RUSTUP_TOOLCHAIN");
+    let mut run = fixture.spawn(command, "preview");
+    run.finish(false);
+    assert!(
+        run.output().contains("incomplete clean preview"),
+        "{}",
+        run.output()
+    );
 }
 
 #[test]
@@ -591,8 +648,8 @@ fn preview_resolves_a_members_workspace_and_configured_target() {
 fn preview_and_clean_select_the_same_checkout_in_a_shared_target() {
     let fixture = Compile::new("shared_preview");
     let container = fixture.target.join(".brokkr-targets");
-    let mine = container.join(".rustflags-mine");
-    let other = container.join(".rustflags-other");
+    let mine = container.join(".fixture-mine");
+    let other = container.join(".fixture-other");
     let legacy = container.join(".fixture-old");
     for (path, owner) in [(&mine, &fixture.project), (&other, &fixture.other)] {
         fs::create_dir_all(path).unwrap();
@@ -617,8 +674,8 @@ fn preview_and_clean_select_the_same_checkout_in_a_shared_target() {
     let preview = run("preview", &["clean", "--dry-run"]);
     for expected in [
         "would remove isolated target",
-        ".rustflags-mine (2",
-        ".rustflags-other for checkout",
+        ".fixture-mine (2",
+        ".fixture-other for checkout",
         ".fixture-old (",
     ] {
         assert!(preview.contains(expected), "{preview}");
@@ -645,11 +702,20 @@ fn another_lock_cannot_reap_a_compile_or_clean_its_caches() {
     fs::create_dir_all(&leaf).unwrap();
     let marker = leaf.join(".brokkr-isolated-target");
     fs::write(&marker, "brokkr isolated target v1\n").unwrap();
-    for (name, args) in [("second", RUN), ("clean", &["clean"][..])] {
+    for (name, args) in [
+        ("second", RUN),
+        ("clean", &["clean"][..]),
+        ("package", &["clean", "--cargo", "sample"]),
+    ] {
         let mut contender = fixture.run(&fixture.other, name, args);
         contender.finish(false);
         assert!(
             contender.output().contains("another brokkr lock"),
+            "{}",
+            contender.output()
+        );
+        assert!(
+            !contender.output().contains("cargo clean -p"),
             "{}",
             contender.output()
         );

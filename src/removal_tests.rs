@@ -138,21 +138,6 @@ fn an_unsearchable_empty_directory_and_links_in_the_tree_go() {
 }
 
 #[test]
-fn clearing_a_directory_keeps_it_and_the_named_entry() {
-    let root = scratch("clear");
-    file(&root.join("marker"));
-    file(&root.join("debug/deps/x"));
-    file(&root.join("loose"));
-    let dir = File::open(&root).unwrap();
-    clear_dir(&Tally::default(), &dir, OsStr::new("marker"), &root).unwrap();
-    let left: Vec<_> = fs::read_dir(&root)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(left, ["marker"]);
-}
-
-#[test]
 fn a_mount_is_refused_as_an_operand() {
     let error = open_dir(&File::open("/").unwrap(), OsStr::new("proc")).unwrap_err();
     assert!(error.to_string().contains("across a mount"), "{error}");

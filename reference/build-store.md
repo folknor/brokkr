@@ -30,8 +30,9 @@ A store is `TARGET/.brokkr-build/`, with links in `TARGET` resolved:
 | `attempts/TOKEN/` | Request, plan and outcome of one attempt, and its locks |
 | `trash/` | Batches that wait for deletion |
 
-brokkr deletes nothing outside this directory. It refuses a directory of that
-name without the marker, as `src/isolated_target.rs` does for its caches.
+Store collection stays inside this directory. Brokkr refuses a directory
+of that name without the marker, as `src/isolated_target.rs` does for
+its caches.
 
 ## Copies of a workspace
 
@@ -201,8 +202,9 @@ holding Cargo's directory lock.
 The reap retries gate contention and propagates probe errors before the
 command starts work. Clean uses the stricter `idle_store` for isolated
 leaf removal. It requires an idle marker and idle attempt directories
-even for the same global lock. It keeps the gate during removal. Both
-probes rely on the store layout.
+even for the same global lock. It keeps the gate through retirement.
+Budget admission and adjacent cache sweeps skip a busy gate immediately.
+Both probes rely on the store layout.
 A profile symlink that places a Cargo lock outside the store can hide
 its association with the store.
 
@@ -311,6 +313,10 @@ name, so a deleter never sees half of one.
 
 `main` calls `build_store::dispose` after the command's verdict is printed. If
 brokkr is killed there, the next command that opens the store goes on.
+
+The same deleter takes retired isolated targets as marked batches in
+their own container (`reference/clean.md`). They stay out of the budget's
+synchronous disposal pass. Only the post-lock queue deletes them.
 
 ## The budget
 

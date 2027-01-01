@@ -95,8 +95,9 @@ for what they remove.
 
 ## Space freed
 
-A clean that removed something ends by saying how much space that freed, a
-clean with failures included:
+Clean reports the space it freed, even if some steps failed. It leaves
+out isolated targets because brokkr deletes their contents after reporting
+the result. If only those targets went, clean reports their count alone.
 
 ```text
 [run]     freed about 6.7G
@@ -356,7 +357,8 @@ In the build store, brokkr matches a bare package name only against
 workspace members. A full package ID selects that ID. Brokkr removes their
 units in every profile and for every target, with their programs and
 documentation. It settles interrupted builds before selecting units and
-refuses while a build is using them.
+refuses while a build is using them. If the store refuses or fails, brokkr
+skips every Cargo pass and continues the routine clean.
 
 Cargo cleans one profile layout per invocation, so brokkr runs one pass per
 profile and target, all in Cargo's resolved target and build directories.
@@ -459,17 +461,22 @@ Use `brokkr clean --all-projects` to remove all marked isolated caches
 under the current Cargo target directory. Preview the scope first with
 `brokkr clean --all-projects --dry-run`.
 
-Ordinary builds already remove abandoned caches in known target directories.
-Plain clean does the same in the current target directory. Brokkr finishes
-interrupted removals, clears abandoned staging directories and removes
+Ordinary builds and plain clean sweep abandoned caches only in the
+current target directory. A bench sweeps there before claiming its recipe.
+Brokkr finishes interrupted removals, clears abandoned stages and removes
 older marked caches without an owner. It also removes caches whose checkout
 has disappeared or that no recipe has claimed for seven days. Reusing a
 cache renews those seven days even when Cargo has nothing to compile.
 
-Every sweep respects reservations on the container and checks for active
-builds. If another lock protects the main store, clean leaves all isolated
-caches alone. Clean keeps links and entries without a valid marker. Inspect
-them before deleting them by hand. The same applies to flat
+A sweep checks launch reservations and active builds. It leaves busy
+caches for a later command without waiting. Brokkr moves each cache aside
+under the lock and deletes its contents after releasing the lock. If that
+fails, brokkr warns and retries in place on a later sweep.
+
+If another lock protects the main store, clean leaves all isolated caches
+alone. Brokkr only takes names it generates. Clean keeps links and
+nonempty directories without a valid marker. Inspect them before deleting
+them by hand. The same applies to flat
 `TARGET/rustflags-*`, `unify-*` and `fixture-*` directories with a Cargo
 cache tag. A tag alone doesn't establish ownership.
 
@@ -493,8 +500,9 @@ size. Hard links count once per target. An incomplete walk shows
 `size unknown`. Like an actual clean, the preview asks `cargo metadata`
 for the target directory, including workspace and Cargo config settings.
 It disables automatic toolchain installation and leaves the checkout
-unchanged. If Cargo can't resolve the target, the preview warns and skips
-that part of the listing.
+unchanged. If Cargo can't resolve the target, the preview still lists
+other candidates. It ends with an incomplete preview error and exits
+nonzero.
 
 An actual clean checks for abandoned sidecar FIFOs and decides which
 maintenance entries have no writers.

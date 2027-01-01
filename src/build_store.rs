@@ -4,8 +4,7 @@
 //! `brokkr_build_store` keeps one target directory's builds. The budget is the
 //! host's, so every store that is opened is listed in the per-user state
 //! directory, one path to a line. Only holders of the brokkr lock write that
-//! list, collect or evict. A missing store drops out unless its path
-//! still identifies a container with isolated targets to sweep.
+//! list, collect or evict. A missing store drops out.
 //!
 //! Deleting takes no lock. A command queues what it has moved aside, and
 //! [`dispose`] deletes it after the command has let go of the lock and said
@@ -115,6 +114,7 @@ enum Waiting {
     Store(PathBuf),
     /// A directory of brokkr's own that was moved aside.
     Tree(PathBuf),
+    Isolated(PathBuf, (u64, u64)),
 }
 
 static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
@@ -129,6 +129,10 @@ fn wait(one: Waiting) {
 /// Delete `tree` after the lock is released.
 pub(crate) fn delete_later(tree: PathBuf) {
     wait(Waiting::Tree(tree));
+}
+
+pub(crate) fn retire_isolated(path: PathBuf, identity: (u64, u64)) {
+    wait(Waiting::Isolated(path, identity));
 }
 
 /// Delete everything queued. What fails stays where it is, and the next
@@ -147,6 +151,11 @@ pub(crate) fn dispose(console: &ConsoleSession) {
                 }
                 for error in brokkr_build_store::dispose(&target).failures {
                     console.warn(&error.to_string());
+                }
+            }
+            Waiting::Isolated(path, identity) => {
+                if let Err(error) = crate::isolated_target::dispose(&path, identity) {
+                    console.warn(&format!("cannot remove {}: {error}", output::path(&path)));
                 }
             }
             Waiting::Tree(tree) => match std::fs::remove_dir_all(&tree) {
@@ -187,29 +196,12 @@ fn target_of(store: &Store) -> &Path {
     store.root().parent().unwrap_or(store.root())
 }
 
-fn isolated_base(target: &Path) -> Option<&Path> {
-    target
-        .parent()
-        .filter(|dir| dir.ends_with(crate::isolated_target::CONTAINER))
-        .and_then(Path::parent)
-}
-
 fn enlist(list: &Path, target: &Path) -> io::Result<()> {
     let mut known = listed(list)?;
     if known.contains(target) {
         return Ok(());
     }
-    // An interrupted rename can leave only a retired leaf. Keep one
-    // route to each nonempty container even if its last store is gone.
-    let mut bases = BTreeSet::new();
-    known.retain(|path| {
-        path.join(CONTAINER).is_dir()
-            || isolated_base(path).is_some_and(|base| {
-                bases.insert(base.to_owned())
-                    && std::fs::read_dir(base.join(crate::isolated_target::CONTAINER))
-                        .is_ok_and(|mut entries| entries.next().is_some())
-            })
-    });
+    known.retain(|path| path.join(CONTAINER).is_dir());
     known.insert(target.to_owned());
     if let Some(parent) = list.parent() {
         std::fs::create_dir_all(parent)?;
@@ -267,12 +259,10 @@ pub(crate) enum When<'a> {
     After,
 }
 
-/// Sweep before opening other stores for the budget, or taking the
-/// shared container lock for a bench. A busy store waits for another run.
+/// A bench sweeps before taking its shared container lock. Unlike a
+/// build in the main store, it needs separate admission to that store.
 pub(crate) fn sweep_abandoned(console: &ConsoleSession, base: &Path, lock: &std::fs::Metadata) {
-    use crate::isolated_target::{self, Scope, Selection};
-
-    if !base.join(isolated_target::CONTAINER).is_dir() {
+    if !base.join(crate::isolated_target::CONTAINER).is_dir() {
         return;
     }
     let access =
@@ -287,6 +277,11 @@ pub(crate) fn sweep_abandoned(console: &ConsoleSession, base: &Path, lock: &std:
             return;
         }
     };
+    sweep_local(console, base);
+}
+
+fn sweep_local(console: &ConsoleSession, base: &Path) {
+    use crate::isolated_target::{self, Scope, Selection};
     let swept = isolated_target::sweep(
         console,
         base,
@@ -300,7 +295,7 @@ pub(crate) fn sweep_abandoned(console: &ConsoleSession, base: &Path, lock: &std:
     }
     if swept.removed > 0 {
         console.run_msg(&format!(
-            "removed {} in {}",
+            "retired {} in {}",
             output::count(swept.removed, "abandoned isolated target"),
             output::path(base)
         ));
@@ -316,23 +311,15 @@ pub(crate) fn fit(
     when: &When<'_>,
 ) -> Result<(), DevError> {
     let lock = hold.lock_metadata()?;
+    if matches!(when, When::Before(_)) {
+        // The current store is already admitted. A bench also swept its
+        // parent before claiming the recipe.
+        sweep_local(console, target_of(store));
+    }
     let mut others = Vec::new();
     if let Some(list) = crate::user_dirs::build_stores() {
         let known = listed(&list)
             .map_err(|error| DevError::io_at("cannot read the list of stores", &list, error))?;
-        if matches!(when, When::Before(_)) {
-            // A bench may have listed only the leaf store. Group those
-            // by base so each container gets one pass, even after a rename.
-            let bases: BTreeSet<_> = known
-                .iter()
-                .map(|target| isolated_base(target).unwrap_or(target))
-                // A recipe already swept its base before taking a shared lock.
-                .filter(|base| Some(*base) != isolated_base(target_of(store)))
-                .collect();
-            for base in bases {
-                sweep_abandoned(console, base, &lock);
-            }
-        }
         for target in known {
             if target == target_of(store) {
                 continue;

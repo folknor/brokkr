@@ -26,26 +26,25 @@
 //! Builds sweep abandoned leaves. Each claim renews the marker even on a
 //! warm build, when nothing else in the leaf need change.
 //! Cleanup also claims the container against launch reservations. The claim
-//! covers the original and retired names used by a single removal.
+//! covers retirement. The build store disposes of the private batch later.
 
 use crate::output::ConsoleSession;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::error::DevError;
-use crate::removal::{self, Tally};
+use crate::removal;
 
 /// The directory under Cargo's target base holding every isolated cache.
 pub(crate) const CONTAINER: &str = ".brokkr-targets";
 
-/// The ownership record inside each leaf.
-const MARKER: &str = ".brokkr-isolated-target";
+use brokkr_build_store::ISOLATED_MARKER as MARKER;
 const OWNER_PREFIX: &[u8] = b"brokkr isolated target v2\n";
 const LEGACY_MARKER: &[u8] = b"brokkr isolated target v1\n";
 
@@ -136,7 +135,7 @@ fn publish(
         let record = [OWNER_PREFIX, owner.as_os_str().as_bytes(), b"\0"].concat();
         create_file_at(&dir, OsStr::new(MARKER), &record)?;
         create_file_at(&dir, OsStr::new("CACHEDIR.TAG"), CACHEDIR_TAG)?;
-        renameat2(container, &staging, container, leaf, libc::RENAME_NOREPLACE)
+        rename(container, &staging, leaf)
     })();
     match staged {
         Ok(()) => Ok(true),
@@ -195,16 +194,8 @@ pub(crate) struct Scope<'a> {
 pub(crate) fn sweep(console: &ConsoleSession, base: &Path, scope: Scope<'_>) -> Swept {
     let mut out = Swept::default();
     let container_path = base.join(CONTAINER);
-    let base_fd = match open_followed(base) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
-        Err(e) => {
-            out.failures
-                .push(format!("cannot open {}: {e}", crate::output::path(base)));
-            return out;
-        }
-    };
-    let container = match open_dir_at(&base_fd, OsStr::new(CONTAINER)) {
+    let container = match open_followed(base).and_then(|fd| open_dir_at(&fd, OsStr::new(CONTAINER)))
+    {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
         Err(e) if is_not_dir(&e) => {
@@ -219,51 +210,34 @@ pub(crate) fn sweep(console: &ConsoleSession, base: &Path, scope: Scope<'_>) -> 
             return out;
         }
     };
-    if scope.preview {
-        return sweep_container(console.reclaimed(), &container, &container_path, scope);
-    }
-    let claim =
-        crate::reservations::Mutation::claim(console, &[&container_path], &[]).and_then(|claim| {
-            claim.check_entry_at(&container_path, &fd_path(&container).join("."))?;
-            Ok(claim)
-        });
-    let _claim = match claim {
-        Ok(claim) => claim,
-        Err(e) if crate::reservations::is_refusal(&e) => {
-            out.blocked = Some(e.to_string());
-            return out;
-        }
+    let guard = || {
+        container.try_lock().map_err(io::Error::from)?;
+        crate::reservations::Mutation::try_rename_guard(
+            console,
+            &container_path,
+            &fd_path(&container).join("."),
+        )
+    };
+    let _guard = match (!scope.preview).then(guard).transpose() {
+        Ok(guard) => guard,
         Err(e) => {
-            out.failures.push(format!(
-                "cannot claim {}: {e}",
-                crate::output::path(&container_path)
-            ));
+            if crate::reservations::is_refusal(&e) {
+                out.blocked = Some(e.to_string());
+            } else {
+                out.failures.push(format!(
+                    "cannot claim {}: {e}",
+                    crate::output::path(&container_path)
+                ));
+            }
             return out;
         }
     };
-    if let Err(error) = container.try_lock() {
-        out.failures.push(format!(
-            "cannot lock {} for cleanup: {error}",
-            crate::output::path(&container_path)
-        ));
-        return out;
-    }
-    sweep_container(console.reclaimed(), &container, &container_path, scope)
-}
-
-fn sweep_container(
-    tally: &Tally,
-    container: &File,
-    container_path: &Path,
-    scope: Scope<'_>,
-) -> Swept {
-    let mut out = Swept::default();
-    let entries = match std::fs::read_dir(fd_path(container)) {
-        Ok(entries) => entries,
+    let entries = match std::fs::read_dir(fd_path(&container)) {
+        Ok(entries) => entries.collect::<Vec<_>>(),
         Err(e) => {
             out.failures.push(format!(
                 "cannot list {}: {e}",
-                crate::output::path(container_path)
+                crate::output::path(&container_path)
             ));
             return out;
         }
@@ -279,41 +253,13 @@ fn sweep_container(
             Err(e) => {
                 out.failures.push(format!(
                     "cannot list {}: {e}",
-                    crate::output::path(container_path)
+                    crate::output::path(&container_path)
                 ));
                 continue;
             }
         };
         let shown = container_path.join(&name);
-        let private = private_name(&name);
-        if !private && !crate::target_namespace::is_isolated_leaf(&name) {
-            out.kept.push((shown, "not a name brokkr allocates"));
-            continue;
-        }
-        if private && !scope.preview {
-            // An empty staging or retired directory holds no data and is
-            // never a destination anything is handed, so it simply goes.
-            match removal::remove_at(tally, container, &name, libc::AT_REMOVEDIR) {
-                Ok(()) => {
-                    out.removed += 1;
-                    continue;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
-                Err(e) if is_not_dir(&e) => {
-                    out.kept.push((shown, "not a directory"));
-                    continue;
-                }
-                Err(e) => {
-                    out.failures.push(format!(
-                        "cannot remove {}: {e}",
-                        crate::output::path(&shown)
-                    ));
-                    continue;
-                }
-            }
-        }
-        match visit(tally, container, &name, &shown, scope) {
+        match visit(&container, &name, &shown, scope) {
             Ok(Action::Removed) => out.removed += 1,
             Ok(Action::Preview(size)) => out.preview.push((shown, size)),
             Ok(Action::Other(owner)) => out.other.push((shown, owner)),
@@ -335,13 +281,11 @@ enum Action {
 }
 
 /// Decide on the pinned directory before retiring it or measuring it.
-fn visit(
-    tally: &Tally,
-    container: &File,
-    name: &OsStr,
-    shown: &Path,
-    scope: Scope<'_>,
-) -> io::Result<Action> {
+fn visit(container: &File, name: &OsStr, shown: &Path, scope: Scope<'_>) -> io::Result<Action> {
+    let private = private_name(name);
+    if !private && !crate::target_namespace::is_isolated_leaf(name) {
+        return Ok(Action::Keep("not a name brokkr allocates"));
+    }
     let child = match open_dir_at(container, name) {
         Ok(fd) => fd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Action::Keep("gone meanwhile")),
@@ -349,13 +293,14 @@ fn visit(
         Err(e) => return Err(e),
     };
     match marker(&child)? {
-        None if scope.preview
-            && private_name(name)
-            && std::fs::read_dir(fd_path(&child))?.next().is_none() => {}
+        None if private && std::fs::read_dir(fd_path(&child))?.next().is_none() => {
+            if !scope.preview {
+                std::fs::remove_dir(fd_path(container).join(name))?;
+                return Ok(Action::Removed);
+            }
+        }
         None => return Ok(Action::Keep("no ownership marker")),
-        Some((Marker::Owned(owner), file))
-            if !private_name(name) && !scope.selection.includes(&owner) =>
-        {
+        Some((Marker::Owned(owner), file)) if !private && !scope.selection.includes(&owner) => {
             const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
             let expired = file
                 .metadata()?
@@ -375,6 +320,12 @@ fn visit(
             &fd_path(container).join(name),
         )));
     }
+    if let Err(error) = child.try_lock() {
+        return match error {
+            std::fs::TryLockError::WouldBlock => Ok(Action::Keep("busy")),
+            std::fs::TryLockError::Error(error) => Err(error),
+        };
+    }
     let _gate =
         brokkr_build_store::idle_store(&fd_path(&child).join(brokkr_build_store::CONTAINER))?;
     let identity = id(&child)?;
@@ -383,7 +334,7 @@ fn visit(
     } else {
         let token = brokkr_lock::RunToken::try_mint()?;
         let retired = OsString::from(format!("{RETIRED}{}", token.as_str()));
-        renameat2(container, name, container, &retired, libc::RENAME_NOREPLACE)?;
+        rename(container, name, &retired)?;
         retired
     };
     // A leaf already retired skipped the rename, which a mount refuses, so
@@ -392,30 +343,50 @@ fn visit(
     if id(&leaf)? != identity {
         // Something replaced the name between the check and the rename.
         if retired != name {
-            renameat2(container, &retired, container, name, libc::RENAME_NOREPLACE).map_err(
-                |e| {
-                    io::Error::other(format!(
-                        "it was replaced during clean and left at {}: {e}",
-                        crate::output::path(Path::new(&retired))
-                    ))
-                },
-            )?;
+            rename(container, &retired, name).map_err(|e| {
+                io::Error::other(format!(
+                    "it was replaced during clean and left at {}: {e}",
+                    crate::output::path(Path::new(&retired))
+                ))
+            })?;
         }
         return Ok(Action::Keep("replaced during clean"));
     }
-    removal::clear_dir(tally, &leaf, OsStr::new(MARKER), shown)?;
-    removal::remove_at(tally, &leaf, OsStr::new(MARKER), 0)?;
-    removal::remove_at(tally, container, &retired, libc::AT_REMOVEDIR)?;
+    crate::build_store::retire_isolated(shown.with_file_name(retired), identity);
     Ok(Action::Removed)
 }
 
 fn private_name(name: &OsStr) -> bool {
-    let bytes = name.as_bytes();
-    [STAGING, RETIRED].iter().any(|p| {
-        bytes
-            .strip_prefix(p.as_bytes())
-            .is_some_and(|rest| !rest.is_empty())
+    name.to_str().is_some_and(|name| {
+        [STAGING, RETIRED].iter().any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(brokkr_lock::RunToken::parse)
+                .is_some()
+        })
     })
+}
+
+/// Reopen only the batch we queued, even if a parent was replaced.
+pub(crate) fn dispose(path: &Path, identity: (u64, u64)) -> io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::other("missing isolated batch name"));
+    };
+    let container = File::open(parent)?;
+    let leaf = match removal::open_dir(&container, name) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if id(&leaf)? != identity || marker(&leaf)?.is_none() {
+        return Ok(());
+    }
+    let root = std::fs::read_link(fd_path(&leaf))?;
+    let mounts = std::fs::read("/proc/self/mountinfo")?;
+    if crate::host::storage::mountinfo::entries(&mounts).any(|mount| mount.point.starts_with(&root))
+    {
+        return Err(io::Error::other("mount inside isolated target"));
+    }
+    brokkr_build_store::dispose_marked(&fd_path(&container).join(name), &leaf)
+        .map_err(io::Error::other)
 }
 
 #[derive(Debug, PartialEq)]
@@ -496,84 +467,39 @@ fn fd_path(file: &File) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
-fn cstr(name: &OsStr) -> io::Result<CString> {
-    CString::new(name.as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul in path"))
-}
-
-fn check(rc: libc::c_int) -> io::Result<libc::c_int> {
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc)
-    }
-}
-
-/// Cargo's base, reached through any links the user put on the way.
+/// Cargo's base can follow links, but every entry below it must be real.
 fn open_followed(path: &Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .custom_flags(libc::O_DIRECTORY)
         .open(path)
 }
 
 fn open_dir_at(parent: &File, name: &OsStr) -> io::Result<File> {
-    let name = cstr(name)?;
-    // SAFETY: a valid directory descriptor and a NUL-terminated name.
-    let fd = check(unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    })?;
-    // SAFETY: `fd` is a fresh descriptor this call owns.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(fd_path(parent).join(name))
 }
 
 fn mkdirat(parent: &File, name: &OsStr) -> io::Result<()> {
-    let name = cstr(name)?;
-    // SAFETY: a valid directory descriptor and a NUL-terminated name.
-    check(unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o755) }).map(drop)
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(fd_path(parent).join(name))
 }
 
 fn create_file_at(parent: &File, name: &OsStr, bytes: &[u8]) -> io::Result<()> {
-    let name = cstr(name)?;
-    // SAFETY: a valid directory descriptor and a NUL-terminated name.
-    let fd = check(unsafe {
-        libc::openat(
-            parent.as_raw_fd(),
-            name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o644 as libc::c_uint,
-        )
-    })?;
-    // SAFETY: `fd` is a fresh descriptor this call owns.
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    file.write_all(bytes)
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(fd_path(parent).join(name))?
+        .write_all(bytes)
 }
 
-fn renameat2(
-    from_dir: &File,
-    from: &OsStr,
-    to_dir: &File,
-    to: &OsStr,
-    flags: libc::c_uint,
-) -> io::Result<()> {
-    let from = cstr(from)?;
-    let to = cstr(to)?;
-    // SAFETY: valid directory descriptors and NUL-terminated names.
-    check(unsafe {
-        libc::renameat2(
-            from_dir.as_raw_fd(),
-            from.as_ptr(),
-            to_dir.as_raw_fd(),
-            to.as_ptr(),
-            flags,
-        )
-    })
-    .map(drop)
+fn rename(parent: &File, from: &OsStr, to: &OsStr) -> io::Result<()> {
+    let dir = fd_path(parent);
+    crate::cargo_config_strip::transaction::rename_noreplace(&dir.join(from), &dir.join(to))
 }
 
 #[cfg(test)]
@@ -620,7 +546,7 @@ mod tests {
     fn reusing_a_recipe_renews_its_marker() {
         let console = &ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "renew");
-        let dir = leaf(&base, ".rustflags-recipe");
+        let dir = leaf(&base, ".fixture-recipe");
         claim(console, &dir, &base).unwrap();
         File::open(dir.join(MARKER))
             .unwrap()
@@ -660,12 +586,17 @@ mod tests {
     fn automatic_cleanup_respects_another_lock_on_either_store() {
         let console = &ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "foreign_lock");
-        let dir = leaf(&base, ".rustflags-busy");
+        let dir = leaf(&base, ".fixture-busy");
         claim(console, &dir, &base.join("gone")).unwrap();
         let ours = base.metadata().unwrap();
         let theirs = dir.metadata().unwrap();
         for target in [&base, &dir] {
             let store = brokkr_build_store::Store::open(target, &theirs).unwrap();
+            let gate = File::open(store.root()).unwrap();
+            gate.try_lock().unwrap();
+            crate::build_store::sweep_abandoned(console, &base, &ours);
+            assert!(dir.is_dir());
+            drop(gate);
             crate::build_store::sweep_abandoned(console, &base, &ours);
             assert!(store.root().is_dir() && dir.is_dir());
         }
@@ -699,7 +630,7 @@ mod tests {
             Err(DevError::Refused(_))
         ));
         // An empty unmarked leaf is not adopted either.
-        let empty = leaf(&base, ".rustflags-v1-sweep-0");
+        let empty = leaf(&base, ".fixture-empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(matches!(
             claim(console, &empty, &base),
@@ -745,17 +676,24 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "stage_order");
         let container = base.join(CONTAINER);
-        let owned = container.join(".claim-owned");
-        let foreign = container.join(".claim-tag");
+        let owned = container.join(".claim-00000000000000000000000000000000");
+        let foreign = container.join(".claim-11111111111111111111111111111111");
         std::fs::create_dir_all(&owned).unwrap();
         std::fs::create_dir(&foreign).unwrap();
         std::fs::write(owned.join(MARKER), LEGACY_MARKER).unwrap();
         let tag = foreign.join("CACHEDIR.TAG");
         std::fs::write(&tag, CACHEDIR_TAG).unwrap();
 
+        for name in [".claim-empty", ".retire-foreign", ".rustflags-not-a-recipe"] {
+            let path = container.join(name);
+            std::fs::create_dir(&path).unwrap();
+            if name != ".claim-empty" {
+                std::fs::write(path.join(MARKER), LEGACY_MARKER).unwrap();
+            }
+        }
         let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 1);
-        assert_eq!(swept.kept.len(), 1);
+        assert_eq!(swept.kept.len(), 4);
         assert!(!owned.exists());
         assert_eq!(std::fs::read(tag).unwrap(), CACHEDIR_TAG);
     }
@@ -765,17 +703,30 @@ mod tests {
         let console = &crate::output::ConsoleSession::new();
         let base = crate::test_scratch::SCRATCH.dir("isolated_target", "leftovers");
         let container = base.join(CONTAINER);
-        std::fs::create_dir_all(container.join(".claim-empty")).unwrap();
-        let retired = container.join(".retire-half");
+        std::fs::create_dir_all(container.join(".claim-22222222222222222222222222222222")).unwrap();
+        let retired = container.join(".retire-33333333333333333333333333333333");
         std::fs::create_dir_all(retired.join("debug")).unwrap();
         std::fs::write(retired.join(MARKER), LEGACY_MARKER).unwrap();
-        let partial = container.join(".claim-partial");
+        let partial = container.join(".claim-44444444444444444444444444444444");
         std::fs::create_dir_all(&partial).unwrap();
         std::fs::write(partial.join(MARKER), b"brokkr").unwrap();
         let swept = sweep(console, &base, ALL);
         assert_eq!(swept.removed, 2);
         assert_eq!(swept.kept.len(), 1);
-        assert!(partial.is_dir() && !retired.exists());
+        assert!(partial.is_dir() && retired.is_dir());
+        assert_eq!(sweep(console, &base, ALL).removed, 1);
+        assert_eq!(std::fs::read_dir(&container).unwrap().count(), 2);
+        let batch = File::open(&retired).unwrap();
+        let identity = id(&batch).unwrap();
+        batch.try_lock().unwrap();
+        dispose(&retired, identity).unwrap();
+        assert!(retired.join("debug").exists());
+        drop(batch);
+        let other = File::open(&partial).unwrap();
+        brokkr_build_store::dispose_marked(&retired, &other).unwrap();
+        assert!(retired.join("debug").exists() && partial.join(MARKER).exists());
+        dispose(&retired, identity).unwrap();
+        assert!(!retired.exists());
     }
 
     #[test]

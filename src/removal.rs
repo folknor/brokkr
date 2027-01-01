@@ -15,7 +15,7 @@
 //! walk each one twice.
 //!
 //! [`remove_tree`] is the one recursive remover of the reservation gate,
-//! lease reclamation, the isolated target sweep and serve retirement. It
+//! lease reclamation and serve retirement. It
 //! crosses no mount at or below its operand, and reports `NotFound` only for
 //! a missing operand: callers read that as "already gone", which must never
 //! describe a tree left half removed.
@@ -225,8 +225,8 @@ impl Inventory {
         let opened = open_same(&parent, &name, entry.identity)
             .map_err(|e| below("cannot open", root, &e))?;
         let mut walk = Walk::new(Act::Observe(self), root);
-        walk.enter(name, &entry, opened, None)?;
-        walk.run(Some(&parent))
+        walk.enter(name, &entry, opened)?;
+        walk.run(&parent)
     }
 
     fn see(&mut self, entry: &Entry) {
@@ -269,20 +269,6 @@ pub(crate) fn remove_dir(tally: &Tally, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// `unlinkat` of one entry of a pinned directory.
-pub(crate) fn remove_at(
-    tally: &Tally,
-    parent: &File,
-    name: &OsStr,
-    flags: libc::c_int,
-) -> io::Result<()> {
-    let name = CString::new(name.as_bytes())?;
-    let entry = stat_at(parent, &name).ok();
-    unlink_at(parent, &name, flags)?;
-    tally.removed(entry.map_or(0, |entry| entry.releasable()));
-    Ok(())
-}
-
 /// What [`remove_tree`] may take as its operand.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Accept {
@@ -317,17 +303,8 @@ pub(crate) fn remove_tree(
     }
     let root = open_same(parent, &name, entry.identity)?;
     let mut walk = Walk::new(Act::Remove(tally), shown);
-    walk.enter(name, &entry, root, None)?;
-    walk.run(Some(parent))
-}
-
-/// Remove everything in the pinned `dir` except the entry `keep`. The caller
-/// opened `dir` through [`open_dir`], so it is no mount itself.
-pub(crate) fn clear_dir(tally: &Tally, dir: &File, keep: &OsStr, shown: &Path) -> io::Result<()> {
-    let mut walk = Walk::new(Act::Remove(tally), shown);
-    let entry = Entry::of(&dir.metadata()?);
-    walk.enter(CString::default(), &entry, dir.try_clone()?, Some(keep))?;
-    walk.run(None)
+    walk.enter(name, &entry, root)?;
+    walk.run(parent)
 }
 
 /// Open the directory `name` in `parent`, refusing a link and a mount.
@@ -403,13 +380,7 @@ impl<'a> Walk<'a> {
     /// the identity they were listed with. The listing is finished first: it
     /// is read once however many subdirectories follow, and never while the
     /// directory changes under it.
-    fn enter(
-        &mut self,
-        name: CString,
-        entry: &Entry,
-        dir: File,
-        keep: Option<&OsStr>,
-    ) -> io::Result<()> {
+    fn enter(&mut self, name: CString, entry: &Entry, dir: File) -> io::Result<()> {
         let names = match list(&dir) {
             Ok(names) => names,
             Err(e) => {
@@ -419,9 +390,6 @@ impl<'a> Walk<'a> {
         };
         let mut pending = Vec::new();
         for child in names {
-            if keep == Some(child.as_os_str()) {
-                continue;
-            }
             let child_name = CString::new(child.as_bytes())?;
             let done = stat_at(&dir, &child_name).and_then(|found| {
                 if found.directory {
@@ -459,9 +427,7 @@ impl<'a> Walk<'a> {
         Ok(())
     }
 
-    /// Empty the entered root, then remove it from `parent`; without one the
-    /// root stays.
-    fn run(mut self, parent: Option<&File>) -> io::Result<()> {
+    fn run(mut self, parent: &File) -> io::Result<()> {
         while let Some(frame) = self.stack.last_mut() {
             if let Some((name, identity)) = frame.pending.pop() {
                 let opened = open_same(self.top_dir()?, &name, identity).and_then(|child| {
@@ -469,7 +435,7 @@ impl<'a> Walk<'a> {
                     Ok((child, entry))
                 });
                 match opened {
-                    Ok((child, entry)) => self.enter(name, &entry, child, None)?,
+                    Ok((child, entry)) => self.enter(name, &entry, child)?,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => {
                         let error = below("cannot open", &self.at(&name), &e);
@@ -480,10 +446,7 @@ impl<'a> Walk<'a> {
             }
             let Some(done) = self.stack.pop() else { break };
             let holder = if self.stack.is_empty() {
-                match parent {
-                    Some(parent) => parent,
-                    None => return Ok(()),
-                }
+                parent
             } else {
                 self.reopen_top(&done)?;
                 self.top_dir()?

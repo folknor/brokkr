@@ -40,35 +40,30 @@ A lookup error alone doesn't establish absence. Claim renews the pinned
 marker under the shared container lock. Private staging and retirement
 names need no owner match or age check.
 
-Before budget enforcement opens other stores, brokkr groups listed
-isolated stores by their target base and sweeps each base once per pass.
-When pruning missing stores, brokkr keeps one path per nonempty isolated
-container so an interrupted rename cannot hide the last leaf.
-A bench sweeps its own base before claiming the container for a recipe.
-These passes leave busy caches for a later build.
+Before enforcing the budget, a build sweeps only the target it builds in.
+The stray reap covers that target. The host list grants no permission to
+sweep other containers. A bench reserves its base store if present and
+sweeps before sharing the container lock through the recipe build.
 
-Clean removes only marked leaves. It pins the leaf, renames it to a private
-`.retire-*` name, checks that the renamed directory is the one it inspected,
-deletes the payload, and removes the marker last, so an interrupted removal
-keeps its marker and the next clean resumes it. Empty `.claim-*` and
-`.retire-*` directories go by `rmdir`, which removes no data; anything
-unmarked, a link, or a name brokkr does not allocate is kept and named. The
-marker proves who allocated a leaf, not who wrote into it later: a build
-pointed inside a marked leaf goes with it. The guarantee covers process
-interruption, not power loss; a lost marker leaves a named directory, never
-a wrong deletion. An outside writer in a retired leaf can leave it nonempty
-without its marker, which later cleans keep and name.
+The sweep takes the container lock exclusively. It tries the launch
+lease serial lock once and treats even free records as reservations.
+It holds that lock through the renames. For each candidate it also tries
+the directory lock and the leaf store's admission gate, marker and
+attempt locks. A front end can outlive its caller or still be starting
+when the caller dies. Contention leaves the cache for a later command.
 
-Before sweeping, clean reserves the main store if it exists, even when
-it has no records yet. A bench holds a shared flock on the cache container
-from before publication through the build. Clean takes that flock
-exclusively for the sweep. This covers the interval before a leaf has a
-store. For each marked leaf, clean also takes the store admission gate
-through retirement and deletion. It checks that the marker is free and
-locks each attempt directory exclusively through removal. A front end
-can outlive its caller or still be starting when the caller dies.
-These checks work across distinct global locks, where launch reservations
-alone cannot exclude a writer.
+Only generated leaf names qualify. Private names take a 32-digit
+lowercase hex token. Empty private directories go by `rmdir`. The sweep
+pins a marked leaf and checks its identity after renaming it to
+`.retire-TOKEN`. It queues an existing retirement under the same name.
+The marker proves allocation. Files written there by hand go too.
+
+After unlock, brokkr checks the directory identity and marker again
+and checks the mount table for nested mounts. It hands the batch to
+the build store's deleter. The batch lock excludes a second deleter.
+Removing the marker last allows a later sweep to finish after process
+interruption. A marker lost to power failure leaves a nonempty directory
+for inspection.
 
 Flat `rustflags-*`, `unify-*` and `fixture-*` directories at the target
 root, where older brokkrs put these caches, carry no record. Clean names the
@@ -137,7 +132,7 @@ estimate of attributable allocation:
   a figure to report.
 
 `remove_tree` is the one recursive remover of the reservation gate, lease
-reclamation, the isolated target sweep and serve retirement. Its contract:
+reclamation and serve retirement. Its contract:
 
 - `NotFound` means a missing operand and nothing else. Clean, maintenance and
   serve retirement read it as already gone, and retirement then drops the
@@ -166,7 +161,8 @@ or a size brokkr can't read, marks the figure incomplete.
 
 A build store's units are renamed into its trash under the lock and deleted
 after it (`reference/build-store.md`). Clean credits them when they are
-renamed, by the sizes the store has recorded.
+renamed, by the sizes the store has recorded. Isolated caches have no
+recorded total. Clean reports the count and omits them from the tally.
 
 ## Shared build store
 
@@ -179,7 +175,8 @@ unrelated target directories.
 For `--cargo`, `Store::for_budget` admits an existing store without
 collection. `Store::discard` recovers dead attempts before checking for
 live ones. The discard queues trash for disposal and matches a bare
-name against the workspace's full package IDs. Cargo's own passes can
+name against the workspace's full package IDs. A failed discard stops
+the Cargo sweep before its first pass. Cargo's own passes can
 still remove artifacts with matching names outside the store.
 
 ## Results are not artifacts
@@ -300,7 +297,8 @@ paths.
 Both modes use the workspace metadata query to resolve the target.
 Preview uses the audit environment to disable rustup auto-installation.
 It leaves toolchain pins and Cargo config in place. If the query fails,
-preview warns and continues with candidates outside the target.
+preview continues with candidates outside the target and returns an
+incomplete preview error.
 The isolated sweep shares its marker and owner checks with removal. It
 skips the reservation, lock and rename steps and uses the removal walk
 to count each inode's blocks once per selected leaf.
@@ -312,8 +310,7 @@ a non-blocking write to detect a reader.
 
 A real clean reports lease reclamation before maintenance checks its own
 candidates. Clean's named removals and maintenance's leftovers take a write
-claim for each candidate. The isolated target sweep claims the container
-through the renames to retired names and deletion. `--cargo` resolves the
+claim for each candidate. `--cargo` resolves the
 target and build directories, and with no package named the workspace
 members, with metadata under the prepared environment, then claims both
 roots and lends the one claim to every Cargo pass, one per profile and
