@@ -60,7 +60,11 @@ impl Host {
     }
 
     fn brokkr(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_brokkr"));
+        self.command(env!("CARGO_BIN_EXE_brokkr").as_ref(), args)
+    }
+
+    fn command(&self, exe: &std::path::Path, args: &[&str]) -> Command {
+        let mut command = Command::new(exe);
         command
             .args(args)
             .current_dir(&self.project)
@@ -223,13 +227,15 @@ fn install(host: &Host, args: &[&str]) -> Command {
 #[test]
 fn self_install_queues_then_restarts_outside_the_hold() {
     let host = bootstrap_host("upgrade");
-    let replacement = host.project.join("replacement");
+    // Exec a real binary through the close-on-exec descriptor. The shell
+    // interprets the first argument as its script.
+    let replacement = host.project.join("install");
     fs::write(
         &replacement,
         r#"#!/bin/sh
 set -eu
 flock -n "$HOME/.brokkr/brokkr.lock" true
-echo "$@" > restarted
+echo "$0 $@" > restarted
 "#,
     )
     .unwrap();
@@ -240,7 +246,7 @@ echo "$@" > restarted
     command
         .env("CARGO_TARGET_DIR", &shared)
         .env("CARGO_BUILD_BUILD_DIR", &shared);
-    command.env("REPLACEMENT", replacement);
+    command.env("REPLACEMENT", "/bin/sh");
     let mut waiter = host.enqueue(command);
     let attempts = host.project.join("attempts");
     assert!(!attempts.exists());
@@ -310,5 +316,29 @@ fn self_install_reports_cargo_failure_and_stops() {
             .lines()
             .count(),
         1
+    );
+}
+
+#[test]
+fn queued_serve_survives_replacement() {
+    let host = Host::new("serve");
+    fs::write(
+        host.project.join("brokkr.toml"),
+        "project = 'fixture'\n[program.demo]\ncommand = ['/bin/sleep', '30']\n",
+    )
+    .unwrap();
+    let exe = host.home.join("brokkr");
+    fs::copy(env!("CARGO_BIN_EXE_brokkr"), &exe).unwrap();
+    let mut waiter = host.enqueue(host.command(&exe, &["serve", "demo"]));
+    let replacement = host.home.join("replacement");
+    fs::copy("/bin/false", &replacement).unwrap();
+    fs::rename(replacement, exe).unwrap();
+    host.held.unlock().unwrap();
+    waiter.finishes();
+    assert!(
+        host.brokkr(&["serve", "--stop", "demo"])
+            .status()
+            .unwrap()
+            .success()
     );
 }

@@ -494,13 +494,14 @@ fn prepare_supervisor(
     generation: &Path,
     ready: Option<&str>,
 ) -> Result<(Command, Option<PipeReader>), DevError> {
-    let exe = std::env::current_exe().map_err(io("cannot locate the brokkr executable"))?;
+    // A queued start can outlive the pathname it was invoked through.
+    let exe = brokkr_build_stamp::RUNNING_EXE;
     let status = std::fs::OpenOptions::new()
         .append(true)
         .create_new(true)
         .open(generation.join(log::STATUS))
         .map_err(io("cannot create the serve supervisor log"))?;
-    let mut cmd = crate::process::spawn::ChildPolicy::plain_command(&exe);
+    let mut cmd = crate::process::spawn::ChildPolicy::plain_command(exe);
     cmd.arg(SUPERVISOR_ARG)
         .arg(registry::lock_path(dir, token))
         .current_dir(dir)

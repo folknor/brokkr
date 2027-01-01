@@ -6,6 +6,9 @@ use crate::output::ConsoleSession;
 use crate::process::spawn::ChildPolicy;
 use crate::project::{self, Project};
 use crate::{config, context, manifest, startup};
+use std::fs::File;
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
@@ -56,10 +59,10 @@ pub(super) fn recover(
         return Err(error);
     };
     console.warn(&format!("{error}\ntrying a locked brokkr self-install"));
-    let replacement = install(console, &sources)?;
+    let (replacement, file) = install(console, &sources)?;
     // The hold and tree edit must both be gone before the new install queues.
     // -C has already changed our working directory.
-    let failure = ChildPolicy::plain_command(&replacement)
+    let failure = ChildPolicy::plain_command(format!("/proc/self/fd/{}", file.as_raw_fd()))
         .arg0(RETRY)
         .args(args)
         .exec();
@@ -69,7 +72,10 @@ pub(super) fn recover(
     )))
 }
 
-fn install(console: &ConsoleSession, sources: &config::ConfigSources) -> Result<PathBuf, DevError> {
+fn install(
+    console: &ConsoleSession,
+    sources: &config::ConfigSources,
+) -> Result<(PathBuf, File), DevError> {
     let (state, build) = project::unconfigured_roots()?;
     let lock = context::acquire_cmd_lock(console, Some(&Project::Brokkr), &state, &build, None)?;
     let dir = build.as_path();
@@ -80,5 +86,11 @@ fn install(console: &ConsoleSession, sources: &config::ConfigSources) -> Result<
         ));
     }
     let _edit = lock.edit_tree(console, dir, &crate::tree_policy::TreePolicy::default())?;
-    crate::runnables::install_self(console, &lock, dir)
+    let path = crate::runnables::install_self(console, &lock, dir)?;
+    // Another installer can replace the name as soon as we drop the hold.
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&path)?;
+    Ok((path, file))
 }
