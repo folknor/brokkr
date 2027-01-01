@@ -1,4 +1,4 @@
-//! Compiler outputs exposed to one source change in a single full check.
+//! Compiler outputs in a full check, for test costs and change fanout.
 //! Walk each selected plan separately. Only then union physical outputs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -9,11 +9,12 @@ use brokkr_build_plan::{Dep, DepKind, Mode, TargetKind, Unit};
 use super::PlanInputs;
 use super::graph_cmd::{self, Build, kind, mode};
 use crate::cargo::metadata::{self, CargoPackage, DependencyKind};
-use crate::cli::FanoutCmd;
+use crate::cli::{FanoutCmd, ProfilingAction, ProfilingCmd};
 use crate::config::DevConfig;
 use crate::error::DevError;
 use crate::output::ConsoleSession;
 
+mod costs;
 mod evidence;
 mod render;
 #[cfg(test)]
@@ -26,11 +27,11 @@ pub(crate) struct Snapshot {
     hints: evidence::Cache,
 }
 
-pub(crate) fn fanout(
+pub(crate) fn profiling(
     console: &ConsoleSession,
     inputs: &PlanInputs<'_>,
     cfg: &DevConfig,
-    query: &FanoutCmd,
+    query: &ProfilingCmd,
 ) -> Result<Snapshot, DevError> {
     let profile = super::effective_profile_name(inputs.test_cfg, inputs.profile_name)?;
     let workspace = metadata::load(
@@ -40,10 +41,14 @@ pub(crate) fn fanout(
         &[],
         None,
     )?;
-    if query.package.is_some() {
-        sources(&members(&workspace), query.package.as_deref())?;
-    }
-    let evidence = query.package.is_some() || query.details;
+    let evidence = if let Some(ProfilingAction::Fanout(fanout)) = &query.action {
+        if fanout.package.is_some() {
+            sources(&members(&workspace), fanout.package.as_deref())?;
+        }
+        fanout.package.is_some() || fanout.details
+    } else {
+        false
+    };
     let builds = graph_cmd::builds(console, inputs, cfg, evidence)?;
     let hints = if evidence {
         evidence::snapshot(&builds)
@@ -71,12 +76,16 @@ impl Snapshot {
     pub(crate) fn print(
         &self,
         console: &ConsoleSession,
-        query: &FanoutCmd,
+        query: &ProfilingCmd,
     ) -> Result<(), DevError> {
         let members = members(&self.workspace);
-        let sources = sources(&members, query.package.as_deref())?;
         let builds = &self.builds;
         let graphs: Vec<_> = builds.iter().map(Graph::new).collect::<Result<_, _>>()?;
+        let Some(ProfilingAction::Fanout(query)) = &query.action else {
+            let text = costs::report(&graphs, &members, self.profile.as_deref(), query.details)?;
+            return console.write_stdout(&text).map_err(DevError::from);
+        };
+        let sources = sources(&members, query.package.as_deref())?;
         let mut reports = Vec::new();
         for (id, package) in sources {
             let target = query.target.as_deref();
@@ -309,23 +318,33 @@ impl<'a> Graph<'a> {
     }
 
     /// Follow normal library edges in this resolution only.
-    fn returns_to(&self, dep: &Unit, consumer: &str) -> bool {
-        let mut seen = BTreeSet::new();
-        let mut pending = vec![dep.index];
-        while let Some(index) = pending.pop() {
-            if seen.insert(index) {
-                for edge in &self.units[&index].deps {
-                    if edge.kinds.contains(&DepKind::Normal) {
-                        let child = self.units[&edge.unit];
-                        if child.package_id == consumer && child.kind == TargetKind::Lib {
-                            return true;
-                        }
-                        pending.push(child.index);
-                    }
+    fn normal_path(&self, dep: &Unit, consumer: &str) -> Option<Vec<&'a Unit>> {
+        let mut previous = HashMap::from([(dep.index, None)]);
+        let mut pending = VecDeque::from([dep.index]);
+        while let Some(index) = pending.pop_front() {
+            for edge in &self.units[&index].deps {
+                if !edge.kinds.contains(&DepKind::Normal) || previous.contains_key(&edge.unit) {
+                    continue;
                 }
+                previous.insert(edge.unit, Some(index));
+                let child = self.units[&edge.unit];
+                if child.package_id == consumer && child.kind == TargetKind::Lib {
+                    let mut path = vec![child];
+                    let mut cursor = index;
+                    loop {
+                        path.push(self.units[&cursor]);
+                        let Some(parent) = previous[&cursor] else {
+                            break;
+                        };
+                        cursor = parent;
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                pending.push_back(edge.unit);
             }
         }
-        false
+        None
     }
 
     fn route(
@@ -364,7 +383,7 @@ impl<'a> Graph<'a> {
             label.push_str(&format!(" {}", edge.name));
             if edge.kinds.contains(&DepKind::Dev)
                 && dep.package_id != unit.package_id
-                && self.returns_to(dep, &unit.package_id)
+                && self.normal_path(dep, &unit.package_id).is_some()
             {
                 label.push_str(" (normal path back)");
             }

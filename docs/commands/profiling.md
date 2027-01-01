@@ -1,16 +1,69 @@
-# Build fanout
+# Build profiling
 
-Use `brokkr profiling fanout` to find which targets a library change makes
-Cargo compile again. The command plans a full Rust check without compiling.
-The examples select a change. The report and refusals explain the results.
+Run `brokkr profiling` to find empty integration tests and test helpers
+that depend on the library under test. Use `brokkr profiling fanout` to
+see which targets a change exposes. Both commands plan a full Rust check
+without compiling. The examples show how to select a profile or change.
+
+## Test costs
+
+The report counts distinct compiler outputs for the default check profile.
+Use `brokkr profiling --profile NAME` to select another profile. Add
+`--details` to see features, platform, Cargo hash and every sweep and
+operation that requests each output.
+
+Each empty test row names the package and integration target. Look for
+`check-test` work even when no lane runs that program. A `test` output
+also needs a link. Dev externs count distinct direct dependency names
+from dev declarations across the affected outputs. Other targets can
+use those dependencies too.
+
+For a crate gated only on positive package features, copy the suggested
+`required-features` into its `[[test]]` entry in `Cargo.toml`. Keep the
+existing name and path. For example, for `tests/network.rs` with
+`#![cfg(feature = "client")]`, you can add this entry.
+
+```toml
+[[test]]
+name = "network"
+required-features = ["client"]
+```
+
+Cargo requires every listed feature. Alternatives, negation and platform
+conditions need separate review. A missing feature can disable the file
+even if brokkr can't resolve a platform condition. Other sweeps of that
+target can still appear under unknown. A file with no items can be an
+intentional placeholder.
+
+The other feature gates section lists positive feature requirements
+missing from the manifest where no planned output proves empty. Check
+these before adding a sweep. The empty count excludes them. The request
+count sums sweep and operation pairs per empty output.
+
+Brokkr reads crate attributes and assumes Cargo supplies the feature
+flags. It doesn't expand macros or infer test counts from item names.
+A custom harness or unreadable source leaves the answer unknown.
+A check listing tells you which tests exist for a build. A filter can
+select none of them. Profiling neither runs programs nor reads past
+selections.
+
+Each helper row starts at a library unit test. Follow the dev edge and
+then normal dependencies back to the ordinary library. Compare the two
+output counts. The separate builds can give you distinct types and
+statics. A mixed edge also has another dependency kind. Removing its dev
+declaration can leave the path intact.
+
+Brokkr sorts empty targets by output count and helpers by ordinary
+library count. Different rows can share work. Check history doesn't
+measure seconds per compiler output.
 
 ## Choosing a change
 
-Run without a package to see the eight highest scores. Dev-only counts
-compiles that depend on the change only through the consumer's
-dev-dependencies. The score multiplies that count by source commits in
-the last 90 days. With unknown history, the score is the dev-only count.
-Zero commits give a score of zero.
+Run `brokkr profiling fanout` without a package to see the eight highest
+scores. Dev-only counts compiles that depend on the change only through
+the consumer's dev-dependencies. The score multiplies that count by source
+commits in the last 90 days. With unknown history, the score is the
+dev-only count. Zero commits give a score of zero.
 
 The `Consumers` column counts distinct packages with dev-only exposure.
 `All compiles` includes every exposed compile. Ties go by dev-only count,
@@ -91,8 +144,8 @@ the answer. Check the source and test coverage before changing a manifest.
 
 ## Refusals
 
-Like `check --graph`, fanout skips the check's dependency inventory.
-A missing crate for another platform can stop a check even when fanout
+Like `check --graph`, profiling skips the check's dependency inventory.
+A missing crate for another platform can stop a check even when profiling
 prints a report. For a selection error, check the package and target names
 in the selected profile.
 

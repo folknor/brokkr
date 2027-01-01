@@ -8,7 +8,7 @@ the counts. The report describes paths through the current resolution.
 
 The graph walker in `src/check_cmd/graph_cmd.rs` has two consumers.
 `check --graph` describes all profiles, counts equal lines and merges
-blocks. Fanout takes the selected plans before those transformations. It
+blocks. Profiling takes the selected plans before those transformations. It
 uses the effective check profile alone and forces Rust planning. Each
 request keeps its sweep and operation even on a plan cache hit.
 
@@ -31,6 +31,36 @@ front end takes the same lock before reading the request. The next
 inspection removes marked leftovers only if it can take an exclusive
 lock immediately. It skips links and checks the directory identity again
 at removal.
+
+## Test costs
+
+Bare profiling uses the same output identity and selected plans as fanout.
+It reads workspace integration roots by target name and kind from Cargo
+metadata. It checks the package manifest for `harness = false`. The
+reader limits each manifest and root to 8 MiB. A read or parse failure
+leaves that target unknown.
+
+For each test or check-test output the source classifier fixes `test` to
+true and feature atoms to the unit's resolved features. The shared
+predicate evaluator leaves platform and other atoms unknown. For `cfg_attr`,
+evaluate the implication from the guards to the nested predicate.
+Only a false result for the conjunction of crate gates proves exclusion.
+A root without items has its own classification. Item attributes and
+lane filters can't prove crate exclusion.
+
+Only direct feature predicates and their conjunctions qualify for advice.
+The suggestion retains existing target requirements and checks every
+name against package features. The report assumes no extra feature flags
+from build scripts or compiler arguments. A separate list covers
+conjunctive feature terms absent from target requirements when no
+selected output proves empty. A platform term can still be unknown.
+
+For each library harness, follow every external dev edge. Search normal
+edges breadth first within that plan for the consumer package ID and
+library kind. Record a shortest witness, the harness and the ordinary
+library output. Group by consumer ID, dependency ID and extern name.
+Integration targets already use the ordinary library and don't establish
+a second compilation of its source.
 
 ## Reachability
 

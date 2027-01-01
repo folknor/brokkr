@@ -42,7 +42,7 @@
 //! as production, with only its own `cfg` masks: bare `#[test]` is not
 //! honored there, since its crate root is out of sight.
 
-mod cfg;
+pub(crate) mod cfg;
 mod facts;
 mod graph;
 

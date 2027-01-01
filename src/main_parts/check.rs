@@ -185,16 +185,19 @@ fn plan_inputs<'a>(check: &'a cli::CheckCmd, inputs: CheckInputs<'a>) -> check_c
     }
 }
 
-pub(super) fn fanout(
+pub(super) fn profiling(
     console: &ConsoleSession,
     inputs: CheckInputs<'_>,
-    query: &cli::FanoutCmd,
+    query: &cli::ProfilingCmd,
 ) -> Result<check_cmd::FanoutSnapshot, DevError> {
     let check = cli::CheckCmd {
-        profile: query.profile.clone(),
+        profile: match &query.action {
+            Some(cli::ProfilingAction::Fanout(fanout)) => fanout.profile.clone(),
+            None => query.profile.clone(),
+        },
         ..Default::default()
     };
-    check_cmd::fanout(console, &plan_inputs(&check, inputs), inputs.config, query)
+    check_cmd::profiling(console, &plan_inputs(&check, inputs), inputs.config, query)
 }
 
 pub(super) fn graph(

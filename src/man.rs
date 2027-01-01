@@ -93,7 +93,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "profiling",
-        summary: "compiler outputs exposed by a package or target change",
+        summary: "test costs and compiler outputs exposed by a change",
         content: include_str!("../docs/commands/profiling.md"),
         scope: Scope::Command(CommandId::Profiling),
     },

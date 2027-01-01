@@ -119,7 +119,7 @@ Each file starts with a format number. A program that reads another number
 refuses the file, since the two are installed separately. Raise it with every
 change to the format.
 
-For `check --graph` and `profiling fanout`, brokkr requests a plan with
+For `check --graph` and `profiling`, brokkr requests a plan with
 a private target directory and `--locked`. A check can update the same
 lockfile across target directories. Inspection visits sweeps in a different
 order, so it requires a complete resolution from the start.

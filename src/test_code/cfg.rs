@@ -1,7 +1,8 @@
 //! Proof that a `cfg` predicate is false in every non-test build, or in
 //! every test build.
 //!
-//! The predicate is evaluated in strong Kleene logic with the bare `test`
+//! Profiling also fixes feature atoms to their planned values. For the
+//! source classifier the predicate is evaluated in strong Kleene logic with the bare `test`
 //! atom fixed (False for non-test builds, True for test builds) and every
 //! other atom Unknown. A result of False holds under every assignment of the
 //! unknown atoms, so it is a proof of absence. It is not a decision
@@ -29,7 +30,7 @@ pub(crate) fn is_named(path: &syn::Path, name: &str) -> bool {
 
 /// Strong Kleene truth value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Truth {
+pub(crate) enum Truth {
     True,
     False,
     Unknown,
@@ -47,11 +48,12 @@ impl Truth {
 
 /// One parsed `cfg` predicate.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Pred {
+pub(crate) enum Pred {
     /// The bare `test` atom.
     Test,
     /// `true` / `false` (cfg boolean literals).
     Bool(bool),
+    Feature(String),
     /// Any other atom or key-value pair, `test = "x"` included.
     Other,
     Any(Vec<Pred>),
@@ -62,14 +64,19 @@ enum Pred {
 impl Pred {
     /// Truth with the bare `test` atom fixed to `test`.
     fn eval(&self, test: bool) -> Truth {
+        self.evaluate(test, &|_| Truth::Unknown)
+    }
+
+    pub(crate) fn evaluate(&self, test: bool, feature: &impl Fn(&str) -> Truth) -> Truth {
         match self {
+            Self::Feature(name) => feature(name),
             Self::Test if test => Truth::True,
             Self::Test => Truth::False,
             Self::Bool(true) => Truth::True,
             Self::Bool(false) => Truth::False,
             Self::Other => Truth::Unknown,
             Self::Any(preds) => {
-                let values: Vec<Truth> = preds.iter().map(|p| p.eval(test)).collect();
+                let values: Vec<Truth> = preds.iter().map(|p| p.evaluate(test, feature)).collect();
                 if values.contains(&Truth::True) {
                     Truth::True
                 } else if values.iter().all(|v| *v == Truth::False) {
@@ -79,7 +86,7 @@ impl Pred {
                 }
             }
             Self::All(preds) => {
-                let values: Vec<Truth> = preds.iter().map(|p| p.eval(test)).collect();
+                let values: Vec<Truth> = preds.iter().map(|p| p.evaluate(test, feature)).collect();
                 if values.contains(&Truth::False) {
                     Truth::False
                 } else if values.iter().all(|v| *v == Truth::True) {
@@ -88,7 +95,7 @@ impl Pred {
                     Truth::Unknown
                 }
             }
-            Self::Not(pred) => pred.eval(test).not(),
+            Self::Not(pred) => pred.evaluate(test, feature).not(),
         }
     }
 }
@@ -117,7 +124,10 @@ fn parse_pred(input: ParseStream<'_>) -> syn::Result<Pred> {
         input.parse::<Token![=]>()?;
         // A cfg value is a string literal; anything else is malformed and
         // must prove nothing.
-        let _value: syn::LitStr = input.parse()?;
+        let value: syn::LitStr = input.parse()?;
+        if ident.unraw() == "feature" {
+            return Ok(Pred::Feature(value.value()));
+        }
         return Ok(Pred::Other);
     }
     Ok(if ident.unraw() == "test" {
@@ -141,7 +151,7 @@ fn parse_whole(input: ParseStream<'_>) -> syn::Result<Pred> {
 
 /// The predicate of a `cfg(...)` meta, or `None` for a meta that is not
 /// `cfg` or does not parse as a predicate.
-fn cfg_pred(meta: &Meta) -> Option<Pred> {
+pub(crate) fn cfg_pred(meta: &Meta) -> Option<Pred> {
     if !is_named(meta.path(), "cfg") {
         return None;
     }
@@ -187,7 +197,7 @@ pub(super) struct ConditionalPath {
 /// kept as an unknown guard. One whose failure stops before that comma
 /// (`a::b`, `feature = 7`) drops the whole `cfg_attr`; rustc rejects every
 /// such guard, so no compiling source loses an attribute that way.
-fn conditional_metas(attrs: &[Attribute]) -> Vec<(Meta, Vec<Pred>)> {
+pub(crate) fn conditional_metas(attrs: &[Attribute]) -> Vec<(Meta, Vec<Pred>)> {
     let mut out = Vec::new();
     for attr in attrs {
         if is_named(attr.path(), "cfg_attr")

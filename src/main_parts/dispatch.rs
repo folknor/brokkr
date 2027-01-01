@@ -264,11 +264,9 @@ pub(super) fn run(
         Command::Lock(cli::LockCmd { json: true, .. }) => crate::lock_cmd::cmd_lock_json(console),
         Command::Lock(cli::LockCmd { live: true, .. }) => crate::lockfile::live::follow(console),
         Command::Lock(cli::LockCmd { full, .. }) => cmd_lock(console, *full),
-        Command::Profiling(cli::ProfilingCmd {
-            action: cli::ProfilingAction::Fanout(query),
-        }) => {
+        Command::Profiling(query) => {
             let config = CheckConfig::resolve(console, detection, fallback_roots.as_ref())?;
-            let snapshot = super::check::fanout(console, config.inputs(), query);
+            let snapshot = super::check::profiling(console, config.inputs(), query);
             drop(tree_edit);
             drop(lock);
             return crate::cargo_env::seal(snapshot.and_then(|s| s.print(console, query)));

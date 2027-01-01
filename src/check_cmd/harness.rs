@@ -23,7 +23,7 @@ use crate::error::DevError;
 
 /// What one package manifest says about harness generation, per target.
 #[derive(Debug, Default)]
-struct ManifestHarness {
+pub(super) struct ManifestHarness {
     /// `[lib] harness = false`.
     lib_disabled: bool,
     /// `(kind, name)` of every `[[bin]]`/`[[test]]`/`[[bench]]`/`[[example]]`
@@ -32,7 +32,7 @@ struct ManifestHarness {
 }
 
 impl ManifestHarness {
-    fn parse(text: &str) -> Result<Self, String> {
+    pub(super) fn parse(text: &str) -> Result<Self, String> {
         let doc: toml::Table = text.parse().map_err(|e| format!("{e}"))?;
         let off = |t: &toml::Value| t.get("harness").and_then(toml::Value::as_bool) == Some(false);
         let package_name = doc
@@ -63,12 +63,13 @@ impl ManifestHarness {
     }
 
     fn excludes(&self, binary: &TestBinary) -> bool {
-        match binary.selector_kind() {
+        self.disabled(binary.selector_kind(), &binary.target)
+    }
+
+    pub(super) fn disabled(&self, kind: &str, name: &str) -> bool {
+        match kind {
             "lib" => self.lib_disabled,
-            kind => self
-                .disabled
-                .iter()
-                .any(|(k, n)| k == kind && *n == binary.target),
+            kind => self.disabled.iter().any(|(k, n)| k == kind && n == name),
         }
     }
 }

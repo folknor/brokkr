@@ -152,7 +152,7 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
-    /// Inspect the work a change exposes without compiling.
+    /// Show empty integration tests and unit tests that build their own library again.
     Profiling(ProfilingCmd),
     /// Show this project's check runtime history by host.
     CheckHistory(CheckHistoryCmd),
@@ -784,9 +784,16 @@ impl CheckCmd {
 }
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub(crate) struct ProfilingCmd {
+    /// Plan this check profile instead of the default.
+    #[arg(long)]
+    pub(crate) profile: Option<String>,
+    /// Show the sweeps and compiler outputs behind each count.
+    #[arg(long)]
+    pub(crate) details: bool,
     #[command(subcommand)]
-    pub(crate) action: ProfilingAction,
+    pub(crate) action: Option<ProfilingAction>,
 }
 
 #[derive(Subcommand)]
