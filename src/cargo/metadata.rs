@@ -99,6 +99,7 @@ pub(crate) fn load(
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<Arc<CargoMetadata>, DevError> {
+    let _timer = crate::recording::span("metadata");
     let probe_query = query.clone();
     with_workspace_target(console, root, &probe_query, env, |env| {
         let context = ProbeContext::new(root, env, ["cargo"]);
@@ -135,6 +136,7 @@ pub(crate) fn load_fresh(
     env: &[(&str, &str)],
     phase: Option<crate::cargo_env::Phase>,
 ) -> Result<CargoMetadata, DevError> {
+    let _timer = crate::recording::span("metadata");
     with_workspace_target(console, root, query, env, |env| {
         load_uncached(console, root, query, env, phase)
     })

@@ -127,6 +127,16 @@ order, so it requires a complete resolution from the start.
 A unit's index is its number in the domain, so it is the same whatever was
 selected, as long as the domain is the same.
 
+## Optional timings
+
+The caller can create an empty `timing-v1.jsonl` beside the request.
+The front end appends planning and executor intervals in microseconds on
+`CLOCK_MONOTONIC`. The caller reads its own open file after the build
+and looks up unit numbers in that attempt's plan. Recovery and settlement
+ignore the file. Neither side requires observations, and the build inputs
+and the request, plan and outcome formats stay the same. Change the timing
+filename when its format changes.
+
 ## What it guarantees
 
 The integration tests in `cargo-front/tests/` hold it to these:

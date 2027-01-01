@@ -70,6 +70,7 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     } else {
         None
     };
+    let planning = crate::timing::Span::start();
     let ws = domain::workspace(gctx, request)?;
     let options = domain::options(gctx, request)?;
     let manifests = cargo::diagnostics::passes::emit_parse_diagnostics(
@@ -81,6 +82,7 @@ fn build(gctx: &GlobalContext, request: &Request, outcome: &mut Outcome) -> Carg
     let selection = domain::select(&mut bcx, &request.domain, &request.select)?;
     let (plan, runner) = plan::make(&bcx, &selection, &request.operation)?;
     brokkr_build_plan::write(&request.plan, &plan)?;
+    planning.finish(brokkr_build_plan::timing::Work::Plan);
     if request.action != Action::Compile {
         return Ok(());
     }

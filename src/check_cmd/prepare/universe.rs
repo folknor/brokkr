@@ -310,6 +310,12 @@ pub(super) fn universe_from_binaries(
     let mut out = Universe::default();
     for b in binaries {
         let all = binary_list(console, b, &["--include-ignored"], env_refs, runtime)?;
+        crate::recording::fact("unfiltered", || {
+            serde_json::json!({
+                "executable":crate::recording::identity(&b.executable), "program":BinaryUnit::of(b).id(),
+                "tests":all.tests.len(), "benchmarks":all.benchmarks.len()
+            })
+        });
         let ignored = binary_list(console, b, &["--ignored"], env_refs, runtime)?;
         out.binaries.push((
             BinaryUnit::of(b),

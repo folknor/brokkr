@@ -609,6 +609,7 @@ pub(crate) fn ask_early(
         scripts: checks.len(),
     });
     let guard = SigtermGuard::install(console);
+    let _timer = crate::recording::span("preflight");
     let answer = ask_worker(console, argv, fingerprint, &guard, started, asked);
     if guard.leave() {
         return Err(DevError::Interrupted);

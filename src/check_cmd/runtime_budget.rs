@@ -36,6 +36,8 @@ pub(super) enum Work {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct Measurements {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recording: Option<String>,
     walls: Vec<Wall>,
     lanes: BTreeMap<String, Lane>,
     accounting_run: Option<String>,
@@ -111,6 +113,7 @@ pub(super) fn micros(elapsed: Duration) -> u64 {
 }
 
 pub(super) struct Timer {
+    _span: Option<crate::recording::Span>,
     kind: Work,
     phase: Phase,
     label: String,
@@ -119,6 +122,17 @@ pub(super) struct Timer {
 
 pub(super) fn measure(kind: Work, phase: Phase, label: &str) -> Timer {
     Timer {
+        _span: match kind {
+            Work::Script | Work::Rebuild => None,
+            _ => Some(crate::recording::detail(
+                match kind {
+                    Work::Lane => "lane",
+                    Work::Sweep => "sweep",
+                    _ => "phase",
+                },
+                || serde_json::json!({"phase":phase.as_str(),"label":label}),
+            )),
+        },
         kind,
         phase,
         label: label.to_owned(),
@@ -450,6 +464,15 @@ impl<'a> Recording<'a> {
                 measurements.rebuilt += 1;
             }
         }
+        measurements.recording = crate::recording::id();
+        crate::recording::fact("check", || {
+            serde_json::json!({
+                "scope": outcome.scope.name(), "whole":outcome.whole, "profile":outcome.profile.filter(|_| !matches!(outcome.scope, Scope::Planning)),
+                "fresh": measurements.fresh, "rebuilt": measurements.rebuilt,
+                "accounting_run": measurements.accounting_run,
+                "lanes": measurements.lanes
+            })
+        });
         let clean = if !outcome.whole {
             // Only a run known to be clean is a baseline candidate.
             None

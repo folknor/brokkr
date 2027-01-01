@@ -578,6 +578,7 @@ pub(super) fn plan_check<'a>(
     tree: &LazyTree<'_>,
     narrate: &Narrator,
 ) -> Result<CheckPlan<'a>, DevError> {
+    let _planning = crate::recording::span("check_plan");
     let run = Invocation::resolve(i)?;
     // Each script check's `when` against the claim, decided once: the
     // background start, every stage and the post-test skipped count see only

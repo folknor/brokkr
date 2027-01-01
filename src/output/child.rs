@@ -766,6 +766,7 @@ fn settle_drains(
     label: &str,
     drain_grace: Duration,
 ) -> [DrainOutput; 2] {
+    let _timer = crate::recording::span("output");
     if !wait_drains(&mut drains, drain_grace) {
         for drain in drains.iter().flatten() {
             drain.cancel.0.store(true, Ordering::Release);
@@ -1216,6 +1217,7 @@ fn supervise(
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
 
+    let _child = crate::recording::span("child");
     let last_output_ms = Arc::new(AtomicU64::new(0));
 
     // An unrepresentable deadline includes the Duration::MAX sentinel used

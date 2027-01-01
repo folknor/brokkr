@@ -625,6 +625,9 @@ fn details(
             assessment.tests_delta
         ))?;
     }
+    if let Some(id) = &m.recording {
+        console.try_data_stdout(&format!("    brokkr profiling show {id}"))?;
+    }
     if let Some(run) = &m.accounting_run {
         console.try_data_stdout(&format!("    accounting run {run}"))?;
     }

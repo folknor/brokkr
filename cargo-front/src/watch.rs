@@ -84,6 +84,7 @@ impl Executor for Watch {
         if let Some((dir, _)) = planned {
             own_incremental(&mut cmd, dir);
         }
+        let timing = crate::timing::Span::start();
         let (stats, result) = DefaultExecutor.exec(
             &cmd,
             id,
@@ -93,6 +94,10 @@ impl Executor for Watch {
             on_stderr_line,
             capture_rusage,
         );
+        timing.finish(brokkr_build_plan::timing::Work::Compile {
+            unit: planned.and_then(|(_, unit)| unit),
+            success: result.is_ok(),
+        });
         if let Some((_, Some(unit))) = planned {
             held(&self.compiled).push(Compiled {
                 unit,

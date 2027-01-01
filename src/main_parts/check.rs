@@ -193,7 +193,7 @@ pub(super) fn profiling(
     let check = cli::CheckCmd {
         profile: match &query.action {
             Some(cli::ProfilingAction::Fanout(fanout)) => fanout.profile.clone(),
-            None => query.profile.clone(),
+            _ => query.profile.clone(),
         },
         ..Default::default()
     };

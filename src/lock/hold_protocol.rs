@@ -760,6 +760,7 @@ pub(super) fn wait_for_flock(
     flock.queued(waiter);
     let mut inbox = waiter.share.clone().map(|share| ticket.inbox(share));
     // History counts queue contention through admission or cancellation.
+    let mut _waiting = None;
     let mut wait_clock = WaitClock {
         joined,
         waited: false,
@@ -822,6 +823,7 @@ pub(super) fn wait_for_flock(
         }
         if !*waited {
             *waited = true;
+            _waiting = Some(crate::recording::span("queued"));
             // Keep the fixed wording. `brokkr lock` samples the holder and
             // shows how busy it is.
             console.lock_msg("waiting for the brokkr lock ...");
@@ -854,6 +856,9 @@ struct WaitClock {
 impl Drop for WaitClock {
     fn drop(&mut self) {
         if self.waited {
+            crate::recording::interval("lock", self.joined, self.joined.elapsed(), || {
+                serde_json::Value::Null
+            });
             super::add_lock_wait(self.joined.elapsed());
         }
     }

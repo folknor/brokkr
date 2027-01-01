@@ -1,9 +1,49 @@
 # Build profiling
 
+Run `brokkr profiling show` to see where a command spent its time.
 Run `brokkr profiling` to find gated integration tests and test helpers
 that depend on the library under test. Use `brokkr profiling fanout` to
-see which targets a change exposes. Both commands plan a full Rust check
+see which targets a change exposes. These last two commands plan a full Rust check
 without compiling. The examples show how to select a profile or change.
+
+## Where the time went
+
+Run `brokkr profiling show` in the same checkout to see the latest
+recording. It reads without taking the build lock. To revisit a check,
+copy the `brokkr profiling show ID` line from `brokkr check-history --details`.
+The ID at the top of the report works too.
+
+Read the first line of times before looking at the largest activities.
+Work excludes time in the lock queue. It includes checks before queuing,
+setup and cleanup. A command can spend time waiting for another program
+even when it has the lock.
+
+Don't add the rows. Building tests includes running compilers, and several
+compilers can run together. Each row counts a given instant once. Time
+outside every measured interval appears as unaccounted for. A phase can
+cover work that the activity rows don't explain.
+
+Use `brokkr profiling show --json` for the full timeline. Times ending
+in `_us` count microseconds. Each interval starts and ends relative to
+command entry. A compiler interval identifies the Cargo attempt it belongs
+to. A unit number only identifies an output within that attempt. Compiler
+time covers calls Cargo makes through its compiler executor. Cargo also
+checks freshness and runs build scripts. A build can take time with no
+compiler calls.
+
+A command that broke off has no final status. Its elapsed time stops at
+the last event. An open interval has no end and contributes no duration.
+If brokkr stops during a build, that build can lack compiler timings.
+A gap in recording never fails a command.
+
+Brokkr records commands that enter command history. Help, version, audit
+and history queries leave no recording. Neither does `profiling show`.
+Brokkr keeps each checkout's recordings under `~/.brokkr/profiling`.
+When a command finishes recording, brokkr drops recordings older than
+14 days. It also removes recordings above 512 MB per checkout,
+oldest first. Each recording stops taking detail at 32 MB. Recordings
+contain declared names and counts. They omit command lines, environment
+values, file paths and program output.
 
 ## Test costs
 

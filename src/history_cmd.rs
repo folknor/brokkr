@@ -86,7 +86,7 @@ pub(crate) fn record_history(
         let lock_wait_ms =
             i64::try_from(crate::lockfile::total_lock_wait().as_millis()).unwrap_or(i64::MAX);
 
-        db.insert(&history::HistoryRow {
+        let id = db.insert(&history::HistoryRow {
             ended_unix_s,
             project: project_name,
             command,
@@ -98,6 +98,7 @@ pub(crate) fn record_history(
             avail_memory_mb,
             lock_wait_ms,
         })?;
+        crate::recording::fact("history_row", || serde_json::json!({"id":id}));
         Ok(())
     };
 

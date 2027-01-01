@@ -126,6 +126,10 @@ pub(in crate::check_cmd) fn execute(
             labels.join(", ")
         ));
     }
+    let _group = crate::recording::detail(
+        "group",
+        || serde_json::json!({"budget":budget,"lanes":plans.iter().map(|p| &p.sweep.label).collect::<Vec<_>>()}),
+    );
     let pool = Budget::new(budget);
     // Once the head of the shared queue is refused, every
     // remaining reservation is blocked by that same stop.
@@ -306,6 +310,14 @@ fn collect(
         });
         offset += count;
         if overlap {
+            if let Some(&start) = state.start.get() {
+                crate::recording::interval(
+                    "lane",
+                    start,
+                    elapsed,
+                    || serde_json::json!({"label":plan.sweep.label,"phase":"test","overlap":true}),
+                );
+            }
             runtime_budget::record_wall(
                 runtime_budget::Work::Lane,
                 crate::check_cmd::Phase::Test,

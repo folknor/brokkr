@@ -271,15 +271,6 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         ProcessVerdict::from_error(&error).render(console).exit();
         return;
     }
-    // Never enter self-install recovery, even if this checkout uses config
-    // keys the installed version cannot read.
-    if let Command::Install(install) = &cli.command
-        && install.preview
-    {
-        let result = super::preview::run(console, install.json, install.commit.as_deref());
-        ProcessVerdict::from_result(&result).render(console).exit();
-        return;
-    }
     let audit = match &cli.command {
         Command::Check(check) if check.audit => {
             startup::prepare_audit_environment();
@@ -289,6 +280,18 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     };
 
     let record_history = audit.is_none() && records_history(&cli.command);
+
+    if let Some(answer) = before_dispatch(
+        console,
+        &cli.command,
+        command_id,
+        detection.as_ref(),
+        start,
+        record_history,
+    ) {
+        ProcessVerdict::from_result(&answer).render(console).exit();
+        return;
+    }
 
     // Handlers return errors rather than exiting: all command-owned guards
     // (lock, disabled toolchain, scratch and streams) drop before we record
@@ -315,6 +318,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     let verdict = ProcessVerdict::from_result(&result);
 
     if let Some(ended_at) = ended_at {
+        let _history = crate::recording::span("history");
         history_cmd::record_history(
             console,
             raw_args,
@@ -328,10 +332,48 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // A measured attempt discards its scratch on interrupt under its hold.
     // A sweep here would run after the lock dropped and remove retained
     // hung-test snapshots, failure artefacts and caches.
+    let code = verdict.code();
     let rendered = verdict.render(console);
     // The lock is free by now, and the caller has its answer.
     crate::build_store::dispose(console);
+    crate::recording::finish(code);
     rendered.exit();
+}
+
+/// Read a recording before dispatch can queue, or start one before the
+/// early check. Inspection must leave the latest recording in place.
+fn before_dispatch(
+    console: &ConsoleSession,
+    command: &Command,
+    id: cli::CommandId,
+    detection: Option<&project::Detection>,
+    start: Instant,
+    record: bool,
+) -> Option<Result<(), DevError>> {
+    // Preview must skip self-install recovery even with an unreadable config.
+    if let Command::Install(install) = command
+        && install.preview
+    {
+        return Some(super::preview::run(
+            console,
+            install.json,
+            install.commit.as_deref(),
+        ));
+    }
+    let root = startup::cwd().map(|cwd| detection.map_or(cwd, |d| d.project_root.as_path()));
+    if let Command::Profiling(cli::ProfilingCmd {
+        action: Some(cli::ProfilingAction::Show(query)),
+        ..
+    }) = command
+    {
+        return Some(root.map_err(DevError::from).and_then(|path| {
+            crate::recording::show(console, path, query.id.as_deref(), query.json)
+        }));
+    }
+    if record && let Ok(path) = root {
+        crate::recording::begin(start, id.spec().name, path);
+    }
+    None
 }
 
 fn records_history(command: &Command) -> bool {
@@ -1140,6 +1182,7 @@ mod tests {
             (&["check"][..], false),
             (&["check", "--graph"][..], true),
             (&["profiling", "fanout"][..], true),
+            (&["profiling", "show", "--json"][..], true),
             (&["env"][..], true),
             (&["history"][..], true),
             (&["results"][..], true),

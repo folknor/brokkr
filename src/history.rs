@@ -192,7 +192,7 @@ impl HistoryDb {
     }
 
     /// Insert a history row.
-    pub fn insert(&self, row: &HistoryRow) -> Result<(), StoreError> {
+    pub fn insert(&self, row: &HistoryRow) -> Result<i64, StoreError> {
         let commit_hash = row.commit_hash.as_ref().map(ShortCommit::as_str);
         self.conn.execute(
             "INSERT INTO history (timestamp, project, command, elapsed_ms, exit_status, \
@@ -211,7 +211,7 @@ impl HistoryDb {
                 row.lock_wait_ms,
             ],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
     }
 
     /// Pin a snapshot before sampling the run's start clock. A command

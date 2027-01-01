@@ -178,6 +178,7 @@ pub(super) fn run(
     // A fresh hold's maintenance phase, before the command does anything:
     // what killed brokkr commands left goes now, and nothing this one makes
     // can be swept.
+    let upkeep = crate::recording::span("maintenance");
     let maintenance = lock
         .as_mut()
         .filter(|_| !inspecting)
@@ -193,6 +194,7 @@ pub(super) fn run(
         .transpose()
         .inspect_err(share_failure)?
         .unwrap_or_default();
+    drop(upkeep);
     // Another checkout can be in place once the lock wait ends. Nothing below
     // may act on the plan read before it: the tree policy already edits the
     // checkout, and install stamps and publishes from it.

@@ -1,6 +1,6 @@
 # Build profiling in brokkr
 
-A plan. `brokkr profiling fanout` is built, rows A and B of the order, and documented in `docs/commands/profiling.md`.
+Rows A to C are built. See `docs/commands/profiling.md` for `fanout` and `show`.
 The rest is not. It replaces what we use `buildprof` for, and adds a measure of something
 `buildprof` can't show: how much a small change in one package makes the rest of the workspace rebuild.
 
@@ -28,7 +28,8 @@ details that whoever builds this needs, with the places in the source.
   a log that holds environment values. See part 3.
 
 So: build our own, no dependency on `buildprof` and no copy of its tracer. It stays useful for the rare question
-about a subprocess or a file nobody expected.
+about a subprocess or a file nobody expected. In straumr, `buildprof brokkr check` makes
+one Linux signal test fail because it traces processes as a debugger does.
 
 ## Part 1: what a change costs
 
@@ -122,6 +123,78 @@ cargo's front end, metadata and compiler questions, and no tool showed that. Sle
   A recording that broke off is kept and says so. Old ones go by themselves: 14 days and 512 MB per project.
 - A recording that fails never changes the result of the command.
 
+### Built on bygg, 2027-01-01
+
+Recording is automatic for commands that record history. No config key.
+`show` reads without the lock and never becomes the most recent command.
+`check-history --details` gives its ID. See `docs/commands/profiling.md`.
+
+The history row comes at exit. Check runtime rows cover the handler,
+the accounting journal has the test events but no common command clock,
+the lock journal rotates and the human logs can lose their middle.
+So the history row number and the accounting ID, when present, go into
+a private timeline. It uses the queue's wait clock, the existing phase
+and sweep timers, the scheduler and prepared inventory. It never copies
+arguments, diagnostics, environments or the test streams.
+
+For E and brokkr#339, read `group`, `lane` and `program` together.
+Use actual starts and ends, not the order in which the lanes reported.
+The rank, slots and budget are those of the parallel scheduler.
+`inventory` distinguishes selected tests from executions and says whether
+listing worked. A zero after filtering doesn't mean an empty program.
+Use an unfiltered count where available. Program and support records
+identify executable paths by digest. The same program name alone doesn't
+establish that the executable was shared. Script records have their
+stage and write policy. None of this proves that two lanes can safely overlap.
+
+Both compatibility generations stand. No build input changed. The
+optional timing file beside a request has its own versioned name.
+A plain front end without that observer still builds, with less timing
+detail. An older reader ignores the optional ID in the check runtime row.
+The CLI imports compiler completions when the front end returns. Killing
+the CLI mid-build can lose that attempt's compiler detail, with the
+attempt left open. No tracer, Cargo patch or per-test event copy.
+
+### Cost and cross-checks
+
+Private clones of nidhogg 97ee0ca (`check -p nidhogg-devkit`), bifrost
+eb43b88c and straumr b1aa7c96 (default checks). One private target per
+clone. Release binaries, alternating warm pairs in both orders, with
+the recording directory available or blocked by a regular file.
+The latter also tests that a write failure leaves a passing check green.
+Both paths still have the probes for whether to record. Times include
+startup and exit on an external monotonic clock. Omit pairs with lock
+contention from the cost comparison. Negative differences reflect noise.
+
+| Check | Pairs | Median off | Median on | Median paired change | Median recording |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nidhogg-devkit | 40 | 1.072 s | 1.074 s | -0.57 ms (-0.05%) | 23,871 bytes |
+| bifrost | 8 | 28.520 s | 28.354 s | -127 ms (-0.45%) | 568,575 bytes |
+| straumr | 6 | 82.680 s | 82.751 s | +132 ms (+0.16%) | 610,899 bytes |
+
+All 112 checks passed with zero rebuilds. Two bifrost pairs had lock
+waits. No recording dropped events. The median paired CPU increases
+were 3 ms, 71 ms and 538 ms respectively, at most 0.31% of CPU time.
+The wall time differences were small enough to keep recording automatic.
+
+On a separate fixture, the external and recorded times in milliseconds
+were 542/540 cold, 475/473 unchanged, 185/183 with a compiler error and
+3527/3525 behind a three-second lock holder. The last recorded 3016 ms
+of queueing and 509 ms of work. Killing a queued check left a readable
+prefix with an open wait. A marker in the environment, a command
+argument and a compiler error never appeared in the records.
+
+The straumr runs made 210 Cargo calls without a compiler call. Planning
+took 8.4 s of 15.3 s in Cargo. Dependency rules alone asked for 67 plans.
+The median test phase took 48 s. In http1-server, conformance runs one
+test for 12 s and has the lane to itself for the last 4 s. In all,
+server's suite takes 15.8 s but runs alone for only 0.34 s.
+Bifrost made 146 Cargo calls without a compiler call and spent 7 s
+planning. Waiting for output after exit covered 1.09 s of wall time.
+A median of 200 such waits took 9 to 13 ms each, consistent with the
+10 ms pipe poll interval. Waits can overlap. These timings alone
+cannot establish how much time a change would save.
+
 ## Part 3: why something was compiled
 
 Together with landing 3 of `build-hardening.md`, which needs the same facts from cargo.
@@ -205,7 +278,7 @@ Rules:
 |---|---|---|
 | A | `fanout`: counts, groups, git | nothing |
 | B | `fanout`: who uses it | A |
-| C | Recording commands, `show` | nothing |
+| C | Recording commands, `show` (built) | nothing |
 | D | The change to cargo, landing 3, `why` | a decision, and landing 2 on every host that installs it |
 | E | The list of part 5: waiting lanes and empty test programs first | C |
 | F | Seconds in `fanout` and in the list | C |
@@ -214,4 +287,3 @@ Rules:
 ## To decide
 
 - Whether we carry a small change to cargo. Needed for D, not before.
-- Recording every command by itself, or only when asked. Measured in C.

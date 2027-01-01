@@ -655,7 +655,10 @@ replaces its plan, history shows an unknown expected count and counts
 observations from the replacement.
 
 Use the accounting run ID in the detailed output to find the plan and
-journal within accounting retention.
+journal within accounting retention. When the row includes a
+`brokkr profiling show` command, run it in the same checkout for lock
+waits and the activities within phases. The recording can expire before
+the runtime row. See `brokkr man profiling`.
 
 The query reads `.brokkr/check-runtime.db` under the config directory. Each
 row shows the code checkout's starting HEAD and whether brokkr could

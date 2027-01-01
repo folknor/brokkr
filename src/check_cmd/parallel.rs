@@ -448,6 +448,13 @@ impl Plan<'_> {
         run: &PlannedRun<'_>,
         abort: &test_runner::ParallelAbort,
     ) -> RunResult {
+        let _program = crate::recording::detail("program", || {
+            serde_json::json!({
+                "lane":self.sweep.label,"program":run.planned.unit.id(),"resolution":run.resolution,
+                "executable":crate::recording::identity(&run.planned.binary.executable),
+                "slots":run.slots,"budget":self.budget,"rank":run.rank
+            })
+        });
         let extras = DirectExtras {
             project_root,
             libtest_extra: &self.prepared.libtest_extra,

@@ -23,6 +23,8 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+pub mod timing;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 

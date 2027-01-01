@@ -152,7 +152,7 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
-    /// Show integration test gates and helpers that rebuild the library under test.
+    /// Explain command times, test costs and rebuilds.
     Profiling(ProfilingCmd),
     /// Show this project's check runtime history by host.
     CheckHistory(CheckHistoryCmd),
@@ -525,7 +525,7 @@ Browse the global command history log in brokkr's XDG data directory.
 
 brokkr tries to record timing and exit status after dispatch. Early exits
 such as help and version skip recording. So do history, check-history,
-check --audit, clean dry runs, lock status, kill and guard inspection.
+profiling show, check --audit, clean dry runs, lock status, kill and guard inspection.
 
 Each line
 starts with the entry's id, which `brokkr history <id>` takes. Timestamps
@@ -798,8 +798,20 @@ pub(crate) struct ProfilingCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum ProfilingAction {
+    /// Explain elapsed time for a command in this checkout.
+    Show(ShowCmd),
+
     /// Rank compiler outputs exposed by a change in one workspace package.
     Fanout(FanoutCmd),
+}
+
+#[derive(Args)]
+pub(crate) struct ShowCmd {
+    /// Recording ID. Omit for the latest command.
+    pub(crate) id: Option<String>,
+    /// Include every interval, in microseconds from command entry.
+    #[arg(long)]
+    pub(crate) json: bool,
 }
 
 #[derive(Args, Default)]

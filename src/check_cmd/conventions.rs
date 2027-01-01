@@ -572,6 +572,12 @@ pub(super) fn run_script_entry(
     check: &ScriptCheck,
     project_root: &Path,
 ) -> Result<crate::script_check::Run, DevError> {
+    let _script = crate::recording::detail("script", || {
+        serde_json::json!({
+            "label": check.name, "stage": format!("{:?}", check.stage),
+            "may_write": check.may_write(), "runs_unlocked": check.runs_unlocked()
+        })
+    });
     let ceiling = Phase::ScriptCheck.ceiling();
     let budget = if check.stage == Stage::Background {
         // Background peers can depend on starting together. Each has a wall

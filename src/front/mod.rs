@@ -344,6 +344,19 @@ pub(crate) fn plan(console: &ConsoleSession, call: &Call<'_>) -> Result<Built, D
     start(console, call, Action::Plan)
 }
 
+fn announce_one_off(call: &Call<'_>, action: Action, console: &ConsoleSession) {
+    if action == Action::Compile
+        && let Some(reason) = &call.owner.reason
+    {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            console.run_msg(&format!(
+                "one-off build due to {reason}, keeping configured builds"
+            ));
+        });
+    }
+}
+
 fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Built, DevError> {
     let metadata = metadata::load(console, call.cwd, Query::workspace(), call.env, call.phase)?;
     let members = WorkspaceMembers::of(&metadata);
@@ -380,22 +393,14 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     )?;
     let checkout = Path::new(&workspace.workspace_root);
     let packages = path_packages(&workspace);
-    if action == Action::Compile
-        && let Some(reason) = &call.owner.reason
-    {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            console.run_msg(&format!(
-                "one-off build due to {reason}, keeping configured builds"
-            ));
-        });
-    }
+    announce_one_off(call, action, console);
     let prepared = output::child::prepare_front_end(console, call)?;
     let checksums = action == Action::Compile && nightly(console, call, prepared.as_deref())?;
     if checksums {
         request.use_checksums();
     }
     let work = call.owner.work(checkout);
+    let opening = crate::recording::span("store");
     let store = store(
         console,
         call.hold,
@@ -407,6 +412,8 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
     let mut attempt = store
         .begin(&work, &packages, &mut request)
         .map_err(refused)?;
+    drop(opening);
+    let timing = crate::recording::Front::start(&attempt.request());
     let captured = output::child::run_front_end(
         console,
         &program()?,
@@ -416,7 +423,12 @@ fn start(console: &ConsoleSession, call: &Call<'_>, action: Action) -> Result<Bu
         (action == Action::Compile).then_some((store.root(), &request.target_dir)),
     );
     // Also when it was stopped: what it finished is then kept.
-    let settled = attempt.finish();
+    let collect = timing.stop();
+    let settled = {
+        let _timer = crate::recording::span("store");
+        attempt.finish()
+    };
+    collect(settled.as_ref().ok().and_then(|built| built.plan.as_ref()));
     let captured = captured?;
     let built = settled.map_err(refused)?;
     if captured.ending.exit_code() == Some(2)
@@ -912,6 +924,7 @@ fn hold(attempt: Attempt<'static>) {
 /// more, and bring the host within its budget. Only once nothing it built
 /// runs, and under the lock.
 pub(crate) fn release(console: &ConsoleSession) {
+    let _timer = crate::recording::span("store");
     let attempts = std::mem::take(&mut *ATTEMPTS.lock().unwrap_or_else(PoisonError::into_inner));
     for attempt in attempts {
         if let Err(error) = attempt.release_deferred() {

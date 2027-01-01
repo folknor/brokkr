@@ -610,6 +610,7 @@ pub(super) fn assemble_nextest_lane(
     // deadline, so the prepare phase watchdog bounds the listing. A finer limit
     // needs engine support to kill and reap its listing children and settle
     // their pipes while preserving the engine's wrapper and environment setup.
+    let listing = crate::recording::span("listing");
     let test_list = TestList::new(
         &ctx,
         test_artifacts,
@@ -631,6 +632,7 @@ pub(super) fn assemble_nextest_lane(
         ),
     )
     .map_err(|e| DevError::Build(format!("nextest listing failed: {e}")))?;
+    drop(listing);
 
     // Keep the entire typed selection. A cap here would change which tests
     // the configured lane can run, and an inventory prefix cannot certify it.
@@ -837,6 +839,7 @@ pub(super) fn run_nextest_sweep(
     let policy = run::EnginePolicy { threads, fail_fast };
     let passed = match np.inventory.work() {
         LaneWork::Runnable => {
+            let _tests = crate::recording::span("tests");
             let ran = run::run_nextest_engine(
                 console,
                 &sweep.label,

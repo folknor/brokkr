@@ -73,6 +73,7 @@ mod preflight;
 mod process;
 mod profile;
 mod project;
+mod recording;
 mod removal;
 mod request;
 mod reservations;

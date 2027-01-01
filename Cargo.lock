@@ -376,6 +376,7 @@ dependencies = [
  "blake3",
  "brokkr-paths",
  "brokkr-test-scratch",
+ "libc",
  "serde",
  "serde_json",
 ]
