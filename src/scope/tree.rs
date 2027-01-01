@@ -209,13 +209,20 @@ impl TreeSnapshot {
     }
 
     /// Observe every listed path, for a reader whose own reads can't be seen.
+    /// Scripts can read any of them, so refuse a torn repair before launch.
     /// From here on [`Self::change`] covers all of them.
     pub(crate) fn observe_all(&self) -> Result<(), DevError> {
         for rel in &self.files {
             if crate::shutdown::should_unwind() {
                 return Err(DevError::Interrupted);
             }
-            self.observe(rel)?;
+            if let Some(why) = self.unfinished_repair(rel)? {
+                return Err(DevError::io_at(
+                    "cannot run scripts with an unfinished repair",
+                    &self.root.join(rel),
+                    why,
+                ));
+            }
         }
         Ok(())
     }
@@ -625,6 +632,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn script_inputs_must_hold_a_whole_version() {
+        let console = &ConsoleSession::new();
+        let root = crate::scope::test_git_tree(console, "scope", "script_inputs");
+        let path = root.join("input.md");
+        let observe = || TreeSnapshot::load(console, &root).unwrap().observe_all();
+        fs::write(&path, "\u{2014} text").unwrap();
+        crate::scope::leave_unfinished(&path, b"- text", 1);
+        let error = observe().unwrap_err().to_string();
+        assert!(
+            error.contains("input.md") && error.contains("cut short"),
+            "{error}"
+        );
+        fs::write(&path, "- text").unwrap();
+        observe().unwrap();
+    }
 
     #[test]
     fn full_cache_checks_uncached_rereads_against_the_first_observation() {

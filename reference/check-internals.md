@@ -96,6 +96,11 @@ therefore asks the same judgement as recovery about each file it selects
 version. It doesn't judge the saved original instead, because the findings would
 name lines that aren't on disk.
 
+Before a script selection runs, both the worker and the locked command
+check every file in the inventory for an unfinished repair. Scripts can
+read any of them. The worker defers on a torn file and the locked command
+refuses to run the scripts if the file still needs recovery.
+
 A torn config would stop `check` before the locked run that recovers it.
 Config composition therefore reads through an unfinished repair
 (`scope::read_repairable_text`): when the text of a regular file is refused, it

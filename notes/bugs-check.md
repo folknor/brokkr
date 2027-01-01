@@ -25,16 +25,3 @@ thread. The run goes on with no time ceiling enforced by that thread, and
 nothing says so.
 
 It takes a panic in the watchdog's poll or fire code.
-
-## CHK-044 - `check --script NAME` can pass on a half-written file
-
-Reported from: work on textlint selections that meet an interrupted repair.
-
-`brokkr check --script NAME` runs no gremlin repair, and the early pass
-(`judge_selection` in `src/check_cmd/preflight.rs`) defers to the locked run
-only when a Cargo config is owed one. A script can then read a file that holds
-neither version of an interrupted repair, and pass. A textlint selection
-refuses such a file since its scan checks for it.
-
-It takes a brokkr that died in the middle of a repair, and then a script
-selection before the next full `brokkr check`.

@@ -454,9 +454,10 @@ fn run_selected_entries(
     announce_selection(console);
     let started = std::time::Instant::now();
     let ledger = ScriptLedger::default();
+    let tree = LazyTree::new(project_root);
     let textlint = {
         let _timer = runtime_budget::measure(runtime_budget::Work::Phase, Phase::Textlint, "");
-        run_textlint(console, &LazyTree::new(project_root), &rules)
+        run_textlint(console, &tree, &rules)
     };
     // Every stage in one pass: the selection names entries, and an entry's stage
     // only orders it around phases this run does not execute.
@@ -468,7 +469,11 @@ fn run_selected_entries(
         for c in &mut checks {
             c.stage = Stage::PreClippy;
         }
-        run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
+        tree.get(console)
+            .and_then(crate::scope::TreeSnapshot::observe_all)
+            .and_then(|()| {
+                run_script_checks(console, project_root, &checks, Stage::PreClippy, &ledger)
+            })
     };
     let elapsed = started.elapsed();
     if active_check_run()
