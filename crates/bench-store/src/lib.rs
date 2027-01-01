@@ -30,6 +30,8 @@ pub use pairing::without_stop_procedure;
 mod read;
 mod schedule;
 pub use schedule::SCHEDULE_POLICIES;
+/// The schema written by the complete migration chain.
+pub const SCHEMA_VERSION: usize = schema::MIGRATIONS.len();
 mod schema;
 mod sql_codec;
 #[cfg(test)]

@@ -818,7 +818,7 @@ them and runs the project's post-install steps. It takes these options:
 ```text
 brokkr install [--debug|--release|--profile NAME] [--unlocked]
 brokkr install --names
-brokkr install --preview [--json]
+brokkr install --preview [--commit ID] [--json]
 ```
 
 For each selected package, in install order (the `[bin] install` names as
@@ -1045,34 +1045,39 @@ require an empty queue.
 ```text
 builds kept
 wait until no commands run or wait
-build schema 6 to 7
-commands keep their original brokkr
+coexistence generation 1 to 2: older commands cannot read the new store
 ```
 
-The preview reads the working tree, including local edits. It builds
-nothing, takes no brokkr lock and writes no history. It skips config
-recovery and the results server. It checks that the running binary is
-the one at the install destination. If it can't confirm that, both
-answers are unknown. An installation without this option can't answer.
+By default brokkr reads `compatibility.toml` in the checkout root,
+including local edits. After fetching, pass `--commit ID` with the full
+Git commit ID to read that commit's declaration without checking it out.
+The preview skips project detection, builds nothing, takes no brokkr
+lock and writes no history. It skips config recovery and the results
+server.
 
-Brokkr compares the checkout's declarations with its compiled values.
-A higher generation means rebuilding. The preview gives the latest
-declared reason. An older generation or schema leaves reuse unknown.
-So does a change of linked Cargo without a declared loss. The forecast
-can't detect undeclared regressions.
+Brokkr compares two numbers with the ones compiled into the installed
+binary. Equal build generations mean the release declares that it keeps
+builds. A higher one means rebuilding. Equal coexistence generations
+mean commands can keep running or waiting across installation. A higher
+one means you need to wait for them to finish. Each increase prints
+the latest declared reason. The forecast can't detect an undeclared
+change or tell whether the checkout passed its tests.
 
-Commands keep the brokkr that accepted them. Wait for them to finish
-if the build schema or rustc guard protocol changes. A plan format
-change also needs a pause if the installed brokkr lacks its versioned
-front end. When compatibility is unknown, wait as well.
+A lower number leaves that answer unknown. Both answers are unknown if
+brokkr can't identify itself at the install destination or read and
+recognise the declaration. Wait for an empty queue and no running
+commands whenever coexistence is unknown. This includes the first
+upgrade from an installation without a coexistence declaration.
 
 For a declared loss, brokkr lists projects from this account's existing
 build stores. It looks for the project at the target directory's parent
 or one level above. Custom target locations can leave projects out.
 Times are the last full check on this hostname that passed its phases
-and rebuilt every observed unit, across profiles. A missing sample or
-unreadable history gives `unknown`. These are past wall times, not a
-prediction of the number of units the next check will rebuild.
+and rebuilt every observed unit, across profiles. A missing sample,
+busy or unreadable history, or a database in write-ahead logging mode
+gives `unknown`. Brokkr stops looking up projects after a second and
+reports an incomplete list if it runs out of time. The times describe
+past runs. How much the next check rebuilds can vary.
 
 `--json` prints one object. Both `builds_kept` and `install_while_busy`
 are booleans or `null` for unknown. `reasons` lists explanations.

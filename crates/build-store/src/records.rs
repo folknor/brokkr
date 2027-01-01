@@ -11,10 +11,6 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::Error;
 
-/// Advance only for an intentional loss of builds. Give the cause with
-/// the new number. A schema migration that keeps builds leaves this alone.
-pub const BUILD_GENERATION: (u32, &str) = (0, "");
-
 /// Format of the build records this binary writes.
 pub const SCHEMA_VERSION: i64 = SCHEMA.version;
 

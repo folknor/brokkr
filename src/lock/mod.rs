@@ -30,12 +30,16 @@ mod flock;
 mod hold_protocol;
 pub(crate) use hold_protocol::HOLD_PROTOCOL_POLICIES;
 mod journal;
+#[cfg(test)]
+pub(crate) const STREAM_VERSION: u32 = journal::STREAM_VERSION;
 pub(crate) use journal::EVENT_JOURNAL_POLICIES;
 pub(crate) mod live;
 pub(crate) mod observe;
 pub(super) mod presentation;
 pub(crate) mod queue;
 mod record;
+#[cfg(test)]
+pub(crate) const HOLDER_FILES: [&str; 2] = [record::HOLDER_SUFFIX, record::SNAPSHOT_SUFFIX];
 pub(crate) use record::RECORD_POLICIES;
 pub(crate) mod report;
 use self::hold_protocol::{HOST_EFFECTS, HOST_EFFECTS_WITHOUT_TREE, acquire_at};

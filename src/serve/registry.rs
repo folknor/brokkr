@@ -967,6 +967,43 @@ mod tests {
         }
     }
 
+    // These records have no version field. Keep examples beside the fixture.
+    #[test]
+    fn serve_coexistence() {
+        const DECIDE: &str = "Can old commands still read and stop new serves and vice versa? If not, advance coexistence.generation in compatibility.toml before updating the examples.";
+        assert_eq!((LOCK_EXT, STATE_EXT), ("lock", "state"), "{DECIDE}");
+        let mut i = intent(Path::new("/r"));
+        i.exec = Some("/x".into());
+        i.kill_mode = crate::serve::KillMode::Mixed;
+        i.awaits_ready = true;
+        i.stack = Some(StackTag {
+            stack: "dev".into(),
+            instance: i.token.clone(),
+        });
+        let token = i.token.as_str();
+        assert_eq!(
+            serde_json::to_value(&i).unwrap(),
+            serde_json::json!({
+                "token":token, "configured":false, "project":"brokkr", "root":{"Unix":[47,114]},
+                "name":"srv", "target":"srv", "exec":{"Unix":[47,120]}, "args":["--port","a\nb",""],
+                "worktrees":[], "cwd":{"Unix":[47,114]}, "grace":5000, "kill_mode":"mixed",
+                "boot_id":"b", "pid_ns":"1", "time_ns":"2", "launched":7, "awaits_ready":true,
+                "stack":{"stack":"dev","instance":token}
+            }),
+            "{DECIDE}"
+        );
+        let state = StateRecord {
+            supervisor: (1, 2),
+            server: Some((3, 4)),
+            phase: Phase::Serving,
+        };
+        assert_eq!(
+            serde_json::to_string(&state).unwrap(),
+            r#"{"supervisor":[1,2],"server":[3,4],"phase":"serving"}"#,
+            "{DECIDE}"
+        );
+    }
+
     #[test]
     fn a_stack_tag_round_trips_and_an_untagged_intent_omits_it() {
         let plain = intent(Path::new("/r"));

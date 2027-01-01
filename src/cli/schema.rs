@@ -1129,6 +1129,10 @@ pub(crate) struct InstallCmd {
     #[arg(long, conflicts_with_all = ["names", "debug", "release", "profile", "unlocked"])]
     pub(crate) preview: bool,
 
+    /// Preview a local Git commit by full object ID instead of the working tree
+    #[arg(long, requires = "preview", value_name = "ID")]
+    pub(crate) commit: Option<String>,
+
     /// Print the install preview as one JSON object
     #[arg(long, requires = "preview")]
     pub(crate) json: bool,

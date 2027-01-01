@@ -62,6 +62,15 @@ const END_FRAME: usize = FRAME_HEAD + END_PAYLOAD;
 const END_LENGTH: [u8; 4] = [20, 0, 0, 0];
 const _: () = assert!(END_PAYLOAD == END_LENGTH[0] as usize);
 
+#[cfg(test)]
+pub(crate) const TRANSCRIPT: (&str, &str, &str, [u8; 4], &[u8; 8]) = (
+    OUT_EXT,
+    SHARE_KEY,
+    CONFINEMENT_KEY,
+    [HEADER, STDOUT, STDERR, END],
+    END_MAGIC,
+);
+
 /// Variables that name the caller's harness, session, terminal or desktop.
 /// Their settings are taken to be interchangeable: two agents are otherwise
 /// never alike. Everything else is part of the key by name and value, since a

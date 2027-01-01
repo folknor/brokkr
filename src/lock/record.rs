@@ -24,6 +24,9 @@ brokkr_policy::declare! {
 /// More than the process tokens written before the acquisition ID.
 const OWNER_ID_PREFIX: u64 = 4096;
 
+pub(super) const HOLDER_SUFFIX: &str = ".holder";
+pub(super) const SNAPSHOT_SUFFIX: &str = ".snapshot";
+
 pub(super) struct RecordPaths {
     owner: PathBuf,
     snapshot: PathBuf,
@@ -42,8 +45,8 @@ impl RecordPaths {
             directory.fd_path().join(name)
         };
         Self {
-            owner: path(".holder"),
-            snapshot: path(".snapshot"),
+            owner: path(HOLDER_SUFFIX),
+            snapshot: path(SNAPSHOT_SUFFIX),
             directory,
         }
     }

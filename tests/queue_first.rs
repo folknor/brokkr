@@ -342,3 +342,80 @@ fn queued_serve_survives_replacement() {
             .success()
     );
 }
+
+#[test]
+fn preview_reads_the_requested_commit_without_waiting_or_installing() {
+    let host = bootstrap_host("preview");
+    let bin = host.home.join("install/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_brokkr"), bin.join("brokkr")).unwrap();
+    let file = host.project.join("compatibility.toml");
+    let current = include_str!("../compatibility.toml");
+    let changed = |key: &str, step: i64| {
+        let mut doc = current.parse::<toml::Table>().unwrap();
+        let generation = doc[key]["generation"].as_integer().unwrap();
+        doc[key]["generation"] = (generation + step).into();
+        toml::to_string(&doc).unwrap()
+    };
+    fs::write(&file, current).unwrap();
+    let git = |args: &[&str]| {
+        let mut cmd = Command::new("git");
+        for key in brokkr_child_env::GIT_REPOSITORY_ENV {
+            cmd.env_remove(key);
+        }
+        let out = cmd
+            .current_dir(&host.project)
+            .env("HOME", &host.home)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["add", "compatibility.toml"]);
+    git(&["commit", "-qm", "fixture"]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let config = host.project.join("brokkr.toml");
+    fs::remove_file(&config).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(config)
+            .arg(host.home.join(".brokkr/build-stores"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let preview = |args: &[&str]| {
+        let out = host
+            .command(&bin.join("brokkr"), &["install", "--preview", "--json"])
+            .env("CARGO_INSTALL_ROOT", host.home.join("install"))
+            .args(args)
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            report["builds_kept"].as_bool(),
+            report["install_while_busy"].as_bool(),
+        )
+    };
+    fs::write(&file, changed("build", 1)).unwrap();
+    assert_eq!(preview(&[]), (Some(false), Some(true)));
+    assert_eq!(
+        preview(&["--commit", commit.trim()]),
+        (Some(true), Some(true))
+    );
+    assert_eq!(preview(&["--commit", "bad"]), (None, None));
+    fs::write(&file, changed("coexistence", 1)).unwrap();
+    assert_eq!(preview(&[]), (Some(true), Some(false)));
+    fs::write(&file, changed("coexistence", -1)).unwrap();
+    assert_eq!(preview(&[]), (Some(true), None));
+    fs::write(&file, format!("{current}\nfuture = true")).unwrap();
+    assert_eq!(preview(&[]), (None, None));
+    fs::remove_file(file).unwrap();
+    assert_eq!(preview(&[]), (None, None));
+    assert!(!host.project.join("attempts").exists());
+    assert!(!host.project.join(".brokkr").exists());
+}

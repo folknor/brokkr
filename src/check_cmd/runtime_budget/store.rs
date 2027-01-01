@@ -19,7 +19,7 @@ use crate::git::Commit;
 use crate::output::{ConsoleSession, format_duration};
 use crate::sqlite_store::{Schema, Writable, read_existing, transaction};
 
-const SCHEMA: Schema = Schema {
+pub(super) const SCHEMA: Schema = Schema {
     name: "check runtime",
     application_id: 0x4252_4354,
     version: 1,
@@ -529,6 +529,20 @@ fn read_runs(root: &Path, wait: bool) -> Result<Option<Connection>, DevError> {
     }
     let path = state.check_runtime_db();
     check_database_files(&path)?;
+    if !wait {
+        // SQLite can create -wal and -shm even on a read-only connection.
+        // Only inspect rollback-mode histories (both header versions 1).
+        use crate::fs_probe::{LeafSymlinks, open_regular};
+        use std::os::unix::fs::FileExt as _;
+        let Ok(Some((file, _))) = open_regular(&path, LeafSymlinks::Reject) else {
+            return Ok(None);
+        };
+        let mut versions = [0; 2];
+        file.read_exact_at(&mut versions, 18)?;
+        if versions != [1, 1] {
+            return Ok(None);
+        }
+    }
     let Some(conn) = read_existing(&path)? else {
         return Ok(None);
     };
@@ -744,6 +758,11 @@ mod tests {
         .unwrap();
         assert_eq!(last_cold(&root, "h").unwrap(), Some(2000));
         assert_eq!(last_cold(&root, "missing").unwrap(), None);
+
+        conn.execute_batch("PRAGMA journal_mode=WAL").unwrap();
+        drop(db);
+        assert_eq!(last_cold(&root, "h").unwrap(), None);
+        assert_eq!(fs::read_dir(state.root()).unwrap().count(), 1);
     }
 
     /// The baseline follows the latest runs, slower ones included.

@@ -40,9 +40,9 @@ use crate::removal::{self, Tally};
 
 use super::paths::{Identity, Spelled, wire_path, wire_paths};
 
-const RECORD_VERSION: u32 = 2;
+pub(super) const RECORD_VERSION: u32 = 2;
 /// Adds the state of a private directory and the identity of its parent.
-const DIRECTORY_RECORD_VERSION: u32 = 3;
+pub(super) const DIRECTORY_RECORD_VERSION: u32 = 3;
 brokkr_policy::declare! {
     pub(crate) STORE_POLICIES in "src/reservations/store.rs" {
         const MAX_RECORD_BYTES: Bytes(u64) = 64 * 1024 * 1024;

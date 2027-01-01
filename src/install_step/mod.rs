@@ -22,6 +22,8 @@ mod registry;
 mod transaction;
 mod tree;
 #[cfg(test)]
+pub(crate) const FORMATS: (u32, &[u8]) = (registry::VERSION, tree::FORMAT);
+#[cfg(test)]
 mod userns;
 
 use std::ffi::{OsStr, OsString};

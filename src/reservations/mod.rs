@@ -50,6 +50,9 @@ mod iteration;
 mod iteration_tests;
 mod launch;
 mod paths;
+#[cfg(test)]
+pub(crate) const LEASE_VERSIONS: (u32, u32) =
+    (store::RECORD_VERSION, store::DIRECTORY_RECORD_VERSION);
 mod store;
 pub(crate) use store::STORE_POLICIES;
 

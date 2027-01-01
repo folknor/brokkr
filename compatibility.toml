@@ -1,0 +1,9 @@
+# Advance build for an intentional loss of builds, coexistence when older
+# commands must finish before installation. Keep the latest reason for each.
+[build]
+generation = 0
+reason = "Initial build store generation"
+
+[coexistence]
+generation = 1
+reason = "Earlier queued serve and stack starts can lose their supervisor executable"

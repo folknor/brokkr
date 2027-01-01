@@ -31,7 +31,7 @@ use super::fs::{Dir, Stat};
 use crate::error::DevError;
 use crate::preflight::digest::Sha256State as Sha256;
 
-const FORMAT: &[u8] = b"brokkr install tree v1\0";
+pub(super) const FORMAT: &[u8] = b"brokkr install tree v1\0";
 
 /// The deepest a payload may nest below its root.
 pub(super) const MAX_DEPTH: usize = 256;

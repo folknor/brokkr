@@ -24,8 +24,8 @@ use super::status::Status;
 // 6 records structured failures and litehtml capture stderr.
 // Litehtml 7 adds nullable input digests to results and approvals.
 // Litehtml 8 and sluggrs 7 number runs in insertion order.
-const LITEHTML_SCHEMA_VERSION: i64 = 8;
-const SLUGGRS_SCHEMA_VERSION: i64 = 7;
+pub(crate) const LITEHTML_SCHEMA_VERSION: i64 = 8;
+pub(crate) const SLUGGRS_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DbSubject {

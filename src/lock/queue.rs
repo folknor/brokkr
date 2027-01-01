@@ -86,6 +86,11 @@ brokkr_policy::declare! {
     }
 }
 
+#[cfg(test)]
+pub(crate) const LAYOUT: [&str; 6] = [
+    QUEUED_EXT, CANCEL_EXT, ORDER, FIRST_MARK, ADMIT_LOCK, JOINED_MS,
+];
+
 const JOINED_MS: &str = "joined_ms";
 
 /// The common invocation identity, and when it began to wait in Unix

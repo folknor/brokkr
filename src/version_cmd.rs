@@ -23,7 +23,8 @@ pub(crate) fn print_version(console: &ConsoleSession) {
     ));
     console.data_stdout(&format!(
         "build generation: {}",
-        brokkr_build_store::BUILD_GENERATION.0
+        brokkr_build_store::Compatibility::compiled()
+            .map_or_else(|| "unknown".into(), |c| c.build.generation.to_string())
     ));
     console.data_stdout(&format!(
         "build schema: {}",

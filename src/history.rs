@@ -22,7 +22,7 @@ use brokkr_sqlite::search::{Substring, contains_pattern};
 // Schema
 // ---------------------------------------------------------------------------
 
-const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 const SCHEMA: store::Schema = store::Schema {
     name: "command history",
     application_id: i32::from_be_bytes(*b"BRHI"),

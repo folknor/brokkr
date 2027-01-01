@@ -422,13 +422,24 @@ It includes Clippy and excludes probes, build script executions and
 documentation. The commands can build some of the same units. The total
 describes this fixture alone. The second tree runs must always cost zero.
 
-For an intentional loss, advance the number in `BUILD_GENERATION` beside
-the schema in `crates/build-store/src/records.rs`. Every nonzero generation
-requires a reason in the same constant, even on a skip or a zero count.
-Keep it there after installation. A higher generation covers all changes
+For an intentional loss, advance `build.generation` in the repository's
+`compatibility.toml`. Give the cause in `build.reason`. The build embeds
+the file and the upgrade test requires a reason even on a skip or a zero
+count. Keep it there after installation. A higher generation covers all changes
 since the installed version, including unrelated regressions. The report
 gives the measured cost and the latest reason. It can't attribute
 individual calls to that reason.
+
+Advance `coexistence.generation` independently when an old command
+can't safely finish alongside the new installation. Give the cause in
+`coexistence.reason`. Consider queued starts as well as shared formats.
+For example, a queued supervisor launch that needs the old executable's
+pathname can fail even if every record format stays the same.
+
+When the shared format test fails, decide both questions before updating
+the expectations. Include the plain front end in that decision. A versioned
+name alone can't guarantee which executable a waiter will find. Keep the
+declaration within 4096 bytes and each reason on one line.
 
 ## Pins are copies
 

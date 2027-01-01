@@ -56,7 +56,7 @@ macro_rules! putln {
 }
 
 /// The extension's version key.
-const VERSION_KEY: &str = "x1";
+pub(crate) const VERSION_KEY: &str = "x1";
 const ACTS: &str = "x1.acts";
 const ACTS_OMITTED: &str = "x1.acts_omitted";
 const ACT: &str = "x1.act";

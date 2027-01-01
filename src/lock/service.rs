@@ -90,6 +90,9 @@ brokkr_policy::declare! {
     }
 }
 
+#[cfg(test)]
+pub(crate) const CONTROL: [&str; 8] = [HELD, STATUS, STOP, OK, ACCEPTED, GONE, BUSY, SIGNAL_ERROR];
+
 const HELD: &str = "held";
 const STATUS: &str = "status";
 const STOP: &str = "stop";

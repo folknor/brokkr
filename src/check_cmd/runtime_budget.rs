@@ -5,6 +5,8 @@
 mod judge;
 #[cfg(test)]
 mod judge_tests;
+#[cfg(test)]
+pub(crate) const SCHEMA_VERSION: i64 = store::SCHEMA.version;
 mod store;
 
 use std::collections::{BTreeMap, HashMap, HashSet};

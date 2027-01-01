@@ -6,75 +6,53 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use brokkr_build_store::{BUILD_GENERATION, SCHEMA_VERSION};
-use brokkr_lock::protocol::GUARD_PROTOCOL;
+use brokkr_build_store::{Compatibility, Generation};
 use serde::Serialize;
-use syn::{Expr, Item, Lit};
 
 use crate::error::DevError;
+use crate::fs_probe::{LeafSymlinks::Reject, read_regular};
 use crate::output::{ConsoleSession, format_duration};
-use crate::{build_store, check_cmd, config, fs_probe, project, startup, user_dirs};
+use crate::{build_store, check_cmd, config, git, project, startup, user_dirs};
 
-fn source(path: &Path) -> Option<syn::File> {
-    let (mut file, _) = fs_probe::open_regular(path, fs_probe::LeafSymlinks::Follow).ok()??;
-    syn::parse_file(&std::io::read_to_string(&mut file).ok()?).ok()
-}
-
-fn constant<'a>(file: &'a syn::File, name: &str) -> Option<&'a Expr> {
-    let mut matches = file.items.iter().filter_map(|item| match item {
-        Item::Const(c) if c.ident == name => Some(c.expr.as_ref()),
-        _ => None,
-    });
-    let value = matches.next()?;
-    matches.next().is_none().then_some(value)
-}
-
-fn number(expr: &Expr) -> Option<u32> {
-    let Expr::Lit(value) = expr else { return None };
-    let Lit::Int(n) = &value.lit else { return None };
-    n.base10_parse().ok()
-}
-
-fn generation(file: &syn::File) -> Option<(u32, String)> {
-    let Expr::Tuple(pair) = constant(file, "BUILD_GENERATION")? else {
-        return None;
+fn candidate(console: &ConsoleSession, root: &Path, commit: Option<&str>) -> Option<Compatibility> {
+    const FILE: &str = "compatibility.toml";
+    const LIMIT: u64 = 4096;
+    let bytes = if let Some(id) = commit {
+        let id = id.parse::<git::Commit>().ok()?;
+        let deadline = git::ReadDeadline::after(Duration::from_secs(2));
+        let read = |args: &[&str]| {
+            git::run_read(
+                console,
+                root,
+                "read compatibility declaration",
+                args,
+                &[
+                    ("GIT_NO_LAZY_FETCH", "1"),
+                    ("GIT_ALLOW_PROTOCOL", ""),
+                    ("GIT_NO_REPLACE_OBJECTS", "1"),
+                ],
+                deadline,
+            )
+            .ok()
+        };
+        // A symlink is a blob too. Check the mode and size before reading.
+        let commit = format!("{}^{{commit}}", id.as_str());
+        let entry = read(&["ls-tree", "-l", &commit, "--", FILE])?;
+        let fields: Vec<_> = std::str::from_utf8(&entry)
+            .ok()?
+            .split_whitespace()
+            .collect();
+        let ["100644" | "100755", "blob", blob, size, FILE] = fields[..] else {
+            return None;
+        };
+        if size.parse::<u64>().ok()? > LIMIT {
+            return None;
+        }
+        read(&["cat-file", "blob", blob])?
+    } else {
+        read_regular(&root.join(FILE), Reject, LIMIT).ok()??
     };
-    let n = number(pair.elems.first()?)?;
-    let Expr::Lit(reason) = pair.elems.last()? else {
-        return None;
-    };
-    let Lit::Str(reason) = &reason.lit else {
-        return None;
-    };
-    let reason = reason.value();
-    (pair.elems.len() == 2 && (n == 0 || !reason.trim().is_empty())).then_some((n, reason))
-}
-
-fn schema(file: &syn::File) -> Option<i64> {
-    let Expr::Field(field) = constant(file, "SCHEMA_VERSION")? else {
-        return None;
-    };
-    if !matches!(&*field.base, Expr::Path(p) if p.path.is_ident("SCHEMA"))
-        || !matches!(&field.member, syn::Member::Named(n) if n == "version")
-    {
-        return None;
-    }
-    let Expr::Struct(value) = constant(file, "SCHEMA")? else {
-        return None;
-    };
-    value.fields.iter().find_map(|field| match &field.member {
-        syn::Member::Named(n) if n == "version" => number(&field.expr).map(i64::from),
-        _ => None,
-    })
-}
-
-fn cargo_pin(text: &str) -> Option<(String, String)> {
-    let manifest = text.parse::<toml::Table>().ok()?;
-    let cargo = manifest.get("dependencies")?.get("cargo")?;
-    Some((
-        cargo.get("git")?.as_str()?.into(),
-        cargo.get("rev")?.as_str()?.into(),
-    ))
+    Compatibility::parse(&bytes)
 }
 
 #[derive(Default, Serialize)]
@@ -86,94 +64,38 @@ struct Preview {
 }
 
 impl Preview {
-    // A known incompatibility takes precedence over missing evidence.
-    fn compatibility(&mut self, name: &str, installed: i64, checkout: Option<i64>) {
-        match checkout {
-            Some(new) if new != installed => {
-                self.install_while_busy = Some(false);
-                self.reasons.push(format!("{name} {installed} to {new}"));
+    fn compare(&mut self, name: &str, old: &Generation, new: &Generation) -> Option<bool> {
+        use std::cmp::Ordering;
+        let (from, to) = (old.generation, new.generation);
+        match to.cmp(&from) {
+            Ordering::Equal => Some(true),
+            Ordering::Greater => {
+                self.reasons
+                    .push(format!("{name} generation {from} to {to}: {}", new.reason));
+                Some(false)
             }
-            None => {
-                if self.install_while_busy == Some(true) {
-                    self.install_while_busy = None;
-                }
-                self.reasons.push(format!("checkout {name} unknown"));
+            Ordering::Less => {
+                self.reasons
+                    .push(format!("older {name} generation {to}, installed {from}"));
+                None
             }
-            _ => {}
         }
-    }
-
-    fn compare(
-        generation: Option<(u32, String)>,
-        schema: Option<i64>,
-        format: Option<u32>,
-        guard: Option<u32>,
-        same_cargo: Option<bool>,
-        pinned: bool,
-    ) -> Self {
-        let mut report = Self {
-            install_while_busy: Some(true),
-            ..Self::default()
-        };
-        let old = BUILD_GENERATION.0;
-        match generation {
-            Some((new, reason)) if new > old => {
-                report.builds_kept = Some(false);
-                report
-                    .reasons
-                    .push(format!("build generation {old} to {new}: {reason}"));
-            }
-            Some((new, _)) if new == old => {
-                if schema.is_some_and(|n| n >= SCHEMA_VERSION) && same_cargo == Some(true) {
-                    report.builds_kept = Some(true);
-                }
-            }
-            Some((new, _)) => report
-                .reasons
-                .push(format!("older build generation {new}, installed {old}")),
-            None => report
-                .reasons
-                .push("checkout build generation unknown".into()),
-        }
-        match same_cargo {
-            Some(false) => report.reasons.push("linked Cargo changes".into()),
-            None => report.reasons.push("linked Cargo unknown".into()),
-            Some(true) => {}
-        }
-        report.compatibility("build schema", SCHEMA_VERSION, schema);
-        report.compatibility(
-            "rustc guard protocol",
-            GUARD_PROTOCOL.into(),
-            guard.map(i64::from),
-        );
-        // A retained versioned front end still reads the old CLI's plans.
-        if !pinned && format != Some(brokkr_build_plan::FORMAT) {
-            report.compatibility(
-                "plan format",
-                brokkr_build_plan::FORMAT.into(),
-                format.map(i64::from),
-            );
-            report
-                .reasons
-                .push("no versioned front end for waiting commands".into());
-        }
-        if report.install_while_busy != Some(true) {
-            report
-                .reasons
-                .push("commands keep their original brokkr".into());
-        }
-        report
     }
 
     fn costs(&mut self) {
         let Some(targets) =
-            user_dirs::build_stores().and_then(|list| build_store::listed(&list).ok())
+            user_dirs::build_stores().and_then(|list| build_store::preview_targets(&list))
         else {
             self.reasons.push("project list unknown".into());
             return;
         };
         let host = config::hostname().ok();
+        let start = std::time::Instant::now();
         for target in targets {
+            if start.elapsed() >= Duration::from_secs(1) {
+                self.reasons.push("project costs incomplete".into());
+                break;
+            }
             if !target.is_absolute() || !target.join(brokkr_build_store::CONTAINER).is_dir() {
                 continue;
             }
@@ -234,12 +156,17 @@ fn running_installation(root: &Path) -> Option<bool> {
         InstallRoot::Default(dir) | InstallRoot::Environment(dir) => dir,
         InstallRoot::Overridden(_) => return None,
     };
-    let installed = dir.join("bin/brokkr").metadata().ok()?;
-    let running = std::fs::metadata("/proc/self/exe").ok()?;
+    let bin = crate::rustflags::lexical_normalize(&dir.join("bin"));
+    let installed = bin.join("brokkr").metadata().ok()?;
+    let running = std::fs::metadata(brokkr_build_stamp::RUNNING_EXE).ok()?;
     Some((installed.dev(), installed.ino()) == (running.dev(), running.ino()))
 }
 
-pub(super) fn run(console: &ConsoleSession, json: bool) -> Result<(), DevError> {
+pub(super) fn run(
+    console: &ConsoleSession,
+    json: bool,
+    commit: Option<&str>,
+) -> Result<(), DevError> {
     let root = startup::cwd()?;
     let mut preview = Preview::default();
     if !super::own_manifests(root) {
@@ -251,77 +178,74 @@ pub(super) fn run(console: &ConsoleSession, json: bool) -> Result<(), DevError> 
         preview.reasons.push(
             "installed version unknown, run the installed brokkr with install --preview".into(),
         );
-    } else {
-        let records = source(&root.join("crates/build-store/src/records.rs"));
-        let format = source(&root.join("crates/build-plan/src/lib.rs"))
-            .and_then(|file| number(constant(&file, "FORMAT")?));
-        let cargo = fs_probe::read_text_input(&root.join("cargo-front/Cargo.toml"))
-            .ok()
-            .and_then(|text| cargo_pin(&text));
-        let installed = cargo_pin(include_str!("../../cargo-front/Cargo.toml"));
-        let pinned =
-            crate::front::program().is_ok_and(|path| path.ends_with(brokkr_build_plan::COMPATIBLE));
-        let guard = source(&root.join("crates/lock/src/protocol.rs"))
-            .and_then(|file| number(constant(&file, "GUARD_PROTOCOL")?));
-        preview = Preview::compare(
-            records.as_ref().and_then(generation),
-            records.as_ref().and_then(schema),
-            format,
-            guard,
-            installed.zip(cargo).map(|(a, b)| a == b),
-            pinned,
-        );
+    } else if let (Some(old), Some(new)) =
+        (Compatibility::compiled(), candidate(console, root, commit))
+    {
+        preview.builds_kept = preview.compare("build", &old.build, &new.build);
+        preview.install_while_busy =
+            preview.compare("coexistence", &old.coexistence, &new.coexistence);
         if preview.builds_kept == Some(false) {
             preview.costs();
         }
+    } else {
+        preview
+            .reasons
+            .push("compatibility declaration unknown".into());
     }
     preview.print(console, json)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checkout_declarations_match_the_compiled_values() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let records = source(&root.join("crates/build-store/src/records.rs")).expect("records");
-        assert_eq!(
-            generation(&records),
-            Some((BUILD_GENERATION.0, BUILD_GENERATION.1.into()))
-        );
-        assert_eq!(schema(&records), Some(SCHEMA_VERSION));
-        let plan = source(&root.join("crates/build-plan/src/lib.rs")).expect("plan");
-        assert_eq!(
-            constant(&plan, "FORMAT").and_then(number),
-            Some(brokkr_build_plan::FORMAT)
-        );
-        assert!(cargo_pin(include_str!("../../cargo-front/Cargo.toml")).is_some());
+#[test]
+fn shared_formats_require_a_coexistence_decision() {
+    use crate::{lockfile, visual::db};
+    use brokkr_bench_store as bench;
+    use brokkr_build_store as builds;
+    let declared = Compatibility::compiled().expect("valid compatibility.toml");
+    let layout = brokkr_lock::LockLayout::home(Path::new("home"));
+    let home = crate::clean::layout::ProjectState::new(Path::new("home"));
+    let state = home.root();
+    let front: toml::Table =
+        toml::from_str(include_str!("../../cargo-front/Cargo.toml")).expect("front manifest");
+    macro_rules! check {
+        ($($actual:expr => $expected:expr),* $(,)?) => {
+            $(assert_eq!($actual, $expected,
+                "{} changed. Can old commands continue? If not, advance coexistence.generation \
+                 in compatibility.toml with a reason. If builds are lost, advance build.generation \
+                 too. Then update this expectation.", stringify!($actual));)*
+        };
     }
-
-    #[test]
-    fn reuse_and_waiting_are_independent() {
-        let current = Some((BUILD_GENERATION.0, String::new()));
-        let schema = Some(SCHEMA_VERSION);
-        let format = Some(brokkr_build_plan::FORMAT);
-        let changed = Some(brokkr_build_plan::FORMAT + 1);
-        let guard = Some(GUARD_PROTOCOL);
-        let answers = |p: Preview| (p.builds_kept, p.install_while_busy);
-        let forecast =
-            |s, f, g, c, pinned| answers(Preview::compare(current.clone(), s, f, g, c, pinned));
-        let yes = Some(true);
-        let no = Some(false);
-        assert_eq!(forecast(schema, format, guard, yes, false), (yes, yes));
-        assert_eq!(
-            forecast(Some(SCHEMA_VERSION + 1), format, guard, yes, true),
-            (yes, no)
-        );
-        assert_eq!(forecast(schema, changed, guard, no, false), (None, no));
-        assert_eq!(forecast(schema, format, None, yes, true), (yes, None));
-        assert_eq!(forecast(None, None, None, None, false), (None, None));
-        let loss = Some((BUILD_GENERATION.0 + 1, "new layout".into()));
-        let report = Preview::compare(loss, schema, changed, guard, no, true);
-        assert!(report.reasons[0].contains("new layout"));
-        assert_eq!(answers(report), (no, yes));
+    check! {
+        declared.coexistence.generation => 1,
+        declared.build.generation => 0,
+        builds::CONTAINER => ".brokkr-build",
+        builds::SCHEMA_VERSION => 6,
+        brokkr_build_plan::FORMAT => 6,
+        front["dependencies"]["cargo"]["git"].as_str() => Some("https://github.com/rust-lang/cargo"),
+        front["dependencies"]["cargo"]["rev"].as_str() => Some("02e765c49a633093da82bc47b357e958fe0e7137"),
+        brokkr_lock::protocol::GUARD_PROTOCOL => 5,
+        layout.lock_path() => state.join("brokkr.lock"),
+        layout.compile_path() => state.join("compile.lock"),
+        layout.queue_name() => "queue",
+        lockfile::HOLDER_FILES => [".holder", ".snapshot"],
+        crate::lock_service::CONTROL => ["held", "status", "stop", "ok", "accepted", "gone", "busy", "signal_error="],
+        lockfile::schema::AUTH => "auth",
+        lockfile::schema::RECORD_VERSION => "1",
+        lockfile::report::VERSION_KEY => "x1",
+        lockfile::STREAM_VERSION => 1,
+        lockfile::queue::LAYOUT => ["queued", "cancel", "order", "first", "admit.lock", "joined_ms"],
+        crate::pending_lock::PENDING_EXT => "pending",
+        lockfile::share::TRANSCRIPT => ("out", "share", "confinement", [1,2,3,4], b"BRKSHEND"),
+        crate::install_step::FORMATS => (1, b"brokkr install tree v1\0".as_slice()),
+        crate::bench::OUTBOX_FORMAT => "brokkr-bench-outbox-v1",
+        bench::SCHEMA_VERSION => 19,
+        bench::DOCUMENT_FORMAT => 1,
+        bench::wire::PROTOCOL_VERSION => 20,
+        db::LITEHTML_SCHEMA_VERSION => 8,
+        db::SLUGGRS_SCHEMA_VERSION => 7,
+        crate::history::SCHEMA_VERSION => 3,
+        check_cmd::runtime_budget::SCHEMA_VERSION => 1,
+        crate::reservations::LEASE_VERSIONS => (2,3),
+        crate::stack::state::VERSION => 1,
+        // The unversioned serve records have examples in serve_coexistence.
     }
 }

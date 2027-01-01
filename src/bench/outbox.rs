@@ -12,7 +12,7 @@ use brokkr_bench_store as store;
 
 use super::publication::Origin;
 
-const FORMAT: &str = "brokkr-bench-outbox-v1";
+pub(super) const FORMAT: &str = "brokkr-bench-outbox-v1";
 
 pub(super) struct Outbox {
     dir: PathBuf,

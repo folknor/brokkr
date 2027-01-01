@@ -1,7 +1,7 @@
 //! Price an upgrade in compiler calls on the same checkout and store.
 
 use super::{Any, CHECK, Lab, ONE, PLAIN, TEST};
-use brokkr_build_store::{BUILD_GENERATION, SCHEMA_VERSION};
+use brokkr_build_store::{Compatibility, SCHEMA_VERSION};
 use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;
@@ -44,7 +44,7 @@ fn newer_commit(path: &Path) -> bool {
         .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
 }
 
-fn installed_generation(lab: &Lab, path: &Path) -> Result<u32, String> {
+fn installed_generation(lab: &Lab, path: &Path, new: u32) -> Result<u32, String> {
     let out = lab
         .command(path)
         .arg("--version")
@@ -71,7 +71,7 @@ fn installed_generation(lab: &Lab, path: &Path) -> Result<u32, String> {
     let schema = field("build schema: ")
         .parse::<i64>()
         .unwrap_or_else(|e| panic!("invalid installed build schema: {e}"));
-    if generation > BUILD_GENERATION.0 || schema > SCHEMA_VERSION || newer_commit(path) {
+    if generation > new || schema > SCHEMA_VERSION || newer_commit(path) {
         return Err(format!(
             "installed brokkr is newer than the tree (generation {generation}, schema {schema})"
         ));
@@ -81,18 +81,17 @@ fn installed_generation(lab: &Lab, path: &Path) -> Result<u32, String> {
 
 #[test]
 fn build_sequence_upgrade() {
-    let (new, reason) = BUILD_GENERATION;
-    assert!(
-        new == 0 || !reason.trim().is_empty(),
-        "BUILD_GENERATION {new} needs a reason"
-    );
+    let build = Compatibility::compiled()
+        .expect("valid compatibility.toml")
+        .build;
+    let (new, reason) = (build.generation, build.reason);
     let Some(path) = installed() else {
         eprintln!("upgrade: skipped, no installed brokkr on PATH");
         return;
     };
     let lab = Lab::new(22);
     lab.config(PLAIN);
-    let old = match installed_generation(&lab, &path) {
+    let old = match installed_generation(&lab, &path, new) {
         Ok(old) => old,
         Err(reason) => {
             eprintln!("upgrade: skipped, {path:?}: {reason}");
@@ -160,7 +159,7 @@ fn build_sequence_upgrade() {
     );
     assert!(
         total == 0 || new > old,
-        "{report}, undeclared: advance BUILD_GENERATION with a reason for an intentional loss"
+        "{report}, undeclared: advance build.generation in compatibility.toml with a reason for an intentional loss"
     );
     eprintln!("{report}");
 }

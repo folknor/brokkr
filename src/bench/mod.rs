@@ -31,6 +31,8 @@ mod lua;
 pub(crate) use lua::LUA_POLICIES;
 pub(crate) mod marking;
 mod outbox;
+#[cfg(test)]
+pub(crate) const OUTBOX_FORMAT: &str = outbox::FORMAT;
 mod params;
 mod policy;
 mod publication;

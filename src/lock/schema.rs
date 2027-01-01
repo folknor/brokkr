@@ -30,6 +30,7 @@ pub fn fields(bytes: &[u8]) -> Option<HashMap<&str, &str>> {
     Some(out)
 }
 
+pub(crate) const RECORD_VERSION: &str = "1";
 const VERSION: &str = "schema";
 const PID: &str = "pid";
 const STARTTIME: &str = "starttime";
@@ -321,7 +322,7 @@ impl<'a> Fields<'a> {
         let raw = fields(text.as_bytes())?;
         let legacy = match raw.get(VERSION).copied() {
             None => true,
-            Some("1") => false,
+            Some(RECORD_VERSION) => false,
             _ => return None,
         };
         Some(Self { raw, legacy })
@@ -364,7 +365,7 @@ impl<'a> Fields<'a> {
 }
 
 pub(crate) fn write_version(out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "{VERSION}=1")
+    writeln!(out, "{VERSION}={RECORD_VERSION}")
 }
 
 pub(crate) fn write_progress(out: &mut impl Write, progress: Option<(u32, u32)>) -> io::Result<()> {

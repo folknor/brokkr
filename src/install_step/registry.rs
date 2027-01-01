@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::tree;
 use crate::error::DevError;
 
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 
 /// Who published the object at a destination, and its fingerprint then.
 ///

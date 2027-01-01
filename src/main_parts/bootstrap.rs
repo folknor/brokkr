@@ -233,7 +233,10 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // Lead our own process group before spawning children or acquiring the lock.
     shutdown::isolate_process_group();
     let mut skipped_configs = Vec::new();
-    let detection = if ready.is_ok() {
+    // Preview needs no project config. Even probing it can wait on a FIFO.
+    let preview = raw_args.first().is_some_and(|arg| arg == "install")
+        && raw_args.iter().any(|arg| arg == "--preview");
+    let detection = if ready.is_ok() && !preview {
         project::detect_optional(console, |path, error| skipped_configs.push((path, error)))
     } else {
         Ok(None)
@@ -273,7 +276,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     if let Command::Install(install) = &cli.command
         && install.preview
     {
-        let result = super::preview::run(console, install.json);
+        let result = super::preview::run(console, install.json, install.commit.as_deref());
         ProcessVerdict::from_result(&result).render(console).exit();
         return;
     }

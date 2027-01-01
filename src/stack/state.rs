@@ -57,7 +57,7 @@ use crate::lockfile::schema::ProcessScope;
 use crate::output::ConsoleSession;
 use crate::serve::RecordedScope;
 
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 const LOCK_EXT: &str = "lock";
 const STATE_EXT: &str = "state";
 const CANCEL_INFIX: &str = "cancel";

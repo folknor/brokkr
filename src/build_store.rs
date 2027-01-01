@@ -198,7 +198,23 @@ fn enlist(list: &Path, target: &Path) -> io::Result<()> {
     std::fs::rename(&partial, list)
 }
 
-pub(crate) fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
+/// The optional install forecast must never wait for a writer or read
+/// an unbounded list. A failed estimate must not affect normal collection.
+pub(crate) fn preview_targets(list: &Path) -> Option<Vec<PathBuf>> {
+    use crate::fs_probe::{LeafSymlinks, read_regular};
+    check_path(list).ok()?;
+    let bytes = read_regular(list, LeafSymlinks::Reject, 256 * 1024).ok()??;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    text.lines()
+        .map(|line| {
+            let path = Path::new(line);
+            check_path(path).ok()?;
+            Some(path.to_owned())
+        })
+        .collect()
+}
+
+fn listed(list: &Path) -> io::Result<BTreeSet<PathBuf>> {
     check_path(list).map_err(io::Error::other)?;
     match std::fs::read_to_string(list) {
         Ok(text) => {

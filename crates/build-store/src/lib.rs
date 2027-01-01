@@ -56,8 +56,39 @@ pub use checkouts::{Members, artifact_target};
 pub use closures::{Census, CensusTarget, ConfiguredBuild};
 pub use collect::{Collected, Disposed, dispose, trash_bytes, wait_for_disposal};
 pub use libraries::pin_libraries;
-pub use records::{BUILD_GENERATION, SCHEMA_VERSION};
+pub use records::SCHEMA_VERSION;
 pub use usage::{RootUsage, TestSpace, TestSpending, Usage};
+
+/// The two independent promises made by a brokkr installation.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Compatibility {
+    pub build: Generation,
+    pub coexistence: Generation,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Generation {
+    pub generation: u32,
+    pub reason: String,
+}
+
+impl Compatibility {
+    pub fn compiled() -> Option<Self> {
+        Self::parse(include_bytes!("../../../compatibility.toml"))
+    }
+
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let value: Self = toml::from_slice(bytes).ok()?;
+        for item in [&value.build, &value.coexistence] {
+            if item.reason.trim().is_empty() || item.reason.contains(char::is_control) {
+                return None;
+            }
+        }
+        Some(value)
+    }
+}
 
 /// The store's directory inside the target directory.
 pub const CONTAINER: &str = ".brokkr-build";
