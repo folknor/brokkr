@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 
 // Private argv[0] survives exec without leaking a retry flag to child commands.
-const RETRY: &str = "brokkr-self-install";
+pub(super) const RETRY: &str = "brokkr-self-install";
 
 pub(crate) fn own_manifests(dir: &Path) -> bool {
     let package = |path: &str, name: &str| {
@@ -46,9 +46,12 @@ pub(super) fn recover(
     error: DevError,
     args: &[String],
 ) -> Result<(), DevError> {
-    if startup::raw_argv()
-        .first()
-        .is_some_and(|name| name == RETRY)
+    // Recovery has its own exec and must never replay its bootstrap.
+    crate::restart::disable();
+    if crate::restart::resumed()
+        || startup::raw_argv()
+            .first()
+            .is_some_and(|name| name == RETRY)
     {
         return Err(error);
     }

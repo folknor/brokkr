@@ -848,6 +848,15 @@ Cargo tracks only the plain name. If you set Cargo's
 `install.root`, set `CARGO_INSTALL_ROOT` to the same directory so the
 step can locate the new program.
 
+After the install steps succeed, brokkr records the files it installed in
+`bin/.brokkr-installed-v1`. A waiting command checks that record against
+the CLI, front end and rustc guard beside it. It also checks that the
+compatible name links to the installed front end. It switches only if
+the replacement supports restarting, has the same or a higher release
+version and shows a later build time in its version banner. An equal or
+unknown time leaves the waiter on its original build. See
+`brokkr man hygiene lock-queue`.
+
 Both the front end bootstrap and the self-install below use fresh Cargo
 output directories under the package's `.brokkr/`. Allow space for a
 cold release build. An interruption can leave a `bootstrap-*` directory.

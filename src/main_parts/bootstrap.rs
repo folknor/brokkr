@@ -147,7 +147,6 @@ impl<'a> InvocationMode<'a> {
 /// when nextest can launch with the filtered environment or remove its keys.
 fn shed_inherited_run_env() {
     let first = brokkr_child_env::QUEUE_FIRST_ENV;
-    crate::lockfile::set_queue_first(std::env::var_os(first).is_some_and(|value| value == "1"));
     for name in brokkr_child_env::INVOCATION_ENV.iter().chain([&first]) {
         // SAFETY: called from `main` before brokkr starts any thread, so no
         // other thread can read or write the environment concurrently.
@@ -159,11 +158,29 @@ pub(crate) fn main() {
     crate::shutdown::require_waitable_children();
     let console = ConsoleSession::new();
     let mode = InvocationMode::from_argv(startup::raw_argv());
+    let mut _signals = None;
     if matches!(mode, InvocationMode::Public | InvocationMode::EarlyCheck(_)) {
+        let first = std::env::var_os(brokkr_child_env::QUEUE_FIRST_ENV);
         shed_inherited_run_env();
+        if matches!(mode, InvocationMode::Public) {
+            if let Some(marker) = first.as_deref().and_then(std::ffi::OsStr::to_str) {
+                _signals = crate::restart::resume(&console, marker);
+            }
+            if !crate::restart::resumed()
+                && !startup::raw_argv()
+                    .first()
+                    .is_some_and(|arg| arg == super::self_install::RETRY)
+            {
+                crate::restart::remember();
+            }
+        }
+        crate::lockfile::set_queue_first(
+            crate::restart::resumed() || first.is_some_and(|v| v == "1"),
+        );
     }
     // Before the environment and working directory are captured.
     let entered = match mode {
+        InvocationMode::Public if crate::restart::resumed() => Ok(None),
         InvocationMode::Public => startup::enter_directories(),
         _ => Ok(None),
     };
@@ -222,6 +239,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         .exit();
     };
     let raw_args = raw_argv.get(1..).unwrap_or_default();
+    let prior = crate::restart::elapsed_before_start();
     let start = Instant::now();
 
     // Resolve the project once for help filtering, the toolchain setting, command
@@ -252,6 +270,9 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     if command_id.spec().reserves_stdout(&cli.command) {
         console.reserve_stdout();
     }
+    if crate::restart::resumed() {
+        console.lock_msg("brokkr was updated while waiting, continuing with the new one");
+    }
     for (path, error) in skipped_configs {
         console.startup_warn(&format!(
             "could not inspect {}, skipping it ({error})",
@@ -276,26 +297,7 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         _ => None,
     };
 
-    // Keep recovery and inspection independent of history I/O. Lock and
-    // bare guard only inspect, and kill's authority is for cancellation and
-    // signalling. Guard enrolment and removal are administrative writes.
-    // Read-only commands outside these exceptions still record their
-    // completion so global history preserves the sequence of commands
-    // between measurements.
-    let record_history = audit.is_none()
-        && !matches!(
-            cli.command,
-            Command::History(_)
-                | Command::CheckHistory(_)
-                | Command::Clean(cli::CleanCmd { dry_run: true, .. })
-                | Command::Lock(cli::LockCmd { action: None, .. })
-                | Command::Kill(_)
-                | Command::Guard(cli::GuardCmd {
-                    install: false,
-                    remove: false,
-                })
-        );
-
+    let record_history = records_history(&cli.command, audit);
     // Handlers return errors rather than exiting: all command-owned guards
     // (lock, disabled toolchain, scratch and streams) drop before we record
     // history and choose the process exit, including propagated child codes.
@@ -315,8 +317,9 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
         (_, Some(check)) => run_audit_command(console, check, detection.as_ref()),
         (_, None) => run(console, cli, detection.as_ref(), &invocation),
     });
+    crate::restart::finish_wait();
     let ended_at = record_history.then(SystemTime::now);
-    let elapsed_ms = duration_ms(start.elapsed());
+    let elapsed_ms = duration_ms(prior.saturating_add(start.elapsed()));
 
     let verdict = ProcessVerdict::from_result(&result);
 
@@ -338,6 +341,28 @@ fn run_cli(console: &ConsoleSession, entered: Result<(), DevError>) {
     // The lock is free by now, and the caller has its answer.
     crate::build_store::dispose(console);
     rendered.exit();
+}
+
+fn records_history(command: &Command, audit: Option<&cli::CheckCmd>) -> bool {
+    // Keep recovery and inspection independent of history I/O. Lock and
+    // bare guard only inspect, and kill's authority is for cancellation and
+    // signalling. Guard enrolment and removal are administrative writes.
+    // Read-only commands outside these exceptions still record their
+    // completion so global history preserves the sequence of commands
+    // between measurements.
+    audit.is_none()
+        && !matches!(
+            command,
+            Command::History(_)
+                | Command::CheckHistory(_)
+                | Command::Clean(cli::CleanCmd { dry_run: true, .. })
+                | Command::Lock(cli::LockCmd { action: None, .. })
+                | Command::Kill(_)
+                | Command::Guard(cli::GuardCmd {
+                    install: false,
+                    remove: false,
+                })
+        )
 }
 
 /// Only commands that never read a project config run past a detection error.

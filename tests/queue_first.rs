@@ -312,3 +312,465 @@ fn self_install_reports_cargo_failure_and_stops() {
         1
     );
 }
+
+// Use two copies of the integration binary. Change just the advertised
+// build date so even a reproducible build can exercise both directions.
+impl Host {
+    fn installed(&self) -> PathBuf {
+        self.home.join("bin/brokkr")
+    }
+
+    fn prepare(&self) {
+        let dir = self.home.join("bin");
+        fs::create_dir(&dir).unwrap();
+        assert!(
+            Command::new("objcopy")
+                .arg("--strip-all")
+                .arg(env!("CARGO_BIN_EXE_brokkr"))
+                .arg(self.installed())
+                .status()
+                .unwrap()
+                .success()
+        );
+        for name in ["brokkr-cargo", "brokkr-rustc-guard"] {
+            fs::copy("/bin/true", dir.join(name)).unwrap();
+        }
+        fs::hard_link(
+            dir.join("brokkr-cargo"),
+            dir.join(brokkr_build_plan::COMPATIBLE),
+        )
+        .unwrap();
+    }
+
+    fn replace(&self, year: u16) {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = self.home.join("bin");
+        let info = format!(
+            "{}{} (fixture {year:04}-01-01 00:00:00 UTC)",
+            brokkr_build_plan::COMPATIBLE,
+            env!("CARGO_PKG_VERSION")
+        );
+        fs::write(dir.join("info"), info).unwrap();
+        let status = Command::new("objcopy")
+            .current_dir(&dir)
+            .args([
+                "--update-section",
+                ".brokkr.restart.v1=info",
+                "brokkr",
+                "next",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::rename(dir.join("next"), self.installed()).unwrap();
+        let mut receipt = String::new();
+        for name in ["brokkr", "brokkr-cargo", "brokkr-rustc-guard"] {
+            let m = dir.join(name).metadata().unwrap();
+            receipt.push_str(&format!(
+                "{} {} {} {} {}\n",
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.ctime(),
+                m.ctime_nsec()
+            ));
+        }
+        fs::write(dir.join(".brokkr-installed-v1"), receipt).unwrap();
+    }
+
+    fn installed_run(&self, script: &str) -> Command {
+        let mut cmd = Command::new(self.installed());
+        support::isolate(&mut cmd);
+        cmd.current_dir(&self.home)
+            .env("HOME", &self.home)
+            .args(["-C", "../project", "lock", "run", "--", "sh", "-c", script])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+}
+
+impl Waiter {
+    fn output(&mut self, code: i32, updated: bool) -> String {
+        let (out, err) = self.streams(code);
+        assert_eq!(
+            err.matches("updated while waiting").count(),
+            usize::from(updated),
+            "{err}"
+        );
+        out
+    }
+
+    fn combined(&mut self, code: i32) -> String {
+        let (out, err) = self.streams(code);
+        out + &err
+    }
+
+    fn streams(&mut self, code: i32) -> (String, String) {
+        use std::io::Read as _;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < PATIENCE, "never exited");
+            std::thread::sleep(Duration::from_millis(15));
+        };
+        let mut err = String::new();
+        self.0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code(), Some(code), "{err}");
+        let mut out = String::new();
+        self.0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        (out, err)
+    }
+}
+
+#[test]
+fn replacement_restarts_waiters_once_with_the_same_invocation() {
+    use std::io::Write as _;
+    let host = Host::new("move");
+    host.prepare();
+    let mut waiters = Vec::new();
+    for arg in ["a b", "", "c\n'd"] {
+        let mut cmd = host.installed_run(
+            r#"read line
+printf '%s:%s:%s:%s:%s' "$PPID" "$PWD" "$line" "$1" "$VALUE"
+test -z "${BROKKR_QUEUE_FIRST+x}" || exit 1
+echo ran >> ran
+exit 42"#,
+        );
+        cmd.args(["sh", arg])
+            .stdin(Stdio::piped())
+            .env("VALUE", "x=y");
+        let mut waiter = host.enqueue(cmd);
+        waiter
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"hello\n")
+            .unwrap();
+        waiters.push((arg, waiter));
+    }
+    host.replace(2999);
+    std::thread::sleep(Duration::from_millis(200));
+    host.held.unlock().unwrap();
+    for (arg, mut waiter) in waiters {
+        let expected = format!(
+            "{}:{}:hello:{arg}:x=y",
+            waiter.0.id(),
+            host.project.display()
+        );
+        assert_eq!(waiter.output(42, true), expected);
+    }
+    assert_eq!(
+        fs::read_to_string(host.project.join("ran")).unwrap(),
+        "ran\n".repeat(3)
+    );
+    assert!(host.queue().is_empty());
+    let db = rusqlite::Connection::open(host.home.join(".local/share/brokkr/history.db")).unwrap();
+    let rows: i64 = db.query_row("SELECT count(*) FROM history WHERE exit_status=42 AND lock_wait_ms>=200 AND elapsed_ms>=lock_wait_ms", [], |row| row.get(0)).unwrap();
+    assert_eq!(rows, 3);
+}
+
+#[test]
+fn replacement_requires_a_finished_newer_installation() {
+    for case in ["older", "partial", "gone", "failed-exec"] {
+        let host = Host::new(case);
+        host.prepare();
+        let mut waiter = host.enqueue(host.installed_run("echo original"));
+        host.replace(if case == "older" { 1900 } else { 2999 });
+        match case {
+            "gone" => fs::remove_file(host.installed()).unwrap(),
+            "partial" => fs::remove_file(host.home.join("bin/brokkr-rustc-guard")).unwrap(),
+            _ => {}
+        }
+        // A writable descriptor makes Linux refuse exec with ETXTBSY.
+        let _busy = (case == "failed-exec")
+            .then(|| File::options().write(true).open(host.installed()).unwrap());
+        host.held.unlock().unwrap();
+        assert_eq!(waiter.output(0, false), "original\n");
+        assert!(host.queue().is_empty());
+    }
+}
+
+fn until(mut ready: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "waiter did not reach the expected stage"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+impl Host {
+    // Hold the replacement in project detection, after exec but before
+    // Ticket::join. Only the waiter sees this user-wide configuration.
+    fn restart_barrier(&self, script: &str) -> (Waiter, File) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        self.prepare();
+        let path = self.home.join("once");
+        fs::write(&path, "").unwrap();
+        let mut cmd = self.installed_run(script);
+        cmd.env("BROKKR_USER_CONFIG", &path);
+        let waiter = self.enqueue(cmd);
+        self.replace(2999);
+        fs::remove_file(&path).unwrap();
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        self.held.unlock().unwrap();
+        let mut writer = None;
+        until(|| {
+            writer = File::options()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path)
+                .ok();
+            writer.is_some()
+        });
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "").unwrap();
+        assert_eq!(self.queue().len(), 1);
+        self.held.try_lock().unwrap();
+        (waiter, writer.unwrap())
+    }
+
+    fn stop_waiter(&self, waiter: &Waiter, kill: bool) {
+        if kill {
+            let answer = self
+                .brokkr(&["kill"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&answer.stdout).contains("cancelled"),
+                "{answer:?}"
+            );
+        } else {
+            // SAFETY: an unreaped child of this test.
+            assert_eq!(
+                unsafe { libc::kill(i32::try_from(waiter.0.id()).unwrap(), libc::SIGINT) },
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn replacement_stops_during_exec_and_after_rejoining() {
+    for kill in [true, false] {
+        for stage in ["before", "between", "after"] {
+            let host = Host::new(&format!("stop-{stage}-{kill}"));
+            let script = "touch ran";
+            let (mut waiter, barrier) = if stage == "before" {
+                host.prepare();
+                (host.enqueue(host.installed_run(script)), None)
+            } else {
+                let (waiter, barrier) = host.restart_barrier(script);
+                (waiter, Some(barrier))
+            };
+            let mut barrier = barrier;
+            if stage == "after" {
+                drop(barrier.take());
+                let mut ordinary = host.join(&["lock", "run", "--", "true"], "0");
+                until(|| {
+                    host.queue()
+                        .first()
+                        .is_some_and(|line| line.contains("touch ran"))
+                });
+                ordinary.0.kill().unwrap();
+                ordinary.0.wait().unwrap();
+            }
+            host.stop_waiter(&waiter, kill);
+            drop(barrier);
+            assert_eq!(waiter.output(125, stage != "before"), "");
+            assert!(!host.project.join("ran").exists());
+            assert!(host.queue().is_empty());
+            host.held.unlock().unwrap();
+            host.held.try_lock().unwrap();
+        }
+    }
+}
+
+#[test]
+fn replacement_goes_behind_first_and_ahead_of_ordinary_only_once() {
+    let host = Host::new("again");
+    let (mut waiter, barrier) = host.restart_barrier("echo resumed >> ran");
+    let mut ordinary = host.join(
+        &["lock", "run", "--", "sh", "-c", "echo ordinary >> ran"],
+        "0",
+    );
+    let mut first = host.join(&["lock", "run", "--", "sh", "-c", "echo first >> ran"], "1");
+    drop(barrier);
+    until(|| {
+        host.queue()
+            .get(1)
+            .is_some_and(|line| line.contains("echo resumed"))
+    });
+    host.replace(3000);
+    host.held.unlock().unwrap();
+    first.finishes();
+    assert_eq!(waiter.output(0, true), "");
+    ordinary.finishes();
+    assert_eq!(
+        fs::read_to_string(host.project.join("ran")).unwrap(),
+        "first\nresumed\nordinary\n"
+    );
+}
+
+#[test]
+fn replacement_preserves_install_config_check() {
+    let host = Host::new("install-changed");
+    host.prepare();
+    let mut cmd = Command::new(host.installed());
+    support::isolate(&mut cmd);
+    cmd.current_dir(&host.project)
+        .env("HOME", &host.home)
+        .env("CARGO_INSTALL_ROOT", host.home.join("private"))
+        .arg("install")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut waiter = host.enqueue(cmd);
+    host.replace(2999);
+    fs::write(host.project.join("brokkr.toml"), "project = 'fixture'\n").unwrap();
+    host.held.unlock().unwrap();
+    let text = waiter.combined(1);
+    assert!(
+        text.contains("updated while waiting") && text.contains("install config changed"),
+        "{text}"
+    );
+    assert!(!host.home.join("private").exists());
+    assert!(host.queue().is_empty());
+}
+
+#[test]
+fn replacement_shares_the_new_run() {
+    let host = Host::new("share");
+    host.prepare();
+    fs::write(
+        host.project.join("brokkr.toml"),
+        r#"project = "fixture"
+[[script_check]]
+name = "gate"
+command = "echo ran >> ran && echo fine"
+expect = "fine"
+writes = true
+"#,
+    )
+    .unwrap();
+    let check = || {
+        let mut cmd = Command::new(host.installed());
+        support::isolate(&mut cmd);
+        cmd.current_dir(&host.project)
+            .env("HOME", &host.home)
+            .args(["check", "--script", "gate"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        host.enqueue(cmd)
+    };
+    let mut old = check();
+    host.replace(2999);
+    let mut new = check();
+    // Keep the ordinary waiter queued through the fresh join. Otherwise it
+    // can legitimately begin its own run while the old image is in exec.
+    let pid = i32::try_from(new.0.id()).unwrap();
+    // SAFETY: this test owns the unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    until(|| {
+        fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .contains("State:\tT")
+    });
+    host.held.unlock().unwrap();
+    let first = old.combined(0);
+    // SAFETY: still our unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    let second = new.combined(0);
+    assert!(first.contains("updated while waiting"), "{first}");
+    assert!(!second.contains("updated while waiting"), "{second}");
+    assert_eq!(
+        fs::read_to_string(host.project.join("ran")).unwrap(),
+        "ran\n",
+        "{first}\n{second}"
+    );
+}
+
+#[test]
+fn replacement_forwards_stops_to_the_running_child() {
+    for kill in [true, false] {
+        let host = Host::new(&format!("running-{kill}"));
+        host.prepare();
+        let mut waiter = host.enqueue(
+            host.installed_run("trap 'exit 36' TERM; touch started; while :; do sleep 1; done"),
+        );
+        host.replace(2999);
+        host.held.unlock().unwrap();
+        until(|| host.project.join("started").exists());
+        if kill {
+            assert!(host.brokkr(&["kill"]).status().unwrap().success());
+        } else {
+            host.stop_waiter(&waiter, false);
+        }
+        assert_eq!(waiter.output(36, true), "");
+        assert!(host.queue().is_empty());
+        host.held.try_lock().unwrap();
+    }
+}
+
+#[test]
+fn replacement_keeps_one_json_trailer() {
+    let host = Host::new("json");
+    host.prepare();
+    fs::write(
+        host.project.join("brokkr.toml"),
+        r#"project = "fixture"
+[[script_check]]
+name = "gate"
+command = "echo wrong"
+expect = "fine"
+needs_lock = true
+"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(host.installed());
+    support::isolate(&mut cmd);
+    cmd.current_dir(&host.project)
+        .env("HOME", &host.home)
+        .args(["check", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut waiter = host.enqueue(cmd);
+    host.replace(2999);
+    host.held.unlock().unwrap();
+    let (out, err) = waiter.streams(1);
+    assert_eq!(
+        out.matches("updated while waiting").count(),
+        1,
+        "{out}{err}"
+    );
+    assert_eq!(
+        out.lines().filter(|line| line.starts_with('{')).count(),
+        1,
+        "{out}{err}"
+    );
+    let trailer: serde_json::Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+    assert_eq!(trailer["failed_phase"], "script_check", "{out}{err}");
+}

@@ -185,6 +185,27 @@ impl Input {
 }
 
 impl ConfigSources {
+    /// The same project inputs install rechecks, across a queue restart.
+    /// A stream may have no second writer.
+    pub(crate) fn install_identity(&self) -> Option<String> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut hash = crate::preflight::digest::Sha256State::new();
+        for input in &self.inputs {
+            let Content::Regular(bytes) = &input.content else {
+                return None;
+            };
+            for part in [
+                input.path.as_os_str().as_bytes(),
+                input.canonical.as_os_str().as_bytes(),
+                bytes,
+            ] {
+                hash.update(&(part.len() as u64).to_le_bytes());
+                hash.update(part);
+            }
+        }
+        Some(hash.finish().to_string())
+    }
+
     /// Whether the project's `brokkr.toml` and every file it includes are
     /// still the ones this composition read. Any byte counts, because the
     /// files belong to the checkout and a moved checkout is what this detects.
@@ -529,6 +550,9 @@ fn read_layer(
     shown: &Path,
     warn: &mut dyn FnMut(&str),
 ) -> std::io::Result<(String, Vec<u8>)> {
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        crate::restart::disable();
+    }
     let read = crate::scope::read_repairable_text(file)?;
     let Some(unfinished) = read.unfinished else {
         let on_disk = read.text.clone().into_bytes();

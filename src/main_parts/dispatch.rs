@@ -40,6 +40,12 @@ pub(super) fn run(
         spec.require(&detection.project)?;
     }
     validate_before_dispatch(&cli.command)?;
+    if matches!(
+        cli.command,
+        Command::Install(cli::InstallCmd { names: false, .. })
+    ) {
+        crate::restart::install_inputs(detection)?;
+    }
     if let Command::Stack(stack) = &cli.command {
         // Listing, down, member stop and forget act on recorded state alone: no
         // state root, project state, lock or log, so a deleted checkout or
@@ -100,6 +106,7 @@ pub(super) fn run(
         _ => None,
     };
     if let (Command::Check(check), Some(config)) = (&cli.command, &check_config)
+        && !crate::restart::resumed()
         && check_before_lock(console, check, config.inputs())? == Next::Done
     {
         return Ok(());

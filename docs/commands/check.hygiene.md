@@ -538,6 +538,24 @@ new place when it resumes.
 lack of disk space need it to run before them. It still waits for the
 holder, and two cleans keep their arrival order.
 
+If you update brokkr while a command waits, the command checks its own
+installation when its first turn comes. With a complete, newer build it
+gives up the lock and starts again in the same process. It prints one
+`[lock]` line and queues behind anyone already going first, ahead of
+ordinary waiters. It does this at most once. A command already running
+finishes with its original build.
+
+You can still cancel the command during the restart. The old queue record
+stays available for cancellation until the new one appears. The lock
+journal shows two acquisitions when both succeed. History shows one
+command and counts the wait from the first join.
+
+The command keeps its original build if it can't see or start the new
+one. This includes a sandbox that still sees the old installation. A
+build in a target directory stays there. A command that read config from
+a pipe or device keeps its build so it won't need a second read.
+See `brokkr man run` for how brokkr recognizes a finished install.
+
 A mutex serializes admission. If a command stops while holding that mutex,
 admission waits for it to resume or exit. You can still inspect the queue
 and cancel waiters.
@@ -566,6 +584,9 @@ serve left (`brokkr man serve`).
 Identical `check`, `test` and `clippy` commands that wait for the lock together
 run once. The first to get the lock runs, and the others print what it printed
 and exit with its status. This needs a `brokkr.toml`.
+
+A waiter that gets a shared result finishes without restarting. After a
+restart it can share with commands running the same new build.
 
 Only commands that were queued before that run began share it. One queued
 later runs for itself, so its result is never older than its own arrival.

@@ -108,7 +108,7 @@ impl FirstKill {
 }
 
 /// `CLOCK_MONOTONIC` in nanoseconds. Async-signal-safe.
-fn monotonic_ns() -> Option<u64> {
+pub(crate) fn monotonic_ns() -> Option<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

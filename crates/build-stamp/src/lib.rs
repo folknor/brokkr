@@ -113,6 +113,22 @@ pub fn read_stamp_file(file: &mut std::fs::File, shown: &Path) -> Result<Option<
 }
 
 fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8>>, String> {
+    read_section(reader, len, SECTION, MAX_STAMP_LEN)
+}
+
+/// The CLI advertises its queue restart protocol separately from the
+/// installer-written checkout stamp. Never execute a candidate to probe it.
+pub fn restart_info(file: &mut std::fs::File) -> Option<Vec<u8>> {
+    let len = file.metadata().ok()?.len();
+    read_section(file, len, ".brokkr.restart.v1", 256).ok()?
+}
+
+fn read_section(
+    reader: &mut (impl Read + Seek),
+    len: u64,
+    name_of_section: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let table = SectionTable::read(reader, len)?;
     if table.names_index == 0 {
         return Ok(None);
@@ -123,7 +139,7 @@ fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8
     check_range(len, names_offset, names_len, "section name table")?;
 
     let mut found = None;
-    let mut name = [0u8; SECTION.len() + 1];
+    let mut name = vec![0u8; name_of_section.len() + 1];
     for i in 1..table.count {
         let section = table.entry(reader, i)?;
         let offset = u64::from(section.name);
@@ -132,21 +148,23 @@ fn read_stamp(reader: &mut (impl Read + Seek), len: u64) -> Result<Option<Vec<u8
             continue;
         }
         read_at(reader, names_offset + offset, &mut name)?;
-        if &name[..SECTION.len()] != SECTION.as_bytes() || name[SECTION.len()] != 0 {
+        if &name[..name_of_section.len()] != name_of_section.as_bytes()
+            || name[name_of_section.len()] != 0
+        {
             continue;
         }
         if found.is_some() {
-            return Err(format!("{SECTION} appears more than once"));
+            return Err(format!("{name_of_section} appears more than once"));
         }
         if section.kind == 8 {
-            return Err(format!("{SECTION} has no file bytes (SHT_NOBITS)"));
+            return Err(format!("{name_of_section} has no file bytes (SHT_NOBITS)"));
         }
         let Section { offset, size, .. } = section;
         let stamp_len = usize::try_from(size)
             .ok()
-            .filter(|size| *size <= MAX_STAMP_LEN)
-            .ok_or_else(|| format!("{SECTION} is {size} bytes, more than a stamp"))?;
-        check_range(len, offset, size, SECTION)?;
+            .filter(|size| *size <= limit)
+            .ok_or_else(|| format!("{name_of_section} is {size} bytes, more than a stamp"))?;
+        check_range(len, offset, size, name_of_section)?;
         found = Some((offset, stamp_len));
     }
     found
