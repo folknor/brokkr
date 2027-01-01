@@ -147,11 +147,11 @@ pub(super) fn summarize(
     for hit in group {
         let mut annotation = String::new();
         let mut seen = BTreeSet::new();
-        for route in hit.routes.iter().filter(|r| r.declared) {
+        for route in hit.extra.routes.iter().filter(|r| r.declared) {
             if !seen.insert(route.name) {
                 continue;
             }
-            let hint = match hit.unused {
+            let hint = match hit.extra.unused {
                 None => Hint::Unknown,
                 Some(unused) if unused.contains(route.name) => Hint::Unused,
                 Some(_) => Hint::Other,
@@ -173,11 +173,15 @@ pub(super) fn summarize(
             if items.iter().all(|(_, hint)| *hint == Hint::Unused)
                 && let Some(other) = report.outputs.values().find(|hit| {
                     hit.unit.package_id == group[0].unit.package_id
-                        && hit.routes.iter().any(|r| r.declared && r.name == name)
-                        && hit.unused.is_none_or(|set| !set.contains(name))
+                        && hit
+                            .extra
+                            .routes
+                            .iter()
+                            .any(|r| r.declared && r.name == name)
+                        && hit.extra.unused.is_none_or(|set| !set.contains(name))
                 })
             {
-                let why = if other.unused.is_some() {
+                let why = if other.extra.unused.is_some() {
                     "not flagged"
                 } else {
                     "missing report"
@@ -309,7 +313,7 @@ mod tests {
         }
         let hints = snapshot(&plans);
         for (dir, hit) in &mut report.outputs {
-            hit.unused = hints.get(*dir).and_then(Option::as_ref);
+            hit.extra.unused = hints.get(*dir).and_then(Option::as_ref);
         }
         let text = render::reports(
             &[report],
@@ -326,7 +330,7 @@ mod tests {
         }
         for (dir, hit) in &mut report.outputs {
             if *dir != a.dir {
-                hit.unused = hints.get(*dir).and_then(Option::as_ref);
+                hit.extra.unused = hints.get(*dir).and_then(Option::as_ref);
             }
         }
         let text = render::reports(

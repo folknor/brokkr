@@ -54,6 +54,7 @@ pub(crate) fn cmd_check_graph(
 pub(super) struct Build {
     pub sweep: String,
     pub operation: String,
+    pub named_tests: Vec<String>,
     pub plan: Rc<Plan>,
 }
 
@@ -124,7 +125,7 @@ fn walk<'a, 'b>(
             owner.part = Some(member.clone());
             let plan = graph.plan(&args, Vec::new(), Phase::MemberCheck, owner)?;
             let operation = format!("check -p {member}");
-            graph.visit(profile, "[member_check]", &operation, &plan, |_| {});
+            graph.visit(profile, "[member_check]", &operation, &args, &plan, |_| {});
         }
     }
     Ok(graph)
@@ -175,6 +176,7 @@ impl Graph<'_, '_> {
         profile: &str,
         sweep: &str,
         operation: &str,
+        args: &[String],
         plan: &Rc<Plan>,
         extra: impl FnOnce(&mut Vec<String>),
     ) {
@@ -182,6 +184,13 @@ impl Graph<'_, '_> {
             builds.push(Build {
                 sweep: sweep.to_owned(),
                 operation: operation.to_owned(),
+                named_tests: ForwardedArgs::parse(args)
+                    .target_selectors()
+                    .filter_map(|selector| match selector {
+                        CargoTargetSelector::Named { kind: "test", name } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect(),
                 plan: Rc::clone(plan),
             });
         } else {
@@ -281,14 +290,15 @@ impl Graph<'_, '_> {
                 LaneEntry::Attempt(attempt) => {
                     for run in attempt.runs() {
                         let env = self.env(sweep)?;
+                        let args = args(sweep, run);
                         let plan = self.plan(
-                            &args(sweep, run),
+                            &args,
                             env,
                             Phase::Clippy,
                             sweep.owner("check", run.resolution.as_deref()),
                         )?;
                         let operation = of_resolution(operation, run.resolution.as_deref());
-                        self.visit(profile, entry_of(sweep), &operation, &plan, |_| {});
+                        self.visit(profile, entry_of(sweep), &operation, &args, &plan, |_| {});
                     }
                 }
                 LaneEntry::Deduped(folded) => {
@@ -322,7 +332,7 @@ impl Graph<'_, '_> {
                     sweep.owner("check", sweep.part_of(request.package())),
                 )?;
                 let operation = format!("build {}", request.package());
-                self.visit(profile, entry_of(sweep), &operation, &plan, |_| {});
+                self.visit(profile, entry_of(sweep), &operation, &args, &plan, |_| {});
             }
             self.lane(sweep, attempt, &env, plan.tests.doctests, profile)?;
             if lane_runs_doctests(sweep, plan.tests.doctests) {
@@ -368,10 +378,17 @@ impl Graph<'_, '_> {
                 sweep.owner("check", run.resolution.as_deref()),
             )?;
             let operation = of_resolution("test", run.resolution.as_deref());
-            self.visit(profile, entry_of(sweep), &operation, &plan, |lines| {
-                lines.extend(test_programs(&plan, sweep.lane_filters()));
-                lines.extend(policy(sweep));
-            });
+            self.visit(
+                profile,
+                entry_of(sweep),
+                &operation,
+                &args,
+                &plan,
+                |lines| {
+                    lines.extend(test_programs(&plan, sweep.lane_filters()));
+                    lines.extend(policy(sweep));
+                },
+            );
         }
         Ok(())
     }
@@ -418,11 +435,18 @@ impl Graph<'_, '_> {
                 .map(|library| library.package)
                 .collect();
             let operation = of_resolution("doctest", run.resolution.as_deref());
-            self.visit(profile, entry_of(sweep), &operation, &plan, |lines| {
-                lines.extend(programs(&plan, |unit| {
-                    unit.mode == Mode::Doctest && !declined.contains(&unit.package)
-                }));
-            });
+            self.visit(
+                profile,
+                entry_of(sweep),
+                &operation,
+                &args,
+                &plan,
+                |lines| {
+                    lines.extend(programs(&plan, |unit| {
+                        unit.mode == Mode::Doctest && !declined.contains(&unit.package)
+                    }));
+                },
+            );
         }
         Ok(())
     }

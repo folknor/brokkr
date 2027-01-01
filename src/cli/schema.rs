@@ -152,7 +152,7 @@ Examples:
 In depth: `brokkr man check` (one section at a time, e.g. `man check clippy`)."
     )]
     Check(CheckCmd),
-    /// Show empty integration tests and unit tests that build their own library again.
+    /// Show integration test gates and helpers that rebuild the library under test.
     Profiling(ProfilingCmd),
     /// Show this project's check runtime history by host.
     CheckHistory(CheckHistoryCmd),

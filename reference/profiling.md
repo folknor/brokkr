@@ -40,27 +40,28 @@ metadata. It checks the package manifest for `harness = false`. The
 reader limits each manifest and root to 8 MiB. A read or parse failure
 leaves that target unknown.
 
-For each test or check-test output the source classifier fixes `test` to
-true and feature atoms to the unit's resolved features. The shared
-predicate evaluator leaves platform and other atoms unknown. For `cfg_attr`,
-evaluate the implication from the guards to the nested predicate.
-Only a false result for the conjunction of crate gates proves exclusion.
-A root without items has its own classification. Item attributes and
-lane filters can't prove crate exclusion.
+For each test or check-test output the classifier fixes `test` to true
+and feature atoms to the unit's resolved features. The shared predicate
+evaluator leaves platform and other atoms unknown. For `cfg_attr`, evaluate
+the implication from the guards to the nested predicate. Combine the crate
+gates with the disjunction of the top-level items' gates. An ungated item
+makes the item part true. A root without items has its own classification.
 
-Only direct feature predicates and their conjunctions qualify for advice.
-The suggestion retains existing target requirements and checks every
-name against package features. The report assumes no extra feature flags
-from build scripts or compiler arguments. A separate list covers
-conjunctive feature terms absent from target requirements when no
-selected output proves empty. A platform term can still be unknown.
+A false result describes only the source under Cargo's features. Plans
+lack the complete compiler flags and build script output, so the report
+never recommends manifest edits. Each request keeps its explicit `--test`
+patterns from the planned arguments. Match them against affected target
+names before merging requests. Keep unresolved outputs separate with
+their own requests. List uncovered positive feature terms separately
+when no output for the target has a false result.
 
-For each library harness, follow every external dev edge. Search normal
-edges breadth first within that plan for the consumer package ID and
-library kind. Record a shortest witness, the harness and the ordinary
-library output. Group by consumer ID, dependency ID and extern name.
-Integration targets already use the ordinary library and don't establish
-a second compilation of its source.
+For each library test target, follow every external dev edge. Search
+normal edges breadth first within that plan for all build and check units
+of the consumer package ID and library kind. Keep a shortest witness per
+ordinary output. Group by consumer ID, dependency ID and extern name.
+Label custom library tests and unknown manifests separately. Integration
+targets already use the ordinary library and don't establish a second
+compilation of its source.
 
 ## Reachability
 

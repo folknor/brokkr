@@ -130,7 +130,7 @@ impl Snapshot {
                 )));
             }
             for (dir, hit) in &mut report.outputs {
-                hit.unused = self.hints.get(*dir).and_then(Option::as_ref);
+                hit.extra.unused = self.hints.get(*dir).and_then(Option::as_ref);
             }
             reports.push(report);
         }
@@ -207,16 +207,24 @@ struct Report<'a> {
     seed: &'a str,
     commits: Option<u64>,
     script: bool,
-    outputs: BTreeMap<&'a Path, Exposure<'a>>,
+    outputs: Outputs<'a, Branches<'a>>,
     scripts: BTreeSet<&'a Path>,
     docs: usize,
     doctests: usize,
 }
 
-struct Exposure<'a> {
+type Outputs<'a, T = ()> = BTreeMap<&'a Path, Output<'a, T>>;
+type Exposure<'a> = Output<'a, Branches<'a>>;
+
+struct Output<'a, T> {
     unit: &'a Unit,
-    unused: Option<&'a BTreeSet<String>>,
     requests: BTreeSet<(&'a str, &'a str)>,
+    extra: T,
+}
+
+#[derive(Default)]
+struct Branches<'a> {
+    unused: Option<&'a BTreeSet<String>>,
     routes: BTreeSet<Route<'a>>,
 }
 
@@ -301,13 +309,13 @@ impl<'a> Graph<'a> {
                     report.scripts.insert(&unit.dir);
                 }
                 Mode::Build | Mode::Test | Mode::Check | Mode::CheckTest => {
-                    let exposure = report.record(unit, self.build)?;
+                    let exposure = record(&mut report.outputs, unit, self.build)?;
                     if step.is_some() {
                         for edge in &unit.deps {
                             let dep = self.units[&edge.unit];
                             if next.contains_key(&edge.unit) && dep.kind != TargetKind::Bin {
                                 let route = self.route(unit, edge, members, &next);
-                                exposure.routes.insert(route);
+                                exposure.extra.routes.insert(route);
                             }
                         }
                     }
@@ -317,34 +325,43 @@ impl<'a> Graph<'a> {
         Ok(())
     }
 
-    /// Follow normal library edges in this resolution only.
-    fn normal_path(&self, dep: &Unit, consumer: &str) -> Option<Vec<&'a Unit>> {
+    /// One shortest witness per ordinary library unit in this resolution.
+    /// Fanout stops at the first. Costs need every variant.
+    fn normal_paths(
+        &self,
+        dep: &Unit,
+        consumer: &str,
+    ) -> impl Iterator<Item = (&'a Unit, Vec<&'a str>)> {
         let mut previous = HashMap::from([(dep.index, None)]);
         let mut pending = VecDeque::from([dep.index]);
-        while let Some(index) = pending.pop_front() {
-            for edge in &self.units[&index].deps {
-                if !edge.kinds.contains(&DepKind::Normal) || previous.contains_key(&edge.unit) {
-                    continue;
+        std::iter::from_fn(move || {
+            while let Some(index) = pending.pop_front() {
+                let unit = self.units[&index];
+                for edge in &unit.deps {
+                    if edge.kinds.contains(&DepKind::Normal)
+                        && let std::collections::hash_map::Entry::Vacant(entry) =
+                            previous.entry(edge.unit)
+                    {
+                        entry.insert(Some(index));
+                        pending.push_back(edge.unit);
+                    }
                 }
-                previous.insert(edge.unit, Some(index));
-                let child = self.units[&edge.unit];
-                if child.package_id == consumer && child.kind == TargetKind::Lib {
-                    let mut path = vec![child];
-                    let mut cursor = index;
-                    loop {
-                        path.push(self.units[&cursor]);
-                        let Some(parent) = previous[&cursor] else {
-                            break;
-                        };
-                        cursor = parent;
+                if unit.package_id == consumer
+                    && unit.kind == TargetKind::Lib
+                    && matches!(unit.mode, Mode::Build | Mode::Check)
+                {
+                    let mut path = Vec::new();
+                    let mut cursor = Some(index);
+                    while let Some(i) = cursor {
+                        path.push(self.units[&i].package.as_str());
+                        cursor = previous[&i];
                     }
                     path.reverse();
-                    return Some(path);
+                    return Some((unit, path));
                 }
-                pending.push_back(edge.unit);
             }
-        }
-        None
+            None
+        })
     }
 
     fn route(
@@ -383,7 +400,7 @@ impl<'a> Graph<'a> {
             label.push_str(&format!(" {}", edge.name));
             if edge.kinds.contains(&DepKind::Dev)
                 && dep.package_id != unit.package_id
-                && self.normal_path(dep, &unit.package_id).is_some()
+                && self.normal_paths(dep, &unit.package_id).next().is_some()
             {
                 label.push_str(" (normal path back)");
             }
@@ -424,33 +441,34 @@ impl<'a> Graph<'a> {
     }
 }
 
-impl<'a> Report<'a> {
-    fn record(&mut self, unit: &'a Unit, build: &'a Build) -> Result<&mut Exposure<'a>, DevError> {
-        let exposure = self.outputs.entry(&unit.dir).or_insert_with(|| Exposure {
-            unit,
-            unused: None,
-            requests: BTreeSet::new(),
-            routes: BTreeSet::new(),
-        });
-        let prev = exposure.unit;
-        if unit.shared_dir
-            || prev.package_id != unit.package_id
-            || prev.kind != unit.kind
-            || prev.target != unit.target
-            || prev.mode != unit.mode
-            || prev.hash != unit.hash
-            || !prev
-                .outputs
-                .iter()
-                .map(|o| &o.path)
-                .eq(unit.outputs.iter().map(|o| &o.path))
-        {
-            return Err(DevError::ContractViolation(format!(
-                "ambiguous compiler output for {}",
-                target_name(unit)
-            )));
-        }
-        exposure.requests.insert((&build.sweep, &build.operation));
-        Ok(exposure)
+fn record<'a, 'b, T: Default>(
+    outputs: &'b mut Outputs<'a, T>,
+    unit: &'a Unit,
+    build: &'a Build,
+) -> Result<&'b mut Output<'a, T>, DevError> {
+    let exposure = outputs.entry(&unit.dir).or_insert_with(|| Output {
+        unit,
+        extra: T::default(),
+        requests: BTreeSet::new(),
+    });
+    let prev = exposure.unit;
+    if unit.shared_dir
+        || prev.package_id != unit.package_id
+        || prev.kind != unit.kind
+        || prev.target != unit.target
+        || prev.mode != unit.mode
+        || prev.hash != unit.hash
+        || !prev
+            .outputs
+            .iter()
+            .map(|o| &o.path)
+            .eq(unit.outputs.iter().map(|o| &o.path))
+    {
+        return Err(DevError::ContractViolation(format!(
+            "ambiguous compiler output for {}",
+            target_name(unit)
+        )));
     }
+    exposure.requests.insert((&build.sweep, &build.operation));
+    Ok(exposure)
 }

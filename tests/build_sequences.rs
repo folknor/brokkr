@@ -644,7 +644,10 @@ fn build_sequence_graph_readers_leave_the_real_sweeps_warm() -> std::io::Result<
         if args == fanout {
             assert!(log.contains("build script file watches"), "{log}");
         } else if args == profiling {
-            assert!(log.contains("Empty integration tests"), "{log}");
+            assert!(
+                log.contains("Integration tests | Cargo features only"),
+                "{log}"
+            );
             assert!(log.contains("Test helpers"), "{log}");
         }
         assert_eq!(fs::read(&lock)?, original);

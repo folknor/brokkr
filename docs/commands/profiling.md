@@ -1,6 +1,6 @@
 # Build profiling
 
-Run `brokkr profiling` to find empty integration tests and test helpers
+Run `brokkr profiling` to find gated integration tests and test helpers
 that depend on the library under test. Use `brokkr profiling fanout` to
 see which targets a change exposes. Both commands plan a full Rust check
 without compiling. The examples show how to select a profile or change.
@@ -12,50 +12,48 @@ Use `brokkr profiling --profile NAME` to select another profile. Add
 `--details` to see features, platform, Cargo hash and every sweep and
 operation that requests each output.
 
-Each empty test row names the package and integration target. Look for
-`check-test` work even when no lane runs that program. A `test` output
-also needs a link. Dev externs count distinct direct dependency names
-from dev declarations across the affected outputs. Other targets can
-use those dependencies too.
+Read the first section as a source scan. It lists programs with no items
+and variants whose gates would exclude the crate or every top-level item
+with Cargo's feature flags alone. A file with no items can be an intentional
+placeholder. A zero count doesn't establish that every program runs tests.
 
-For a crate gated only on positive package features, copy the suggested
-`required-features` into its `[[test]]` entry in `Cargo.toml`. Keep the
-existing name and path. For example, for `tests/network.rs` with
-`#![cfg(feature = "client")]`, you can add this entry.
+Each row names the package and target. A `check-test` output costs compiler
+work even when no lane runs the program. A `test` output also needs a link.
+Dev externs count distinct direct dependency names from dev declarations
+across the affected outputs. Requests count sweep and operation pairs for
+each output. When missing features vary, the summary lists their union.
+Use `--details` to see the gaps for each output.
 
-```toml
-[[test]]
-name = "network"
-required-features = ["client"]
-```
+A missing feature means Cargo didn't enable it in that plan. Build scripts
+and compiler flags can still set the same `cfg`. Profiling can't rule that
+out, so it gives no manifest edits. Adding `required-features` can skip
+working tests. Automatic selection skips a target with unmet requirements.
+An explicit `--test` can fail instead. The report flags affected sweeps,
+including matching globs from `tests`. In edition 2015, the default when
+you omit the edition, adding the first `[[test]]` also hides other
+automatically discovered tests unless you set `autotests = true`.
 
-Cargo requires every listed feature. Alternatives, negation and platform
-conditions need separate review. A missing feature can disable the file
-even if brokkr can't resolve a platform condition. Other sweeps of that
-target can still appear under unknown. A file with no items can be an
-intentional placeholder.
+The other feature gates section lists targets with no such exclusion
+in the profile and a positive feature term missing from the target
+requirements. The unknown section lists outputs with unresolved conditions,
+a custom harness or unreadable inputs. A target can appear in multiple
+sections. A missing feature can rule out one variant under the scan's
+assumptions while a platform condition leaves another variant unknown.
 
-The other feature gates section lists positive feature requirements
-missing from the manifest where no planned output proves empty. Check
-these before adding a sweep. The empty count excludes them. The request
-count sums sweep and operation pairs per empty output.
+Brokkr doesn't expand macros or look inside modules. Even an ungated
+import can hide a file where every test has an item gate. A check listing
+tells you which tests exist for a build. Filters can select none of them.
+Profiling neither runs programs nor reads past selections.
 
-Brokkr reads crate attributes and assumes Cargo supplies the feature
-flags. It doesn't expand macros or infer test counts from item names.
-A custom harness or unreadable source leaves the answer unknown.
-A check listing tells you which tests exist for a build. A filter can
-select none of them. Profiling neither runs programs nor reads past
-selections.
-
-Each helper row starts at a library unit test. Follow the dev edge and
-then normal dependencies back to the ordinary library. Compare the two
-output counts. The separate builds can give you distinct types and
+Each helper row starts at a library test target. Follow the dev edge and
+then normal dependencies back to each ordinary library variant. Compare
+the output counts. Separate builds can give you distinct types and
 statics. A mixed edge also has another dependency kind. Removing its dev
 declaration can leave the path intact.
 
-Brokkr sorts empty targets by output count and helpers by ordinary
-library count. Different rows can share work. Check history doesn't
-measure seconds per compiler output.
+Brokkr sorts test targets by output count and helpers by ordinary library
+count. Different rows can share work. Check history doesn't measure
+seconds per compiler output.
 
 ## Choosing a change
 

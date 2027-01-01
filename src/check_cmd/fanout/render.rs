@@ -7,11 +7,11 @@ use std::cmp::Reverse;
 type Group<'a> = Vec<&'a Exposure<'a>>;
 
 pub(super) fn cut(hit: &Exposure<'_>) -> bool {
-    !hit.routes.is_empty() && hit.routes.iter().all(|r| r.dev_only)
+    !hit.extra.routes.is_empty() && hit.extra.routes.iter().all(|r| r.dev_only)
 }
 
 fn branches(hit: &Exposure<'_>) -> String {
-    let routes = &hit.routes;
+    let routes = &hit.extra.routes;
     if routes.is_empty() {
         return "own targets".into();
     }
@@ -115,8 +115,10 @@ pub(super) fn reports(reports: &[Report<'_>], profile: &str, query: &FanoutCmd) 
         }
         let mut groups: BTreeMap<_, Group<'_>> = BTreeMap::new();
         for hit in report.outputs.values() {
-            let own = hit.unit.package == report.source && hit.routes.iter().all(|r| !r.declared);
+            let own =
+                hit.unit.package == report.source && hit.extra.routes.iter().all(|r| !r.declared);
             let ids = hit
+                .extra
                 .routes
                 .iter()
                 .filter(|_| !own)
@@ -185,7 +187,7 @@ fn commits(report: &Report<'_>) -> String {
 
 fn summary(report: &Report<'_>, hit: &Exposure<'_>) -> String {
     if cut(hit) {
-        let names: BTreeSet<_> = hit.routes.iter().map(|r| (r.id, r.name)).collect();
+        let names: BTreeSet<_> = hit.extra.routes.iter().map(|r| (r.id, r.name)).collect();
         let how = if names.len() == 1 { "single" } else { "joint" };
         return format!(
             "{how} cut   dev {}",
@@ -197,6 +199,7 @@ fn summary(report: &Report<'_>, hit: &Exposure<'_>) -> String {
         );
     }
     let Some(route) = hit
+        .extra
         .routes
         .iter()
         .filter(|r| !r.dev_only)
@@ -204,9 +207,9 @@ fn summary(report: &Report<'_>, hit: &Exposure<'_>) -> String {
     else {
         return "own targets".into();
     };
-    let reason = if hit.routes.iter().any(|r| r.dev) {
+    let reason = if hit.extra.routes.iter().any(|r| r.dev) {
         "survives dev cut"
-    } else if hit.routes.len() > 1 {
+    } else if hit.extra.routes.len() > 1 {
         "other paths remain"
     } else {
         "no dev cut"
@@ -218,6 +221,7 @@ fn summary(report: &Report<'_>, hit: &Exposure<'_>) -> String {
                 && other.unit.kind == super::TargetKind::Lib
                 && matches!(other.unit.mode, super::Mode::Build | super::Mode::Check)
                 && other
+                    .extra
                     .routes
                     .iter()
                     .any(|r| r.id == route.id && r.name == route.name && r.declared)

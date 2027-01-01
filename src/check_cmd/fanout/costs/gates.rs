@@ -1,21 +1,20 @@
-//! What the integration target's crate attributes say before expansion.
-//! Only a conjunction of declared package features has a Cargo equivalent.
+//! Crate gates and gates on every top-level item, before expansion.
+//! Cargo's feature set describes a plan, not all cfgs rustc will see.
 
 use super::{BTreeSet, CargoPackage, Unit};
-use crate::cargo::metadata::CargoTarget;
 use crate::check_cmd::harness::ManifestHarness;
 use crate::fs_probe::{LeafSymlinks, read_regular};
 use crate::test_code::cfg::{Pred, Truth, cfg_pred, conditional_metas, is_named};
 use std::path::Path;
 
 pub(super) enum Root {
-    Unknown,
-    Custom,
-    Empty,
+    Unknown(&'static str),
+    Itemless,
     Ordinary,
     Gated {
         predicate: Pred,
-        advice: String,
+        label: String,
+        features: BTreeSet<String>,
         uncovered: bool,
     },
 }
@@ -35,112 +34,95 @@ pub(super) fn inspect(
     manifest: Option<&ManifestHarness>,
 ) -> Root {
     let Some(manifest) = manifest else {
-        return Root::Unknown;
+        return Root::Unknown("unreadable manifest");
     };
     if manifest.disabled("test", &unit.target) {
-        return Root::Custom;
+        return Root::Unknown("custom harness");
     }
     let Some(target) = package
         .targets
         .iter()
         .find(|t| t.name == unit.target && t.kind.iter().any(|k| k == "test"))
     else {
-        return Root::Unknown;
+        return Root::Unknown("missing target metadata");
     };
     let Some(file) = read(&target.src_path).and_then(|s| syn::parse_file(&s).ok()) else {
-        return Root::Unknown;
+        return Root::Unknown("unreadable or unparsed source");
     };
-    classify(&file, package, target)
-}
-
-fn classify(file: &syn::File, package: &CargoPackage, target: &CargoTarget) -> Root {
-    let mut gates = Vec::new();
-    let mut conditional = false;
-    for attr in &file.attrs {
-        if is_named(attr.path(), "cfg") {
-            let Some(pred) = cfg_pred(&attr.meta) else {
-                return Root::Unknown;
-            };
-            gates.push(pred);
-        }
-    }
-    for (meta, guards) in conditional_metas(&file.attrs) {
-        if is_named(meta.path(), "cfg") {
-            let Some(pred) = cfg_pred(&meta) else {
-                return Root::Unknown;
-            };
-            conditional = true;
-            gates.push(Pred::Any(vec![
-                Pred::Not(Box::new(Pred::All(guards))),
-                pred,
-            ]));
-        }
-    }
     if file.items.is_empty() {
-        return Root::Empty;
+        return Root::Itemless;
+    }
+    let mut reasons = BTreeSet::new();
+    let Some(mut gates) = predicates(&file.attrs, &mut reasons) else {
+        return Root::Unknown("unparsed cfg");
+    };
+    // A single ungated item puts item-level exclusion outside this scan.
+    let mut items = Vec::new();
+    let mut item_reasons = BTreeSet::new();
+    for item in &file.items {
+        let Some(parts) = predicates(crate::test_code::item_attrs(item), &mut item_reasons) else {
+            return Root::Unknown("unparsed item cfg");
+        };
+        if parts.is_empty() {
+            items.clear();
+            break;
+        }
+        items.push(Pred::All(parts));
+    }
+    if !items.is_empty() {
+        reasons.extend(item_reasons);
+        reasons.insert("item gates");
+        gates.push(if items.len() == 1 {
+            items.remove(0)
+        } else {
+            Pred::Any(items)
+        });
     }
     if gates.is_empty() {
         return Root::Ordinary;
     }
     let predicate = Pred::All(gates);
-    let mut names = BTreeSet::new();
-    let exact = requirements(&predicate, &mut names);
-    let uncovered = names
+    let mut features = BTreeSet::new();
+    describe(&predicate, &mut reasons, &mut features);
+    let uncovered = features
         .iter()
         .any(|n| !target.required_features.contains(n) && package.features.contains_key(n));
-    let advice = if exact && !names.is_empty() {
-        names.extend(target.required_features.iter().cloned());
-        if names.iter().all(|n| package.features.contains_key(n)) {
-            format!(
-                "required-features = {:?}",
-                names.into_iter().collect::<Vec<_>>()
-            )
-        } else {
-            "feature outside package declarations".into()
-        }
-    } else {
-        let mut reasons = BTreeSet::new();
-        if conditional {
-            reasons.insert("conditional cfg_attr");
-        }
-        describe(&predicate, &mut reasons);
-        let mut label = reasons.into_iter().collect::<Vec<_>>().join(", ");
-        if !names.is_empty() {
-            label.push_str(&format!(" with {names:?}"));
-        }
-        label
-    };
+    if features.iter().any(|n| !package.features.contains_key(n)) {
+        reasons.insert("undeclared feature");
+    }
     Root::Gated {
         predicate,
-        advice,
+        label: reasons.into_iter().collect::<Vec<_>>().join(", "),
+        features,
         uncovered,
     }
 }
 
-// Visit all conjuncts even when a platform condition already rules out
-// equivalence. A positive feature can still prove the target is disabled.
-fn requirements(pred: &Pred, names: &mut BTreeSet<String>) -> bool {
-    match pred {
-        Pred::Feature(name) => {
-            names.insert(name.clone());
-            true
+fn predicates(attrs: &[syn::Attribute], reasons: &mut BTreeSet<&'static str>) -> Option<Vec<Pred>> {
+    let mut gates = Vec::new();
+    for attr in attrs {
+        if is_named(attr.path(), "cfg") {
+            gates.push(cfg_pred(&attr.meta)?);
         }
-        Pred::All(parts) => {
-            let mut exact = true;
-            for part in parts {
-                exact &= requirements(part, names);
-            }
-            exact
-        }
-        _ => false,
     }
+    for (meta, guards) in conditional_metas(attrs) {
+        if is_named(meta.path(), "cfg") {
+            reasons.insert("conditional cfg_attr");
+            gates.push(Pred::Any(vec![
+                Pred::Not(Box::new(Pred::All(guards))),
+                cfg_pred(&meta)?,
+            ]));
+        }
+    }
+    Some(gates)
 }
 
-fn describe(pred: &Pred, reasons: &mut BTreeSet<&'static str>) {
+// Only name features individually required by the conjunction.
+fn describe(pred: &Pred, reasons: &mut BTreeSet<&'static str>, features: &mut BTreeSet<String>) {
     let reason = match pred {
         Pred::All(parts) => {
             for part in parts {
-                describe(part, reasons);
+                describe(part, reasons, features);
             }
             return;
         }
@@ -148,8 +130,12 @@ fn describe(pred: &Pred, reasons: &mut BTreeSet<&'static str>) {
         Pred::Any(_) => "alternatives",
         Pred::Not(_) => "negative cfg",
         Pred::Bool(_) => "constant cfg",
-        Pred::Other | Pred::Test => "platform or other cfg",
-        Pred::Feature(_) => return,
+        Pred::Other => "platform or other cfg",
+        Pred::Test => return,
+        Pred::Feature(name) => {
+            features.insert(name.clone());
+            return;
+        }
     };
     reasons.insert(reason);
 }
@@ -157,23 +143,20 @@ fn describe(pred: &Pred, reasons: &mut BTreeSet<&'static str>) {
 impl Root {
     pub(super) fn finding(&self, unit: &Unit) -> Result<bool, &'static str> {
         match self {
-            Self::Unknown => Err("unreadable or unparsed"),
-            Self::Custom => Err("custom harness"),
-            Self::Empty => Ok(true),
+            Self::Unknown(reason) => Err(reason),
+            Self::Itemless => Ok(true),
             Self::Ordinary => Ok(false),
-            Self::Gated { predicate, .. } => {
-                match predicate.evaluate(true, &|name| {
-                    if unit.features.iter().any(|f| f == name) {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
-                }) {
-                    Truth::False => Ok(true),
-                    Truth::True => Ok(false),
-                    Truth::Unknown => Err("platform or other unresolved cfg"),
+            Self::Gated { predicate, .. } => match predicate.evaluate(true, &|name| {
+                if unit.features.iter().any(|f| f == name) {
+                    Truth::True
+                } else {
+                    Truth::False
                 }
-            }
+            }) {
+                Truth::False => Ok(true),
+                Truth::True => Ok(false),
+                Truth::Unknown => Err("unresolved cfg"),
+            },
         }
     }
 }

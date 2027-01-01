@@ -38,6 +38,7 @@ pub(super) fn build(units: Vec<Unit>) -> Build {
     Build {
         sweep: "all".into(),
         operation: "test".into(),
+        named_tests: vec![],
         plan: Rc::new(Plan {
             cargo: String::new(),
             rustc: String::new(),

@@ -44,6 +44,7 @@
 
 pub(crate) mod cfg;
 mod facts;
+pub(crate) use facts::item_attrs;
 mod graph;
 
 #[cfg(test)]
