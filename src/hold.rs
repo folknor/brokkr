@@ -56,6 +56,10 @@ impl Capability {
         Self(nonce)
     }
 
+    pub(crate) fn compiler_answers(&self) -> Option<brokkr_lock::queries::Answers> {
+        brokkr_lock::queries::Answers::start(&self.0)
+    }
+
     #[cfg(test)]
     pub(crate) fn expose(&self) -> &str {
         self.0.expose()

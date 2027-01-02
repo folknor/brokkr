@@ -103,7 +103,7 @@ their crates:
 
 Each front end allocates and frees a Cargo graph even when every unit
 stays fresh. It uses mimalloc to reduce the cost of those allocations.
-Each request still starts a new process and probes the compiler again.
+Each request still starts a new process.
 
 The `cc` crate builds mimalloc from C source. Only `brokkr-cargo` selects
 the allocator. Programs it builds keep their own allocator. Setting
@@ -282,7 +282,9 @@ is neither, so it sets what they would have:
   sets them.
 
 The compilers pass through any configured `rustc-wrapper`, so the rustc guard
-judges them as it does cargo's.
+judges them as it does cargo's. During a check the front end and guard can
+reuse successful compiler answers. See
+[Reusing compiler answers during a check](check-internals.md#reusing-compiler-answers-during-a-check).
 
 ## Locks
 

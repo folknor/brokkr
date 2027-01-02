@@ -1746,6 +1746,38 @@ CARGO_CACHE_RUSTC_INFO=0 BROKKR_CARGO=1 cargo CARGO_ARGS
 The first variable makes cargo actually probe; the second makes the guard
 admit the probe's compile siblings.
 
+### Reusing compiler answers during a check
+
+The guard classifies the invocation before looking for an answer. Only
+direct version and host information queries qualify. The latter require
+null input and Cargo's exact print list. The guard accepts a limited set
+of inline rustflags and includes every argument in the key. A wrapper
+operand, including Clippy, or an explicit target always runs.
+
+The front end can also reuse a sysroot answer. It first resolves the
+rustup proxy and asks rustup which compiler applies in that directory.
+Both clients require a rustup distribution with a regular compiler
+linked to the Rust driver. Linked toolchains and loader overrides skip
+reuse. The key includes the following inputs.
+
+- The command and current directory
+- The inherited environment except the per-launch observation label
+  `BROKKR_EXEC`, which these probes cannot read through user code
+- File identities, lengths and status change times for the compiler,
+  toolchain directory, distribution manifest and shared libraries,
+  plus the proxy for a sysroot query
+
+After a miss the client checks the key again. Only a successful command
+with nonempty standard output and empty standard error can publish.
+A probe that fails still reports the failure. Toolchain files must stay
+fixed during a probe, as they must during compilation.
+
+The check owns the answers in memory. The clients exchange authenticated
+datagrams with it over a Linux abstract socket named by the capability
+hash. No extra variable or descriptor reaches a build. An unavailable
+socket or a timeout leaves the original query to run. Closing the check
+drops the answers. Exit also removes the socket after a crash.
+
 ### Reserved environment variables
 
 The `brokkr-child-env` crate (`crates/child-env`) defines the child transport names and the sets each

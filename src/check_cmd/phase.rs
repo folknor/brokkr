@@ -84,6 +84,7 @@ pub(crate) fn cmd_check(
     reuse: Option<&super::Scans>,
 ) -> Result<(), DevError> {
     let scope = RunScope::begin(console, commands)?;
+    let _answers = crate::hold::capability().and_then(|hold| hold.compiler_answers());
     let run = scope.run();
     let recording = runtime_budget::Recording::begin(console, state_root, project_root);
     let started = std::time::Instant::now();

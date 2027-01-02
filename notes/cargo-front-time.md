@@ -144,3 +144,51 @@ The optional statistics on standard error are acceptable.
 The first pair of warm runs in each clone produced byte-identical plans
 for all 225 and 146 requests, paired as above. No warm check rebuilt a
 unit, including the switches in both directions.
+
+## Compiler answers within one check
+
+The guard sees a different `BROKKR_EXEC` for every front end. This is
+the observation label, independent of the lane. The key ignores only
+that label. It includes the hold nonce, all lane variables and the
+compiler arguments. The guard still classifies every invocation and
+runs every nested wrapper, including clippy-driver. The sysroot client
+asks rustup to select the compiler every time. Cargo's persistent cache
+stays off.
+
+A private prototype counted hits in the holder. In straumr it reused
+500 guarded answers and 202 sysroots. The other 129 guarded probes ran
+through Clippy and 69 queries needed a first answer. Bifrost reused
+343 guarded answers and 144 sysroots. The counts came from a separate
+trial before switching from streams to authenticated datagrams.
+
+| Checkout | Guard only | Guard and sysroot |
+|---|---:|---:|
+| straumr | 12.042 | 11.273 |
+| bifrost | 8.620 | 7.952 |
+
+These are single front-end sums in seconds. Reusing the sysroot was
+worth keeping even with the cost of running `rustup which rustc`.
+
+The repeated release runs below used the same two targets as the
+allocator comparison. The control adds one return to mimalloc alone.
+The trials selected the private guard with `RUSTC_WRAPPER`, so brokkr
+marked the build as a one-off and kept the configured builds. The last
+trial used a fresh release build after tightening file checks.
+
+| Checkout | Reuse | Front-end sums | Median sum | Median work |
+|---|---|---|---:|---:|
+| straumr | off | 13.975, 13.963, 14.031, 14.037 | 14.003 | 58.265 |
+| straumr | on | 12.955, 11.406, 11.341, 11.470 | 11.438 | 56.437 |
+| bifrost | off | 9.910, 9.928, 9.975, 9.926 | 9.927 | 27.271 |
+| bifrost | on | 7.961, 8.001, 8.208, 7.906 | 7.981 | 25.410 |
+
+I used the front-end sum for the 2s decision. Reuse saved 2.565s
+in straumr and 1.946s in bifrost. Median work fell by 1.827s and
+1.861s respectively, computed before rounding. The slowest straumr
+trial took longer overall than any of the four controls.
+
+Both the first and last release trials matched the installed binary's
+plans byte for byte for all 371 calls. All four trials and the returns
+to mimalloc alone rebuilt zero units. The plan comparison removed the
+two reply paths from each request and compared the multiset of request
+and raw plan digest pairs, preserving duplicate counts.

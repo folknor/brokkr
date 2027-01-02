@@ -14,8 +14,8 @@
 //!
 //! Decision, in order:
 //! 1. `--brokkr-guard-info` alone - answer the version handshake and exit.
-//! 2. The invocation classifies as a compiler-information query - exec, no
-//!    lease, no capability asked. Queries compile nothing, and refusing one
+//! 2. Admit a compiler-information query without a lease or capability.
+//!    A capability lets it reuse an answer. Refusing a query
 //!    poisons cargo's persistent rustc-info cache (see [`classify`]).
 //! 3. `BROKKR_SCRIPT_CHECK` or `BROKKR_LOCK_RUN` set and non-empty - refuse
 //!    (exit 1). Neither a script check nor the command of a `brokkr lock run`
@@ -34,7 +34,7 @@
 //! refusal breaks someone's build, a wrong pass costs one reap cycle.
 //!
 //! Self-contained: no clap, no history row, no brokkr modules. It takes
-//! only small workspace crates: `brokkr_lock` (which brings `brokkr_policy`),
+//! `brokkr_lock` (including the check's compiler answer protocol),
 //! the std-only `brokkr_child_env` and `brokkr_paths` (diagnostics render
 //! paths without a project anchor), the libc-only `brokkr_exec_fd`, and
 //! `serde_json` for the decision-probe fixtures. It reads nothing from `/proc`: process ancestry plays no
@@ -56,6 +56,69 @@ use brokkr_child_env as child_env;
 // literals, tokens, auth line, HOME rules and lock layout.
 use brokkr_lock::{AuthHash, LockLayout, Nonce, PrivateDir};
 use brokkr_lock::{auth, protocol};
+
+// Narrower than admission. These are Cargo's host probes. In particular
+// no wrapper operand, target JSON, response file, external backend or
+// option that can write a file participates.
+fn reusable(words: &[OsString], null_input: impl FnOnce() -> bool) -> bool {
+    const START: &[&str] = &["-", "--crate-name", "___", "--print=file-names"];
+    const END: &[&str] = &[
+        "--crate-type",
+        "bin",
+        "--crate-type",
+        "rlib",
+        "--crate-type",
+        "dylib",
+        "--crate-type",
+        "cdylib",
+        "--crate-type",
+        "staticlib",
+        "--crate-type",
+        "proc-macro",
+        "--print=sysroot",
+        "--print=split-debuginfo",
+        "--print=crate-name",
+        "--print=cfg",
+        "-Wwarnings",
+    ];
+    if words == VERSION_PROBE_ARGS {
+        return true;
+    }
+    let Some(words) = words.iter().map(|s| s.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
+    let Some(flags) = words
+        .strip_prefix(START)
+        .and_then(|tail| tail.strip_suffix(END))
+    else {
+        return false;
+    };
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if *flag == "--cfg" {
+            if flags.next().is_none_or(|value| value.starts_with('@')) {
+                return false;
+            }
+        } else if !["-Ctarget-cpu=", "-Clink-arg=", "-Zthreads=", "--cfg="]
+            .iter()
+            .any(|prefix| flag.starts_with(prefix))
+        {
+            return false;
+        }
+    }
+    null_input()
+}
+
+fn null_stdin() -> bool {
+    // Cargo supplies EOF. A caller piping source to '-' must still run.
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    io::stdin()
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|fd| File::from(fd).metadata())
+        .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == libc::makedev(1, 3))
+}
 
 fn main() {
     let mut args = std::env::args_os();
@@ -94,6 +157,21 @@ fn main() {
     // and a query holding a lease would only delay drains. An inherited
     // marker from an admitted ancestor rides along untouched.
     if classify(&rest) == Invocation::Query {
+        if reusable(&rest, null_stdin)
+            && let Some(result) =
+                brokkr_lock::queries::probe(&mut cmd, || Some((PathBuf::from(&real), None)))
+        {
+            match result {
+                Ok(output) => {
+                    io::stderr().write_all(&output.stderr).ok();
+                    if io::stdout().write_all(&output.stdout).is_err() {
+                        std::process::exit(1);
+                    }
+                    std::process::exit(output.status.code().unwrap_or(1));
+                }
+                Err(error) => exec_error(&cmd, &error),
+            }
+        }
         exec_compiler(cmd);
     }
 
@@ -205,6 +283,10 @@ fn diagnostic(message: fmt::Arguments<'_>) {
 // failed exec is a wrapper error, with the same status for queries and builds.
 fn exec_compiler(mut cmd: Command) -> ! {
     let err = cmd.exec();
+    exec_error(&cmd, &err)
+}
+
+fn exec_error(cmd: &Command, err: &io::Error) -> ! {
     diagnostic(format_args!(
         "exec {} failed: {err}",
         brokkr_paths::path(Path::new(cmd.get_program()))
@@ -900,6 +982,39 @@ mod classify_tests {
         );
         // Verbosity alone requests nothing.
         assert_eq!(classify(&args(&["-v"])), Invocation::Compile);
+    }
+
+    #[test]
+    fn answer_reuse_is_narrower_than_admission() {
+        assert!(super::reusable(&args(&["-vV"]), || false));
+        assert!(!super::reusable(&args(&["rustc", "-vV"]), || true));
+        let probe = |flags: &[&str]| {
+            let mut words = args(&["-", "--crate-name", "___", "--print=file-names"]);
+            words.extend(args(flags));
+            for ty in ["bin", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"] {
+                words.extend(args(&["--crate-type", ty]));
+            }
+            words.extend(args(&[
+                "--print=sysroot",
+                "--print=split-debuginfo",
+                "--print=crate-name",
+                "--print=cfg",
+                "-Wwarnings",
+            ]));
+            words
+        };
+        let host = probe(&["-Ctarget-cpu=native", "--cfg", "custom"]);
+        assert_eq!(classify(&host), Invocation::Query);
+        assert!(super::reusable(&host, || true));
+        assert!(!super::reusable(&host, || false));
+        for flags in [
+            &["--target", "a.json"][..],
+            &["--sysroot", "other"],
+            &["-Zcodegen-backend=plugin"],
+            &["@file"],
+        ] {
+            assert!(!super::reusable(&probe(flags), || true));
+        }
     }
 
     #[test]

@@ -416,6 +416,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "brokkr-build-plan",
+ "brokkr-lock",
  "brokkr-test-scratch",
  "cargo",
  "cargo-util",
@@ -453,7 +454,10 @@ dependencies = [
 name = "brokkr-lock"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "brokkr-child-env",
  "brokkr-policy",
+ "brokkr-test-scratch",
  "libc",
  "xxhash-rust",
 ]

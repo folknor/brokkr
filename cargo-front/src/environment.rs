@@ -47,14 +47,46 @@ fn set(name: &str, value: impl AsRef<OsStr>) {
     unsafe { std::env::set_var(name, value) };
 }
 
+// Always ask rustup to resolve overrides and pins again. Only a proxy
+// linked to its sibling rustup can use an earlier sysroot answer.
+fn selected_compiler() -> Option<(PathBuf, Option<PathBuf>)> {
+    use std::io::Read as _;
+    let rustc = resolve_executable(Path::new("rustc")).ok()?;
+    let proxy = rustc.with_file_name("rustup");
+    if !proxy.is_absolute() || rustc.canonicalize().ok()? != proxy {
+        return None;
+    }
+    let mut magic = [0; 4];
+    std::fs::File::open(&proxy)
+        .ok()?
+        .read_exact(&mut magic)
+        .ok()?;
+    if magic != *b"\x7fELF" {
+        return None;
+    }
+    let which = Command::new(&proxy)
+        .args(["which", "rustc"])
+        .output()
+        .ok()?;
+    if !which.status.success() || !which.stderr.is_empty() {
+        return None;
+    }
+    let compiler = OsString::from_vec(which.stdout.strip_suffix(b"\n")?.to_vec());
+    Some((compiler.into(), Some(proxy)))
+}
+
 /// The directory of the toolchain that applies here, asked of `rustc` so that
 /// rustup's overrides and pins decide it as they do for cargo.
 fn sysroot() -> anyhow::Result<PathBuf> {
-    let output = Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .stderr(Stdio::inherit())
-        .output()
+    let mut cmd = Command::new("rustc");
+    cmd.args(["--print", "sysroot"]);
+    let output = brokkr_lock::queries::probe(&mut cmd, selected_compiler)
+        .unwrap_or_else(|| cmd.stderr(Stdio::inherit()).output())
         .context("cannot run rustc")?;
+    if !output.stderr.is_empty() {
+        use std::io::Write as _;
+        std::io::stderr().write_all(&output.stderr)?;
+    }
     if !output.status.success() {
         bail!("`rustc --print sysroot` failed: {}", output.status);
     }

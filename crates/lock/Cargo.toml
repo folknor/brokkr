@@ -13,10 +13,15 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+blake3 = "1"
+brokkr-child-env = { path = "../child-env" }
 libc.workspace = true
 # The auth line's read budget is a typed policy; the guard links it anyway.
 brokkr-policy = { path = "../policy" }
 xxhash-rust = { workspace = true, features = ["xxh3"] }
+
+[dev-dependencies]
+brokkr-test-scratch = { path = "../test-scratch" }
 
 [lints]
 workspace = true

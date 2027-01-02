@@ -6,6 +6,7 @@
 //!   holder and read by the guard, with the guard's read budget.
 //! - [`token`]: the 128-bit tokens (capability nonce, its published hash,
 //!   acquisition and run identities) and the entropy they are minted from.
+//! - [`queries`]: one check's compiler answers, shared with the guard and front end.
 //! - [`probe`]: the non-blocking shared flock observation.
 //! - [`layout`]: the private state directory and the lock files inside it.
 //! - [`home`]: the HOME and state-root rules, over a caller-supplied lookup.
@@ -18,6 +19,7 @@ pub mod home;
 pub mod layout;
 pub mod probe;
 pub mod protocol;
+pub mod queries;
 pub mod token;
 
 pub use layout::{LockLayout, PrivateDir};

@@ -14,6 +14,7 @@ name = "brokkr-cargo"
 path = "src/main.rs"
 
 [dependencies]
+brokkr-lock = { path = "../crates/lock" }
 anyhow = "1"
 libc = "0.2.191"
 blake3 = "1"

@@ -230,7 +230,7 @@ test_code = "skip"
 message = "read the invocation working directory through crate::startup"
 
 # The toolchain probe has one owner, which caches it per invocation. The guard
-# binary's argument classifier recognises the flag; it never runs it.
+# recognises and can answer a query sent by its caller.
 [[textlint]]
 name = "rustc-version-probe-has-one-owner"
 pattern = '-vV\b'
