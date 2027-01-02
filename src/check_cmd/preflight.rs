@@ -5,16 +5,15 @@
 //! would fail it in the first second after. So when the lock is taken, a
 //! check runs its cheap phases once first ([`Phase::early`] says which and
 //! holds the rule for what may be one). The first failure ends the command.
-//! A pass earns nothing: the locked run does every phase again, since the
-//! tree can change during the wait.
+//! The locked run checks its own inputs before reusing a file scan.
 //!
 //! # Before the lock a check reads and may reject, and never writes
 //!
 //! The pass runs in a process of its own ([`run_early`]), started from this
 //! executable with [`WORKER_ARG`]. It takes no lock, records nothing and may
 //! start only what `crate::process::early` admits. The parent
-//! ([`ask_early`]) can end it whatever it is doing, and a cache it filled
-//! dies with it, so the locked run can't inherit an answer from an older tree.
+//! ([`ask_early`]) can end it whatever it is doing. Only a complete answer
+//! can supply scans for the locked process to verify.
 //!
 //! The parent takes a verdict only from one record that arrived whole and
 //! last, together with the exit status that announces it. Everything else,
@@ -88,6 +87,8 @@ const FOUND: i32 = 86;
 const PASSED: i32 = 87;
 /// The answer has to come from the locked run.
 const DEFERRED: i32 = 88;
+/// File scans for the locked run to verify.
+const SCANNED: i32 = 89;
 
 /// One line of the worker's stdout.
 #[derive(Debug, Serialize, Deserialize)]
@@ -100,6 +101,7 @@ enum Line {
     /// A phase tried something `crate::process::early` refuses.
     Violation(String),
     Found(Finding),
+    Scans(super::Scans),
     /// A selection, judged to the end.
     Selected(SelectionReport),
 }
@@ -188,12 +190,22 @@ pub(crate) struct EarlyInputs<'a> {
 }
 
 /// Run the early phases in this process, which must already be restricted.
-/// `Err(ExitCode(FOUND))` after a finding, `Ok` when there was none.
+/// Exit with the status for the one record sent, or zero for no answer.
 pub(crate) fn run_early(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> {
-    let result = judge(console, i);
+    let scans = std::cell::RefCell::default();
+    let result = judge(console, i, &scans);
     // Asked here, so that planning and the inventory are covered too.
     refuse_violation(console)?;
-    result
+    result?;
+    // No answer is preferable to a partial one (e.g. a non-UTF-8 path).
+    let scans = scans.into_inner();
+    if !scans.is_empty()
+        && let Ok(text) = serde_json::to_string(&Line::Scans(scans))
+    {
+        console.try_data_stdout(&text)?;
+        return Err(DevError::ExitCode(SCANNED));
+    }
+    Ok(())
 }
 
 fn refuse_violation(console: &ConsoleSession) -> Result<(), DevError> {
@@ -363,14 +375,18 @@ fn unsettled(console: &ConsoleSession, tree: &TreeSnapshot) -> Result<Option<Str
     tree.change(console)
 }
 
-fn judge(console: &ConsoleSession, i: &EarlyInputs<'_>) -> Result<(), DevError> {
+fn judge(
+    console: &ConsoleSession,
+    i: &EarlyInputs<'_>,
+    scans: &std::cell::RefCell<super::Scans>,
+) -> Result<(), DevError> {
     let root = i.plan.project_root;
     let run = Invocation::resolve(&i.plan)?;
     // Before the first inventory, which can't show an ignored file moved aside.
     if let Some(why) = tree_policy::edit_in(root, &[]) {
         return Err(defer(console, why));
     }
-    let tree = LazyTree::new(root);
+    let tree = LazyTree::collecting(root, scans);
     // The locked run says all of this when it plans.
     let silent = Narrator::collecting();
     send(console, &Line::Running("planning".to_owned()))?;
@@ -569,10 +585,11 @@ fn send(console: &ConsoleSession, line: &Line) -> Result<(), DevError> {
 // --- The parent -----------------------------------------------------------
 
 /// What the command does after the early pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum Next {
     /// Take the lock and run.
     Lock,
+    Verify(super::Scans),
     /// The early pass answered it.
     Done,
 }
@@ -600,7 +617,7 @@ pub(crate) fn ask_early(
     check: &crate::cli::CheckCmd,
     selected: Option<&Selected>,
     argv: &[String],
-    fingerprint: u64,
+    fingerprint: &str,
     lints: &LintsConfig,
 ) -> Result<Next, DevError> {
     let started = Instant::now();
@@ -618,6 +635,7 @@ pub(crate) fn ask_early(
         Ok(Answer::Found(finding)) => {
             reject(console, check, lints, &finding, started)?;
         }
+        Ok(Answer::Scans(scans)) => return Ok(Next::Verify(scans)),
         Ok(Answer::Selected(report)) => {
             show_selection(console, &report, started)?;
             return Ok(Next::Done);
@@ -680,6 +698,7 @@ enum Answer {
     /// It found nothing, or could not tell.
     Nothing,
     Found(Box<Finding>),
+    Scans(super::Scans),
     Selected(SelectionReport),
     Defer(String),
     Violation(String),
@@ -690,13 +709,12 @@ enum Answer {
 fn ask_worker(
     console: &ConsoleSession,
     argv: &[String],
-    fingerprint: u64,
+    fingerprint: &str,
     guard: &SigtermGuard,
     started: Instant,
     asked: Asked,
 ) -> Result<Answer, DevError> {
-    let fingerprint = fingerprint.to_string();
-    let mut args = vec![WORKER_ARG, fingerprint.as_str()];
+    let mut args = vec![WORKER_ARG, fingerprint];
     args.extend(argv.iter().map(String::as_str));
     let isolation = ChildIsolation::ProcessGroup(guard);
     let mut command =
@@ -761,6 +779,7 @@ fn answer(stdout: &[u8], ending: &Ending, whole: bool, late: bool, asked: Asked)
             (Ok(Line::Running(phase)), _) => running = phase,
             (Ok(Line::Defer(why)), _) => last = Answer::Defer(why),
             (Ok(Line::Violation(what)), _) => last = Answer::Violation(what),
+            (Ok(Line::Scans(scans)), Asked::Check) => last = Answer::Scans(scans),
             (Ok(Line::Found(finding)), Asked::Check) => last = Answer::Found(Box::new(finding)),
             (Ok(Line::Selected(report)), Asked::Selection { rules, scripts })
                 if report.covers(rules, scripts) =>
@@ -775,6 +794,7 @@ fn answer(stdout: &[u8], ending: &Ending, whole: bool, late: bool, asked: Asked)
     }
     let status = match &last {
         Answer::Found(_) => FOUND,
+        Answer::Scans(_) => SCANNED,
         Answer::Selected(report) => report.status(),
         Answer::Defer(_) => DEFERRED,
         Answer::Violation(_) => EXIT_FAILURE,
@@ -958,6 +978,34 @@ mod tests {
         let finding = String::from_utf8(found()).unwrap();
         let crossed = read(&finding, FOUND, true, ASKED);
         assert!(matches!(crossed, Answer::Nothing));
+    }
+
+    #[test]
+    fn early_scans_need_a_complete_ordinary_answer() {
+        let wire = serde_json::to_string(&Line::Scans(Default::default())).unwrap() + "\n";
+        let read = |text: &str, code, whole, asked| {
+            answer(text.as_bytes(), &Ending::Exited(code), whole, false, asked)
+        };
+        assert!(matches!(
+            read(&wire, SCANNED, true, Asked::Check),
+            Answer::Scans(_)
+        ));
+        for answer in [
+            read(&wire, 0, true, Asked::Check),
+            read(&wire, SCANNED, false, Asked::Check),
+            read(&wire.repeat(2), SCANNED, true, Asked::Check),
+            read(
+                &wire,
+                SCANNED,
+                true,
+                Asked::Selection {
+                    rules: 1,
+                    scripts: 0,
+                },
+            ),
+        ] {
+            assert!(matches!(answer, Answer::Nothing));
+        }
     }
 
     #[test]

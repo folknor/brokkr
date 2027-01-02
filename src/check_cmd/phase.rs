@@ -81,6 +81,7 @@ pub(crate) fn cmd_check(
     commands: bool,
     extra_args: &[String],
     tests_only: bool,
+    reuse: Option<&super::Scans>,
 ) -> Result<(), DevError> {
     let scope = RunScope::begin(console, commands)?;
     let run = scope.run();
@@ -136,7 +137,12 @@ pub(crate) fn cmd_check(
     // markdown-only answer then all describe the tree the phases judge.
     if !invocation.skips(Phase::Gremlins) {
         let repaired = in_phase(run, console, Phase::Gremlins, || {
-            let (files, result) = repair_gremlins(console, project_root, gremlins_cfg);
+            let (files, result) = repair_gremlins(
+                console,
+                project_root,
+                gremlins_cfg,
+                reuse.and_then(super::Scans::clean_files).as_ref(),
+            );
             run_report.note_repaired(files);
             result.map_err(Into::into)
         });
@@ -182,7 +188,8 @@ pub(crate) fn cmd_check(
             );
         }
     }
-    let tree = LazyTree::new(project_root);
+    let mut tree = LazyTree::new(project_root);
+    tree.reuse = reuse;
     let mut plan = match plan_check(console, &inputs, &tree, &Narrator::live()) {
         Ok(plan) => plan,
         Err(error) => {

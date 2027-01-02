@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::error::DevError;
 
 mod tree;
+pub(crate) use tree::ScanReads;
 #[cfg(test)]
 pub(crate) use tree::leave_unfinished;
 pub(crate) use tree::{TreeSnapshot, check_script_inputs, read_repairable_text, recover_repair};

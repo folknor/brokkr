@@ -19,6 +19,8 @@ use std::time::Duration;
 /// Planning, scanners and audit share one Git inventory. A run that waives
 /// the shortcut and skips file scanners has no reason to load it.
 pub(super) struct LazyTree<'a> {
+    pub(super) collect: Option<&'a std::cell::RefCell<super::Scans>>,
+    pub(super) reuse: Option<&'a super::Scans>,
     root: &'a Path,
     cell: std::cell::OnceCell<Result<scope::TreeSnapshot, std::sync::Arc<DevError>>>,
 }
@@ -28,6 +30,15 @@ impl<'a> LazyTree<'a> {
         Self {
             root,
             cell: std::cell::OnceCell::new(),
+            collect: None,
+            reuse: None,
+        }
+    }
+
+    pub(super) fn collecting(root: &'a Path, scans: &'a std::cell::RefCell<super::Scans>) -> Self {
+        Self {
+            collect: Some(scans),
+            ..Self::new(root)
         }
     }
 
@@ -50,6 +61,7 @@ pub(super) fn repair_gremlins(
     console: &ConsoleSession,
     root: &Path,
     config: Option<&GremlinsConfig>,
+    clean: Option<&std::collections::HashSet<&str>>,
 ) -> (usize, Result<(), DevError>) {
     if config.is_some_and(|c| c.disable) {
         return (0, Ok(()));
@@ -59,7 +71,7 @@ pub(super) fn repair_gremlins(
         Err(error) => return (0, Err(error)),
     };
     let mut fixed = Vec::new();
-    let result = gremlins::fix(&tree, config, &mut fixed);
+    let result = gremlins::fix(&tree, config, &mut fixed, clean);
     if !fixed.is_empty() {
         let total: usize = fixed.iter().map(|f| f.count).sum();
         console.run_msg(&format!(
@@ -77,10 +89,14 @@ pub(super) fn repair_gremlins(
     (fixed.len(), result)
 }
 
+fn scan_ok(console: &ConsoleSession, phase: Phase, files: usize, unit: &str) {
+    phase_ok(console, phase.label(), Some(output::count(files, unit)));
+}
+
 /// The gremlins phase: report what [`repair_gremlins`] could not rewrite.
 pub(super) fn run_gremlins(
     console: &ConsoleSession,
-    tree: &LazyTree<'_>,
+    lazy: &LazyTree<'_>,
     config: Option<&GremlinsConfig>,
 ) -> Result<(), DevError> {
     // `[gremlins] disable = true` skips the scan and the repair.
@@ -93,16 +109,18 @@ pub(super) fn run_gremlins(
         return Ok(());
     }
 
-    let tree = tree.get(console)?;
+    let tree = lazy.get(console)?;
+    let passed = |files| scan_ok(console, Phase::Gremlins, files, "file");
+    if let Some(pass) = lazy.start_scan(tree, Phase::Gremlins, None) {
+        passed(pass.files);
+        return Ok(());
+    }
     let scan = gremlins::scan_report(tree, config)?;
     let found = scan.violations;
 
     if found.is_empty() {
-        phase_ok(
-            console,
-            Phase::Gremlins.label(),
-            Some(output::count(scan.files, "file")),
-        );
+        lazy.passed(tree, Phase::Gremlins, scan.files, None, &[]);
+        passed(scan.files);
         return Ok(());
     }
 
@@ -164,7 +182,7 @@ fn tree_order<T>(
 /// Inert unless the project has a `[header]` section.
 pub(super) fn run_header(
     console: &ConsoleSession,
-    tree: &LazyTree<'_>,
+    lazy: &LazyTree<'_>,
     header_cfg: Option<&HeaderConfig>,
 ) -> Result<(), DevError> {
     let Some(cfg) = header_cfg else {
@@ -173,16 +191,18 @@ pub(super) fn run_header(
     };
     let expected = crate::header::expected_text(&cfg.pattern)?;
 
-    let tree = tree.get(console)?;
+    let tree = lazy.get(console)?;
+    let passed = |files| scan_ok(console, Phase::Header, files, "file");
+    if let Some(pass) = lazy.start_scan(tree, Phase::Header, Some(&expected)) {
+        passed(pass.files);
+        return Ok(());
+    }
     let scan = crate::header::scan_report(tree, cfg, &expected)?;
     let violations = scan.violations;
 
     if violations.is_empty() {
-        phase_ok(
-            console,
-            Phase::Header.label(),
-            Some(output::count(scan.files, "file")),
-        );
+        lazy.passed(tree, Phase::Header, scan.files, Some(expected), &[]);
+        passed(scan.files);
         return Ok(());
     }
 
@@ -205,7 +225,29 @@ pub(super) fn run_textlint(
         phase_inert(console, Phase::Textlint);
         return Ok(());
     }
-    let judged = judge_textlint(console, tree.get(console)?, rules)?;
+    let snapshot = tree.get(console)?;
+    if let Some(pass) = tree.start_scan(snapshot, Phase::Textlint, None) {
+        return show_textlint(
+            console,
+            &TextlintReport {
+                files: pass.files,
+                rules: rules.len(),
+                warnings: pass.warnings.clone(),
+                findings: Vec::new(),
+            },
+            None,
+        );
+    }
+    let judged = judge_textlint(console, snapshot, rules)?;
+    if judged.incomplete.is_none() && judged.report.findings.is_empty() {
+        tree.passed(
+            snapshot,
+            Phase::Textlint,
+            judged.report.files,
+            None,
+            &judged.report.warnings,
+        );
+    }
     show_textlint(console, &judged.report, judged.incomplete)
 }
 
@@ -302,7 +344,7 @@ pub(super) fn judge_textlint(
 /// unless the project has a `[manifest]` section with at least one check on.
 pub(super) fn run_manifest(
     console: &ConsoleSession,
-    tree: &LazyTree<'_>,
+    lazy: &LazyTree<'_>,
     manifest_cfg: Option<&ManifestConfig>,
 ) -> Result<(), DevError> {
     let Some(cfg) = manifest_cfg else {
@@ -310,16 +352,18 @@ pub(super) fn run_manifest(
         return Ok(());
     };
 
-    let tree = tree.get(console)?;
+    let tree = lazy.get(console)?;
+    let passed = |files| scan_ok(console, Phase::Manifest, files, "manifest");
+    if let Some(pass) = lazy.start_scan(tree, Phase::Manifest, None) {
+        passed(pass.files);
+        return Ok(());
+    }
     let scan = crate::manifest::scan_report(tree, cfg)?;
     let violations = scan.violations;
 
     if violations.is_empty() {
-        phase_ok(
-            console,
-            Phase::Manifest.label(),
-            Some(output::count(scan.files, "manifest")),
-        );
+        lazy.passed(tree, Phase::Manifest, scan.files, None, &[]);
+        passed(scan.files);
         return Ok(());
     }
 
@@ -1343,14 +1387,14 @@ mod gremlins_scope_tests {
         let root = scope::test_git_tree(console, "gremlins", "repair_then_scan");
         let path = root.join("Cargo.toml");
         std::fs::write(&path, "# a \u{2014} b\n").unwrap();
-        let (files, result) = repair_gremlins(console, &root, None);
+        let (files, result) = repair_gremlins(console, &root, None, None);
         result.unwrap();
         assert_eq!(files, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# a - b\n");
         run_gremlins(console, &LazyTree::new(&root), None).unwrap();
 
         std::fs::write(root.join("legacy.md"), b"caf\xe9\n").unwrap();
-        let (files, result) = repair_gremlins(console, &root, None);
+        let (files, result) = repair_gremlins(console, &root, None, None);
         result.unwrap();
         assert_eq!(files, 0);
         assert!(run_gremlins(console, &LazyTree::new(&root), None).is_err());
@@ -1368,7 +1412,7 @@ mod gremlins_scope_tests {
         };
         // An exclusion names a single file as well as a directory.
         for cfg in [disabled, config(&[], &["page.md"])] {
-            let (files, result) = repair_gremlins(console, &root, Some(&cfg));
+            let (files, result) = repair_gremlins(console, &root, Some(&cfg), None);
             result.unwrap();
             assert_eq!(files, 0);
             run_gremlins(console, &LazyTree::new(&root), Some(&cfg)).unwrap();

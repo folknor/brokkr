@@ -306,7 +306,7 @@ rustflags = [\"-Dwarnings\", \"-Copt-level=2\"]
 
     fn fix(tree: &TreeSnapshot) -> (Vec<PathBuf>, Result<(), DevError>) {
         let mut fixed = Vec::new();
-        let result = crate::gremlins::fix(tree, None, &mut fixed);
+        let result = crate::gremlins::fix(tree, None, &mut fixed, None);
         (fixed.into_iter().map(|file| file.path).collect(), result)
     }
 

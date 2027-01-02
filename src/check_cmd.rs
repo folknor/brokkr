@@ -68,11 +68,13 @@ mod check_plan;
 pub(crate) use check_plan::{AuditInputs, CHECK_PLAN_POLICIES, PlanInputs, cmd_check_audit};
 mod phase;
 mod preflight;
+mod scans;
 pub(crate) use phase::{cmd_check, cmd_check_selected, select_entries};
 pub(crate) use preflight::{
     EarlyInputs, Next, PREFLIGHT_POLICIES, WORKER_ARG, ask_early, early_pass_applies, run_early,
     run_early_selection,
 };
+pub(crate) use scans::Scans;
 mod diagnostics;
 use diagnostics::{run_clippy_phase, run_rustdoc_phase};
 mod clippy_cmd;

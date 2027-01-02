@@ -50,4 +50,4 @@ mod graph;
 #[cfg(test)]
 pub(crate) use cfg::path_attr;
 pub(crate) use cfg::{is_named, literal_path};
-pub(crate) use graph::{Classification, FileMask, Source, classify, workspace_roots};
+pub(crate) use graph::{Classification, FileMask, Root, Source, classify, workspace_roots};

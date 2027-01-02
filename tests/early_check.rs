@@ -730,3 +730,34 @@ fn a_clean_tree_and_a_skipped_phase_queue() {
     );
     Fixture::new("skipped", &skipping, &[("a.txt", "FIXME\n")]).queues(&["--profile", "quiet"]);
 }
+
+/// Git can add a file to the scan without a single working-tree write.
+#[test]
+fn early_scans_check_the_locked_index() {
+    let fixture = Fixture::new(
+        "index_change",
+        NO_TODO,
+        &[
+            (".gitignore", "ignored.txt\n.brokkr/\n"),
+            ("ignored.txt", "FIXME\n"),
+        ],
+    );
+    let stage = || {
+        let mut git = Command::new("git");
+        for name in brokkr_child_env::GIT_REPOSITORY_ENV {
+            git.env_remove(name);
+        }
+        assert!(
+            git.current_dir(&fixture.project)
+                .args(["add", "-f", "ignored.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    let (stdout, status) = fixture.check_past(&["--json"], Some(&stage));
+    assert_eq!(status, Some(1), "{stdout}");
+    assert!(stdout.contains(WAITING), "{stdout}");
+    assert!(stdout.contains("ignored.txt:1: [no-todo]"), "{stdout}");
+    assert!(stdout.contains("\"failed_phase\":\"textlint\""), "{stdout}");
+}

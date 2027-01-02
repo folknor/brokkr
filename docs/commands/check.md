@@ -121,9 +121,17 @@ The first failure ends the command: it exits 1 without queueing, and the
 `--json` trailer names the phase. brokkr changes nothing in this pass. It says
 `stopped before queueing for the lock`, and no run log is written.
 
-A pass here doesn't count. Once the check has the lock it runs every phase,
-since the tree can change during the wait. The early phases also leave the
-verdict to the locked run in these cases:
+Once it has the lock, brokkr plans the check again and runs any repairs.
+It uses the config it loaded at startup. For gremlins, header, textlint and
+manifest it compares the Git file list and reads each scan's inputs again.
+If they match, brokkr can use that scan's counts and warnings. Otherwise it
+runs the scan again. Scripts and dependency checks always run again if the
+plan calls for them.
+
+The recording shows the early work under `Checking files before the lock`.
+Phase times cover the work under the lock, including the comparison.
+
+The early phases leave the verdict to the locked run in these cases:
 
 - A file needs a gremlin repair. The repair waits for the lock, so brokkr names
   the file and judges nothing.

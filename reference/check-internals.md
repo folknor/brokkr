@@ -158,7 +158,7 @@ tests run project code. Clippy stays locked because it compiles.
 
 The phases run in a process of their own, started from the same executable:
 
-- **No state crosses over.** The worker loads the config itself and compares
+- **Config and metadata.** The worker loads the config itself and compares
   its fingerprint with the parent's. Within a process `CheckConfig`
   (`src/main_parts/check.rs`) loads it once, and the pass and the locked run
   judge by the same one. Without a `brokkr.toml` it is the user-wide layer, and
@@ -188,8 +188,8 @@ A selection (`check --textlint NAME`, `--script NAME` or both) runs in the same
 worker when the lock is taken, under the same restrictions and ceiling. There a
 pass is final too:
 
-- An ordinary check is a gate over what it builds, so its early pass earns
-  nothing. A selection certifies nothing. It says whether the entries match the
+- An ordinary check judges the tree under the lock.
+  A selection certifies nothing. It says whether the entries match the
   checkout as it is on disk, and holding the lock doesn't stop an editor. Nor
   does it hold still the tools, services or sibling checkouts a script reads.
 - Queueing a pass would cost the wait on exactly the answer someone iterating
@@ -269,6 +269,40 @@ first point holds for a selection too, and the rest is about ordinary checks:
 - Dependency rules and publish cycle read manifests, so any pre-clippy or
   background writer defers them. A rule that names a sweep is left out and
   always waits, because it makes Cargo resolve.
+
+### Reusing a file scan
+
+An ordinary worker that finishes successfully can send its passing file
+scans in one final record with exit status 89. The record belongs to this
+invocation alone. The parent checks the same framing and deadline as for
+a finding. A missing record costs another scan. The worker checks the
+parent's config fingerprint, including a BLAKE3 digest of the composed
+config. The locked run uses that startup config even if a file that
+supplied it changed during the wait.
+
+Each of gremlins, header, textlint and manifest can reuse its own result
+(`src/check_cmd/scans.rs`). Planning, repair and the phase timers still
+run under the lock. The locked phase checks the canonical root and ordered
+Git file list, then repeats the scan's reads through its own snapshot
+(`src/scope/tree/reads.rs`). This also populates the observations for the
+final markdown check. The first difference ends the comparison and the
+phase runs its scanner. A match keeps the counts and textlint warnings.
+
+A read records what the scanner saw. File content uses BLAKE3. Presence
+queries need only the first answer per name. Textlint repeats its bounded
+reads with the same binary probe and checks for interrupted repairs. For
+Rust classification it asks the locked metadata loader for the ordered
+target paths and test flags. It resolves every source probe again, including
+absent alternatives and ignored modules, comparing canonical names and
+bytes. An unsupported or unreadable source prevents reuse. Header also
+compares the expanded pattern, since the year can change.
+
+Repair still opens each selected file for editing and recovers interrupted
+writes. A byte string that passed the gremlin scan contains nothing to
+replace, so a matching digest saves the character walk even if another
+file changed. The later gremlin scan checks its own inputs after repair.
+Scripts, dependency rules and publish cycle read beyond these recorded
+inputs and get no reuse.
 
 ## Runtime budget
 

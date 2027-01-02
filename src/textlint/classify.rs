@@ -75,7 +75,7 @@ pub(super) fn classify_tests(
         return Ok(None);
     }
     let select_tests = compiled.iter().any(|rule| rule.test_code == TestCode::Only);
-    let roots = crate::test_code::workspace_roots(console, tree.root())?;
+    let roots = tree.workspace_roots(console)?;
     let resolve = |path: &Path, max| tree.resolve_source(path, max);
     crate::test_code::classify(tree.root(), &roots, &rust, &resolve, select_tests).map(Some)
 }

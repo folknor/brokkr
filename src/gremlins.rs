@@ -86,6 +86,7 @@ pub(crate) fn fix(
     tree: &crate::scope::TreeSnapshot,
     config: Option<&GremlinsConfig>,
     completed: &mut Vec<FixSummary>,
+    clean: Option<&std::collections::HashSet<&str>>,
 ) -> Result<(), DevError> {
     let allow = allow_set(config);
     let ban = ban_set(config);
@@ -96,6 +97,11 @@ pub(crate) fn fix(
         let Some(source) = tree.read_for_edit(rel)? else {
             continue;
         };
+        // Still recover and validate the file for editing. Only the
+        // character walk depends on the bytes alone for this config.
+        if clean.is_some_and(|set| set.contains(blake3::hash(&source.bytes).to_hex().as_str())) {
+            continue;
+        }
         // Rewriting invalid UTF-8 would mean guessing the file's encoding.
         let Ok(content) = std::str::from_utf8(&source.bytes) else {
             continue;
@@ -818,7 +824,7 @@ mod tests {
         assert!(scan(&tree, None).unwrap().is_empty());
 
         let mut fixed = Vec::new();
-        fix(&tree, Some(&cfg), &mut fixed).unwrap();
+        fix(&tree, Some(&cfg), &mut fixed, None).unwrap();
         assert_eq!(fixed.len(), 1);
         assert_eq!(
             std::fs::read_to_string(root.join("LICENSE")).unwrap(),
@@ -856,7 +862,7 @@ mod tests {
         std::fs::create_dir(root.join(second)).unwrap();
 
         let mut completed = Vec::new();
-        assert!(fix(&tree, None, &mut completed).is_err());
+        assert!(fix(&tree, None, &mut completed, None).is_err());
         assert_eq!(completed.len(), 1);
         assert_eq!(&completed[0].path, first);
         assert_eq!(completed[0].count, 1);

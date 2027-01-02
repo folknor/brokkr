@@ -99,11 +99,15 @@ pub(super) fn run(
         )?),
         _ => None,
     };
-    if let (Command::Check(check), Some(config)) = (&cli.command, &check_config)
-        && check_before_lock(console, check, config.inputs())? == Next::Done
-    {
-        return Ok(());
-    }
+    let scans = if let (Command::Check(check), Some(config)) = (&cli.command, &check_config) {
+        match check_before_lock(console, check, config.inputs())? {
+            Next::Done => return Ok(()),
+            Next::Lock => None,
+            Next::Verify(scans) => Some(scans),
+        }
+    } else {
+        None
+    };
     let graph = matches!(&cli.command, Command::Check(check) if check.graph);
     let inspecting = graph || matches!(&cli.command, Command::Profiling(_));
     let inspects = cli::CommandSpec::inspects_own_files(&cli.command);
@@ -496,6 +500,7 @@ pub(super) fn run(
                 .as_ref()
                 .ok_or_else(|| DevError::Internal("check resolves its config".into()))?
                 .inputs(),
+            scans.as_ref(),
         ),
         Command::Clippy(cli::ClippyCmd {
             package,

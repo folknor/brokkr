@@ -6,6 +6,8 @@
 //! and repairs through `tree_policy::View`, so a name here can be stored
 //! under another one on disk. Diagnostics keep the project's name.
 
+mod reads;
+pub(crate) use reads::ScanReads;
 mod repair;
 #[cfg(test)]
 pub(crate) use repair::leave_unfinished;
@@ -44,6 +46,8 @@ pub(crate) struct TreeSnapshot {
     paths: RefCell<HashMap<PathBuf, PathObservation>>,
     inodes: RefCell<HashMap<(u64, u64), SharedFile>>,
     cached_bytes: Cell<usize>,
+    record: RefCell<Option<ScanReads>>,
+    replay_roots: RefCell<Option<Result<Vec<crate::test_code::Root>, DevError>>>,
 }
 
 type PathObservation = Result<Option<Rc<ObservedPath>>, Arc<DevError>>;
@@ -138,6 +142,8 @@ impl TreeSnapshot {
             paths: RefCell::default(),
             inodes: RefCell::default(),
             cached_bytes: Cell::default(),
+            record: RefCell::default(),
+            replay_roots: RefCell::default(),
         })
     }
 
@@ -220,10 +226,6 @@ impl TreeSnapshot {
             self.observe(rel)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn presence(&self, rel: &Path) -> Result<bool, DevError> {
-        self.observe(rel).map(|found| found.is_some())
     }
 
     /// Only the name is resolved here. Selection can observe a directory or
@@ -310,14 +312,14 @@ impl TreeSnapshot {
         })))
     }
 
-    pub(crate) fn read_file(&self, rel: &Path) -> Result<Option<Arc<[u8]>>, DevError> {
+    fn file_bytes(&self, rel: &Path) -> Result<Option<Arc<[u8]>>, DevError> {
         let Some(observed) = self.observe(rel)? else {
             return Ok(None);
         };
         self.read(rel, &observed, MAX_FILE_BYTES, None)
     }
 
-    pub(crate) fn read_bounded_text(
+    fn bounded_text(
         &self,
         rel: &Path,
         max: usize,
@@ -329,7 +331,7 @@ impl TreeSnapshot {
         self.read(rel, &observed, max, Some(binary_probe))
     }
 
-    pub(crate) fn resolve_source(&self, path: &Path, max: usize) -> Source {
+    fn source(&self, path: &Path, max: usize) -> Source {
         let outside = || Source::Unsupported("resolves outside the checkout".into());
         let Ok(rel) = path.strip_prefix(&self.root) else {
             return outside();
@@ -473,7 +475,7 @@ impl TreeSnapshot {
     /// Why the bytes of `rel` are no version of the project's file, when an
     /// interrupted repair left them so. Narrower than [`Self::owes_recovery`]:
     /// a finished repair that only owes its backup's removal is fine to judge.
-    pub(crate) fn unfinished_repair(&self, rel: &Path) -> Result<Option<io::Error>, DevError> {
+    fn pending_repair(&self, rel: &Path) -> Result<Option<io::Error>, DevError> {
         let Some(observed) = self.observe(rel)? else {
             return Ok(None);
         };

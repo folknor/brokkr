@@ -102,19 +102,19 @@ impl CheckInputs<'_> {
     /// Identifies the config a check judges by: everything composed, the
     /// user-wide layer included, and the two roots. Both sides run this same
     /// executable, so the hash only has to be stable within it.
-    fn fingerprint(&self) -> u64 {
+    fn fingerprint(&self) -> String {
         use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
         let mut hasher = DefaultHasher::new();
         self.project.is_some().hash(&mut hasher);
         self.project_root.as_path().hash(&mut hasher);
         self.build_root.as_path().hash(&mut hasher);
-        self.sources.composed().to_string().hash(&mut hasher);
         for origin in self.sources.origins() {
             origin.hash(&mut hasher);
         }
         self.config.resolved_benches().hash(&mut hasher);
-        hasher.finish()
+        let composed = blake3::hash(self.sources.composed().to_string().as_bytes());
+        format!("{}-{composed}", hasher.finish())
     }
 }
 
@@ -150,13 +150,13 @@ pub(super) fn run_early_check(console: &ConsoleSession, args: &[OsString]) -> Re
     let roots = project::unconfigured_roots()?;
     let config = CheckConfig::resolve(console, detection.as_ref(), Some(&roots))?;
     let inputs = config.inputs();
-    if inputs.fingerprint().to_string() != *expected {
+    if inputs.fingerprint() != *expected {
         return Ok(());
     }
     if let Some(project) = inputs.project {
         command_id.spec().require(project)?;
     }
-    run_check(console, check, CheckMode::Early, inputs)
+    run_check(console, check, CheckMode::Early, inputs, None)
 }
 
 fn plan_inputs<'a>(check: &'a cli::CheckCmd, inputs: CheckInputs<'a>) -> check_cmd::PlanInputs<'a> {
@@ -263,7 +263,7 @@ pub(super) fn check_before_lock(
         check,
         selected.as_ref(),
         argv,
-        inputs.fingerprint(),
+        &inputs.fingerprint(),
         inputs.config.lints.as_ref().unwrap_or(&no_lints),
     )
 }
@@ -278,7 +278,7 @@ pub(super) fn run_audit_command(
     }
     let roots = project::unconfigured_roots()?;
     let config = CheckConfig::resolve(console, detection, Some(&roots))?;
-    run_check(console, check, CheckMode::Audit, config.inputs())
+    run_check(console, check, CheckMode::Audit, config.inputs(), None)
 }
 
 /// `check` builds, scans, and diffs the code tree, so it anchors on the build
@@ -291,6 +291,7 @@ pub(super) fn run_check(
     check: &cli::CheckCmd,
     mode: CheckMode,
     inputs: CheckInputs<'_>,
+    reuse: Option<&check_cmd::Scans>,
 ) -> Result<(), DevError> {
     let config = inputs.config;
     let project_root = inputs.build_root.as_path();
@@ -401,6 +402,7 @@ pub(super) fn run_check(
         check.commands,
         &check.args,
         mode == CheckMode::Tests,
+        reuse,
     );
     ceiling.conclude(checked)
 }
@@ -419,5 +421,5 @@ pub(super) fn run_package_tests(
         ..cli::CheckCmd::default()
     };
     let config = CheckConfig::Project(detection);
-    run_check(console, &check, CheckMode::Tests, config.inputs())
+    run_check(console, &check, CheckMode::Tests, config.inputs(), None)
 }
