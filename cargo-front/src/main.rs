@@ -55,7 +55,7 @@ const fn is_nightly(channel: &str) -> bool {
 // Resolving a fresh Cargo graph for each request allocates and frees many
 // small objects. Keep this allocator local to the front end.
 #[global_allocator]
-static ALLOCATOR: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: u8 = 2;
 const FAILED: u8 = 101;

@@ -74,7 +74,7 @@ an upper bound for skipping repeats of the same request document.
 
 ## Allocator trials
 
-The change selects snmalloc in the Rust binary that links Cargo.
+The first trial selected snmalloc in the Rust binary that links Cargo.
 The `build_cc` feature uses the existing cc crate. The host needs a
 C++20 compiler and the resulting binary here links libstdc++.
 The build-plan compatibility ID changes automatically. The request,
@@ -84,8 +84,7 @@ protocols are unchanged. Neither compatibility generation needs to move.
 Two other candidates had side effects. With mimalloc 0.1.52,
 `MIMALLOC_SHOW_STATS=1` added statistics to the front end's stderr.
 The rpmalloc 0.2.2 binary exported its own `pthread_create` and relied
-on dynamic symbol lookup to start threads. Neither behavior belongs
-in this change.
+on dynamic symbol lookup to start threads. The first trial excluded both.
 
 ## Warm comparisons
 
@@ -120,3 +119,28 @@ test and run on the first switch and on repeat.
 Adding a comment to protohoggr's library rebuilt 26 units with either
 binary. Restoring the file also rebuilt 26 with either binary. After
 each of those four checks the other binary found zero units to rebuild.
+
+## Replacing snmalloc
+
+A second series on bygg used fresh private clones at the same revisions,
+the installed system allocator control and private release builds with
+mimalloc 0.1.52. The first straumr control also sampled process arguments
+and took 17.119s in the front end. Its plans count below, its time does
+not. The other controls include returns to the installed binary. The
+front-end sums and median work times use the same definitions as above.
+
+| Checkout | Allocator | Front-end sums | Median sum | Median work |
+|---|---|---|---:|---:|
+| straumr | system | 15.485, 15.538, 15.507 | 15.507 | 59.725 |
+| straumr | mimalloc | 13.975, 13.963, 14.031 | 13.975 | 58.037 |
+| bifrost | system | 11.592, 11.226, 11.309 | 11.309 | 28.722 |
+| bifrost | mimalloc | 9.910, 9.928, 9.975 | 9.928 | 27.413 |
+
+Mimalloc saved 1.532s and 1.381s, close to the earlier savings with
+snmalloc. The build of libmimalloc-sys 0.1.49 uses the existing C
+compiler on Linux. The front end here has no dependency on libstdc++.
+The optional statistics on standard error are acceptable.
+
+The first pair of warm runs in each clone produced byte-identical plans
+for all 225 and 146 requests, paired as above. No warm check rebuilt a
+unit, including the switches in both directions.

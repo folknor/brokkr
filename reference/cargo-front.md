@@ -102,13 +102,13 @@ their crates:
 ## Memory allocation
 
 Each front end allocates and frees a Cargo graph even when every unit
-stays fresh. It uses snmalloc to reduce the cost of those allocations.
+stays fresh. It uses mimalloc to reduce the cost of those allocations.
 Each request still starts a new process and probes the compiler again.
 
-The `build_cc` feature compiles snmalloc with a C++20 compiler through
-the `cc` crate. On Linux with GCC the front end links `libstdc++`.
-Only `brokkr-cargo` selects the allocator. Programs it builds keep their
-own allocator.
+The `cc` crate builds mimalloc from C source. Only `brokkr-cargo` selects
+the allocator. Programs it builds keep their own allocator. Setting
+`MIMALLOC_SHOW_STATS=1` prints statistics on the front end's standard
+error.
 
 ## Request, plan and outcome
 
