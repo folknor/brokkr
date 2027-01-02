@@ -193,7 +193,7 @@ fn render_gates(
     if details {
         text.push_str("Integration tests | Cargo features only.\nFlags and build scripts can add cfgs, so no manifest edits are suggested.\n");
     } else if !rows.is_empty() {
-        text.push_str("Check flags and build scripts before changing feature requirements.\n");
+        text.push_str("Keep feature requirements unchanged unless every supported build needs the gate. Cargo can silently skip tests.\n");
     }
     render_tests(
         text,

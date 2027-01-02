@@ -21,6 +21,7 @@ const FLOOR_US: u64 = 3_000_000;
 
 /// One good run the baseline is drawn from.
 pub(super) struct Sample {
+    pub(super) age_s: u64,
     pub(super) wall: u64,
     pub(super) sha: String,
     pub(super) measurements: Measurements,

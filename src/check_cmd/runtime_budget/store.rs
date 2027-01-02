@@ -68,21 +68,25 @@ impl Series<'_> {
     }
 
     /// The latest good warm runs, newest first.
-    fn samples(&self, conn: &Connection) -> Result<Vec<Sample>, DevError> {
+    fn samples(&self, conn: &Connection, clean_only: bool) -> Result<Vec<Sample>, DevError> {
         let mut stmt = conn.prepare(
-            "SELECT wall_us, sha, measurements, test_sample, id FROM runs
+            "SELECT wall_us, coalesce(sha, ''), measurements, test_sample, id,
+                    max(0, unixepoch() - started_s) FROM runs
              WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND test_sample IS NOT NULL
+               AND (NOT ?5 OR clean)
              ORDER BY id DESC LIMIT ?4",
         )?;
         let mut rows = stmt.query(params![
             self.host,
             self.profile,
             self.cache.name(),
-            BASELINE_SAMPLES
+            BASELINE_SAMPLES,
+            clean_only
         ])?;
         let mut samples = Vec::new();
         while let Some(row) = rows.next()? {
             samples.push(Sample {
+                age_s: row.get::<_, i64>(5)?.cast_unsigned(),
                 wall: stored_wall(row.get(4)?, row.get(0)?)?,
                 sha: row.get(1)?,
                 measurements: serde_json::from_slice(&row.get::<_, Vec<u8>>(2)?)?,
@@ -121,7 +125,8 @@ impl Series<'_> {
             .flatten())
     }
 
-    /// Keep the per-test times of the latest good warm runs only.
+    /// Dirty samples can inform profiling but must never evict or enter
+    /// the clean runtime baseline.
     fn retain_samples(&self, conn: &Connection) -> Result<(), DevError> {
         conn.execute(
             "UPDATE runs SET test_sample = NULL
@@ -129,6 +134,10 @@ impl Series<'_> {
                AND id NOT IN (
                  SELECT id FROM runs
                  WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND test_sample IS NOT NULL
+                 ORDER BY id DESC LIMIT ?4
+             ) AND id NOT IN (
+                 SELECT id FROM runs
+                 WHERE host = ?1 AND profile = ?2 AND cache = ?3 AND clean AND test_sample IS NOT NULL
                  ORDER BY id DESC LIMIT ?4
              )",
             params![self.host, self.profile, self.cache.name(), BASELINE_SAMPLES],
@@ -175,7 +184,7 @@ pub(super) fn record(
     // runs are compared with each other.
     let comparable = eligible && cache == Cache::Warm;
     let samples = if comparable && outcome.policy.is_some() {
-        series.samples(conn).unwrap_or_else(|error| {
+        series.samples(conn, true).unwrap_or_else(|error| {
             console.warn(&format!(
                 "check runtime baseline could not be read ({error})"
             ));
@@ -207,7 +216,7 @@ pub(super) fn record(
     }
 
     let saved = transaction(conn, "BEGIN IMMEDIATE", |conn| -> Result<(), DevError> {
-        let sample = (comparable && clean == Some(true))
+        let sample = (comparable && outcome.whole)
             .then(|| serde_json::to_vec(&measurements.tests))
             .transpose()?;
         conn.execute(
@@ -531,7 +540,7 @@ pub(super) fn recent(root: &Path, profile: &str) -> Result<Vec<Sample>, DevError
         profile,
         cache: Cache::Warm,
     }
-    .samples(&conn)
+    .samples(&conn, false)
 }
 
 pub(crate) fn history(
@@ -743,7 +752,7 @@ mod tests {
         }
         series.retain_samples(&conn).unwrap();
         let walls: Vec<_> = series
-            .samples(&conn)
+            .samples(&conn, true)
             .unwrap()
             .iter()
             .map(|sample| sample.wall)
@@ -758,6 +767,14 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 5, "older and cold samples are dropped");
+        for id in 9..=14 {
+            insert(&conn, id, "warm", false);
+        }
+        conn.execute("UPDATE runs SET clean = 0 WHERE id > 8", [])
+            .unwrap();
+        series.retain_samples(&conn).unwrap();
+        assert_eq!(series.samples(&conn, false).unwrap()[0].wall, 14_000);
+        assert_eq!(series.samples(&conn, true).unwrap()[4].wall, 4_000);
     }
 
     #[test]
@@ -771,7 +788,7 @@ mod tests {
             profile: "p",
             cache: Cache::Warm,
         };
-        let error = series.samples(&conn).err().unwrap().to_string();
+        let error = series.samples(&conn, true).err().unwrap().to_string();
         assert!(error.contains("run 7 has an invalid wall time"), "{error}");
     }
 

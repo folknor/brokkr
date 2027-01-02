@@ -231,6 +231,10 @@ impl<'a> Invocation<'a> {
         })
     }
 
+    pub(super) fn partial(&self) -> bool {
+        self.certifies == Some(Certifies::Partial) || !self.skip_phases.is_empty()
+    }
+
     /// Whether the command or the profile skips `phase`. The whole schedule
     /// also depends on the tree and comes with the plan.
     pub(super) fn skips(&self, phase: Phase) -> bool {
@@ -335,6 +339,24 @@ pub(crate) struct CheckPlan<'a> {
 }
 
 impl<'a> CheckPlan<'a> {
+    /// A change to the debug form can retire samples. Only the digest
+    /// reaches disk, since commands and sweep environments can be private.
+    pub(super) fn work_id(&self) -> String {
+        let tests = &self.tests;
+        let work = (
+            self.run.certifies,
+            &tests.sweeps,
+            &tests.selection,
+            tests.doctests,
+            tests.serial_builds.serial(),
+            self.linted.lint(),
+            &self.selections,
+            self.diagnostic_serial_builds,
+            &self.owed_scripts,
+        );
+        crate::recording::identity(&format!("{work:?}"))
+    }
+
     /// Plan the run again after something that may have edited the workspace,
     /// before any build phase, and run the new plan. It is always the new one,
     /// also when its lanes are the same: the doc refusal judges the snapshot a
@@ -2339,7 +2361,7 @@ mod replan_tests {
     fn fanout_selects_one_profile_and_honours_phase_skips() {
         let console = ConsoleSession::new();
         let ws = Workspace::new("fanout-profile", &[("a", true), ("b", true)]);
-        let cfg = crate::config::parse_table_for_tests(
+        let mut cfg = crate::config::parse_table_for_tests(
             &toml::from_str(
                 r#"
 project = "fixture"
@@ -2364,20 +2386,35 @@ packages = ["b"]
             .unwrap(),
         )
         .unwrap();
-        let builds = |profile_name| {
+        let builds = |cfg: &crate::config::DevConfig, profile_name| {
             let i = PlanInputs {
                 profile_name,
+                script_checks: &cfg.script_checks,
                 gate: false,
                 ..inputs(&ws, &cfg.check, cfg.test.as_ref().unwrap())
             };
-            crate::check_cmd::graph_cmd::builds(&console, &i, &cfg, false).unwrap()
+            crate::check_cmd::graph_cmd::builds(&console, &i, cfg, false).unwrap()
         };
-        let (edit, lanes) = builds(None);
-        assert_eq!(lanes[0].entry_name, "first");
+        let (edit, lanes) = builds(&cfg, None);
+        assert!(lanes.id.is_some());
+        assert_eq!(lanes.sweeps[0].entry_name, "first");
         assert!(edit.iter().all(|b| b.sweep == "first"));
         assert!(edit.iter().any(|b| b.operation == "clippy"));
-        let (other, lanes) = builds(Some("other"));
-        assert_eq!(lanes[0].entry_name, "second");
+        cfg.check[0].only.push("fast".into());
+        let filtered = builds(&cfg, None).1.id;
+        assert_ne!(filtered, lanes.id);
+        cfg.script_checks.push(
+            toml::from_str("name='lint'\ncommand='true'\nexpect='ok'").expect("valid script"),
+        );
+        let scripted = builds(&cfg, None).1.id;
+        assert_ne!(scripted, filtered);
+        cfg.script_checks[0].command = "echo ok".into();
+        assert_ne!(builds(&cfg, None).1.id, scripted);
+        cfg.script_checks[0].when = crate::config::Cadence::Off;
+        assert_eq!(builds(&cfg, None).1.id, filtered);
+        let (other, lanes) = builds(&cfg, Some("other"));
+        assert!(lanes.id.is_none());
+        assert_eq!(lanes.sweeps[0].entry_name, "second");
         assert!(
             other
                 .iter()

@@ -51,15 +51,9 @@ pub(crate) fn profiling(
     } else {
         false
     };
-    let (builds, sweeps) = graph_cmd::builds(console, inputs, cfg, evidence)?;
+    let (builds, work) = graph_cmd::builds(console, inputs, cfg, evidence)?;
     let shorter = if query.action.is_none() {
-        super::runtime_budget::shorter(
-            root,
-            profile.as_deref(),
-            &sweeps,
-            inputs.script_checks,
-            query.details,
-        )
+        super::runtime_budget::shorter(root, profile.as_deref(), &work, query.details)
     } else {
         String::new()
     };

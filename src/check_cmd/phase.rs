@@ -320,11 +320,12 @@ pub(crate) fn cmd_check(
     let elapsed = started.elapsed();
     let runtime_scope = if plan.schedule.prose_only {
         runtime_budget::Scope::Prose
-    } else if certifies == Some(Certifies::Partial) || !skip_phases.is_empty() {
+    } else if plan.run.partial() {
         runtime_budget::Scope::Partial
     } else if !unscoped(&inputs) {
         runtime_budget::Scope::Scoped
     } else {
+        runtime_budget::planned(&plan);
         runtime_budget::Scope::Full
     };
     let gaps = scripts.take_gaps();

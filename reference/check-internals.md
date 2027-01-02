@@ -357,9 +357,13 @@ samples in one transaction under the check hold. Samples are the latest good
 warm runs, over their limit or not. Keeping only runs within the limit, or
 the fastest ones, would pin the baseline to a suite that has since grown.
 They are kept for every project, so a project that adds the table has a
-baseline at once. Retention of per-test
-details is independent of the durable timeline. A clean baseline candidate
-has the same HEAD at both ends and clean Git status at both observations.
+baseline at once. The store also keeps the latest full warm samples
+for profiling, including dirty runs. These can't displace clean budget
+samples. The plan digest covers the resolved sweeps, selections and owed
+scripts. A change in their debug representation can invalidate samples.
+Profiling also matches the planned test programs to the saved artifacts.
+Retention of per-test details is independent of the durable timeline.
+A baseline candidate needs the same HEAD and clean Git status at both ends.
 The start HEAD also labels dirty runs. The verdict seal fixes elapsed time
 and stop precedence before the store is opened. The comparison can turn a
 successful full verdict into exit 1. Storage failures report a warning,

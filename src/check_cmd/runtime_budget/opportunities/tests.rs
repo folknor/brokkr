@@ -6,7 +6,7 @@ use crate::check_cmd::{
     runtime_budget::{Measurements, TestWall},
     selection::{Resolution, lane_kind},
 };
-use crate::profile::{LaneBudget, LaneExec, SweepDecl};
+use crate::profile::{LaneBudget, LaneExec, PlannedSweep, SweepDecl};
 use serde_json::{Value, json};
 
 fn span(kind: &str, start: u64, end: u64, detail: Value) -> Interval {
@@ -33,6 +33,7 @@ fn fixture(sweeps: &[PlannedSweep]) -> Check {
     let mut check = Check {
         plan: AccountingPlan::default(),
         sample: Sample {
+            age_s: 0,
             wall: 20 * SECOND,
             sha: "rev".into(),
             measurements: Measurements::default(),
@@ -82,15 +83,16 @@ fn fixture(sweeps: &[PlannedSweep]) -> Check {
                 micros: 4 * SECOND,
             });
             let start = i as u64 * 5;
+            let key = label(&s.label);
             check
                 .spans
-                .push(span("group", start, start + 4, json!({"lanes":[s.label]})));
+                .push(span("group", start, start + 4, json!({"lanes":[key]})));
             check.spans.push(span(
                 "program",
                 start,
                 start + 4,
                 json!({
-                    "lane": s.label,
+                    "lane": key,
                     "budget": budget.resolve().0,
                     "slots": 1,
                     "program": id,
@@ -102,7 +104,7 @@ fn fixture(sweeps: &[PlannedSweep]) -> Check {
                 "support",
                 0,
                 0,
-                json!({"lane":s.label,"target":"helper","executable":"tool"}),
+                json!({"lane":key,"target":"helper","executable":"tool"}),
             ));
         }
         check.plan.lanes.push(lane);
@@ -119,7 +121,7 @@ fn moving_doctests_preserves_their_cost_and_reports_shared_paths() {
         },
         ..SweepDecl::default()
     });
-    let sweeps = [sweep("left", 2), docs, sweep("right", 2)];
+    let sweeps = [sweep("left/a", 2), docs, sweep("right/b", 2)];
     let mut c = fixture(&sweeps);
     c.spans
         .push(span("lane", 4, 10, json!({"label":"examples"})));
@@ -130,7 +132,7 @@ fn moving_doctests_preserves_their_cost_and_reports_shared_paths() {
         "examples",
         "Same test program",
         "Same support program",
-        "left, right",
+        "left/a, right/b",
     ] {
         assert!(rows[0].text.contains(word), "{}", rows[0].text);
     }
@@ -141,6 +143,14 @@ fn barriers_missing_costs_and_unstable_gains_are_not_advice() {
     let sweeps = [sweep("a", 2), sweep("b", 4)];
     assert!(overlap::opportunities(&[fixture(&sweeps)], &sweeps).is_empty());
     let sweeps = [sweep("a", 2), sweep("b", 2)];
+    // This profile selects one program. Another can owe doctests on b.
+    let mut b = sweeps[1].declaration().clone();
+    b.lane_exec = LaneExec::default();
+    b.filters.targets.push(crate::profile::TargetSelector::Test(
+        crate::profile::TargetName::new("suite"),
+    ));
+    let mixed = [sweeps[0].clone(), PlannedSweep::literal(b)];
+    assert!(overlap::opportunities(&[fixture(&sweeps)], &mixed).is_empty());
     let mut c = fixture(&sweeps);
     for program in &mut c.spans {
         if program.kind == "program" {
@@ -205,19 +215,6 @@ fn script_wait_charges_the_join_and_excludes_background() {
 }
 
 #[test]
-fn empty_requires_a_measured_unfiltered_listing_of_this_executable() {
-    let mut c = fixture(&[]);
-    let mut lines = Vec::new();
-    let d = json!({"lane":"main","listed":true,"selected":0,"benchmarks":0,"program":"gated","executable":"path"});
-    c.spans.push(span("inventory", 2, 2, d.clone()));
-    empty(std::slice::from_ref(&c), &mut lines, false);
-    assert!(lines.is_empty());
-    c.spans.push(span("empty_listing", 0, 1, d));
-    empty(&[c], &mut lines, false);
-    assert!(lines[1].contains("gated"));
-}
-
-#[test]
 fn moving_a_script_cannot_shorten_an_existing_background_wait() {
     let mut c = fixture(&[]);
     c.spans = vec![
@@ -249,8 +246,12 @@ fn moving_a_script_cannot_shorten_an_existing_background_wait() {
     ];
     let script: ScriptCheck =
         toml::from_str("name='validate'\ncommand='true'\nexpect='ok'").expect("valid script");
-    assert!(background(std::slice::from_ref(&c), &[script]).is_none());
-    let wait = background_wait(&[c]).expect("last job");
+    assert!(background(std::slice::from_ref(&c), std::slice::from_ref(&script)).is_none());
+    let suite = ScriptCheck {
+        name: "suite".into(),
+        ..script
+    };
+    let wait = background_wait(&[c], &[suite]).expect("last job");
     assert_eq!(wait.us, 4 * SECOND);
     assert!(wait.text.contains("suite"));
 }

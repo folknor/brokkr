@@ -52,6 +52,7 @@ fn samples(walls: &[u64]) -> Vec<Sample> {
         .map(|wall| {
             let mut measurements = run(tests(&["a", "b"], 20), 10);
             Sample {
+                age_s: 0,
                 wall: wall * SECOND,
                 sha: format!("sha{wall}"),
                 tests: std::mem::take(&mut measurements.tests),

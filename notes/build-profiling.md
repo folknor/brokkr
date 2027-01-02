@@ -215,34 +215,27 @@ Only once part 3 delivers events.
 
 ### Built for row E
 
-Bare `brokkr profiling` ranks estimated savings and observed waits in
-seconds per check, then prints the shorter source scan. The sample is
-three to five good warm checks on this host and profile, limited by
-retention of the runtime samples, recordings and execution plans. The
-command matches the current lane labels, kinds and build shapes. It
-checks the recorded work, test identities, groups, scripts and inventory
-against the latest matching run. It cannot see every change of input.
+Bare `brokkr profiling` ranks estimates and measured waits before the
+source scan. It gives the ages of three to five full warm checks for
+this host and profile. Dirty runs count. The runtime budget still uses
+clean samples. A partial profile gets only the scan.
 
-The replay uses the real allocator and admission order, with measured
-test times in listing order. It keeps the time beyond the predicted
-test wall at the recorded grant. Only the execution groups count.
-Doctests keep their cost. Joining groups can require moving a doctest
-and changing failure order. Shared test and support paths are evidence
-to check, never proof of safety. The script estimate overlaps slow
-foreground entries with each other and the clippy and rustdoc phases.
-An existing background job can limit that gain or erase it. The report
-names a script that consistently keeps the check waiting at the join.
-It can't see dependencies on a cold build or predict contention.
+The plan digest covers resolved lanes, selectors and owed scripts.
+Samples without it don't qualify. Test programs must still match.
+The latest match sets the phases, groups and test inventory.
 
-The last program's wait starts after the other programs in the whole
-group finish or at its own start, whichever comes later. It is an
-observation. Brokkr gives no advice to hand-order sweeps or override its
-slot grants. No reminder runs after a check.
+Replay uses the allocator, admission order and measured test times in
+listing order. It keeps the overhead at the original grant and counts
+each group once. Only existing parallel entries qualify. A serial
+entry can owe doctests in another profile. Moving a doctest can change
+failure order. Shared paths call for checking isolation.
 
-An empty unfiltered integration listing has its own interval. The
-report can price listing that program, not compiling or linking it.
-`--details` gives lane walls, repetitions by program and test name,
-and the longest timed tests. No recommendation to drop coverage.
+The script estimate overlaps slow foreground scripts with each other
+and with clippy and rustdoc. Existing background work can erase the
+gain. The report names a script that delays the join and programs
+that finish alone in a group. It can't predict contention or detect
+cold-build dependencies. `--details` adds lane walls, repeated names
+and the longest tests. Only the source scan looks for gated targets.
 
 The list below includes work beyond E. The compiler facts for repeated
 builds and changing inputs need D. Seconds per dependency belong to F.
@@ -252,8 +245,9 @@ identified from a test name. Cargo call time includes planning.
 ### Trials on bygg, 2027-01-02
 
 Three full warm checks per configuration in private copies. Seconds
-inside check, excluding the lock queue. The estimates used the three
-original runs. The last straumr edit adds to the preceding one.
+inside check, excluding the lock queue. The original estimates used
+three baseline runs and allowed serial conversions. The last straumr
+edit adds to the preceding one.
 
 | Revision and change | Estimated saving | Full checks | Median tests | Median check saving |
 |---|---:|---|---:|---:|
@@ -263,8 +257,8 @@ original runs. The last straumr edit adds to the preceding one.
 | bifrost eb43b88c, edit profile | | 29.49, 30.11, 28.10 | 10.64 | |
 | Overlap 12 at 16 | 3.8 | 23.45, 24.02, 23.96 | 6.13 | 5.54 |
 
-Leave `all` first in straumr. Change the six parallel entries and
-eight narrow entries, keeping `bench-allocations` separate. The five
+The straumr trial kept `all` first and `bench-allocations` separate.
+It changed six parallel entries and converted eight serial entries. The five
 scripts were script-tests, features, workspace, autobahn-harness and
 ci-required-tests. Keep writes enabled for script-tests. Foreground
 script time fell by 3.86s while prepare rose by 1.05s. The changes
@@ -273,15 +267,14 @@ package, target and test across each project's trials. Straumr had
 9,025 tests and 661 doctests, bifrost 36,847 and 32. These trials
 check coverage and timings on this host. They can't prove isolation.
 
+Three new warm checks per project, without repeating the edits, gave
+20.8s (20.8 to 21.3) for straumr's six parallel entries at 32 slots
+with doctests after server-callback, and 3.9s (3.8 to 3.9) for the five
+scripts. Bifrost's twelve at 16 slots gave 3.6s (3.6 to 3.7).
+
 Straumr fb9572c0 already had overlap and background scripts. Three
 warm checks took 58.62, 58.28 and 58.34s with 9,712 passes. Brokkr
-found no consistent large opportunity. It measured 7 ms to list
-straumr-server::features with no tests in all.
-
-Three further checks of the original bifrost config with listing times
-gave a 3.7s overlap estimate. The unfiltered programs public_surface
-and test_support_seam were empty in two lanes each. Individual listing
-medians were 5 to 14 ms. Nothing here prices their builds.
+found no consistent large opportunity.
 
 The smaller controls were protohoggr 806cb58 (2.38s, no lead) and
 kvakk 76d3cf9 (19.55s). In kvakk linux-reporter already ran in the
@@ -343,7 +336,7 @@ Rules:
 | B | `fanout`: who uses it | A |
 | C | Recording commands, `show` (built) | nothing |
 | D | The change to cargo, landing 3, `why` | a decision, and landing 2 on every host that installs it |
-| E | Shorter checks, overlap, scripts, program waits and empty listings (built) | C |
+| E | Shorter checks, overlap, scripts, program waits (built) | C |
 | F | Seconds in `fanout` and in the list | C |
 | G | `path` | C and D |
 

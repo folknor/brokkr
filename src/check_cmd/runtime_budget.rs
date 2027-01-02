@@ -40,6 +40,8 @@ pub(super) enum Work {
 struct Measurements {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recording: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_id: Option<String>,
     walls: Vec<Wall>,
     lanes: BTreeMap<String, Lane>,
     accounting_run: Option<String>,
@@ -163,6 +165,10 @@ pub(super) fn record_wall(kind: Work, phase: Phase, label: String, elapsed: Dura
             micros: elapsed,
         });
     });
+}
+
+pub(super) fn planned(plan: &super::check_plan::CheckPlan<'_>) {
+    record(|m| m.work_id = Some(plan.work_id()));
 }
 
 pub(super) fn inventory(plan: &AccountingPlan, persisted: bool) {

@@ -6,7 +6,7 @@ use crate::check_cmd::{
     Inventory, LaneRecord,
     binary_timings::{AllocInput, replay, test_wall},
 };
-use crate::profile::{LaneExec, PlannedSweep, Threads};
+use crate::profile::{LaneExec, PlannedSweep};
 use crate::recording::{Interval, identity};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Candidate<'a> {
     budget: u32,
     lanes: Vec<&'a PlannedSweep>,
-    docs: Vec<&'a str>,
+    docs: Vec<(usize, &'a str)>,
 }
 
 pub(super) fn opportunities(checks: &[Check], sweeps: &[PlannedSweep]) -> Vec<Finding> {
@@ -28,24 +28,12 @@ pub(super) fn opportunities(checks: &[Check], sweeps: &[PlannedSweep]) -> Vec<Fi
                 .all(|c| matches!(c.plan.lanes[i].inventory, Inventory::DocTests))
         {
             if !group.lanes.is_empty() {
-                group.docs.push(&sweep.label);
+                group.docs.push((group.lanes.len(), &sweep.label));
             }
             continue;
         }
         let budget = match sweep.lane_exec() {
             LaneExec::Parallel { budget } => budget.resolve().0,
-            // Limit changes of execution mode to explicitly selected, single
-            // programs with a watchdog and no implicit doctest obligation.
-            LaneExec::Serial {
-                threads: Threads::Watchdogged,
-            } if !sweep.filters.targets.is_empty()
-                && checks.iter().all(|c| {
-                    let lane = &c.plan.lanes[i];
-                    !lane.doc_carrier && lane.inventory.artifacts().len() == 1
-                }) =>
-            {
-                group.budget
-            }
             _ => 0,
         };
         let available = budget > 1 && checks.iter().all(|c| eligible(&c.plan.lanes[i]));
@@ -92,32 +80,29 @@ impl Candidate<'_> {
         if self.lanes.len() < 2 {
             return None;
         }
-        let keys: BTreeSet<_> = self.lanes.iter().map(|s| label(&s.label)).collect();
+        let keys: BTreeMap<_, _> = self
+            .lanes
+            .iter()
+            .map(|s| (label(&s.label), s.label.as_str()))
+            .collect();
         let mut gains = Vec::new();
         let mut walls = Vec::new();
         for c in checks {
-            let groups: Vec<_> = c
-                .events("group")
-                .filter(|g| {
-                    g.detail["lanes"].as_array().is_some_and(|lanes| {
-                        lanes
-                            .iter()
-                            .any(|l| l.as_str().is_some_and(|k| keys.contains(k)))
-                    })
-                })
-                .collect();
-            if groups.len() < 2 {
-                return None;
-            }
-            let mut covered = BTreeSet::new();
-            for g in &groups {
-                for l in g.detail["lanes"].as_array()? {
-                    if !covered.insert(l.as_str()?.to_owned()) {
-                        return None;
+            let mut groups = Vec::new();
+            let mut remaining = keys.clone();
+            for g in c.events("group") {
+                let lanes = g.detail["lanes"].as_array()?;
+                if lanes
+                    .iter()
+                    .any(|l| l.as_str().is_some_and(|k| keys.contains_key(k)))
+                {
+                    for lane in lanes {
+                        remaining.remove(lane.as_str()?)?;
                     }
+                    groups.push(g);
                 }
             }
-            if covered != keys {
+            if groups.len() < 2 || !remaining.is_empty() {
                 return None;
             }
             let before = groups.iter().map(|g| wall(g)).sum::<u64>();
@@ -130,58 +115,37 @@ impl Candidate<'_> {
             duration(median(walls)),
             self.budget
         );
-        let mut opt = Vec::new();
-        let mut convert = Vec::new();
-        for s in &self.lanes {
-            if matches!(s.lane_exec(), LaneExec::Serial { .. }) {
-                convert.push(s.entry_name.as_str());
-            } else if !s.overlap {
-                opt.push(s.entry_name.as_str());
-            }
-        }
+        let opt: Vec<_> = self
+            .lanes
+            .iter()
+            .filter(|s| !s.overlap)
+            .map(|s| s.entry_name.as_str())
+            .collect();
         if !opt.is_empty() {
             change.push_str(&format!(
                 "\n            Set overlap = true inside parallel on these [[check]] entries\n              {}",
                 entries(&opt)
             ));
         }
-        if !convert.is_empty() {
-            change.push_str(&format!(
-                "\n            If tests within each program can run concurrently, set\n            parallel = {{ budget = {}, overlap = true }} on\n              {}",
-                self.budget,
-                entries(&convert)
-            ));
-        }
-        let last = self.lanes.last()?;
-        let middle: Vec<_> = checks[0]
-            .plan
-            .lanes
+        let middle: Vec<_> = self
+            .docs
             .iter()
-            .take_while(|l| l.label != last.label)
-            .filter(|l| self.docs.contains(&l.label.as_str()))
-            .map(|l| l.label.as_str())
+            .filter_map(|&(before, name)| (before < self.lanes.len()).then_some(name))
             .collect();
         if !middle.is_empty() {
             change.push_str(&format!(
                 "\n            To join the groups, move the doctest {} {} after {} if failure order permits.",
                 if middle.len() == 1 { "lane" } else { "lanes" },
                 middle.join(", "),
-                last.label
+                self.lanes.last()?.label
             ));
-        } else if opt.is_empty() && convert.is_empty() {
+        } else if opt.is_empty() {
             return None;
         }
-        change.push_str("\n            Give concurrent copies separate writable files, ports and service state.");
-        change.push_str(
-            "\n            Use private paths under CARGO_TARGET_TMPDIR. Keep builds read-only.",
-        );
-        change.push_str(
-            "\n            A failure stops new launches. A timeout can cancel the group.",
-        );
+        change.push_str("\n            Isolate ports, service state and files, even under CARGO_TARGET_TMPDIR. Keep builds read-only.\n            Brokkr chooses launch order. A failure stops launches. A timeout can cancel the group.");
         for warning in shared(&checks[0], &keys) {
             change.push_str(&format!("\n            {warning}"));
         }
-        change.push_str("\n            Brokkr chooses launch order. Replay holds test times fixed. Contention can reduce the gain.");
         estimate(gains, &change)
     }
 
@@ -223,8 +187,7 @@ impl Candidate<'_> {
                     || !groups
                         .iter()
                         .any(|g| g.start_us <= p.start_us && g.end_us >= p.end_us)
-                    || (matches!(sweep.lane_exec(), LaneExec::Parallel { .. })
-                        && p.detail["budget"] != self.budget)
+                    || p.detail["budget"] != self.budget
                 {
                     return None;
                 }
@@ -254,7 +217,7 @@ impl Candidate<'_> {
     }
 }
 
-fn shared(c: &Check, lanes: &BTreeSet<String>) -> BTreeSet<String> {
+fn shared(c: &Check, lanes: &BTreeMap<String, &str>) -> BTreeSet<String> {
     let mut seen = BTreeMap::new();
     for s in &c.spans {
         let (kind, name) = match s.kind.as_str() {
@@ -266,12 +229,12 @@ fn shared(c: &Check, lanes: &BTreeSet<String>) -> BTreeSet<String> {
             s.detail["lane"].as_str(),
             s.detail["executable"].as_str(),
             s.detail[name].as_str(),
-        ) && lanes.contains(lane)
+        ) && let Some(name_of_lane) = lanes.get(lane)
         {
             let entry = seen
                 .entry((kind, path))
                 .or_insert_with(|| (name, BTreeSet::new()));
-            entry.1.insert(lane);
+            entry.1.insert(*name_of_lane);
         }
     }
     seen.into_iter()

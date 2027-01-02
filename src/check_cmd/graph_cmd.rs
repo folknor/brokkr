@@ -58,12 +58,21 @@ pub(super) struct Build {
     pub plan: Rc<Plan>,
 }
 
+/// The selected profile. Partial profiles have no full-check ID.
+#[derive(Default)]
+pub(super) struct Work {
+    pub sweeps: Vec<PlannedSweep>,
+    pub scripts: Vec<crate::config::ScriptCheck>,
+    pub id: Option<String>,
+    pub programs: BTreeSet<(String, Resolution, super::BinaryUnit)>,
+}
+
 pub(super) fn builds(
     console: &ConsoleSession,
     inputs: &PlanInputs<'_>,
     cfg: &crate::config::DevConfig,
     evidence: bool,
-) -> Result<(Vec<Build>, Vec<PlannedSweep>), DevError> {
+) -> Result<(Vec<Build>, Work), DevError> {
     let mut result = Vec::new();
     let defaults = LintsConfig::default();
     let graph = walk(
@@ -74,8 +83,8 @@ pub(super) fn builds(
         Some(&mut result),
         evidence,
     )?;
-    let sweeps = graph.sweeps;
-    Ok((result, sweeps))
+    let work = graph.work;
+    Ok((result, work))
 }
 
 fn walk<'a, 'b>(
@@ -92,7 +101,7 @@ fn walk<'a, 'b>(
         console,
         root: inputs.project_root,
         blocks: Vec::new(),
-        sweeps: Vec::new(),
+        work: Work::default(),
         #[cfg(not(test))]
         inspection: crate::front::Inspection::new(console, evidence)?,
         builds,
@@ -130,7 +139,9 @@ fn walk<'a, 'b>(
             graph.visit(profile, "[member_check]", &operation, &args, &plan, |_| {});
         }
         if graph.builds.is_some() {
-            graph.sweeps = plan.tests.sweeps;
+            graph.work.id = (!plan.run.partial()).then(|| plan.work_id());
+            graph.work.sweeps = plan.tests.sweeps;
+            graph.work.scripts = plan.owed_scripts;
         }
     }
     Ok(graph)
@@ -166,7 +177,7 @@ struct Graph<'a, 'b> {
     console: &'a ConsoleSession,
     root: &'a Path,
     blocks: Vec<Block>,
-    sweeps: Vec<PlannedSweep>,
+    work: Work,
     #[cfg(not(test))]
     inspection: crate::front::Inspection<'a>,
     /// Profiles share most builds, and each is planned once.
@@ -383,6 +394,21 @@ impl Graph<'_, '_> {
                 Phase::Prepare,
                 sweep.owner("check", run.resolution.as_deref()),
             )?;
+            if self.builds.is_some() {
+                for u in test_programs(&plan, sweep.lane_filters()) {
+                    let unit = super::BinaryUnit {
+                        package_id: u.package_id.clone(),
+                        package: u.package.clone(),
+                        kind: kind(u.kind).into(),
+                        target: u.target.clone(),
+                    };
+                    self.work.programs.insert((
+                        sweep.label.clone(),
+                        Resolution::from_option(run.resolution.as_deref()),
+                        unit,
+                    ));
+                }
+            }
             let operation = of_resolution("test", run.resolution.as_deref());
             self.visit(
                 profile,
@@ -391,7 +417,7 @@ impl Graph<'_, '_> {
                 &args,
                 &plan,
                 |lines| {
-                    lines.extend(test_programs(&plan, sweep.lane_filters()));
+                    lines.extend(programs(test_programs(&plan, sweep.lane_filters())));
                     lines.extend(policy(sweep));
                 },
             );
@@ -448,9 +474,9 @@ impl Graph<'_, '_> {
                 &args,
                 &plan,
                 |lines| {
-                    lines.extend(programs(&plan, |unit| {
+                    lines.extend(programs(roots(&plan).filter(|unit| {
                         unit.mode == Mode::Doctest && !declined.contains(&unit.package)
-                    }));
+                    })));
                 },
             );
         }
@@ -502,30 +528,29 @@ fn policy(sweep: &PlannedSweep) -> Vec<String> {
 
 /// The test programs a lane starts: a package without the selected targets is
 /// built and not run, and so is what `exclude_tests` names.
-fn test_programs(plan: &Plan, filters: &LaneFilters) -> Vec<String> {
-    let selectors: Vec<CargoTargetSelector> = filters
+fn test_programs<'a>(plan: &'a Plan, filters: &'a LaneFilters) -> impl Iterator<Item = &'a Unit> {
+    let selectors: Vec<_> = filters
         .targets
         .iter()
         .map(CargoTargetSelector::from)
         .collect();
-    programs(plan, |unit| {
+    roots(plan).filter(move |unit| {
         let kind = kind(unit.kind);
-        let selected = selectors.is_empty()
-            || selectors
-                .iter()
-                .any(|selector| selector.selects(kind, &unit.target));
-        unit.mode == Mode::Test && selected && !filters.excludes(kind, &unit.target)
+        unit.mode == Mode::Test
+            && !filters.excludes(kind, &unit.target)
+            && (selectors.is_empty() || selectors.iter().any(|s| s.selects(kind, &unit.target)))
     })
 }
 
-fn programs(plan: &Plan, starts: impl Fn(&Unit) -> bool) -> Vec<String> {
-    let started: BTreeSet<String> = plan
-        .units
+fn roots(plan: &Plan) -> impl Iterator<Item = &Unit> {
+    plan.units
         .iter()
-        .filter(|unit| plan.roots.contains(&unit.index) && starts(unit))
-        .map(|unit| format!("runs {}", name(unit)))
-        .collect();
-    started.into_iter().collect()
+        .filter(|unit| plan.roots.contains(&unit.index))
+}
+
+fn programs<'a>(units: impl Iterator<Item = &'a Unit>) -> Vec<String> {
+    let names: BTreeSet<_> = units.map(|unit| format!("runs {}", name(unit))).collect();
+    names.into_iter().collect()
 }
 
 fn describe(plan: &Plan) -> Vec<String> {
@@ -716,7 +741,7 @@ mod tests {
 
     #[test]
     fn only_the_programs_a_lane_starts_are_run() {
-        let of = |filters: LaneFilters| test_programs(&plan(), &filters);
+        let of = |filters: LaneFilters| programs(test_programs(&plan(), &filters));
         let (lib, cli) = (
             "runs a@0.1.0 lib:a test test host{}",
             "runs a@0.1.0 test:cli test test host{}",

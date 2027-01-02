@@ -13,9 +13,10 @@ use super::{
     judge::{MIN_BASELINE_SAMPLES as MIN_RUNS, Sample},
     store::{duration, recent},
 };
+use crate::check_cmd::graph_cmd::Work;
 use crate::check_cmd::{AccountingPlan, PLAN_BYTES, accounting_base, is_run_id, shape_id};
 use crate::config::{ScriptCheck, Stage};
-use crate::profile::PlannedSweep;
+use crate::profile::LaneExec;
 use crate::recording::{self, Interval, label};
 
 const SECOND: u64 = 1_000_000;
@@ -28,12 +29,10 @@ struct Check {
 }
 
 impl Check {
-    fn load(
-        root: &Path,
-        sample: Sample,
-        sweeps: &[PlannedSweep],
-        scripts: &[ScriptCheck],
-    ) -> Option<Self> {
+    fn load(root: &Path, sample: Sample, work: &Work) -> Option<Self> {
+        if sample.measurements.work_id != work.id {
+            return None;
+        }
         let run = sample.measurements.accounting_run.as_deref()?;
         if !is_run_id(run) {
             return None;
@@ -48,34 +47,37 @@ impl Check {
         )
         .ok()??;
         let plan: AccountingPlan = serde_json::from_slice(&bytes).ok()?;
-        if plan.run_id != run
-            || plan.lanes.len() != sweeps.len()
-            || !plan.lanes.iter().zip(sweeps).all(|(lane, sweep)| {
-                lane.label == sweep.label
-                    && lane.kind == crate::check_cmd::selection::lane_kind(sweep)
-                    && lane.shape == shape_id(sweep)
-            })
-        {
+        if plan.run_id != run || plan.lanes.len() != work.sweeps.len() {
             return None;
         }
-        let check = Self {
+        let mut programs = BTreeSet::new();
+        for (lane, sweep) in plan.lanes.iter().zip(&work.sweeps) {
+            if lane.label != sweep.label
+                || lane.kind != crate::check_cmd::selection::lane_kind(sweep)
+                || lane.shape != shape_id(sweep)
+            {
+                return None;
+            }
+            // A host-relative budget can change without a config edit.
+            if let LaneExec::Parallel { budget } = sweep.lane_exec()
+                && let Some(tail) = &sample.measurements.lanes.get(&lane.label)?.tail
+                && tail.budget != budget.resolve().0
+            {
+                return None;
+            }
+            for a in lane.inventory.artifacts() {
+                programs.insert((lane.label.clone(), a.resolution.clone(), a.unit.clone()));
+            }
+        }
+        if programs != work.programs {
+            return None;
+        }
+        Some(Self {
             sample,
             spans,
             plan,
             cargo_us,
-        };
-        for s in check.events("script") {
-            let script = scripts
-                .iter()
-                .find(|c| label(&c.name) == s.detail["label"])?;
-            if s.detail["stage"] != format!("{:?}", script.stage)
-                || s.detail["may_write"] != script.may_write()
-                || s.detail["runs_unlocked"] != script.runs_unlocked()
-            {
-                return None;
-            }
-        }
-        Some(check)
+        })
     }
 
     fn events(&self, kind: &'static str) -> impl Iterator<Item = &Interval> {
@@ -94,7 +96,7 @@ impl Check {
         let mut signature = Vec::new();
         for s in &self.spans {
             match s.kind.as_str() {
-                "script" | "group" | "inventory" | "empty_listing" | "support" | "phase" => {
+                "script" | "group" | "inventory" | "support" | "phase" => {
                     signature.push(format!("{} {}", s.kind, s.detail));
                 }
                 _ => {}
@@ -116,12 +118,7 @@ struct Finding {
 
 fn median(mut times: Vec<u64>) -> u64 {
     times.sort_unstable();
-    let middle = times.len() / 2;
-    if times.len().is_multiple_of(2) {
-        times[middle - 1].midpoint(times[middle])
-    } else {
-        times[middle]
-    }
+    times[(times.len() - 1) / 2].midpoint(times[times.len() / 2])
 }
 
 fn estimate(times: Vec<u64>, text: &str) -> Option<Finding> {
@@ -144,43 +141,46 @@ fn estimate(times: Vec<u64>, text: &str) -> Option<Finding> {
 pub(in crate::check_cmd) fn shorter(
     root: &Path,
     profile: Option<&str>,
-    sweeps: &[PlannedSweep],
-    scripts: &[ScriptCheck],
+    work: &Work,
     details: bool,
 ) -> String {
+    if work.id.is_none() {
+        return "No estimate for this partial profile. Only full checks qualify.\n\n".into();
+    }
     let Ok(samples) = recent(root, profile.unwrap_or_default()) else {
         return "Cannot read check history. See brokkr check-history --details.\n\n".into();
     };
     let mut checks: Vec<Check> = Vec::new();
-    let mut signature = None;
-    for sample in samples {
-        let Some(check) = Check::load(root, sample, sweeps, scripts) else {
-            continue;
-        };
-        if checks
-            .first()
-            .is_some_and(|latest| !latest.sample.same_work(&check.sample))
-        {
-            continue;
+    let mut signature = Vec::new();
+    for check in samples
+        .into_iter()
+        .filter_map(|s| Check::load(root, s, work))
+    {
+        if let Some(latest) = checks.first() {
+            if !latest.sample.same_work(&check.sample) || signature != check.signature() {
+                continue;
+            }
+        } else {
+            signature = check.signature();
         }
-        let shape = check.signature();
-        if signature.as_ref().is_some_and(|s| s != &shape) {
-            continue;
-        }
-        signature = Some(shape);
         checks.push(check);
     }
     let n = checks.len();
     if n < MIN_RUNS {
         let flag = profile.map_or_else(String::new, |p| format!(" --profile {p}"));
         return format!(
-            "Found {n} comparable warm checks. Run brokkr check{flag} on a clean tree until three full checks pass without rebuilding.\n\n"
+            "Found {n} comparable warm checks. Run brokkr check{flag} until three full checks pass without rebuilding. Uncommitted changes are fine.\n\n"
         );
     }
     let typical = |cost: fn(&Check) -> u64| duration(median(checks.iter().map(cost).collect()));
+    let ages = checks
+        .iter()
+        .map(|c| duration(c.sample.age_s.saturating_mul(SECOND)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let mut lines = vec![
         format!(
-            "Where checks could be shorter | {n} comparable warm checks on this host | medians"
+            "Where checks could be shorter | {n} comparable warm checks on this host | medians\nStarted {ages} ago"
         ),
         format!(
             "{} per check, {} in tests, {} in Cargo build calls including planning (zero rebuilt)",
@@ -189,10 +189,10 @@ pub(in crate::check_cmd) fn shorter(
             typical(|c| c.cargo_us)
         ),
     ];
-    let mut rows = overlap::opportunities(&checks, sweeps);
-    rows.extend(background(&checks, scripts));
+    let mut rows = overlap::opportunities(&checks, &work.sweeps);
+    rows.extend(background(&checks, &work.scripts));
     let edits = !rows.is_empty();
-    rows.extend(background_wait(&checks));
+    rows.extend(background_wait(&checks, &work.scripts));
     let waits = tails(&checks);
     if details {
         rows.extend(waits);
@@ -200,17 +200,18 @@ pub(in crate::check_cmd) fn shorter(
         rows.extend(waits.into_iter().max_by_key(|row| row.us));
     }
     rows.sort_by_key(|row| Reverse(row.us));
+    if !details {
+        rows.truncate(5);
+    }
     if rows.is_empty() {
         lines.push("No consistent large opportunity in these recordings.".into());
-    } else {
-        for row in rows.iter().take(if details { rows.len() } else { 5 }) {
-            lines.push(format!("  {:>8}  {}", duration(row.us), row.text));
-        }
-        if edits {
-            lines.push("Times can overlap. Try one brokkr.toml change at a time and compare warm checks and test coverage.".into());
-        }
     }
-    empty(&checks, &mut lines, details);
+    for row in rows {
+        lines.push(format!("  {:>8}  {}", duration(row.us), row.text));
+    }
+    if edits {
+        lines.push("Replay holds times fixed. The range is no promise.\nOverlap can make checks slower on a busy or small machine.\nTry one change at a time. Keep the original unless repeated warm checks run faster with the same coverage.".into());
+    }
     if details {
         breakdown(&checks, &mut lines);
     }
@@ -225,7 +226,7 @@ fn joining(c: &Check) -> Option<&Interval> {
         .find(|s| s.detail["phase"] == "script_check" && s.detail["label"] == key)
 }
 
-fn background_wait(checks: &[Check]) -> Option<Finding> {
+fn background_wait(checks: &[Check], scripts: &[ScriptCheck]) -> Option<Finding> {
     let mut times = Vec::new();
     let mut name = None;
     for c in checks {
@@ -250,47 +251,43 @@ fn background_wait(checks: &[Check]) -> Option<Finding> {
         times.push(wait);
     }
     let key = name?;
+    let script = &scripts.iter().find(|s| label(&s.name) == key)?.name;
     Some(Finding {
         us: median(times),
         text: format!(
-            "observed wait  Only the background script {key} was still running before test listing. Inspect that script first. Savings unknown."
+            "observed wait  Only the background script {script} was still running before test listing. Inspect that script first. Savings unknown."
         ),
     })
 }
 
+fn walls(checks: &[Check], kind: &'static str, name: &str) -> Option<Vec<u64>> {
+    let key = label(name);
+    checks
+        .iter()
+        .map(|c| c.events(kind).find(|s| s.detail["label"] == key).map(wall))
+        .collect()
+}
+
 fn background(checks: &[Check], scripts: &[ScriptCheck]) -> Option<Finding> {
-    let mut costs = vec![Vec::new(); checks.len()];
+    let mut costs = vec![(0_u64, 0_u64); checks.len()];
     let mut names = Vec::new();
     for script in scripts {
         if !matches!(script.stage, Stage::PreTest | Stage::PreClippy) {
             continue;
         }
-        let key = label(&script.name);
-        let Some(times) = checks
-            .iter()
-            .map(|check| {
-                check
-                    .events("script")
-                    .find(|s| s.detail["label"] == key)
-                    .map(wall)
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            continue;
-        };
+        let times = walls(checks, "script", &script.name)?;
         let us = median(times.clone());
         if us < 150_000 {
             continue;
         }
         for (cost, time) in costs.iter_mut().zip(times) {
-            cost.push(time);
+            cost.0 += time;
+            cost.1 = cost.1.max(time);
         }
         let caution = if script.may_write() {
             ", keep writes = true and verify private scratch"
-        } else if script.runs_unlocked() {
-            ""
         } else {
-            ", check for build inputs"
+            ""
         };
         names.push((
             Reverse(us),
@@ -309,15 +306,9 @@ fn background(checks: &[Check], scripts: &[ScriptCheck]) -> Option<Finding> {
     let gains = checks
         .iter()
         .zip(costs)
-        .map(|(c, cost)| {
+        .map(|(c, (total, longest))| {
             let window = c.phase("clippy") + c.phase("rustdoc");
-            let join = cost
-                .iter()
-                .max()
-                .copied()
-                .unwrap_or_default()
-                .saturating_sub(window);
-            let saving = cost.iter().sum::<u64>().saturating_sub(join);
+            let saving = total - longest.saturating_sub(window);
             let last = c
                 .events("script")
                 .filter(|s| s.detail["stage"] == "Background")
@@ -331,7 +322,7 @@ fn background(checks: &[Check], scripts: &[ScriptCheck]) -> Option<Finding> {
     estimate(
         gains,
         &format!(
-            "Try stage = \"background\" for these [[script_check]] entries\n              {names}\n            Check independence from builds and each other, even on a cold run. Keep early failure gates in front.\n            Contention and refreshing metadata can reduce the gain."
+            "Try stage = \"background\" for these [[script_check]] entries\n              {names}\n            Check independence even on a cold build. Keep early gates and input generators in front.\n            Background scripts report failures later, after the lock queue and preparation builds."
         ),
     )
 }
@@ -410,49 +401,6 @@ fn tails(checks: &[Check]) -> Vec<Finding> {
         .collect()
 }
 
-// A selected count of zero alone is ambiguous. Charge only the measured
-// listing work, never an inferred fraction of a build or a link.
-fn empty(checks: &[Check], lines: &mut Vec<String>, details: bool) {
-    let mut rows = BTreeMap::new();
-    for c in checks {
-        for s in c.events("inventory") {
-            let d = &s.detail;
-            if d["listed"] != true || d["selected"] != 0 || d["benchmarks"] != 0 {
-                continue;
-            }
-            let (Some(lane), Some(program)) = (d["lane"].as_str(), d["program"].as_str()) else {
-                continue;
-            };
-            let Some(l) = c.events("empty_listing").find(|l| {
-                l.detail["lane"] == lane
-                    && l.detail["program"] == program
-                    && l.detail["executable"] == d["executable"]
-            }) else {
-                continue;
-            };
-            rows.entry((lane, program))
-                .or_insert_with(Vec::new)
-                .push(wall(l));
-        }
-    }
-    let mut rows: Vec<_> = rows
-        .into_iter()
-        .filter(|(_, times)| times.len() == checks.len())
-        .map(|(key, times)| (Reverse(median(times)), key))
-        .collect();
-    if rows.is_empty() {
-        return;
-    }
-    rows.sort_unstable();
-    lines.push("Empty unfiltered listings (listing time only). Check feature gates before adding required-features in Cargo.toml. Explicit --test can fail.".into());
-    if !details {
-        rows.truncate(3);
-    }
-    for (Reverse(us), (lane, id)) in rows {
-        lines.push(format!("  {}  {lane}  {id}", duration(us)));
-    }
-}
-
 fn breakdown(checks: &[Check], lines: &mut Vec<String>) {
     let mut tests = BTreeMap::new();
     let mut owners = BTreeMap::<_, BTreeSet<_>>::new();
@@ -470,18 +418,9 @@ fn breakdown(checks: &[Check], lines: &mut Vec<String>) {
             .into(),
     );
     for lane in &checks[0].plan.lanes {
-        let key = label(&lane.label);
-        let times = checks
-            .iter()
-            .filter_map(|c| {
-                c.events("lane")
-                    .find(|s| s.detail["label"] == key)
-                    .map(wall)
-            })
-            .collect::<Vec<_>>();
-        if times.len() != checks.len() {
+        let Some(times) = walls(checks, "lane", &lane.label) else {
             continue;
-        }
+        };
         let repeated = owners
             .values()
             .filter(|lanes| lanes.len() > 1 && lanes.contains(&lane.label))

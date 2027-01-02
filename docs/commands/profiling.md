@@ -7,19 +7,23 @@ and `fanout` for the cost of a change. Both the default report and
 
 ## Shorter checks
 
-Run `brokkr check` on a clean tree. Repeat until at least three full
-checks pass without rebuilding. The first run can build the project
-and teach brokkr how long the tests take. Use the same checkout, host
-and profile each time. To investigate a named profile, pass
-`--profile NAME` to both commands.
+Run `brokkr check` until three full checks pass without rebuilding.
+Uncommitted changes are fine. Use the same checkout, host and profile.
+Pass `--profile NAME` to both commands for a named profile. A partial
+profile gets the source scan alone.
 
-Brokkr looks at the last five clean, successful warm checks for this
-host and profile. Each needs a complete command recording, the test
-plan and the runtime sample. These expire separately. Brokkr matches
-the current lanes and build shapes, then compares checks with the same
-recorded phases, script policies, test inventory and groups as the
-latest match. Changes to scripts or external services can still affect
-times. Check that the inputs still apply before editing `brokkr.toml`.
+Brokkr looks at the last five full warm checks that passed their phases
+on this host and profile. Each needs a successful, complete recording,
+a test plan and a runtime sample. These expire separately. The report
+shows how long ago each check started.
+
+Brokkr checks lane order, build shapes and slot budgets against the
+current plan. Test selectors, test programs and the scripts due to run
+must match too, including the script commands.
+
+Brokkr compares phases, groups and test inventories with the latest
+match. It doesn't run the programs. Changes inside tests, scripts or
+external services can affect times even when the plan matches.
 
 The summary includes the largest program wait and up to five leads.
 Estimates must reach 500 ms in every run. A program must run alone
@@ -27,9 +31,11 @@ for at least 2s in every run. Use `--details` for all qualifying waits.
 
 Read the first row as the largest lead in seconds per check. The times
 are medians. The range gives the smallest and largest estimates across
-the sample. A wait measures time you spent. You might recover only part
-of it. Estimates can cover the same time. Try one edit at a time, repeat
-the checks under similar load and compare the tests that ran.
+runs. A busy or small machine can get slower with overlap even when all
+estimates agree. A wait measures time you spent. You might recover only
+part of it. Estimates can cover the same time. Try one edit at a time.
+Keep the original unless repeated checks under similar load run faster
+with the same coverage.
 
 The test phase includes doctests. Cargo build calls include planning
 even when every output stays fresh. Those rows can overlap. Use
@@ -46,9 +52,8 @@ holds test times fixed. Contention, startup costs and different
 thread counts can change them.
 
 Set `overlap = true` inside each named entry's `parallel` table only
-after checking independence. For a serial entry the report can suggest
-a new table too. That allows tests in the same process to run together.
-Check every profile that uses the entry. Keep the lanes adjacent with
+after checking independence in every profile that uses it. Brokkr only
+suggests overlap for existing parallel entries. Keep them adjacent with
 the same budget. A doctest between them runs alone. Move it after
 them only if the new order and the change in which failures stop
 later work are acceptable.
@@ -76,13 +81,13 @@ background script if it consistently holds up the check by at least
 1s alone. Other work can hide more. Competition for resources and
 refreshing metadata can cost time.
 
-Keep a cheap early refusal in front. Check that the script can run
-before a cold build and beside other scripts. A read-only script can
-still need a file the build creates. Keep writes in private scratch
-and retain `writes = true` where needed. Background failures can change
-which error you see first.
+Keep early refusals and scripts that generate inputs for later phases
+in front. A background failure can reach you after the lock queue and
+preparation builds. Check independence on a cold build and beside other
+scripts. Keep writes in private scratch and retain `writes = true` where
+needed.
 
-### Long and empty programs
+### Long programs
 
 Brokkr measures how long the last program ran alone after its peers
 finished, across the entire group. Check the named test first if it
@@ -90,12 +95,6 @@ accounts for at least half the program time in each run. More threads
 can't divide a single test. Use `--details` for the longest timed tests,
 lane times and counts of matching program and test names across lanes.
 Different features can make those repetitions intentional.
-
-An empty integration test needs a successful unfiltered listing with
-no tests or benchmarks. The time covers listing the program, including
-the ignored tests. Use `--details` to see more than three listings.
-Check the program's feature gates before considering
-`required-features`. See Test costs for the risks.
 
 ## Where the time went
 
