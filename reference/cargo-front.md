@@ -99,6 +99,17 @@ their crates:
 
 `scripts/cargo-front-network.py` checks that a build can still download a crate.
 
+## Memory allocation
+
+Each front end allocates and frees a Cargo graph even when every unit
+stays fresh. It uses snmalloc to reduce the cost of those allocations.
+Each request still starts a new process and probes the compiler again.
+
+The `build_cc` feature compiles snmalloc with a C++20 compiler through
+the `cc` crate. On Linux with GCC the front end links `libstdc++`.
+Only `brokkr-cargo` selects the allocator. Programs it builds keep their
+own allocator.
+
 ## Request, plan and outcome
 
 `crates/build-plan/` defines the three files the two programs exchange. Its

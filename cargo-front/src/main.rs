@@ -52,6 +52,11 @@ const fn is_nightly(channel: &str) -> bool {
     matches!(channel.as_bytes(), b"nightly")
 }
 
+// Resolving a fresh Cargo graph for each request allocates and frees many
+// small objects. Keep this allocator local to the front end.
+#[global_allocator]
+static ALLOCATOR: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
+
 const USAGE: u8 = 2;
 const FAILED: u8 = 101;
 

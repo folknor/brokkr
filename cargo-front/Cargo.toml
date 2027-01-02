@@ -18,6 +18,7 @@ anyhow = "1"
 libc = "0.2.191"
 blake3 = "1"
 serde_json = "1"
+snmalloc-rs = { version = "0.3.8", default-features = false, features = ["build_cc", "usewait-on-address"] }
 brokkr-build-plan = { path = "../crates/build-plan" }
 # The cargo of the pinned toolchain, unpatched. The three move together.
 # `all-static` is how Rust's own cargo is built: its C libraries, OpenSSL among
